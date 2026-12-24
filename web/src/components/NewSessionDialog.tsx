@@ -5,7 +5,7 @@ import { forgetSetup, WorktreeSetup } from './Worktrees';
 import type { WorktreeCreated, WorktreeListing } from '../types';
 import { PermissionLoad, PermissionPicker, useDraftPermissions } from './PermissionModes';
 import { phoneMode } from '../lib/phone';
-import { handleMessageEnter } from '../lib/sendKey';
+import { enterAction, handleMessageEnter } from '../lib/sendKey';
 import { useT, type TKey } from '../i18n';
 import type { BoardProvider } from '../types';
 import { ArrowUp, CornerDownLeft, Settings2, X } from 'lucide-react';
@@ -168,12 +168,16 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   return (
     <section ref={pane} tabIndex={-1} className={`pane draft-pane${focused ? ' focused' : ''}`} style={style}
       aria-label={t('library.newSession')} onKeyDown={e => {
-        if (e.defaultPrevented || e.target === input.current || e.key !== 'Enter' || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey
-          || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+        if (e.defaultPrevented || e.target === input.current || (e.key !== 'Enter' && e.key !== ' ')) return;
         const target = e.target;
         if (!(target instanceof HTMLElement) || !e.currentTarget.contains(target)) return;
         const button = target.closest('button');
-        if (button && button.tabIndex !== -1) return;
+        const startButton = button?.hasAttribute('data-start');
+        if (button && button.tabIndex !== -1 && !startButton) return;
+        // Native button activation would otherwise bypass the shortcut.
+        if (startButton && (e.key === 'Enter' || prompt.trim())) e.preventDefault();
+        const key = prompt.trim() ? settings.sendKey : 'enter';
+        if (enterAction(e.nativeEvent, key, { newSession: true }) !== 'send') return;
         if (target instanceof HTMLSelectElement && CSS.supports('selector(select:open)') && target.matches(':open')) return;
         e.preventDefault();
         if (!e.repeat) void start();
@@ -252,10 +256,10 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
             <Settings2 size={15} />{t('nav.settings')}
           </button>}
           <span className="draft-choice">{terminal ? t('tabs.terminal') : choice.model || agentNames[provider]}</span>
-          {configuring || terminal ? <Button type="button" small variant="primary" disabled={!canStart} onClick={start}>
+          {configuring || terminal ? <Button data-start type="button" small variant="primary" disabled={!canStart} onClick={start}>
             {t('library.saveAndStart')} <CornerDownLeft size={14} aria-hidden="true" />
           </Button> :
-            <IconButton className="icon-act" label={t('composer.send')} disabled={!canStart} onClick={start}><ArrowUp size={17} /></IconButton>}
+            <IconButton data-start className="icon-act" label={t('composer.send')} disabled={!canStart} onClick={start}><ArrowUp size={17} /></IconButton>}
         </div>
       </div></>}
     </section>

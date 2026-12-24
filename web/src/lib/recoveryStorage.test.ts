@@ -28,7 +28,7 @@ it('moves only an uncertain send to the server-resolved fork for its receipt', a
   const old = { kind: 'user', offset: 200, index: 0, text: 'old', file: '', failed: false, timestamp: '' };
   const id = box.add(source, 'fork', 'fork', [old]);
   const pending = box.get()[0];
-  const row = { ...pending, key: target, cursor: undefined };
+  const row = { ...pending, key: target, cursor: undefined, resolved: true };
   box.restore([pending], [row]);
   expect(box.get()).toEqual([pending]);
   expect(recovery.readRecoveryRows(source)).toEqual([pending]);
@@ -40,6 +40,8 @@ it('moves only an uncertain send to the server-resolved fork for its receipt', a
   box.restore([row]);
   expect(box.get()[0].key).toBe(source);
   box.restore([pending], [row]);
+  // A source lookup started before the fork finished and returned last.
+  box.restore([pending], [pending]);
   expect(box.get()).toEqual([{ ...row, state: 'unconfirmed' }]);
   expect(recovery.readRecoveryRows(source)).toEqual([]);
   expect(recovery.readRecoveryRows(target)).toMatchObject([{ id, key: target }]);

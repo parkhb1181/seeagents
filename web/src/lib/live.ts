@@ -100,6 +100,8 @@ export function after(event: EventCursor, cursor: EventCursor): boolean {
 
 export interface Pending {
   receipt?: string;
+  /** The server recorded a fork destination for this receipt. */
+  resolved?: boolean;
   id: number;
   /** Session key (`provider:id`) the message went to. */
   key: string;
@@ -364,10 +366,10 @@ export function createPendingOutbox(durable = false) {
       const added: Pending[] = [];
       const known = new Map(list.map(p => [p.receipt, p.key]));
       // Only server receipts can correct a fork whose response was lost.
-      const resolved = new Map(server.map(p => [p.receipt, p.key]));
+      const resolved = new Map(server.filter(p => p.resolved).map(p => [p.receipt, p.key]));
       const current = list.map(p => {
         const key = p.receipt && resolved.get(p.receipt);
-        return key && key !== p.key && p.state === 'unconfirmed' ? { ...p, key, cursor: undefined } : p;
+        return key && key !== p.key && p.state === 'unconfirmed' ? { ...p, key, resolved: true, cursor: undefined } : p;
       });
       for (const p of [...local, ...server]) {
         if (!p.receipt) continue;

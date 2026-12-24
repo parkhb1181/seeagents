@@ -975,6 +975,7 @@ pub(super) fn board_sessions(
             actively_running: root_status == Status::Running,
             writer: Writer::Unknown,
             writer_app: None,
+            queue_unavailable: false,
             reported_status: conversation
                 .summary
                 .as_ref()

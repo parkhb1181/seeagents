@@ -2,11 +2,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { api, ApiError } from '../api';
 import * as app from '../state/app';
+import { SEND_KEYS } from '../lib/sendKey';
 import { allSessions } from '../lib/status';
 import { createLiveStore } from '../lib/useLive';
 import { buildBoard } from '../mock/fixtures';
 import { prepareRecovery, savedValue, savedValueKey, saveValue } from '../lib/recoveryStorage';
 import { enqueue, queueEntries, savedQueueMode, saveQueueMode } from '../lib/sessionQueue';
+import { NewSessionPane } from './NewSessionDialog';
+import { DEFAULT_SETTINGS } from '../state/defaults';
 import { SessionComposer } from './SessionComposer';
 
 const session = { ...allSessions(buildBoard()).find(s => s.provider === 'claude')!, status: 'idle' as const, root_status: undefined, needs: null, managed: true, writer: undefined } as unknown as Parameters<typeof SessionComposer>[0]['session'];
@@ -52,6 +55,62 @@ beforeEach(async () => {
   vi.spyOn(api, 'getPermissionModes').mockResolvedValue({ claude: [{ id: 'mode', label: 'Mode', default: 'ask', options: [{ id: 'ask', label: 'Ask' }, { id: 'plan', label: 'Plan' }] }], codex: [], antigravity: [] } as never);
 });
 afterEach(async () => { await act(async () => view.unmount()); onSwitch.mockClear(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it.each(['modEnter', 'shiftEnter'] as const)('uses %s from the folder field and respects IME input', async sendKey => {
+  const modifier = sendKey === 'shiftEnter' ? 'shiftKey' : SEND_KEYS.modEnter[0] === '⌘' ? 'metaKey' : 'ctrlKey';
+  vi.spyOn(app, 'useDashboard').mockReturnValue({ loading: false } as ReturnType<typeof app.useDashboard>);
+  const settings = app.useSettings;
+  vi.spyOn(app, 'useSettings').mockImplementation(() => {
+    const ctx = settings();
+    return { ...ctx, settings: { ...ctx.settings, sendKey } };
+  });
+  vi.stubGlobal('HTMLElement', class { closest() { return null; } });
+  vi.stubGlobal('HTMLSelectElement', class {});
+  await act(async () => {
+    view = create(<NewSessionPane draftId="first" folders={['/w']} focused={false}
+      initialProvider="codex" onClose={vi.fn()} onOpen={onSwitch} />);
+  });
+  const press = (flags = {}) => act(async () => {
+    const nativeEvent = { key: 'Enter', ...flags };
+    view.root.findByType('section').props.onKeyDown({ ...nativeEvent, nativeEvent, preventDefault: vi.fn(),
+      target: new HTMLElement(), currentTarget: { contains: () => true } });
+  });
+  await act(async () => view.root.findByType('textarea').props.onChange({ target: { value: '안녕' } }));
+  await press({ [modifier]: true, isComposing: true });
+  await press({ [modifier]: true, keyCode: 229 });
+  await press();
+  expect(api.newSession).not.toHaveBeenCalled();
+  await press({ [modifier]: true });
+  expect(api.newSession).toHaveBeenCalledOnce();
+});
+
+it('follows saved send keys by poll and storage notice without replacing a local edit', async () => {
+  location.hash = '#/temporary';
+  Object.assign(document, { documentElement: { dataset: {}, classList: { toggle: vi.fn() } } });
+  const read = vi.spyOn(api, 'getSettings').mockResolvedValue(DEFAULT_SETTINGS);
+  let ctx!: ReturnType<typeof app.useSettings>;
+  function Probe() { ctx = app.useSettings(); return null; }
+  await act(async () => { view = create(<app.AppProviders><Probe /></app.AppProviders>); });
+  read.mockResolvedValue({ ...DEFAULT_SETTINGS, sendKey: 'shiftEnter' });
+  await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+  expect(ctx.settings.sendKey).toBe('shiftEnter');
+  const notice = () => act(async () => { for (const f of listeners) f({ key: 'seeagents.settings.sendKey' }); });
+  read.mockResolvedValue(DEFAULT_SETTINGS);
+  await notice();
+  expect(ctx.settings.sendKey).toBe('enter');
+  let finish!: (saved: typeof DEFAULT_SETTINGS) => void;
+  vi.spyOn(api, 'patchSettings').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => ctx.patch({ sendKey: 'modEnter' }));
+  read.mockResolvedValue({ ...DEFAULT_SETTINGS, sendKey: 'shiftEnter' });
+  await notice();
+  expect(ctx.settings.sendKey).toBe('modEnter');
+  await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+  read.mockResolvedValue(DEFAULT_SETTINGS);
+  await notice();
+  expect(ctx.settings.sendKey).toBe('modEnter');
+  await act(async () => finish({ ...DEFAULT_SETTINGS, sendKey: 'modEnter' }));
+  expect(localStorage.getItem('seeagents.settings.sendKey')).toMatch(/^modEnter@/);
+});
 
 it('replaces the selection with Alt+Enter and saves the draft when insertText is unavailable', async () => {
   await mount();

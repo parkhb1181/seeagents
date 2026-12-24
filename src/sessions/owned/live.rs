@@ -511,7 +511,10 @@ pub(crate) fn waiting(key: &str) -> bool {
     LIVE.lock().is_ok_and(|map| {
         map.get(key).is_some_and(|tx| {
             let s = tx.borrow();
-            s.requires_action || !s.approvals.is_empty()
+            s.requires_action
+                || s.approvals
+                    .iter()
+                    .any(|a| a.tool != "request_user_input_async")
         })
     })
 }
@@ -1299,18 +1302,13 @@ mod tests {
         assert!(map.contains_key("0"));
     }
 
-    #[test]
-    fn approvals_shown_are_the_current_ones() {
-        // A stale list handed in late never replaces what the table holds now.
-        let (k, id) = ("claude:live-test-approvals", "live-test-approvals");
-        let rx = subscribe(ProviderKind::Claude, id);
-        assert!(!waiting(k));
+    fn open_ask(provider: &str, id: &str, tool: &str) -> String {
         let input = json!({"file_path": "a.txt"});
-        let ask = crate::approvals::open_owned(
+        crate::approvals::open_owned(
             crate::approvals::Ask {
-                provider: "claude",
+                provider,
                 session_id: id,
-                tool: "Read",
+                tool,
                 detail: None,
                 input: &input,
                 questions: None,
@@ -1318,7 +1316,27 @@ mod tests {
                 cwd: None,
             },
             Box::new(|_| Box::pin(async { true })),
-        );
+        )
+    }
+
+    #[test]
+    fn only_blocking_questions_pause_work() {
+        let (k, id) = ("codex:live-test-async", "live-test-async");
+        let background = open_ask("codex", id, "request_user_input_async");
+        let blocking = open_ask("codex", id, "request_user_input");
+        assert!(waiting(k));
+        crate::approvals::close_owned(&blocking);
+        assert!(!waiting(k));
+        crate::approvals::close_owned(&background);
+    }
+
+    #[test]
+    fn approvals_shown_are_the_current_ones() {
+        // A stale list handed in late never replaces what the table holds now.
+        let (k, id) = ("claude:live-test-approvals", "live-test-approvals");
+        let rx = subscribe(ProviderKind::Claude, id);
+        assert!(!waiting(k));
+        let ask = open_ask("claude", id, "Read");
         let stale = crate::approvals::owned_for("claude", id);
         assert_eq!(rx.borrow().approvals, stale);
         assert!(waiting(k));

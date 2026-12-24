@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- Keep-awake also covers temporary chats and standalone CLI and MCP delegations.
 - The composer shows where an open Codex conversation will queue messages and warns when another process can write to a conversation SeeAgents runs.
 - Export a whole conversation as a Markdown file from the session menu.
 - On macOS and Windows, you can keep the computer awake while SeeAgents runs agents and still let the display sleep.

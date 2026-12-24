@@ -1461,7 +1461,7 @@ async fn spawn(
                 .with_cwd(cwd);
             rec.key = pending_key(&token);
             registry::put(rec);
-            Some((run, crate::sessions::UnnamedTurn::start()))
+            Some(run)
         }
     };
 
@@ -1498,6 +1498,9 @@ async fn spawn(
             text: prompt.to_owned(),
             at: chrono::Utc::now().timestamp_millis(),
         }),
+        unnamed_turn: unnamed
+            .as_ref()
+            .map(|_| crate::sessions::UnnamedTurn::start()),
         unnamed,
         pending_picks,
         checkpoint,
@@ -1518,11 +1521,18 @@ async fn spawn(
             // (it would leave the turn running and every later approval unread).
             let mut buf = Vec::new();
             let mut drain_until: Option<tokio::time::Instant> = None;
+            // A slow start goes on, but a process that never says which conversation it
+            // holds must not keep the computer awake for as long as it stays open.
+            let naming_deadline = tokio::time::Instant::now() + NAMING_WAIT;
             loop {
                 let next = tokio::select! {
                     () = shutdown.notified(), if status.is_none() => {
                         terminate(pid).await;
                         break;
+                    }
+                    () = tokio::time::sleep_until(naming_deadline), if reader.unnamed_turn.is_some() => {
+                        reader.unnamed_turn = None;
+                        continue;
                     }
                     // Cancel safe: what was read stays in `buf` for the next call.
                     n = super::read_frame(&mut out, &mut buf) => n,
@@ -1567,6 +1577,7 @@ async fn spawn(
         // A conversation that never named itself is let go with its stdin.
         reader.in_turn.retire();
         drop(reader.unnamed.take());
+        reader.unnamed_turn = None;
         let status = match status {
             Some(s) => s,
             None => match tokio::time::timeout(DRAIN_AFTER_EXIT, child.wait()).await {
@@ -1704,7 +1715,9 @@ struct Reader {
     /// The session the process holds, once known.
     watched: Option<String>,
     /// A new Antigravity conversation, held until it names itself.
-    unnamed: Option<(Owned, crate::sessions::UnnamedTurn)>,
+    unnamed: Option<Owned>,
+    /// Counts its first turn as work until then.
+    unnamed_turn: Option<crate::sessions::UnnamedTurn>,
     /// Initial permission picks, waiting for the CLI to name the session.
     pending_picks: perm::Picks,
     first_message: Option<live::UserMsg>,
@@ -1739,7 +1752,7 @@ impl Reader {
         let seen = parse_line(cli, line);
         if self.watched.is_none()
             && let Some(id) = seen.id
-            && let Some((run, _turn)) = self.unnamed.take()
+            && let Some(run) = self.unnamed.take()
         {
             // Before publishing the newly named conversation, keep the picks
             // that were used to start its process.
@@ -1755,11 +1768,22 @@ impl Reader {
                 checkpoint.finish(provider, &id).await;
             }
             self.watched = Some(id);
+            self.unnamed_turn = None;
             if let Some(named) = self.named.take() {
                 let _ = named.send(Ok(()));
             }
         }
         let Some(id) = self.watched.clone() else {
+            if let Some(end) = seen.end
+                && let Some(run) = self.unnamed.take()
+            {
+                // Older agy can finish without naming a conversation and wait for more input.
+                end_process(&run);
+                self.unnamed_turn = None;
+                if let Some(named) = self.named.take() {
+                    let _ = named.send(end.map_or(Ok(()), Err));
+                }
+            }
             return;
         };
         if let Some(mut ev) = live_event(cli, line) {
@@ -3341,6 +3365,7 @@ mod tests {
             cwd: None,
             watched: Some(id.to_owned()),
             unnamed: None,
+            unnamed_turn: None,
             pending_picks: perm::Picks::new(),
             first_message: None,
             checkpoint: None,

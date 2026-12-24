@@ -1,4 +1,4 @@
-//! One idle-system-sleep hold per server. Only the background tick touches the OS.
+//! One idle-system-sleep hold per server or standalone delegation.
 use std::io;
 
 fn should_hold(enabled: bool, running: usize) -> bool {
@@ -58,6 +58,16 @@ impl<B: Backend> Drop for Controller<B> {
 
 struct System;
 
+/// A standalone CLI or MCP process has no server monitoring its run tracker.
+pub(crate) fn delegation(enabled: bool) -> impl Drop {
+    let mut controller = Controller::new(System);
+    controller.update(
+        enabled && crate::sessions::owned::registry::data_dir().is_none(),
+        1,
+    );
+    controller
+}
+
 pub(crate) fn monitor() -> impl FnMut() {
     let mut controller = Controller::new(System);
     move || {
@@ -72,14 +82,22 @@ pub(crate) fn monitor() -> impl FnMut() {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    pub(crate) static LAST_HOLD: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(target_os = "macos")]
 impl Backend for System {
     type Hold = std::process::Child;
 
     fn acquire(&mut self) -> io::Result<Self::Hold> {
-        std::process::Command::new("/usr/bin/caffeinate")
+        let child = std::process::Command::new("/usr/bin/caffeinate")
             .args(["-i", "-w", &std::process::id().to_string()])
-            .spawn()
+            .spawn()?;
+        #[cfg(test)]
+        LAST_HOLD.set(Some(child.id()));
+        Ok(child)
     }
 
     fn alive(&self, child: &mut Self::Hold) -> bool {
@@ -139,6 +157,25 @@ impl Backend for System {
         true
     }
     fn release(&mut self, _: ()) {}
+}
+
+/// Isolate the process-wide settings, server registry and working turn count.
+#[cfg(all(test, unix))]
+pub(crate) fn run_isolated() -> bool {
+    let thread = std::thread::current();
+    let name = thread.name().unwrap();
+    if std::env::var("SEEAGENTS_HOLD_TEST").as_deref() == Ok(name) {
+        return false;
+    }
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("SEEAGENTS_HOLD_TEST", name)
+            .status()
+            .unwrap()
+            .success()
+    );
+    true
 }
 
 #[cfg(test)]

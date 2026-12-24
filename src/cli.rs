@@ -4,6 +4,13 @@
 use crate::{board, delegate, mcp, platform, server, updater};
 use std::process::ExitCode;
 
+pub(crate) async fn interruptible<T>(run: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        result = run => Some(result),
+        Ok(()) = tokio::signal::ctrl_c() => None,
+    }
+}
+
 /// Commands shared by the standalone executable and the desktop app's CLI link.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command<'a> {
@@ -140,7 +147,11 @@ impl<'a> Command<'a> {
             Self::Skill => skill_guide(),
             Self::Mcp => {
                 load_saved_settings().await;
-                mcp_stdio().await;
+                if interruptible(mcp_stdio()).await.is_none() {
+                    // Pending runs have dropped. Tokio's blocking stdin read can otherwise
+                    // keep the standalone runtime alive until the client closes its pipe.
+                    std::process::exit(130);
+                }
             }
             Self::Version => println!("{}", version_line()),
             Self::Help => println!(
@@ -343,7 +354,10 @@ pub async fn delegate(args: &[String]) -> ExitCode {
         req.task.clear();
         let _ = std::io::stdin().read_to_string(&mut req.task);
     }
-    match delegate::run(req).await {
+    let Some(result) = interruptible(delegate::run(req)).await else {
+        return ExitCode::from(130);
+    };
+    match result {
         Ok(result) => {
             if json {
                 println!(

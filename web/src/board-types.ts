@@ -112,6 +112,7 @@ export interface BoardSession {
   managed?: boolean;
   /** Additive, optional: "terminal" | "desktop" | free-form name of the external writer. */
   writer_app?: string | null;
+  queue_unavailable?: boolean;
 }
 
 export interface BoardSnapshot {

@@ -31,6 +31,30 @@ fn fmt_local_time(dt: DateTime<Utc>, lang: Lang) -> String {
     local.format(format).to_string()
 }
 
+fn append_refresh_warning(out: &mut String, acc: &PublicAccount, lang: Lang) {
+    if acc.last_error.is_none() {
+        return;
+    }
+    if let Some(at) = acc.last_synced_at {
+        out.push_str(&lang.fill(
+            [
+                "  새로고침 실패 · 표시된 값은 {0}에 마지막으로 확인했습니다.\n",
+                "  Refresh failed · Values last confirmed at {0}.\n",
+                "  更新に失敗しました。表示中の値を最後に確認したのは {0} です。\n",
+                "  刷新失败。当前显示的数值上次确认于 {0}。\n",
+            ],
+            &[&fmt_local_time(at, lang)],
+        ));
+    } else {
+        out.push_str(lang.pick([
+            "  새로고침 실패 · 표시된 값을 마지막으로 확인한 시각을 알 수 없습니다.\n",
+            "  Refresh failed · The last confirmation time for these values is unknown.\n",
+            "  更新に失敗しました。表示中の値の最終確認時刻は不明です。\n",
+            "  刷新失败。当前显示的数值上次确认时间未知。\n",
+        ]));
+    }
+}
+
 fn fmt_countdown(dt: DateTime<Utc>, lang: Lang) -> String {
     let mins = (dt - Utc::now()).num_minutes().max(0);
     let days = mins / 1440;
@@ -197,7 +221,11 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
                 rec.headline, rec.action_tip
             ));
         }
-        if let Some(acc) = dash.accounts.iter().find(|a| a.id == rec.account_id)
+        let account = dash.accounts.iter().find(|a| a.id == rec.account_id);
+        if let Some(acc) = account {
+            append_refresh_warning(&mut out, acc, lang);
+        }
+        if let Some(acc) = account
             && let Some((exp, first_br)) = acc
                 .banked_resets
                 .iter()
@@ -267,6 +295,7 @@ pub fn format_full_status_text(dash: &DashboardResponse, task: Option<&str>, lan
             "\n• {} ({} · {}) — {score} {:.0} · {tok}{val}\n",
             acc.label, acc.provider_name, acc.token_estimate.tier_label, acc.burn_score
         ));
+        append_refresh_warning(&mut out, acc, lang);
         for w in &acc.windows {
             let pct = w
                 .remaining_percent
@@ -870,6 +899,40 @@ mod tests {
             assert!(full.contains(heading) && full.contains(warning));
             assert!(!full.contains("{0}"));
             store.accounts.clear();
+        }
+    }
+
+    #[test]
+    fn failed_refresh_dates_in_cook_and_status_are_localized() {
+        let mut store = PersistedStore::default();
+        store.accounts.push(serde_json::from_value(json!({
+            "id": "test", "label": "Test", "provider": "codex", "source": "manual",
+            "enabled": true, "last_error": "private error",
+            "windows": [{"id": "w", "label": "Weekly", "window_seconds": 604800, "remaining_percent": 95}]
+        })).unwrap());
+        let at = Utc::now() - chrono::Duration::days(3);
+        for (lang, failed, unknown) in [
+            ("ko", "새로고침 실패", "알 수 없습니다"),
+            ("en", "Refresh failed", "unknown"),
+            ("ja", "更新に失敗しました", "不明"),
+            ("zh-CN", "刷新失败", "未知"),
+        ] {
+            let mut dash = advisor::build_dashboard(&store, NewsSnapshot::default(), lang);
+            let local = fmt_local_time(at, Lang::parse(lang));
+            for (time, expected) in [(Some(at), local.as_str()), (None, unknown)] {
+                dash.accounts[0].last_synced_at = time;
+                let cook = format_cook_order_text(&dash, None, lang);
+                let full = format_full_status_text(&dash, None, lang);
+                for text in [&cook, full.split_once("• Test").unwrap().1] {
+                    assert!(
+                        text.lines()
+                            .any(|line| line.contains(failed) && line.contains(expected))
+                    );
+                    assert!(!text.contains("private error"));
+                }
+            }
+            dash.accounts[0].last_error = None;
+            assert!(!format_full_status_text(&dash, None, lang).contains(failed));
         }
     }
 

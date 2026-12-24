@@ -91,6 +91,71 @@ pub fn decode_jwt_claims(jwt: &str) -> Option<Value> {
     serde_json::from_slice(&decoded).ok()
 }
 
+// A workspace id can be shared by several people. Require both identities
+// before borrowing the CLI access token to read quota.
+fn matching_local_login(account: &AccountRecord, local: &AccountRecord) -> bool {
+    fn id(a: &AccountRecord) -> Option<&str> {
+        a.credentials.as_ref()?.external_account_id.as_deref()
+    }
+    id(account)
+        .zip(id(local))
+        .is_some_and(|(a, b)| !a.trim().is_empty() && a == b)
+        && account
+            .email
+            .as_deref()
+            .zip(local.email.as_deref())
+            .is_some_and(|(a, b)| !a.trim().is_empty() && a.eq_ignore_ascii_case(b))
+}
+
+async fn try_local_usage(
+    client: &Client,
+    account: &mut AccountRecord,
+    original: String,
+) -> Result<(), String> {
+    if let Some(local) = discover_local()
+        && matching_local_login(account, &local)
+        && let Some(creds) = local.credentials
+        && let (Some(token), Some(id)) = (creds.access_token, creds.external_account_id)
+    {
+        let (usage, credits, profile) = tokio::join!(
+            fetch_usage(client, &token, &id),
+            fetch_reset_credits(client, &token, &id),
+            fetch_profile_stats(client, &token, &id),
+        );
+        let usage = match usage {
+            Ok(usage) => usage,
+            Err(err) => return Err(local_usage_error(original, err)),
+        };
+        if parse_usage(&usage, account).is_ok() {
+            apply_extras(credits, profile, account);
+            return Ok(());
+        }
+    }
+    Err(original)
+}
+
+fn local_usage_error(original: String, fallback: String) -> String {
+    if super::is_rate_limited(&fallback) {
+        fallback
+    } else {
+        original
+    }
+}
+
+/// Banked resets and token history: optional, so a failed read keeps the last ones.
+fn apply_extras(
+    credits: Result<Value, String>,
+    profile: Result<Value, String>,
+    account: &mut AccountRecord,
+) {
+    if let Ok(credits) = credits {
+        account.api_banked_resets = parse_reset_credits(&credits);
+    }
+    if let Ok(profile) = profile {
+        account.profile_stats = parse_profile_stats(&profile, account);
+    }
+}
+
 pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
     // For LocalAuto, always re-read latest token from ~/.codex/auth.json first
     if account.source == AccountSource::LocalAuto
@@ -114,8 +179,8 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
             .as_ref()
             .and_then(|c| c.expires_at)
             .is_some_and(|exp| exp <= Utc::now().timestamp() + 120);
-        if needs_refresh {
-            refresh_oauth_token(client, account).await?;
+        if needs_refresh && let Err(err) = refresh_oauth_token(client, account).await {
+            return try_local_usage(client, account, err).await;
         }
     }
 
@@ -141,44 +206,43 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         fetch_profile_stats(client, &access_token, &account_id),
     );
 
-    let (usage_res, credits_res, profile_res) =
-        if account.source == AccountSource::OAuth && unauthorized(&usage_res) {
-            refresh_oauth_token(client, account).await?;
-            let creds = account.credentials.as_ref().unwrap();
-            let at = creds.access_token.as_ref().unwrap();
-            tokio::join!(
-                retry_unauthorized(usage_res, fetch_usage(client, at, &account_id)),
-                retry_unauthorized(credits_res, fetch_reset_credits(client, at, &account_id)),
-                retry_unauthorized(profile_res, fetch_profile_stats(client, at, &account_id))
-            )
-        } else {
-            (usage_res, credits_res, profile_res)
-        };
+    let (usage_res, credits_res, profile_res) = if account.source == AccountSource::OAuth
+        && matches!(&usage_res, Err(e) if unauthorized(e))
+    {
+        if let Err(err) = refresh_oauth_token(client, account).await {
+            return try_local_usage(client, account, err).await;
+        }
+        let creds = account.credentials.as_ref().unwrap();
+        let at = creds.access_token.as_ref().unwrap();
+        tokio::join!(
+            retry_unauthorized(usage_res, fetch_usage(client, at, &account_id)),
+            retry_unauthorized(credits_res, fetch_reset_credits(client, at, &account_id)),
+            retry_unauthorized(profile_res, fetch_profile_stats(client, at, &account_id))
+        )
+    } else {
+        (usage_res, credits_res, profile_res)
+    };
 
-    parse_usage(&usage_res?, account)?;
-
-    if let Ok(credits_val) = credits_res {
-        account.api_banked_resets = parse_reset_credits(&credits_val);
+    match usage_res {
+        Err(err) if account.source == AccountSource::OAuth && unauthorized(&err) => {
+            return try_local_usage(client, account, err).await;
+        }
+        result => parse_usage(&result?, account)?,
     }
 
-    if let Ok(profile_val) = profile_res {
-        account.profile_stats = parse_profile_stats(&profile_val, account);
-    }
-
+    apply_extras(credits_res, profile_res, account);
     Ok(())
 }
 
-fn unauthorized(result: &Result<Value, String>) -> bool {
-    result
-        .as_ref()
-        .is_err_and(|err| err.starts_with("Codex API HTTP 401 ") || err.starts_with("HTTP 401 "))
+fn unauthorized(err: &str) -> bool {
+    err.starts_with("Codex API HTTP 401 ") || err.starts_with("HTTP 401 ")
 }
 
 async fn retry_unauthorized(
     result: Result<Value, String>,
     retry: impl Future<Output = Result<Value, String>>,
 ) -> Result<Value, String> {
-    if unauthorized(&result) {
+    if matches!(&result, Err(e) if unauthorized(e)) {
         retry.await
     } else {
         result
@@ -563,6 +627,54 @@ fn parse_reset_credits(value: &Value) -> Vec<BankedResetCredit> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn local_usage_only_replaces_the_original_error_for_backoff() {
+        let original = "Codex API HTTP 401 Unauthorized";
+        let limited = "Codex API HTTP 429 Too Many Requests";
+        assert_eq!(local_usage_error(original.into(), limited.into()), limited);
+        assert_eq!(
+            local_usage_error(original.into(), "HTTP 500".into()),
+            original
+        );
+    }
+
+    #[test]
+    fn local_usage_requires_the_same_workspace_and_email() {
+        let login = |id: Option<&str>, email: Option<&str>| {
+            let mut account = super::super::test_account(ProviderKind::Codex);
+            account.email = email.map(str::to_owned);
+            account.credentials =
+                Some(serde_json::from_value(json!({"external_account_id": id})).unwrap());
+            account
+        };
+        let id = Some("workspace");
+        let email = Some("a@example.com");
+        let saved = login(id, email);
+        assert!(matching_local_login(
+            &saved,
+            &login(id, Some("A@EXAMPLE.COM"))
+        ));
+        for other in [
+            login(id, Some("b@example.com")),
+            login(Some("other"), email),
+            login(None, email),
+            login(id, None),
+            login(id, Some("")),
+            login(Some(""), email),
+        ] {
+            assert!(!matching_local_login(&saved, &other));
+            assert!(!matching_local_login(&other, &saved));
+        }
+        for incomplete in [
+            login(None, email),
+            login(id, None),
+            login(id, Some("")),
+            login(Some(""), email),
+        ] {
+            assert!(!matching_local_login(&incomplete, &incomplete));
+        }
+    }
 
     #[test]
     fn refresh_response_without_expires_in_keeps_the_rotated_tokens() {

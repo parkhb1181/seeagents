@@ -485,6 +485,7 @@
     "disabled": "一時停止",
     "dashboardUpdated": "ダッシュボード更新 {when}",
     "synced": "同期 {when}",
+    "syncTimeUnknown": "最後に同期に成功した時刻は不明です",
     "syncError": "同期失敗: {msg}",
     "refresh": "更新",
     "edit": "編集",

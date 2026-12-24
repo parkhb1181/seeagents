@@ -1,3 +1,4 @@
+import { syncTimeText } from '../components/QuotaDetails';
 import { SessionLabel } from '../components/SessionLabel';
 import { useState } from 'react';
 import { ExternalLink, Power, RefreshCw, Settings as Gear } from 'lucide-react';
@@ -129,9 +130,10 @@ export function Tray() {
                 const banked = a.banked_resets.map((b) => b.expires_at).filter((v): v is string => Boolean(v)).sort()[0];
                 return (
                   <li key={a.id}>
-                    <span className="tray-acct">
+                    <span className="tray-acct wrap-anywhere">
                       {modelName(a, data?.accounts ?? [], settings.privacy.mask)}
                       {banked && <span className="muted small"> · {t('acct.banked', { n: a.banked_resets.length, when: fmtDate(banked, lang) })}</span>}
+                      {a.last_error && <span className="muted small block">{t('usage.syncFailed')} · {syncTimeText(a, t, lang)}</span>}
                     </span>
                     <QuotaBar label={t('acct.fiveShort')} remaining={five?.remaining_percent} />
                     <QuotaBar label={t('acct.weekShort')} remaining={week?.remaining_percent} />
@@ -147,7 +149,7 @@ export function Tray() {
         <a href="#/settings" target={MAIN_WINDOW} className="icon-btn" aria-label={t('nav.settings')} title={t('nav.settings')}>
           <Gear size={16} aria-hidden="true" />
         </a>
-        <span className="muted small grow center">{data ? t('acct.synced', { when: fmtRelative(data.generated_at, lang) }) : ''}</span>
+        <span className="muted small grow center">{data ? t('acct.dashboardUpdated', { when: fmtRelative(data.generated_at, lang) }) : ''}</span>
         <button type="button" className="icon-btn" aria-label={t('tray.quit')} title={t('tray.quit')} onClick={quit}>
           <Power size={16} aria-hidden="true" />
         </button>

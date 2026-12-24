@@ -534,7 +534,9 @@ TimelineEvent { id, kind: "banked_expiry"|"weekly_reset"|"renewal"|"promo_expiry
                 provider, account_id, account_label, title, detail, urgent }
 ```
 Account objects expose `has_credentials` and `last_error` (the last sync error). Provider
-credentials stay in the account store. Window pace uses recent in-memory readings when
+credentials stay in the account store. `last_synced_at` is the time of the last successful
+quota reading, or `null` if unknown. A failed refresh keeps the previous reading and its time.
+Window pace uses recent in-memory readings when
 available, otherwise the average from the current window start through the last sync.
 Null `empty_at` means no depletion is predicted before reset or no estimate is available.
 

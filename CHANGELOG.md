@@ -16,6 +16,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
+- `seeagents delegate --help` shows usage without starting an agent. Invalid options before the task are reported.
+- Failed quota refreshes show when the displayed values were last confirmed, or say when that time is unknown.
+  If Codex OAuth authentication fails, SeeAgents can read usage from a CLI login with the same account ID and email.
 - Removing a worktree asks again, and names them, when ignored files or folders exist only there; files that could not be
   read count too.
 - A draft or review note saved earlier is not written over when the app opened before it could read it.

@@ -99,9 +99,9 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
         result.as_ref().err().is_some_and(|e| is_rate_limited(e)),
         now,
     );
-    account.last_synced_at = Some(now);
     match result {
         Ok(()) => {
+            account.last_synced_at = Some(now);
             account.last_error = None;
         }
         Err(err) => {
@@ -181,6 +181,16 @@ fn test_account(provider: ProviderKind) -> AccountRecord {
 #[cfg(test)]
 mod backoff_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_sync_keeps_the_last_successful_time() {
+        let mut account = test_account(ProviderKind::Codex);
+        let previous = Utc::now() - chrono::Duration::days(2);
+        account.last_synced_at = Some(previous);
+        sync_account(&Client::new(), &mut account).await;
+        assert_eq!(account.last_synced_at, Some(previous));
+        assert_eq!(account.last_error.as_deref(), Some("No Codex credentials"));
+    }
 
     #[test]
     fn rate_limits_back_off_and_double_then_clear() {

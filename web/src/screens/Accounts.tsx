@@ -5,7 +5,7 @@ import { BarChart3, Check, ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus,
 import { api, type AccountSelection } from '../api';
 import { phoneMode } from '../lib/phone';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
-import { QuotaDetails } from '../components/QuotaDetails';
+import { QuotaDetails, syncTimeText } from '../components/QuotaDetails';
 import { ProfileSection } from '../components/AccountProfile';
 import { ProviderMark, Skeleton, StateCard } from '../components/ui';
 import { useT, type TFn, type TKey } from '../i18n';
@@ -50,7 +50,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
   const eligible = account.enabled && (!selection || selection.eligible.includes(account.id));
   const detailsLabel = t(!phoneMode() && account.provider === 'claude' ? 'acct.profileDetails' : 'acct.details');
   const detailsId = `acct-more-${account.id}`;
-  const synced = t('acct.synced', { when: fmtRelative(account.last_synced_at, lang) });
+  const synced = syncTimeText(account, t, lang);
 
   const refresh = () => {
     setBusy(true);
@@ -126,7 +126,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
       )}
       {syncError && (
         <p className="acct-error" role="alert">
-          {t('acct.syncError', { msg: syncError })}
+          {t('acct.syncError', { msg: syncError })} · {synced}
         </p>
       )}
       {open && (
@@ -198,7 +198,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
   const [switchError, setSwitchError] = useState('');
   const version = useRef(0);
   const onPhone = phoneMode();
-  const accountKeys = JSON.stringify(data?.accounts.map(a => [a.id, a.enabled, a.last_synced_at]));
+  const accountKeys = JSON.stringify(data?.accounts.map(a => [a.id, a.enabled, a.last_synced_at, a.last_error]));
   useEffect(() => {
     // Without accounts nothing is asked: the answer would look into the login files.
     if (onPhone || !accountKeys || accountKeys === '[]') return;

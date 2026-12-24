@@ -175,6 +175,7 @@ pub struct AccountRecord {
     pub extra_credits_balance: Option<f64>,
     #[serde(default)]
     pub profile_stats: Option<UsageProfileStats>,
+    /// When quota was last read successfully, even if a later refresh failed.
     pub last_synced_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub enabled: bool,
@@ -371,6 +372,8 @@ pub struct DashboardResponse {
 #[serde(default)]
 pub struct PersistedStore {
     pub accounts: Vec<AccountRecord>,
+    #[serde(default)]
+    pub sync_times_corrected: bool,
     /// Account id to private CLI profile folder name (not credentials).
     pub account_profiles: std::collections::BTreeMap<String, String>,
     pub promo_events: Vec<PromoEvent>,

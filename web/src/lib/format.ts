@@ -178,10 +178,10 @@ export function headlineWindow(windows: QuotaWindow[]): { win: QuotaWindow | nul
   return { win: week, weekly: week !== null };
 }
 
-/** Mean headline remaining (5h, or weekly where there is no 5h) across enabled accounts. */
+/** Mean headline remaining (5h, or weekly where there is no 5h) across enabled accounts without sync errors. */
 export function overallQuota(accounts: PublicAccount[]): number | null {
   const values = accounts
-    .filter((a) => a.enabled)
+    .filter((a) => a.enabled && !a.last_error)
     .map((a) => headlineWindow(a.windows).win?.remaining_percent)
     .filter((v): v is number => typeof v === 'number');
   if (values.length === 0) return null;

@@ -14,6 +14,10 @@ pub struct Store {
 
 /// The limits read last, for a record whose own sync failed or did not run.
 fn keep_last_reading(account: &mut AccountRecord, known: &AccountRecord) {
+    account.last_synced_at = known.last_synced_at;
+    if account.last_error.is_none() {
+        account.last_error.clone_from(&known.last_error);
+    }
     account.windows.clone_from(&known.windows);
     account.extra_credits_balance = known.extra_credits_balance;
     if account.api_banked_resets.is_empty() {
@@ -168,7 +172,10 @@ fn migrate_legacy_store(config_base: &std::path::Path, target: &std::path::Path)
 /// so the next save can not silently destroy the accounts it held.
 fn read_store(path: &Path) -> io::Result<PersistedStore> {
     let Some(raw) = read_optional(path)? else {
-        return Ok(PersistedStore::default());
+        return Ok(PersistedStore {
+            sync_times_corrected: true,
+            ..Default::default()
+        });
     };
     let mut store = match serde_json::from_slice(&raw) {
         Ok(data) => data,
@@ -178,6 +185,16 @@ fn read_store(path: &Path) -> io::Result<PersistedStore> {
         }
     };
     keep_phones_out(&mut store.settings);
+    // Older versions dated cached readings with the latest failed attempt.
+    // Persist this correction with the next ordinary save.
+    if !store.sync_times_corrected {
+        for account in &mut store.accounts {
+            if account.last_error.is_some() {
+                account.last_synced_at = None;
+            }
+        }
+        store.sync_times_corrected = true;
+    }
     Ok(store)
 }
 
@@ -240,6 +257,7 @@ fn salvage_store(raw: &[u8]) -> PersistedStore {
             continue;
         };
         match key.as_str() {
+            "sync_times_corrected" => store.sync_times_corrected = part.sync_times_corrected,
             "account_profiles" => store.account_profiles = part.account_profiles,
             "promo_events" => store.promo_events = part.promo_events,
             "notifications" => store.notifications = part.notifications,
@@ -517,12 +535,6 @@ impl Store {
             if discovery {
                 preserve_discovered_fields(&mut account, existing);
                 keep_longer_login(&mut account, existing);
-                if unsynced {
-                    account.last_synced_at = existing.last_synced_at;
-                    if account.last_error.is_none() {
-                        account.last_error.clone_from(&existing.last_error);
-                    }
-                }
             }
             // Discovery syncs a fresh record, so its parser has no cached quota to retain:
             // a failed sync keeps the last known limits instead of wiping them.
@@ -795,16 +807,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_sync_times_are_corrected_once_even_when_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load_from(dir.path());
+        assert!(store.snapshot().await.sync_times_corrected);
+        let path = store.store_path();
+        assert!(!path.exists());
+        let old = json!({"accounts": [
+            {"id": "failed", "provider": "codex", "source": "o_auth", "label": "F",
+             "enabled": true, "last_synced_at": "2026-12-09T10:00:00Z", "last_error": "HTTP 401"},
+            {"id": "good", "provider": "codex", "source": "o_auth", "label": "G",
+             "enabled": true, "last_synced_at": "2026-12-09T10:00:00Z"}
+        ]});
+        std::fs::write(path, old.to_string()).unwrap();
+        let loaded = Store::load_from(dir.path());
+        let data = loaded.snapshot().await;
+        assert!(data.accounts[0].last_synced_at.is_none());
+        assert!(data.accounts[0].last_error.is_some());
+        let confirmed = data.accounts[1].last_synced_at;
+        assert!(confirmed.is_some());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), old.to_string());
+
+        loaded
+            .update_account("failed", |a| a.last_synced_at = confirmed)
+            .await
+            .unwrap();
+        let saved = Store::load_from(dir.path()).snapshot().await;
+        assert_eq!(saved.accounts[0].last_synced_at, confirmed);
+        for (mut damaged, expected) in [(old, None), (json!(saved), confirmed)] {
+            damaged["notifications"] = json!("junk");
+            std::fs::write(path, damaged.to_string()).unwrap();
+            let salvaged = Store::load_from(dir.path()).snapshot().await;
+            assert_eq!(salvaged.accounts[0].last_synced_at, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn failed_rediscovery_keeps_limits_and_user_edits() {
         let dir = temp_dir("rediscovery-keeps");
         let store = Store::load_from(&dir);
         let saved: AccountRecord = serde_json::from_value(json!({
             "id": "claude-local-account-a", "provider": "claude", "source": "local_auto",
             "label": "A", "enabled": true, "plan": "Max", "task_tags": ["mine"],
+            "last_synced_at": "2026-12-09T10:00:00Z",
             "windows": [{"id": "w", "label": "Weekly", "remaining_percent": 40.0}],
             "api_banked_resets": [{"id": "b", "label": "Banked", "source": "claude_api"}]
         }))
         .unwrap();
+        let previous = saved.last_synced_at;
         store.upsert_account(saved).await.unwrap();
         let fresh: AccountRecord = serde_json::from_value(json!({
             "id": "claude-local-account-a", "provider": "claude", "source": "local_auto",
@@ -817,6 +867,8 @@ mod tests {
             Some(false)
         );
         let current = store.snapshot().await.accounts.remove(0);
+        assert_eq!(current.last_synced_at, previous);
+        assert_eq!(current.last_error.as_deref(), Some("HTTP 500"));
         assert_eq!(current.windows.len(), 1);
         assert_eq!(current.api_banked_resets.len(), 1);
         assert_eq!(current.task_tags, ["mine"]);

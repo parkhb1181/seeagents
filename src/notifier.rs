@@ -406,7 +406,7 @@ pub fn clock_alerts(
                 }
             }
             // Left unused shortly before it resets.
-            if evaporation && mins > 0.0 {
+            if evaporation && acc.last_error.is_none() && mins > 0.0 {
                 let step = if is_weekly(w) {
                     if left >= 30.0 && mins <= 3.0 * 60.0 {
                         Some("3h")
@@ -819,6 +819,18 @@ mod tests {
         );
         let back = clock_alerts(&at(-2), now, true, true, Lang::Ko);
         assert!(back[0].body.contains("다시 찼습니다"), "{:?}", back);
+    }
+
+    #[test]
+    fn failed_sync_keeps_the_countdown_but_skips_unused_quota() {
+        let now = Utc::now();
+        let mut account = acc(vec![
+            win("five_hour", 18000, 0.0, now + Duration::minutes(4)),
+            win("seven_day", 604800, 60.0, now + Duration::hours(2)),
+        ]);
+        account.last_error = Some("offline".into());
+        let alerts = clock_alerts(&[account], now, true, true, Lang::En);
+        assert_eq!(keys(&alerts), vec!["5"]);
     }
 
     #[test]

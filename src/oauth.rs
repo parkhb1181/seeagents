@@ -858,7 +858,7 @@ fn merge_reconnected(existing: &mut AccountRecord, new: &AccountRecord, explicit
     if new.profile_stats.is_some() {
         existing.profile_stats.clone_from(&new.profile_stats);
     }
-    existing.last_synced_at = new.last_synced_at;
+    existing.last_synced_at = new.last_synced_at.or(existing.last_synced_at);
     existing.last_error.clone_from(&new.last_error);
 }
 
@@ -1159,6 +1159,8 @@ mod tests {
         let mut old: AccountRecord = serde_json::from_value(json!({
             "id": "test", "provider": "codex", "source": "o_auth", "label": "custom",
             "enabled": false, "plan": "custom-plan", "task_tags": ["custom-tag"],
+            "last_synced_at": "2026-12-09T10:00:00Z",
+            "windows": [{"id": "w", "label": "Weekly", "remaining_percent": 40.0}],
             "billing": {"monthly_cost": 10.0},
             "manual_banked_resets": [{"id":"m", "source":"manual", "label":"saved"}],
             "credentials": {"access_token":"before", "refresh_token":"keep"},
@@ -1167,9 +1169,14 @@ mod tests {
         let new: AccountRecord = serde_json::from_value(json!({
             "id": "test", "provider": "codex", "source": "o_auth", "label": "supplied",
             "enabled": true, "credentials": {"access_token":"after"},
+            "last_error": "HTTP 500",
         }))
         .unwrap();
+        let previous = old.last_synced_at;
         merge_reconnected(&mut old, &new, false);
+        assert_eq!(old.last_synced_at, previous);
+        assert_eq!(old.windows.len(), 1);
+        assert_eq!(old.last_error, new.last_error);
         assert_eq!(old.label, "custom");
         assert_eq!(old.plan.as_deref(), Some("custom-plan"));
         assert_eq!(old.task_tags, ["custom-tag"]);

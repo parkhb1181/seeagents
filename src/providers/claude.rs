@@ -387,7 +387,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         Err(e)
             if e.starts_with("Claude API HTTP 401 ")
                 && account.source == AccountSource::LocalAuto
-                && account.last_synced_at.is_some() =>
+                && (account.last_synced_at.is_some() || account.last_error.is_some()) =>
         {
             let profile = reread_local(client, account, None).await.map_err(|_| e)?;
             let fresh = account

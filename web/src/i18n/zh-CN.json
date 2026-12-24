@@ -485,6 +485,7 @@
     "disabled": "已暂停",
     "dashboardUpdated": "面板更新于 {when}",
     "synced": "同步于 {when}",
+    "syncTimeUnknown": "上次成功同步的时间未知",
     "syncError": "同步失败：{msg}",
     "refresh": "刷新",
     "edit": "编辑",

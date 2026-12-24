@@ -4,13 +4,15 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { ArrowDown, Bookmark, X, ChevronDown, Pencil } from 'lucide-react';
 import { useT, type TKey } from '../i18n';
 import { commandKind } from '../lib/commandSummary';
-import { buildBlocksIncremental, type Block } from '../lib/blocks';
+import { buildBlocksIncremental, firstLine, type Block } from '../lib/blocks';
+import { fmtDuration } from '../lib/format';
 import { projectPending, type Pending } from '../lib/live';
 import { NO_STORE, useLiveSelect, type LiveStore } from '../lib/useLive';
 import { ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
 import type { ChatEvent, ProviderKind } from '../types';
-import { Skeleton } from './ui';
+import { RichText, Skeleton } from './ui';
+import { MaskedContent } from './MaskedContent';
 import type { RecapTarget } from '../lib/returnSummary';
 import { RecapTargetContext, ActivityGroup, transcriptRows, BlockView, TranscriptProviderContext, type PromptActions } from './TranscriptBlocks';
 import type { SessionEventsState } from './sessionEvents';
@@ -34,6 +36,33 @@ function activityLabel(block: Block | undefined, event: ChatEvent | undefined, r
   }
   if (block?.kind === 'tool' && event?.kind === 'tool') return 'tx.activity.tool';
   return replying ? 'tx.replying' : 'tx.activity.thinking';
+}
+
+function WorkingLabel({ feed, events, children }: {
+  feed: LiveStore | null; events: ChatEvent[]; children: string;
+}) {
+  const { t, lang } = useT();
+  const tools = useLiveSelect(feed, snap => snap?.running && !snap.done ? snap.running_tools : undefined);
+  const progress = tools?.flatMap(tool => {
+    const detail = tool.message || (tool.elapsed_seconds != null && t('tx.toolElapsed', {
+      time: fmtDuration(tool.elapsed_seconds, lang),
+    }));
+    if (!detail) return [];
+    // The transcript can lag behind a start or beat the live feed to a result.
+    let label = tool.name;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      if (event.tool_use_id !== tool.item_id) continue;
+      if (event.kind === 'result' || event.web && event.web.status !== 'running') return [];
+      if (event.kind === 'command' || event.kind === 'tool') label = firstLine(event.text, 48) || label;
+      break;
+    }
+    return <span key={tool.item_id} className="tx-tool-progress">
+      <span><RichText text={label} /></span> · <span><RichText text={detail} /></span>
+    </span>;
+  });
+  return progress?.length ? <MaskedContent><span className="tx-progress">{progress}</span></MaskedContent>
+    : <span>{children}</span>;
 }
 
 function ConnectionStatus({ feed, state, reconnect, waiting }: {
@@ -395,10 +424,12 @@ export const Transcript = memo(function Transcript({
                 <span />
                 <span />
               </span>
-              <span>{hasQuestion ? t('approvals.asks') : health ? t(health.provider_active ? 'tx.quietActive' : 'tx.quietUnverified', {
-                time: new Date(health.last_progress_at).toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit' }),
-              }) : t(pending.some(p => p.state === 'sending' || p.state === 'sent') ? 'tx.activity.thinking'
-                : activityLabel(blocks.at(-1), state.events.at(-1), showing && !waiting))}</span>
+              <WorkingLabel feed={state.notShared || hasQuestion || health ? null : feed} events={state.events}>
+                {hasQuestion ? t('approvals.asks') : health ? t(health.provider_active ? 'tx.quietActive' : 'tx.quietUnverified', {
+                  time: new Date(health.last_progress_at).toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit' }),
+                }) : t(pending.some(p => p.state === 'sending' || p.state === 'sent') ? 'tx.activity.thinking'
+                  : activityLabel(blocks.at(-1), state.events.at(-1), showing && !waiting))}
+              </WorkingLabel>
             </span>
           ) : <span className="tx-live-idle" aria-hidden="true" />)}
         </div>

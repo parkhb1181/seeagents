@@ -7,6 +7,7 @@
 //! the SSE route (`GET /api/sessions/{provider}/{id}/live`) sends the newest one.
 
 use super::key;
+use crate::board::redact;
 use crate::models::ProviderKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,6 +51,8 @@ pub struct Snapshot {
     /// Present only while no new provider progress has been observed for a minute.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_health: Option<TurnHealth>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub running_tools: Vec<RunningTool>,
     #[serde(skip)]
     progress: Option<(Instant, i64)>,
     #[serde(skip)]
@@ -92,6 +95,31 @@ pub struct Snapshot {
 pub struct TurnHealth {
     pub last_progress_at: i64,
     pub provider_active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RunningTool {
+    pub item_id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_seconds: Option<u64>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ToolUpdate {
+    Start(String),
+    Message(String),
+    Elapsed(u64),
+    End,
+}
+
+fn tool_line(text: &str, limit: usize) -> String {
+    redact::summary(
+        &text.replace(['\n', '\t', '\u{2028}', '\u{2029}'], " "),
+        limit,
+    )
 }
 
 /// A longer one is not a short next step to offer above the message box.
@@ -293,6 +321,11 @@ pub enum Ev {
     Segment(Option<u64>),
     ClaudeMessage(String),
     Turn(String),
+    Tool {
+        turn: Option<String>,
+        id: String,
+        update: ToolUpdate,
+    },
     Interrupted,
     CheckRecord,
     /// More text of the message `seg` (`None`: the current one).
@@ -351,10 +384,35 @@ impl Snapshot {
             Ev::ClaudeMessage(id) => self.claude_message = Some(id),
             Ev::Turn(id) => {
                 if self.done || self.turn_id.as_ref().is_some_and(|turn| turn != &id) {
+                    self.running_tools.clear();
                     self.new_segment(None);
                 }
                 self.turn_id = Some(id);
                 self.running = true;
+            }
+            Ev::Tool { turn, id, update } => {
+                if !self.running || turn != self.turn_id || id.is_empty() {
+                    return;
+                }
+                let active = self.running_tools.iter_mut().find(|t| t.item_id == id);
+                match (update, active) {
+                    (ToolUpdate::Start(name), None) => self.running_tools.push(RunningTool {
+                        item_id: id,
+                        name,
+                        message: None,
+                        elapsed_seconds: None,
+                    }),
+                    (ToolUpdate::Message(text), Some(tool)) => {
+                        if !text.is_empty() {
+                            tool.message = Some(text);
+                        }
+                    }
+                    (ToolUpdate::Elapsed(seconds), Some(tool)) => {
+                        tool.elapsed_seconds = Some(seconds)
+                    }
+                    (ToolUpdate::End, Some(_)) => self.running_tools.retain(|t| t.item_id != id),
+                    _ => return,
+                }
             }
             Ev::Append { seg, text } => {
                 if self.stale_segment(&seg) || (seg.is_none() && self.ignore_claude_block) {
@@ -390,6 +448,7 @@ impl Snapshot {
                 self.awaiting_record = true;
             }
             Ev::End | Ev::Interrupted => {
+                self.running_tools.clear();
                 self.requires_action = false;
                 self.end_reason = Some(
                     if ev == Ev::Interrupted || self.end_reason == Some("interrupted") {
@@ -531,9 +590,14 @@ fn new_channel() -> watch::Sender<Snapshot> {
 fn with(provider: ProviderKind, id: &str, f: impl FnOnce(&mut Snapshot)) {
     let Ok(mut map) = LIVE.lock() else { return };
     let tx = map.entry(key(provider, id)).or_insert_with(new_channel);
-    tx.send_modify(|s| {
+    tx.send_if_modified(|s| {
+        let version = s.version;
         f(s);
+        if s.version == version {
+            return false;
+        }
         s.quiet_since = (!s.running && s.approvals.is_empty()).then(std::time::Instant::now);
+        true
     });
 }
 
@@ -691,6 +755,14 @@ pub fn claude_event(v: &Value) -> Option<Ev> {
         return None;
     }
     match v.get("type").and_then(Value::as_str)? {
+        "tool_progress" => {
+            let seconds = v["elapsed_time_seconds"].as_f64()?;
+            (seconds >= 0.0).then_some(Ev::Tool {
+                turn: None,
+                id: v["tool_use_id"].as_str()?.to_owned(),
+                update: ToolUpdate::Elapsed(seconds as u64),
+            })
+        }
         "stream_event" => {
             let e = v.get("event")?;
             match e.get("type").and_then(Value::as_str)? {
@@ -698,6 +770,9 @@ pub fn claude_event(v: &Value) -> Option<Ev> {
                     .pointer("/message/id")
                     .and_then(Value::as_str)
                     .map(|id| Ev::ClaudeMessage(id.to_owned())),
+                "content_block_start" if e["content_block"]["type"] == "tool_use" => {
+                    claude_tool(&e["content_block"])
+                }
                 "content_block_start"
                     if e.pointer("/content_block/type").and_then(Value::as_str) == Some("text") =>
                 {
@@ -759,6 +834,23 @@ pub fn claude_event(v: &Value) -> Option<Ev> {
     }
 }
 
+/// A single Claude message can contain several tool blocks alongside reply text.
+pub(super) fn claude_tool(block: &Value) -> Option<Ev> {
+    let (id, update) = match block["type"].as_str()? {
+        "tool_use" => (
+            &block["id"],
+            ToolUpdate::Start(tool_line(block["name"].as_str()?, 64)),
+        ),
+        "tool_result" => (&block["tool_use_id"], ToolUpdate::End),
+        _ => return None,
+    };
+    Some(Ev::Tool {
+        turn: None,
+        id: id.as_str()?.to_owned(),
+        update,
+    })
+}
+
 /// A frame of the main conversation, not of a subagent. An omitted parent counts as
 /// root (older builds).
 /// Follows Orca (stablyai/orca, MIT): src/main/claude/structured/turns/claude-turn-opening.ts (isRootClaudeFrame)
@@ -793,9 +885,30 @@ pub fn agy_event(v: &Value) -> Option<Ev> {
     }
 }
 
-/// Codex app-server notification: `item/agentMessage/delta` (the thread comes from
-/// `thread_of`; turn ends are handled with the busy flag).
+/// The thread comes from `thread_of`. Turn ends are handled with the busy flag.
 pub fn codex_event(method: &str, params: &Value) -> Option<Ev> {
+    let tool = |id: &Value, update| {
+        Some(Ev::Tool {
+            turn: Some(params["turnId"].as_str()?.to_owned()),
+            id: id.as_str()?.to_owned(),
+            update,
+        })
+    };
+    let item = &params["item"];
+    if method == "item/mcpToolCall/progress" {
+        let text = tool_line(params["message"].as_str()?, 160);
+        return tool(&params["itemId"], ToolUpdate::Message(text));
+    }
+    if item["type"] == "mcpToolCall" {
+        return tool(
+            &item["id"],
+            match method {
+                "item/started" => ToolUpdate::Start(tool_line(item["tool"].as_str()?, 64)),
+                "item/completed" => ToolUpdate::End,
+                _ => return None,
+            },
+        );
+    }
     if method == "thread/compacted" {
         return Some(Ev::Compacted {
             before: None,
@@ -1058,6 +1171,66 @@ mod tests {
         assert_eq!(agy_event(&other), None);
         s.apply(agy_event(&json!({"event":"result","result":{}})).unwrap());
         assert!(s.done && !s.running && s.text == "Next");
+    }
+
+    #[test]
+    fn mcp_progress_belongs_to_one_running_item_and_turn() {
+        let item = |method, id| {
+            let params = json!({"threadId":"thread", "turnId":"one",
+                "item":{"type":"mcpToolCall","id":id,"tool":"lookup"}});
+            codex_event(method, &params).unwrap()
+        };
+        let progress = |turn, id, message: &str| {
+            codex_event(
+                "item/mcpToolCall/progress",
+                &json!({"threadId":"thread","turnId":turn,"itemId":id,"message":message}),
+            )
+            .unwrap()
+        };
+        let mut s = run(vec![
+            Ev::Turn("one".into()),
+            item("item/started", "a"),
+            item("item/started", "b"),
+        ]);
+        assert!(s.check_silence(Instant::now() + SILENCE));
+        let quiet = s.clone();
+        s.apply(progress("other", "a", "foreign"));
+        s.apply(progress("one", "unknown", "not running"));
+        assert_eq!(s, quiet);
+        s.apply(progress("one", "a", "starting"));
+        assert!(s.turn_health.is_none());
+        s.apply(progress(
+            "one",
+            "a",
+            "\x1b[32mPage\x1b[0m\n2\tpassword=hunter2\x07",
+        ));
+        assert_eq!(
+            s.running_tools[0].message.as_deref(),
+            Some("Page 2 password=[REDACTED]")
+        );
+        assert!(s.running_tools[1].message.is_none());
+        s.apply(progress(
+            "one",
+            "b",
+            &format!("{} sk-abcdefghijklmnopqr", "가".repeat(150)),
+        ));
+        let text = s.running_tools[1].message.as_deref().unwrap();
+        assert_eq!(text.chars().count(), 160);
+        assert!(!text.contains("sk-"));
+        assert!(
+            Snapshot::from(SavedReply::from(&s))
+                .running_tools
+                .is_empty()
+        );
+        s.apply(item("item/completed", "a"));
+        let remaining = s.clone();
+        s.apply(progress("one", "a", "late"));
+        assert_eq!(s, remaining);
+        assert_eq!(s.running_tools.len(), 1);
+        assert_eq!(s.running_tools[0].item_id, "b");
+        s.apply(Ev::Turn("two".into()));
+        s.apply(progress("one", "b", "late"));
+        assert!(s.running_tools.is_empty());
     }
 
     #[test]

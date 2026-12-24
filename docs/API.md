@@ -404,6 +404,13 @@ After compaction, `compacted` contains `at` in Unix ms, `auto` (true for automat
 and nullable token counts `before` and `after`. Live message text can contain the original
 prompt and response.
 
+While tools run, `running_tools` lists Codex MCP calls and Claude tool uses by
+`item_id` (the transcript's `tool_use_id`) and `name`. A call can include the latest
+Codex `message` (one line, up to 160 characters, subject to secret redaction) or
+Claude's reported `elapsed_seconds` (whole seconds). Progress resets the quiet-turn
+timer. Calls disappear on completion or turn end. The field is omitted when empty
+and is never replayed from a saved reply.
+
 ### Approvals
 
 | Route | Request | Result |

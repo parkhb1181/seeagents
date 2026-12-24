@@ -249,6 +249,7 @@
     "replying": "답변 작성 중",
     "cmdStopped": "중단됨",
     "cmdRunning": "실행 중",
+    "toolElapsed": "{time} 경과",
     "cmdOk": "완료",
     "newCount": "새 항목 {n}개",
     "newCount_one": "새 항목 1개",

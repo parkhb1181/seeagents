@@ -180,6 +180,43 @@ it.each(['sent', 'edited', 'attachment'])('rechecks a new-session draft another 
   expect(readDraft(id)).toEqual(stored);
 });
 
+it.each(['first', 'waiting'])('holds the draft lock from comparison through cleanup (%s tab)', async tab => {
+  const id = 'draft:lock-' + tab;
+  saveDraft(id, 'first', []);
+  await openDraft(id);
+  const released = vi.fn();
+  const request = vi.fn(async (_name: string, run: () => Promise<void>) => {
+    // The other tab finishes just before this tab gets the lock.
+    if (tab === 'waiting') saveValue('draft:' + id);
+    await run();
+    released(readDraft(id));
+  });
+  vi.stubGlobal('navigator', { locks: { request } });
+  await act(async () => view.root.findByProps({ 'data-start': true }).props.onClick());
+  expect(api.newSession).toHaveBeenCalledTimes(tab === 'waiting' ? 0 : 1);
+  expect(request).toHaveBeenCalledWith('seeagents/start/' + id, expect.any(Function));
+  expect(released).toHaveBeenCalledExactlyOnceWith(undefined);
+  if (tab === 'waiting') expect(view.root.findByType('textarea').props.value).toBe('');
+});
+
+it.each(['before', 'during', 'empty'])('checks the draft around worktree creation (%s)', async change => {
+  const id = 'draft:worktree-' + change;
+  if (change !== 'empty') saveDraft(id, 'first', []);
+  saveValue('options:' + id, { useWorktree: true, branch: 'topic' });
+  const setup = { sources: [], copy: [], run: [], trusted: false, error: null };
+  vi.spyOn(api, 'getWorktrees').mockResolvedValue({ root: '/w', base: null, branches: [], worktrees: [], setup });
+  const create = vi.spyOn(api, 'createWorktree').mockImplementation(async () => {
+    if (change === 'during') saveDraft(id, 'second', []);
+    return { path: '/topic', branch: 'topic', copied: [], skipped: [], setup };
+  });
+  await openDraft(id);
+  if (change === 'before') saveValue('draft:' + id);
+  await act(async () => view.root.findByProps({ 'data-start': true }).props.onClick());
+  expect(create).toHaveBeenCalledTimes(change === 'before' ? 0 : 1);
+  expect(api.newSession).not.toHaveBeenCalled();
+  expect(view.root.findByType('textarea').props.value).toBe(change === 'during' ? 'second' : '');
+});
+
 it('can start a desktop draft when storage is full', async () => {
   await openDraft('draft:full');
   vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('full'); });

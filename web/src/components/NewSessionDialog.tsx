@@ -190,15 +190,21 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
     const result: StartResult = {};
     setBusy(true);
     setError(null);
-    try {
+    const run = async () => {
       if (terminal) {
         const term = newTerminalRef(cwd.trim());
         await api.folderTerminalTicket(term.id, term.cwd);
         if (!finishNewSessionDraft(draftId, { text: '', images: [] })) result.open = term;
         return;
       }
+      const draft = { text: prompt, images };
+      const unchanged = () => {
+        const current = readDraft(draftId);
+        return current ? sameDraft(current, draft) : !hasContent;
+      };
       let target = created?.path || cwd;
       if (useWorktree && !created) {
+        if (!unchanged()) return;
         const worktree = branch.trim() || suggested;
         const result = await api.createWorktree(cwd, worktree, base || 'HEAD');
         forgetSetup(result.path);
@@ -215,10 +221,8 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
         setConfiguring(false);
         return;
       }
-      // Another tab may have sent or edited this draft while the form was open.
-      // readDraft also knows about drafts that could only be saved in memory.
-      const current = readDraft(draftId);
-      if (!current || !sameDraft(current, { text: prompt, images })) return;
+      // Another tab may have edited the draft while the worktree was being created.
+      if (!unchanged()) return;
       const chosen = startChoice(choice);
       const r = await startSession(draftId, {
         provider, cwd: target || null, prompt: images.length ? `${prompt}\n\n${attachmentLines(images.map(i => i.path))}`.trim() : prompt,
@@ -228,9 +232,14 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
       });
       // The chips and the next messages keep what the session was started with.
       if (r.session_id && chosen) updateMeta(sessionKey({ provider, id: r.session_id }), chosen);
-      if (finishNewSessionDraft(draftId, { text: prompt, images })) return;
+      if (finishNewSessionDraft(draftId, draft)) return;
       if (r.session_id) result.open = { provider, id: r.session_id };
       else result.started = true;
+    };
+    try {
+      // A waiting tab must compare again after the sender has cleaned up the draft.
+      if (navigator.locks) await navigator.locks.request('seeagents/start/' + draftId, run);
+      else await run();
     } catch (e) { result.error = e instanceof ApiError && e.status === 413 ? t('composer.tooLong') : errText(e); }
     finally {
       starts.delete(draftId);

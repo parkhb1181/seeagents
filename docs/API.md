@@ -183,7 +183,7 @@ settings that did not take effect; sending them again tries again.
 | `autoDelegate`, `phoneApprovals` | bool | manages the cross-agent delegation skill and the Claude Code phone approval hook, respectively |
 | `privacy.localSessionsOnly` | bool | When enabled, paired phones can access only sessions in `phoneSessions`. Turning it off keeps the list but allows the whole board. The phone reads this flag on its normal 15-second settings poll while visible. Only the desktop can change it. |
 | `phoneSessions` | Up to 50 keys of the form `claude:id`, `codex:id` or `antigravity:id`. IDs use 1–128 ASCII letters, digits, underscores or hyphens. | Send `{"phoneSessions":{"codex:abc":true}}` to share one session or `false` to stop sharing it. The server applies exactly one key under the settings lock. Repeating the same change has no effect. An array replaces the entire list. Desktop responses contain the array. Phone RPC omits it. Desktop windows follow changes on their preference poll. |
-| `phoneNotify.*` | booleans, plus `mutedProjects` (folder names) | Selects push kinds, whether to push while active and whether to observe desktop quiet hours. Before relay delivery the desktop checks sharing, kinds, muted projects and quiet hours again. On reconnect and before each batch, the desktop checks user activity unless `whenActive` is on. It groups pending approvals selected for each phone into a sealed envelope of up to 3,000 bytes and waits past the relay’s 10-second window before sending more to that phone. Only approvals in a successfully written frame leave that phone’s retry queue. The phone shows the first notice and a count of the others. Only a single eligible approval offers lock-screen actions. A push carries the time of its notice and is dropped after 15 minutes, except an approval that still waits. An open phone page lists every notice of the sessions it may see. |
+| `phoneNotify.*` | booleans, plus `mutedProjects` (folder names) | Selects push kinds, whether to push while active and whether to observe desktop quiet hours. The desktop rechecks sharing, kinds, muted projects, quiet hours and user activity (unless `whenActive` is on) before relay delivery. It sends immediately when a phone is free and spaces all subsequent pushes to that phone beyond the relay’s 10-second window, including across reconnects. Pending approvals go first, grouped into sealed envelopes of up to 3,000 bytes. Only approvals in a successfully written frame leave that phone’s retry queue. The three newest ordinary notices wait for a free slot and go out newest first. They keep their original time and expire after 15 minutes. The phone shows the first notice and a count of the others. Only a single eligible approval offers lock-screen actions. Open phone pages receive all notices for sessions they can see without waiting for a push slot. |
 | `externalNotify.kind`, `externalNotify.url` | `off`, `ntfy` or `webhook`, and a destination URL | forwards selected notices when configured. Not checked on save: a URL that is not `https` (or `http` to `localhost` / `127.0.0.1`) is stored but never sent to |
 | `sessions.extraClaudeRoots` / `extraCodexRoots` | ≤ 16 absolute paths (or `~/…`) | scanned in addition to `~/.claude/projects` / `~/.codex/sessions`; the folder itself or its parent is accepted |
 | `sessions.promptSuggestions` | Boolean (default true) | Ask Claude for a likely next message after each turn (`suggestion` in the live view). |
@@ -502,6 +502,13 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 `SessionSummary { id, resume_id, provider, provider_name, title, project, cwd, last_user_message,
 last_assistant_message, updated_at, status: "active" | "recent" | "idle", message_count, model, native_app }`.
 In these routes `provider` in JSON bodies is `codex` | `claude` | `antigravity`. Errors: `400 { error }`.
+
+New session compares the text and attachments with the saved draft before creating
+a worktree and again before sending `POST /api/sessions/new`. Where Web Locks are
+available, the browser holds a per-draft lock from the first check through receipt
+allocation, submission and draft cleanup. A waiting tab checks the draft after
+acquiring the lock. Closing a tab releases its lock. Without Web Locks (for example,
+on a phone over plain HTTP), the checks still run but simultaneous starts can race.
 
 The legacy list's previews and detail's `messages[].text` can include original transcript
 text even with `privacy.redactSecrets` enabled.

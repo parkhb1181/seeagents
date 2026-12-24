@@ -5,8 +5,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- Where the browser supports Web Locks, only one tab at a time can start a session from the same draft.
 - While Antigravity is sending a draft, you can queue an edit without sending the original twice, even after reopening the conversation.
-- After a relay outage, the desktop groups pending approvals into one notification per phone and sends any overflow after the relay’s 10-second window.
+- The desktop waits past the relay’s 10-second window between pushes to each phone, even after reconnecting. It groups pending approvals and sends them first. Up to three recent ordinary notices wait for the next free slot.
 - Scheduled shows “Waiting for delivery” while a message is waiting to reach its session.
 - The desktop terminal ticket identifies a running native CLI. Reopening the drawer reconnects or returns an unsent direct command to the message box if the CLI ended. Open again restarts the CLI and offers the command for you to send.
 - Scripts can share or unshare a single conversation through `PATCH /api/settings` without replacing the phone list.
@@ -32,7 +33,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
-- New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. If another tab sent or changed the draft, New session shows the latest version before sending.
+- New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. New session checks for changes from other tabs before creating a worktree and again before sending.
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
 - Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps the CLI running and returns unsent queued commands to the queue for retry or removal. × ends the CLI.
 - On phones, New session reopens the draft for that desktop with its attachments, options and sending status. Choose a folder before sending if none was saved or the saved folder is unavailable.

@@ -52,9 +52,21 @@ fn preserve_discovered_fields(account: &mut AccountRecord, previous: &AccountRec
     }
     let stale = account.older_quota_than(previous);
     keep_longer_login(account, previous, stale);
-    if stale || account.last_error.is_some() || account.last_synced_at.is_none() {
+    if account.last_error.is_some()
+        || account.last_synced_at.is_none()
+        || account.last_synced_at < previous.last_synced_at
+    {
         keep_last_reading(account, previous);
+    } else if previous.failed_sync_started_at > account.last_synced_at {
+        account.last_error.clone_from(&previous.last_error);
+        account.failed_sync_started_at = previous.failed_sync_started_at;
     }
+}
+
+/// `agy` always has the same id: a late search can still carry the login used before.
+fn late_other_login(account: &AccountRecord, saved: &AccountRecord) -> bool {
+    account.older_quota_than(saved)
+        && matches!((&account.email, &saved.email), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
 }
 
 /// A late search needs evidence of a longer-lived login to replace the saved one.
@@ -546,6 +558,9 @@ impl Store {
         if let Some(existing) = staged.accounts.iter_mut().find(|a| a.id == account.id) {
             added = false;
             if discovery {
+                if late_other_login(&account, existing) {
+                    return Ok(None);
+                }
                 preserve_discovered_fields(&mut account, existing);
             } else if account.last_error.is_some() {
                 keep_last_reading(&mut account, existing);
@@ -889,6 +904,85 @@ mod tests {
                 assert_eq!(saved.failed_sync_started_at, newer.failed_sync_started_at);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn quota_reading_survives_a_later_failure_and_a_clock_set_back() {
+        let before: AccountRecord = serde_json::from_value(json!({
+            "id": "fixture", "provider": "codex", "source": "local_auto", "label": "test",
+            "enabled": true, "email": "new@example.com", "last_synced_at": "2026-12-09T10:00:00Z",
+            "windows": [{"id": "w", "label": "Weekly", "remaining_percent": 80.0}]
+        }))
+        .unwrap();
+        let at = |minutes| {
+            before
+                .last_synced_at
+                .map(|t| t + chrono::Duration::minutes(minutes))
+        };
+        let read = |minutes, left| {
+            let mut a = before.clone();
+            a.last_synced_at = at(minutes);
+            a.windows[0].remaining_percent = Some(left);
+            a
+        };
+        let failed = |minutes| {
+            let mut a = before.clone();
+            a.failed_sync_started_at = at(minutes);
+            a.last_error = Some("failed".into());
+            a
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // The account after `saves` were stored in that order, all begun from `before`.
+        let after = async |saves: &[AccountRecord], discovered: Option<AccountRecord>| {
+            let store = Store::open(dir.path().join(format!("{}.json", uuid::Uuid::new_v4())));
+            store.upsert_account(before.clone()).await.unwrap();
+            for result in saves {
+                crate::server::save_account_refresh(&store, &before, result.clone())
+                    .await
+                    .unwrap();
+            }
+            if let Some(found) = discovered {
+                store.merge_discovered_account(found).await.unwrap();
+            }
+            store.snapshot().await.accounts.remove(0)
+        };
+        let left = |a: &AccountRecord| a.windows[0].remaining_percent;
+
+        // A reading at 1 and a failure at 2 both count, whichever is saved first.
+        for saved in [
+            after(&[read(1, 60.0), failed(2)], None).await,
+            after(&[failed(2), read(1, 60.0)], None).await,
+            after(&[failed(2)], Some(read(1, 60.0))).await,
+        ] {
+            assert_eq!((left(&saved), saved.last_synced_at), (Some(60.0), at(1)));
+            assert_eq!(saved.last_error.as_deref(), Some("failed"));
+            assert_eq!(saved.failed_sync_started_at, at(2));
+        }
+        // The clock was set back: the only refresh still counts.
+        let saved = after(&[read(-60, 50.0)], None).await;
+        assert_eq!((left(&saved), saved.last_synced_at), (Some(50.0), at(-60)));
+        let saved = after(&[failed(-60)], None).await;
+        assert_eq!(saved.last_error.as_deref(), Some("failed"));
+        // A refresh that asked nothing leaves a reading saved meanwhile alone.
+        let saved = after(&[read(-60, 50.0), before.clone()], None).await;
+        assert_eq!(left(&saved), Some(50.0));
+        // An older version saves a failure without its time.
+        let mut untimed = before.clone();
+        untimed.last_error = Some("older version".into());
+        let store = Store::open(dir.path().join("older.json"));
+        store.upsert_account(untimed).await.unwrap();
+        crate::server::save_account_refresh(&store, &before, read(1, 60.0))
+            .await
+            .unwrap();
+        let saved = store.snapshot().await.accounts.remove(0);
+        assert_eq!(left(&saved), Some(60.0));
+        assert_eq!(saved.last_error.as_deref(), Some("older version"));
+        // A late search still holding the login used before changes nothing.
+        let mut other = read(-1, 10.0);
+        other.email = Some("old@example.com".into());
+        let saved = after(&[], Some(other)).await;
+        assert_eq!(saved.email.as_deref(), Some("new@example.com"));
+        assert_eq!(left(&saved), Some(80.0));
     }
 
     #[tokio::test]

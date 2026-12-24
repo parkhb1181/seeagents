@@ -847,16 +847,16 @@ fn merge_reconnected(existing: &mut AccountRecord, new: &AccountRecord, explicit
     if existing.plan.is_none() {
         existing.plan.clone_from(&new.plan);
     }
-    if new.older_quota_than(existing) {
+    // Any saved failure, even a later one, belongs to the login that was just replaced.
+    existing.last_error.clone_from(&new.last_error);
+    existing.failed_sync_started_at = new.failed_sync_started_at;
+    if new.last_synced_at.is_some() && new.last_synced_at < existing.last_synced_at {
         return;
     }
     if new.last_synced_at.is_some() && new.last_error.is_none() {
         existing.windows.clone_from(&new.windows);
         existing.last_synced_at = new.last_synced_at;
     }
-    // An earlier failure belongs to the login that was just replaced.
-    existing.last_error.clone_from(&new.last_error);
-    existing.failed_sync_started_at = new.failed_sync_started_at;
     if !new.api_banked_resets.is_empty() {
         existing
             .api_banked_resets
@@ -1176,8 +1176,9 @@ mod tests {
         new.last_synced_at = None;
         new.extra_credits_balance = Some(5.0);
         old.last_error = Some("sign in again".into());
+        old.failed_sync_started_at = previous.map(|at| at + chrono::Duration::days(1));
         merge_reconnected(&mut old, &new, false);
-        assert!(old.last_error.is_none());
+        assert!(old.last_error.is_none() && old.failed_sync_started_at.is_none());
         assert_eq!(old.windows.len(), 1);
         assert_eq!(old.last_synced_at, previous);
         assert_eq!(old.extra_credits_balance, Some(5.0));

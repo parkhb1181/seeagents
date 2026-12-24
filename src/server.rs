@@ -1655,8 +1655,9 @@ pub(crate) async fn save_account_refresh(
         .is_some())
 }
 
-/// Merge quota as one result, even when two attempts saw identical percentages.
-/// Other fields keep concurrent edits. A reconnect invalidates the request.
+/// Quota nobody else saved meanwhile is replaced whatever the clock says (it can be set
+/// back); otherwise the times decide. Other fields keep concurrent edits. A reconnect
+/// invalidates the request.
 fn merge_refresh(
     before: &AccountRecord,
     current: &AccountRecord,
@@ -1675,18 +1676,37 @@ fn merge_refresh(
     {
         return None;
     }
-    let newer = refreshed.quota_attempt_at() > current.quota_attempt_at();
+    const QUOTA: [&str; 4] = [
+        "windows",
+        "last_synced_at",
+        "last_error",
+        "failed_sync_started_at",
+    ];
+    let asked = refreshed.last_synced_at != before.last_synced_at
+        || refreshed.failed_sync_started_at != before.failed_sync_started_at;
+    let untouched = QUOTA.iter().all(|key| base.get(*key) == mine.get(*key));
     for (key, value) in theirs {
-        let take = match key.as_str() {
-            "windows" | "last_synced_at" => newer && refreshed.last_error.is_none(),
-            "last_error" | "failed_sync_started_at" => newer,
-            _ => base.get(&key) == mine.get(&key),
+        let take = if QUOTA.contains(&key.as_str()) {
+            asked && untouched
+        } else {
+            base.get(&key) == mine.get(&key)
         };
         if take {
             mine.insert(key, value);
         }
     }
-    serde_json::from_value(serde_json::Value::Object(mine)).ok()
+    let mut merged: AccountRecord = serde_json::from_value(serde_json::Value::Object(mine)).ok()?;
+    if asked && !untouched {
+        merged.merge_quota(refreshed);
+        // An older version saves a failure without its time. One that appeared meanwhile stays.
+        if merged.last_error.is_none()
+            && current.failed_sync_started_at.is_none()
+            && current.last_error != before.last_error
+        {
+            merged.last_error.clone_from(&current.last_error);
+        }
+    }
+    Some(merged)
 }
 
 // Phone access (src/remote.rs). These routes live on the loopback API, behind the

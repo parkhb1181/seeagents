@@ -444,7 +444,11 @@ function PaneView({
             }} onAgent={onAgent} phoneActive={phoneActive} phoneReady={phoneReady} session={session} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
           {terminal && !phoneMode() && (
             <TerminalDrawer key={launchNative ? "native" : "shell"} pane={paneRef} launchNative={launchNative}
-              native={native?.command} queued={Boolean(native?.sent)} onNativeSent={() => { native?.sent?.(); setNative(null); }} onNativeGone={() => setNative(null)}
+              native={native?.command} queued={Boolean(native?.sent)} onNativeSent={() => { native?.sent?.(); setNative(null); }}
+              onNativeGone={() => {
+                if (native && !native.sent) toComposer(native.command, 'append');
+                setNative(null);
+              }}
               onCollapse={ended => { if (ended) setNative(null); setTerminal(false); }} />
           )}
         </>

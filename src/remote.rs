@@ -211,6 +211,11 @@ impl Saved {
 const PUSH_FRESH: chrono::Duration = chrono::Duration::minutes(15);
 /// Bound the retry list even if approvals arrive continuously while offline.
 const MAX_APPROVAL_PUSHES: usize = 256;
+/// relay/src/push.rs allows 3000 bytes for {"n":"…","c":"…"} including the
+/// 32-character nonce, unpadded base64 ciphertext and 16-byte secretbox tag.
+const PUSH_PLAIN_LIMIT: usize = (3000 - r#"{"n":"","c":""}"#.len() - 32) * 3 / 4 - 16;
+/// Leave a margin past the relay's ten-second per-device coalescing window.
+const APPROVAL_SPACING: Duration = Duration::from_secs(11);
 
 /// One event for paired phones (sealed per device before it leaves).
 #[derive(Debug, Clone, Serialize)]
@@ -244,7 +249,7 @@ impl PhoneEvent {
         let Some(key) = remote.device_key_on(device, Via::Relay) else {
             return Ok(false);
         };
-        let Some(payload) = self.relay_payload(
+        let Some((payload, approvals)) = self.relay_payload(
             device,
             kind == "push",
             remote.scope().as_deref(),
@@ -258,6 +263,9 @@ impl PhoneEvent {
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;
+        for id in &approvals {
+            remote.push_sent(id, device);
+        }
         Ok(true)
     }
 
@@ -269,7 +277,7 @@ impl PhoneEvent {
         push: bool,
         scope: Option<&HashSet<String>>,
         settings: &crate::settings::Settings,
-    ) -> Option<Value> {
+    ) -> Option<(Value, Vec<String>)> {
         use crate::notices::{Kind, Notice, push_allowed, quiet_now};
 
         if !self.for_device(device) || (push && !self.push) {
@@ -290,7 +298,7 @@ impl PhoneEvent {
             if self.kind == "live" {
                 crate::phone_live::protect_frame(&mut frame["data"], settings.privacy);
             }
-            return Some(frame);
+            return Some((frame, Vec::new()));
         }
         let in_scope =
             |n: &Notice| scope.is_none_or(|s| n.key.as_ref().is_some_and(|key| s.contains(key)));
@@ -336,33 +344,56 @@ impl PhoneEvent {
             if notices.is_empty() {
                 return None;
             }
-            return Some(json!({
-                "ts": now.timestamp_millis(), "type": "notice",
-                "data": { "notices": notices, "push": wanted },
-            }));
+            return Some((
+                json!({
+                    "ts": now.timestamp_millis(), "type": "notice",
+                    "data": { "notices": notices, "push": wanted },
+                }),
+                Vec::new(),
+            ));
         }
         // A request that still waits is current however long ago it was asked.
-        let ts = if wanted.iter().any(|n| n.kind == Kind::Approval) {
-            now
-        } else {
-            wanted.first()?.at
+        let approvals = wanted.iter().any(|n| n.kind == Kind::Approval);
+        let ts = if approvals { now } else { wanted.first()?.at }.timestamp_millis();
+        let mut payload = json!({ "type": "push", "notices": [], "ts": ts });
+        let mut remaining = PUSH_PLAIN_LIMIT - payload.to_string().len();
+        let shown = payload["notices"].as_array_mut()?;
+        let mut ids = Vec::new();
+        for n in wanted {
+            if !approvals && shown.len() == 3 {
+                break;
+            }
+            let mut item = json!({
+                "kind": n.kind, "key": n.key, "project": n.project, "title": n.title,
+            });
+            let mut bytes = item.to_string().len() + usize::from(!shown.is_empty());
+            if bytes > remaining {
+                if !shown.is_empty() {
+                    break;
+                }
+                // An unusually long project or session name must not block the queue.
+                item = json!({"kind": n.kind, "title": n.title});
+                bytes = item.to_string().len();
+                if bytes > remaining {
+                    return None;
+                }
+            }
+            remaining -= bytes;
+            shown.push(item);
+            if let Some(id) = n.approval {
+                ids.push(id);
+            }
         }
-        .timestamp_millis();
-        let mut shown: Vec<_> = wanted
-            .iter()
-            .take(3)
-            .map(|n| {
-                json!({
-                    "kind": n.kind, "key": n.key, "project": n.project, "title": n.title,
-                })
-            })
-            .collect();
+        // The worker shows the first notice and a count. Only singles have actions.
         if shown.len() == 1
-            && let Some(id) = &wanted[0].approval
+            && let Some(id) = ids.first()
         {
             lock_screen_answer(&mut shown[0], id, device);
+            if payload.to_string().len() > PUSH_PLAIN_LIMIT {
+                payload["notices"][0].as_object_mut()?.remove("approval");
+            }
         }
-        Some(json!({ "type": "push", "notices": shown, "ts": ts }))
+        Some((payload, ids))
     }
 }
 
@@ -437,7 +468,6 @@ impl Drop for StreamSlot {
 
 /// Only approvals originally selected for push. A successful write removes one
 /// recipient. Keep the ID until the approval closes to ignore repeat announcements.
-#[derive(Clone)]
 struct ApprovalPush {
     notice: Value,
     devices: HashSet<String>,
@@ -2038,27 +2068,31 @@ impl Remote {
         let _ = self.events.send(event);
     }
 
-    fn pending_pushes(&self) -> Vec<ApprovalPush> {
+    fn pending_pushes(&self) -> HashMap<String, Vec<Value>> {
         let mut inner = self.lock();
         inner.approval_pushes.retain(|p| {
             p.notice["approval"]
                 .as_str()
                 .is_some_and(crate::approvals::is_pending)
         });
-        inner
-            .approval_pushes
-            .iter()
-            .filter(|p| !p.devices.is_empty())
-            .cloned()
-            .collect()
+        let mut phones = HashMap::<String, Vec<Value>>::new();
+        for push in &inner.approval_pushes {
+            for device in &push.devices {
+                phones
+                    .entry(device.clone())
+                    .or_default()
+                    .push(push.notice.clone());
+            }
+        }
+        phones
     }
 
-    fn push_sent(&self, id: &Value, device: &str) {
+    fn push_sent(&self, id: &str, device: &str) {
         if let Some(p) = self
             .lock()
             .approval_pushes
             .iter_mut()
-            .find(|p| &p.notice["approval"] == id)
+            .find(|p| p.notice["approval"] == id)
         {
             p.devices.remove(device);
         }
@@ -2354,6 +2388,8 @@ async fn relay_loop_with<S, F>(
     let (reply_tx, mut replies) = tokio::sync::mpsc::unbounded_channel::<(u64, Option<Value>)>();
     let mut inflight = 0usize;
     let mut connection = 0u64;
+    // The relay coalesces across reconnects, too.
+    let mut next_push = HashMap::new();
     loop {
         if remote.strong_count() == 0 {
             return;
@@ -2404,18 +2440,25 @@ async fn relay_loop_with<S, F>(
                 if !pushes.is_empty()
                     && (crate::settings::current().phone_notify.when_active || user_away().await)
                 {
-                    for push in pushes {
+                    for (device, notices) in pushes {
+                        if next_push
+                            .get(&device)
+                            .is_some_and(|at| *at > tokio::time::Instant::now())
+                        {
+                            continue;
+                        }
                         let event = PhoneEvent {
                             kind: "notice",
                             push: true,
                             device: None,
-                            data: json!({"push":[push.notice]}),
+                            data: json!({"push":notices}),
                         };
-                        for device in push.devices {
-                            match event.send_to(&me, &device, "push", &mut tx).await {
-                                Err(()) => break 'connected,
-                                Ok(false) => continue,
-                                Ok(true) => me.push_sent(&push.notice["approval"], &device),
+                        match event.send_to(&me, &device, "push", &mut tx).await {
+                            Err(()) => break 'connected,
+                            Ok(false) => continue,
+                            Ok(true) => {
+                                next_push
+                                    .insert(device, tokio::time::Instant::now() + APPROVAL_SPACING);
                             }
                         }
                     }
@@ -2498,6 +2541,11 @@ async fn relay_loop_with<S, F>(
                 }
                 // Fires at once after connecting, then every 3 s.
                 _ = check_devices.tick() => {
+                    let now = tokio::time::Instant::now();
+                    next_push.retain(|_, at| {
+                        check_approvals |= *at <= now;
+                        *at > now
+                    });
                     let Some(me) = remote.upgrade() else { return };
                     let ids = me.relay_devices();
                     drop(me);
@@ -2922,7 +2970,7 @@ async fn lan_events(
                             // A phone removed on the computer stops hearing anything at once.
                             let remote = weak.upgrade()?;
                             remote.device_key_on(&device, Via::Lan)?;
-                            let Some(payload) = event.relay_payload(
+                            let Some((payload, _)) = event.relay_payload(
                                 &device,
                                 false,
                                 remote.scope().as_deref(),
@@ -3983,8 +4031,8 @@ mod tests {
         ] {
             settings.privacy.redact_secrets = redact;
             settings.privacy.mask = mask;
-            let page = notice.relay_payload("p", false, None, &settings).unwrap();
-            let push = notice.relay_payload("p", true, None, &settings).unwrap();
+            let (page, _) = notice.relay_payload("p", false, None, &settings).unwrap();
+            let (push, _) = notice.relay_payload("p", true, None, &settings).unwrap();
             for n in [
                 &page["data"]["notices"][0],
                 &page["data"]["push"][0],
@@ -3994,7 +4042,7 @@ mod tests {
                 assert_eq!(n["project"], expected);
                 assert_eq!(n["key"], "codex:fixture");
             }
-            let frame = live.relay_payload("p", false, None, &settings).unwrap();
+            let (frame, _) = live.relay_payload("p", false, None, &settings).unwrap();
             let snap = &frame["data"]["snap"];
             assert_eq!(snap["text"], expected);
             assert_eq!(snap["approvals"][0]["id"], "a");
@@ -4050,7 +4098,9 @@ mod tests {
         remote.set_scope(Some(HashSet::from(["antigravity:waiting".into()])));
         let prefs = crate::settings::Settings::default();
         let payload = |event: &PhoneEvent, push, settings: &crate::settings::Settings| {
-            event.relay_payload(&device, push, remote.scope().as_deref(), settings)
+            event
+                .relay_payload(&device, push, remote.scope().as_deref(), settings)
+                .map(|(payload, _)| payload)
         };
         let live = events.recv().await.unwrap();
         let notice = events.recv().await.unwrap();
@@ -4135,6 +4185,69 @@ mod tests {
             },
         ));
         (task, rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approval_pushes_fit_one_envelope_per_phone_per_window() {
+        use futures_util::StreamExt;
+        let remote = Remote::in_memory();
+        let (device, key) = pair(&remote, &offer_secret(&remote));
+        let mut ids = vec![waiting_approval("private")];
+        ids.extend((0..5).map(|_| waiting_approval("batch")));
+        for (i, id) in ids.iter().enumerate() {
+            let session = if i == 0 { "private" } else { "batch" };
+            let notice = json!({"seq":i, "at":Utc::now(), "kind":"approval",
+                "key":format!("antigravity:{session}"), "approval":id, "project":"project",
+                "title":format!("{i}{}", "한".repeat(119))});
+            remote.notify(PhoneEvent {
+                kind: "notice",
+                data: json!({"push":[notice]}),
+                push: true,
+                device: None,
+            });
+        }
+        remote.set_scope(Some(HashSet::from(["antigravity:batch".into()])));
+        let (task, mut connections) = test_relay(&remote, Arc::new(true.into()));
+        let mut ws = connections.recv().await.unwrap();
+        let start = tokio::time::Instant::now();
+        for expected in [1..5, 5..6] {
+            let frame = loop {
+                let msg = tokio::time::timeout(Duration::from_secs(15), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                if frame["type"] == "push" {
+                    break frame;
+                }
+            };
+            assert_eq!(frame["device"], device);
+            assert!(frame["env"].to_string().len() <= 3000);
+            let env = serde_json::from_value(frame["env"].clone()).unwrap();
+            let data: Value = pc::open_json(&key, &env).unwrap();
+            let notices = data["notices"].as_array().unwrap();
+            assert_eq!(notices.len(), expected.len());
+            if expected.start == 1 {
+                assert!(notices.iter().all(|n| n.get("approval").is_none()));
+                // Reconnecting must not let the next batch bypass the relay window.
+                drop(ws);
+                ws = connections.recv().await.unwrap();
+            } else {
+                assert!(start.elapsed() > Duration::from_secs(10));
+            }
+            for (n, i) in notices.iter().zip(expected) {
+                assert!(n["title"].as_str().unwrap().starts_with(&i.to_string()));
+            }
+        }
+        tokio::task::yield_now().await;
+        let pending = remote.pending_pushes();
+        assert_eq!(pending[&device].len(), 1);
+        assert_eq!(pending[&device][0]["approval"], ids[0]);
+        task.abort();
+        for id in ids {
+            crate::approvals::close_owned(&id);
+        }
     }
 
     #[tokio::test]

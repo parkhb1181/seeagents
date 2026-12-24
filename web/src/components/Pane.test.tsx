@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { api } from '../api';
+import { translate } from '../i18n';
 import { allSessions } from '../lib/status';
 import { buildBoard } from '../mock/fixtures';
 import { Pane } from './Pane';
@@ -26,6 +27,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+let exit: () => void;
 async function open() {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('location', new URL('http://localhost/'));
@@ -42,7 +44,11 @@ async function open() {
     send = send;
     close() {}
     onopen?: () => void;
-    constructor() { queueMicrotask(() => this.onopen?.()); }
+    onclose?: (e: { code: number }) => void;
+    constructor() {
+      exit = () => this.onclose?.({ code: 1000 });
+      queueMicrotask(() => this.onopen?.());
+    }
   });
   const ticket = { ticket: 'fixture', term: 'native-fixture' };
   vi.spyOn(api, 'nativeTerminal').mockResolvedValue(ticket);
@@ -60,6 +66,31 @@ const reopen = async () => {
   await act(async () => view.root.findByType(TerminalDrawer).props.onCollapse());
   await act(async () => view.root.findByType(PaneHeader).props.onToggleTerminal());
 };
+
+it.each([false, true])('Open again relaunches the CLI and offers the command (reattached: %s)', async reattached => {
+  const send = await open();
+  await act(async () => view.root.findByType(SessionComposer).props.onNative(command, false));
+  if (reattached) await reopen();
+  vi.mocked(api.terminalTicket).mockResolvedValue({ ticket: 'fixture', term: 'sess-fixture' });
+  await act(async () => exit());
+  await act(async () => view.root.findAllByType('button').find(b => b.children.join('') === translate('en', 'terminal.reopen'))!.props.onClick());
+  expect(api.nativeTerminal).toHaveBeenCalledTimes(2);
+  expect(api.terminalTicket).toHaveBeenCalledTimes(reattached ? 1 : 0);
+  expect(view.root.findByType(TerminalPanel).props.nativeCommand).toBe(command);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('appends a direct command to the draft if the CLI ended while collapsed', async () => {
+  const send = await open();
+  await act(async () => view.root.findByType(SessionComposer).props.onNative(command, false));
+  vi.mocked(api.terminalTicket).mockResolvedValue({ ticket: 'fixture', term: 'sess-fixture' });
+  await reopen();
+  expect(view.root.findByType(SessionComposer).props.insert).toMatchObject({ text: command, mode: 'append' });
+  expect(view.root.findByType(TerminalDrawer).props.native).toBeUndefined();
+  expect(view.root.findByType(TerminalPanel).props.resume).toBeTruthy();
+  expect(api.nativeTerminal).toHaveBeenCalledOnce();
+  expect(send).not.toHaveBeenCalled();
+});
 
 it('gives a queued command back when its CLI ended while the drawer was closed', async () => {
   const send = await open();

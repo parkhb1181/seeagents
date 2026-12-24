@@ -279,7 +279,7 @@ export const Sidebar = memo(function Sidebar({
   const actions = useMemo<RowActions>(
     () => ({
       open: (ref) => {
-        update(`${ref.provider}:${ref.id}`, { unread: false, seenAt: new Date().toISOString() });
+        if (onPhone) update(`${ref.provider}:${ref.id}`, { unread: false, seenAt: new Date().toISOString() });
         onOpen(ref);
       },
       openNew: onOpenNew,

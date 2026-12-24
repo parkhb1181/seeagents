@@ -1,8 +1,10 @@
 import { useT, type TKey } from '../i18n';
+import { MOD, SEND_KEYS } from '../lib/sendKey';
+import { useSettings } from '../state/app';
+import type { Settings } from '../types';
 import { Dialog } from './ui';
 
-const MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
-export const MOD = MAC ? '⌘' : 'Ctrl';
+export { MOD, hasWorkspaceModifier } from '../lib/sendKey';
 
 export const paletteKeys = [MOD, 'Shift', 'P'];
 
@@ -13,12 +15,8 @@ export function isNextNeedsKey(e: Pick<KeyboardEvent, 'key' | 'shiftKey'>) {
   return e.shiftKey && /^[ju]$/i.test(e.key);
 }
 
-export function hasWorkspaceModifier(e: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey'>) {
-  return MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-}
-
 /** Every shortcut that exists, grouped; keys are shown as written on the keyboard. */
-const GROUPS: { title: TKey; rows: [TKey, string[]][] }[] = [
+const groups = (sendKey: Settings['sendKey']): { title: TKey; rows: [TKey, string[]][] }[] => [
   {
     title: 'keys.workspace',
     rows: [
@@ -35,8 +33,8 @@ const GROUPS: { title: TKey; rows: [TKey, string[]][] }[] = [
   {
     title: 'keys.composer',
     rows: [
-      ['keys.send', ['Enter']],
-      ['keys.newline', ['Shift', 'Enter']],
+      ['keys.send', SEND_KEYS[sendKey]],
+      ['keys.newline', sendKey === 'enter' ? SEND_KEYS.shiftEnter : SEND_KEYS.enter],
       ['keys.recall', ['↑', '↓']],
       ['keys.stop', ['Esc']],
       ['keys.slash', ['/']],
@@ -55,10 +53,11 @@ const GROUPS: { title: TKey; rows: [TKey, string[]][] }[] = [
 
 export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
   const { t } = useT();
+  const { settings } = useSettings();
   return (
     <Dialog title={t('keys.title')} onClose={onClose}>
       <div className="keys-help">
-        {GROUPS.map((g) => (
+        {groups(settings.sendKey).map((g) => (
           <section key={g.title}>
             <h3>{t(g.title)}</h3>
             <dl>

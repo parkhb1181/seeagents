@@ -8,6 +8,7 @@ import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
 import { VoiceInput } from './VoiceInput';
 import { phoneMode } from '../lib/phone';
+import { handleMessageEnter, SEND_KEYS } from '../lib/sendKey';
 import { attachedFilename, imageForUpload, attachmentLines, MAX_FILE_BYTES, PHONE_MAX_BYTES } from '../lib/attach';
 import { useT, type TKey } from '../i18n';
 import { sessionKey } from '../lib/status';
@@ -796,7 +797,9 @@ export const SessionComposer = memo(function SessionComposer({
       finishMenu();
       return;
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && slashQuery !== null && !commands && !appNames.includes(slashQuery)) {
+    const menuEnter = e.key === 'Enter' && !e.shiftKey && !e.altKey
+      && (appSettings.sendKey === 'enter' || (!e.ctrlKey && !e.metaKey));
+    if (menuEnter && slashQuery !== null && !commands && !appNames.includes(slashQuery)) {
       e.preventDefault();
       return;
     }
@@ -807,7 +810,7 @@ export const SessionComposer = memo(function SessionComposer({
         setSlashAt((i) => (i + step + shown.length) % shown.length);
         return;
       }
-      if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.nativeEvent.isComposing) {
+      if (menuEnter || (e.key === 'Tab' && !e.shiftKey)) {
         e.preventDefault();
         pick(shown[activeSlash]);
         return;
@@ -844,11 +847,7 @@ export const SessionComposer = memo(function SessionComposer({
       finishMenu();
       return;
     }
-    // Never send while an IME composition (Korean/Japanese/Chinese) is in progress.
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      send();
-    }
+    handleMessageEnter(e, bash ? 'enter' : appSettings.sendKey, send);
   };
 
   // A likely next message, offered while the box is empty; it is only filled in, never sent.
@@ -1185,7 +1184,9 @@ export const SessionComposer = memo(function SessionComposer({
           title={locked && phoneReady ? lockedReason : undefined}
           aria-label={t('composer.label', { title })}
           placeholder={
-            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? lockedReason : queueAction ? t('composer.phQueue') : autoFollowUp && running ? t('composer.phJoin') : t('composer.phIdle')
+            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? lockedReason
+              : queueAction ? t('composer.phQueue', { key: SEND_KEYS[appSettings.sendKey].join('+') })
+              : autoFollowUp && running ? t('composer.phJoin') : t('composer.phIdle')
           }
           onChange={(e) => {
             recall.current = -1;

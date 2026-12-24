@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { api, ApiError } from '../api';
+import * as app from '../state/app';
 import { allSessions } from '../lib/status';
 import { createLiveStore } from '../lib/useLive';
 import { buildBoard } from '../mock/fixtures';
@@ -51,6 +52,59 @@ beforeEach(async () => {
   vi.spyOn(api, 'getPermissionModes').mockResolvedValue({ claude: [{ id: 'mode', label: 'Mode', default: 'ask', options: [{ id: 'ask', label: 'Ask' }, { id: 'plan', label: 'Plan' }] }], codex: [], antigravity: [] } as never);
 });
 afterEach(async () => { await act(async () => view.unmount()); onSwitch.mockClear(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it('replaces the selection with Alt+Enter and saves the draft when insertText is unavailable', async () => {
+  await mount();
+  const field = () => view.root.findByType('textarea').props;
+  const setRangeText = vi.fn((value: string, start: number, end: number) => {
+    box.value = box.value.slice(0, start) + value + box.value.slice(end);
+  });
+  Object.assign(box, {
+    value: 'one two', selectionStart: 3, selectionEnd: 4, setRangeText,
+    dispatchEvent: (e: Event) => { if (e.type === 'input' && e.bubbles) field().onChange({ target: box }); },
+  });
+  await act(async () => field().onChange({ target: box }));
+  const nativeEvent = { key: 'Enter', altKey: true };
+  const preventDefault = vi.fn();
+  await act(async () => field().onKeyDown({ ...nativeEvent, nativeEvent, preventDefault, currentTarget: box }));
+  expect(preventDefault).toHaveBeenCalledOnce();
+  expect(setRangeText).toHaveBeenCalledExactlyOnceWith('\n', 3, 4, 'end');
+  expect(field().value).toBe('one\ntwo');
+  expect(savedValue('draft:' + key)).toMatchObject({ text: 'one\ntwo' });
+  expect(api.sendPrompt).not.toHaveBeenCalled();
+});
+
+it('keeps Enter for editing and sends the typed text with Shift+Enter even with a slash menu open', async () => {
+  const useSettings = app.useSettings;
+  vi.spyOn(app, 'useSettings').mockImplementation(() => {
+    const ctx = useSettings();
+    return { ...ctx, settings: { ...ctx.settings, sendKey: 'shiftEnter' } };
+  });
+  vi.spyOn(api, 'getCommands').mockResolvedValue([]);
+  document.getElementById = () => null;
+  await mount();
+  const field = () => view.root.findByType('textarea').props;
+  const type = (value: string) => act(async () => { box.value = value; field().onChange({ target: box }); });
+  const press = async (flags = {}) => {
+    const nativeEvent = { key: 'Enter', ...flags };
+    const preventDefault = vi.fn();
+    await act(async () => field().onKeyDown({ ...nativeEvent, nativeEvent, preventDefault, currentTarget: box }));
+    return preventDefault;
+  };
+  await type('안녕');
+  expect(await press()).not.toHaveBeenCalled();
+  await press({ shiftKey: true, keyCode: 229 });
+  await press({ shiftKey: true, repeat: true });
+  expect(api.sendPrompt).not.toHaveBeenCalled();
+  expect(field().value).toBe('안녕');
+
+  await type('/ren');
+  expect(await press()).toHaveBeenCalledOnce();
+  expect(field().value).toBe('/rename ');
+  await type('/ren');
+  expect(await press({ shiftKey: true })).toHaveBeenCalledOnce();
+  expect(api.sendPrompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: '/ren' }));
+});
 
 // What another window stores shows up here at once, but its event may come later or not at all.
 it('sends a waiting message as the branch another window switched to', async () => {

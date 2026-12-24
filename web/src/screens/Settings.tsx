@@ -4,6 +4,7 @@ import { DelegateModelPicker, NewSessionModelPicker } from '../components/Delega
 import { api } from '../api';
 import { MOD, nextNeedsKeys } from '../components/Shortcuts';
 import { phoneMode } from '../lib/phone';
+import { SEND_KEYS } from '../lib/sendKey';
 import { PriceEditor, ThresholdEditor } from '../components/QuotaSettings';
 import { AddAccountDialog } from '../components/AccountDialogs';
 import { Switch } from '../components/ui';
@@ -341,6 +342,14 @@ export function Settings() {
         },
         {
           kind: 'select',
+          label: t('set.sendKey'),
+          desc: t('set.sendKeyDesc'),
+          value: s.sendKey,
+          options: Object.entries(SEND_KEYS).map(([value, keys]) => ({ value, label: keys.join(' + ') })),
+          set: (v) => patch({ sendKey: v as SettingsShape['sendKey'] }),
+        },
+        {
+          kind: 'select',
           label: t('set.tray'),
           desc: t('set.trayDesc'),
           value: s.trayIcon,
@@ -527,7 +536,7 @@ export function Settings() {
   // in the phone UI while never reaching the desktop.
   const sectionIds: readonly SectionId[] = phone ? ['general', 'privacy', 'shortcuts', 'about'] : SECTION_IDS;
   if (phone) {
-    const localGeneral = new Set([t('set.language'), t('set.theme'), t('set.clock')]);
+    const localGeneral = new Set([t('set.language'), t('set.theme'), t('set.sendKey'), t('set.clock')]);
     sections.general.rows = sections.general.rows.filter(row => localGeneral.has(row.label));
     sections.privacy.rows = sections.privacy.rows.filter(row => row.label === t('set.mask'));
     sections.privacy.note = undefined;

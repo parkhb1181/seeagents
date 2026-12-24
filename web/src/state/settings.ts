@@ -64,6 +64,7 @@ export function diagnostics(settings: Settings, meta: Meta | null, saveFailed: b
       language: settings.language,
       theme: settings.theme,
       defaultView: settings.defaultView,
+      sendKey: settings.sendKey,
       refresh: { quota: settings.refresh.quota },
       privacy: { mask: settings.privacy.mask, redactSecrets: settings.privacy.redactSecrets },
     },

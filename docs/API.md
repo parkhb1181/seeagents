@@ -134,7 +134,7 @@ The full `Settings` object with defaults filled in. Defaults:
 ```json
 {
   "language": "system", "theme": "system", "launchAtLogin": false,
-  "defaultView": "split", "trayIcon": "faceAndPercent", "clock": "24h",
+  "defaultView": "split", "sendKey": "enter", "trayIcon": "faceAndPercent", "clock": "24h",
   "providers": { "codex": true, "claude": true, "antigravity": true },
   "credentialVault": true, "autoDelegate": false, "phoneApprovals": false,
   "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false },
@@ -174,6 +174,7 @@ settings that did not take effect; sending them again tries again.
 |---|---|---|
 | `language` | `system` `ko` `en` `ja` `zh-CN` | default `lang` of advisor text |
 | `theme`, `defaultView`, `trayIcon`, `clock`, `privacy.mask`, `sessions.restoreLayout`, `updates.channel` | see defaults | stored for the UI / shell |
+| `sendKey` | `enter` (default) `shiftEnter` `modEnter` | message shortcut in the UI. `modEnter` uses Cmd+Enter on macOS and Ctrl+Enter elsewhere. Alt+Enter always inserts a newline. |
 | `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 16 session `{provider,id}` or terminal `{provider:"terminal",id,cwd}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
 | `layout.rows`, `sizes`, `heights` | arrays of positive integers, omitted when empty | `rows` gives the number of panes per column and sums to the pane count (default one per column). `sizes` has one width per column and `heights` one height per pane. Weights are 1–10000 and default to equal. |
 | `launchAtLogin` | bool | under the desktop app, the app sets the OS login item (macOS and Windows); a standalone server applies it on macOS only (LaunchAgent) |

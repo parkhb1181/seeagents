@@ -194,6 +194,7 @@ export interface Settings {
   theme: ThemeSetting;
   launchAtLogin: boolean;
   defaultView: 'split' | 'single' | 'accounts';
+  sendKey: 'enter' | 'shiftEnter' | 'modEnter';
   trayIcon: 'faceAndPercent' | 'face' | 'percent';
   clock: '24h' | '12h';
   providers: { codex: boolean; claude: boolean; antigravity: boolean };

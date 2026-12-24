@@ -54,6 +54,7 @@ export interface PaneProps {
   count: number;
   focused: boolean;
   reading?: boolean;
+  observePane?: React.Ref<HTMLElement>;
   conversation?: Conversation;
   onHandoff?: (link: ConversationLink) => void;
   requestNavigation?: React.ReactNode;
@@ -99,6 +100,7 @@ function PaneView({
   count,
   focused,
   reading = focused,
+  observePane,
   requestNavigation, conversation, onHandoff,
   showClose,
   boardReady,
@@ -129,18 +131,14 @@ function PaneView({
   const [reviewNotes, setReviewNotes] = useReviewNotes(sessionKey(paneRef));
   // The folder's terminal folds out under the conversation; open drawers come back after a reload.
   const [terminal, setTerminalState] = useState(() => drawerOpen(sessionKey(paneRef)));
-  const [native, setNative] = useState('');
-  const [nativeAck, setNativeAck] = useState<{ sent: () => void; closed: () => void } | null>(null);
+  const [launchNative, setLaunchNative] = useState(false);
+  const [native, setNative] = useState<{ command: string; sent?: () => void; closed?: () => void } | null>(null);
   useEffect(() => {
-    // Reopening should only look up the terminal, never repeat a launch request.
-    if (!terminal || !session) setNative('');
-    if (!nativeAck) return;
-    if (!terminal || !native || !session) {
-      nativeAck.closed();
-      setNativeAck(null);
-    }
-    return () => nativeAck.closed();
-  }, [nativeAck, terminal, native, Boolean(session)]);
+    // Collapsing detaches from the CLI. Only an explicit command requests a launch.
+    if (!terminal || !session) setLaunchNative(false);
+    if (!session) setNative(null);
+  }, [terminal, Boolean(session)]);
+  useEffect(() => native?.closed, [native]);
   const setTerminal = useCallback((open: boolean) => { setTerminalState(open); setDrawerOpen(sessionKey(paneRef), open); }, [paneRef]);
   useEffect(() => {
     if (!focused || !session || phoneMode()) return;
@@ -341,7 +339,7 @@ function PaneView({
   } : undefined;
   return (
     <AuthHelpContext.Provider value={authHelp}>
-    <section
+    <section ref={observePane}
       className={`pane${focused ? ' focused' : ''}${fileOver ? ' file-over' : ''}`}
       onDragOver={e => {
         if (!Array.from(e.dataTransfer.types).includes('Files') || !e.currentTarget.contains(e.target as Node)) return;
@@ -435,19 +433,19 @@ function PaneView({
             <PaneAsks asks={hookAsks} onFailure={() => undefined} />
           </div>}
           {requestNavigation}
-          <SessionComposer fileDrop={fileDrop} events={state.events} handoff={handoff} handoffBlocked={handoffBlocked} queueReady={boardReady && !state.error && phoneReady} onPanel={panel => { if (panel === 'review') setReview(true); else { setNative(''); setTerminal(true); } }}
+          <SessionComposer fileDrop={fileDrop} events={state.events} handoff={handoff} handoffBlocked={handoffBlocked} queueReady={boardReady && !state.error && phoneReady} onPanel={panel => { if (panel === 'review') setReview(true); else setTerminal(true); }}
             onNative={(command, queued) => {
-              setNative(command);
+              setLaunchNative(true);
               setTerminal(true);
               if (queued) return new Promise<void>((sent, reject) => {
-                setNativeAck({ sent, closed: () => reject(new Error(t('terminal.closed'))) });
+                setNative({ command, sent, closed: () => reject(new Error(t('terminal.closed'))) });
               });
+              setNative({ command });
             }} onAgent={onAgent} phoneActive={phoneActive} phoneReady={phoneReady} session={session} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
           {terminal && !phoneMode() && (
-            <TerminalDrawer key={native ? "native" : "shell"} native={native} onQueuedNativeSent={nativeAck ? () => {
-              nativeAck.sent();
-              setNativeAck(null);
-            } : undefined} pane={paneRef} onCollapse={() => setTerminal(false)} />
+            <TerminalDrawer key={launchNative ? "native" : "shell"} pane={paneRef} launchNative={launchNative}
+              native={native?.command} queued={Boolean(native?.sent)} onNativeSent={() => { native?.sent?.(); setNative(null); }} onNativeGone={() => setNative(null)}
+              onCollapse={ended => { if (ended) setNative(null); setTerminal(false); }} />
           )}
         </>
       ) : archive && (recovering || recoveredReply || !(state.error instanceof ApiError && state.error.status === 404)) ? (

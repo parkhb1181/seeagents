@@ -549,7 +549,9 @@ These routes resolve the working directory from the session on the board.
 On the terminal socket, send text frames such as `{"t":"in","d":"pwd\r"}` for input or
 `{"t":"resize","cols":100,"rows":30}` to resize the terminal. Shell output arrives as
 binary frames. Disconnecting the socket leaves the shell alive; closing the tab, ending
-the shell, or shutting down the server ends it. Terminal routes are desktop/local only.
+the shell, or shutting down the server ends it. A collapsed drawer reconnects through
+the session’s `/terminal` route. An unsent slash command stays in the client until the
+user clicks its button. Terminal routes are desktop/local only.
 
 ## Accounts and quota advisor
 
@@ -717,7 +719,9 @@ receives snapshots on the encrypted event stream. The desktop applies the curren
 text at delivery, including notice history and relay pushes.
 
 Outside Local session mode the phone can start a session in a folder already used
-by a session on the board. In Local session mode, `/api/sessions/new` and sends
+by a session on the board. A folder no longer on the board returns
+`403 folder_not_on_board`. The phone shows that saved folder as unavailable until
+the user selects a listed folder. In Local session mode, `/api/sessions/new` and sends
 that fork, set `resume_at` or specify a different `resume_id` return
 `403 local_session_creation`. Sends must resume the same shared session.
 Handoff and rewind routes are unavailable over phone RPC in either mode.

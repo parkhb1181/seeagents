@@ -1,5 +1,5 @@
 import type { BoardProvider, LayoutPane, PaneRef } from '../types';
-import { saveDraft } from './composerDraft';
+import { readDraft, saveDraft, type ComposerDraft } from './composerDraft';
 import { phoneMode } from './phone';
 import type { DraftPicks, PermPicks } from './perm';
 import { newReceiptId, savedValue, saveValue } from './recoveryStorage';
@@ -26,6 +26,28 @@ export function clearNewSessionDraft(id: string) {
   saveDraft(id, '', []);
   saveValue('options:' + id);
   saveValue('folder:' + id);
+}
+
+// Recovery appends text with joinMoved and can renumber images. Match each sent path once.
+export function finishNewSessionDraft(id: string, sent: ComposerDraft) {
+  const current = readDraft(id);
+  if (current) {
+    let { text } = current;
+    const prefix = (sent.text.startsWith('!') ? '\n' : '') + sent.text + '\n\n';
+    if (text === sent.text) text = '';
+    else if (sent.text.trim() && text.startsWith(prefix)) text = text.slice(prefix.length);
+    const images = [...current.images];
+    for (const image of sent.images) {
+      const at = images.findIndex(i => i.path === image.path);
+      if (at >= 0) images.splice(at, 1);
+    }
+    if (text || images.length) {
+      saveDraft(id, text, images);
+      return true;
+    }
+  }
+  clearNewSessionDraft(id);
+  return false;
 }
 
 /** What was picked for this draft. A draft of an earlier version has `permissions` instead,

@@ -137,15 +137,92 @@ it('reopens the phone draft after leaving the form and drops it on discard', asy
   expect(readDraft('claude:existing')?.text).toBe('keep');
 });
 
-it('keeps phone attachments when editing a restored new session and includes them on send', async () => {
+function openPhoneDraft(id: string, onOpen = onSwitch) {
   vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
   vi.spyOn(app, 'useDashboard').mockReturnValue({ loading: false } as ReturnType<typeof app.useDashboard>);
+  return act(async () => {
+    view = create(<NewSessionPane draftId={id} folders={['/w']} focused initialProvider="claude" onClose={vi.fn()} onOpen={onOpen} />);
+  });
+}
+
+it.each(['sent', 'edited', 'failed'])('delivers a pending phone start to the reopened draft (%s)', async result => {
+  const id = 'draft:' + result;
+  const image = { id: 1, path: '/sent.png', preview: '' };
+  const extra = { id: 2, path: '/new.png', preview: '' };
+  saveDraft(id, 'first', [image]);
+  let finish!: () => void;
+  vi.mocked(api.newSession).mockReturnValueOnce(new Promise((resolve, reject) => {
+    finish = () => result === 'failed' ? reject(new Error('offline')) : resolve({ ok: true, session_id: 'fresh' } as never);
+  }));
+  const start = () => view.root.findByProps({ 'data-start': true }).props;
+  await openPhoneDraft(id);
+  await act(async () => { start().onClick(); });
+  await act(async () => view.unmount());
+  const reopened = vi.fn();
+  await openPhoneDraft(id, reopened);
+  expect(start().disabled).toBe(true);
+  expect(JSON.stringify(view.toJSON())).toContain('Sending…');
+  await act(async () => { start().onClick(); });
+  expect(api.newSession).toHaveBeenCalledOnce();
+  if (result === 'edited') saveDraft(id, 'second', [image, extra]);
+  await act(async () => finish());
+  expect(onSwitch).not.toHaveBeenCalled();
+  if (result === 'sent') {
+    expect(reopened).toHaveBeenCalledExactlyOnceWith({ provider: 'claude', id: 'fresh' });
+    expect(readDraft(id)).toBeUndefined();
+  } else {
+    expect(reopened).not.toHaveBeenCalled();
+    expect(start().disabled).toBe(false);
+    const text = result === 'edited' ? 'second' : 'first';
+    expect(view.root.findByType('textarea').props.value).toBe(text);
+    expect(readDraft(id)).toEqual({ text, images: [result === 'edited' ? extra : image] });
+    expect(phoneDraftPane('claude').id).toBe(id);
+    if (result === 'failed') expect(JSON.stringify(view.toJSON())).toContain('offline');
+  }
+});
+
+it.each(['sent', 'failed'])('gives a start that ended with no form open to the next one (%s)', async result => {
+  const id = 'draft:away-' + result;
+  saveDraft(id, 'first', []);
+  let finish!: () => void;
+  vi.mocked(api.newSession).mockReturnValueOnce(new Promise((resolve, reject) => {
+    finish = () => result === 'failed' ? reject(new Error('offline')) : resolve({ ok: true, session_id: 'fresh' } as never);
+  }));
+  await openPhoneDraft(id);
+  await act(async () => { view.root.findByProps({ 'data-start': true }).props.onClick(); });
+  await act(async () => view.unmount());
+  await act(async () => finish());
+  const reopened = vi.fn();
+  await openPhoneDraft(id, reopened);
+  if (result === 'sent') expect(reopened).toHaveBeenCalledExactlyOnceWith({ provider: 'claude', id: 'fresh' });
+  else {
+    expect(reopened).not.toHaveBeenCalled();
+    expect(view.root.findByType('textarea').props.value).toBe('first');
+    expect(JSON.stringify(view.toJSON())).toContain('offline');
+  }
+});
+
+it('requires a fresh phone folder choice when the saved folder disappears', async () => {
+  const id = 'draft:missing-folder';
+  saveDraft(id, 'first', []);
+  saveValue('options:' + id, { cwd: '/gone', configuring: false });
+  await openPhoneDraft(id);
+  const start = () => view.root.findByProps({ 'data-start': true }).props;
+  expect(start().disabled).toBe(true);
+  const select = view.root.findByType('select');
+  const unavailable = select.findByProps({ value: '/gone', disabled: true });
+  expect(unavailable.children.join('')).toContain('unavailable');
+  await act(async () => select.props.onChange({ target: { value: '/w' } }));
+  expect(start().disabled).toBe(false);
+  await act(async () => start().onClick());
+  expect(api.newSession).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/w' }));
+});
+
+it('keeps phone attachments when editing a restored new session and includes them on send', async () => {
   const id = 'draft:with-image';
   const image = { id: 1, path: '/attachments/photo.png', preview: '' };
   saveDraft(id, '', [image]);
-  await act(async () => {
-    view = create(<NewSessionPane draftId={id} folders={['/w']} focused initialProvider="claude" onClose={vi.fn()} onOpen={onSwitch} />);
-  });
+  await openPhoneDraft(id);
   await act(async () => view.root.findByType('textarea').props.onChange({ target: { value: 'look' } }));
   expect(readDraft(id)?.images).toEqual([image]);
   expect(phoneDraftPane('claude').id).toBe(id);

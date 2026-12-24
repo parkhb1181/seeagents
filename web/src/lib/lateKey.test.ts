@@ -27,7 +27,7 @@ async function newSession(created?: { path: string }) {
     configuring: false, cwd: '/saved', provider: 'claude', choice: { model: 'opus', effort: 'high', fast: '' },
     picked: { mode: 'plan' }, account: 'work', useWorktree: true, branch: 'feature', base: 'main', created: created ?? null,
   };
-  before.saveDraft('draft:a', 'saved message', []);
+  before.saveDraft('draft:a', 'saved message', [{ id: 1, path: '/saved.png', preview: '' }]);
   before.saveValue('options:draft:a', options);
   key = undefined;
   const app = await open();
@@ -40,15 +40,16 @@ async function newSession(created?: { path: string }) {
   } as never);
   vi.spyOn(api, 'getWorktrees').mockResolvedValue({ branches: ['main'] } as never);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const onOpen = vi.fn();
   let view!: ReactTestRenderer;
   await act(async () => {
     view = create(createElement(NewSessionPane, { draftId: 'draft:a', folders: ['/recent'], focused: false,
-      initialProvider: 'codex', onClose: vi.fn(), onOpen: vi.fn() }));
+      initialProvider: 'codex', onClose: vi.fn(), onOpen }));
   });
   const box = () => view.root.findByType('textarea').props;
   const folder = () => view.root.findByType(FolderField).props;
   const type = () => act(async () => box().onChange({ target: { value: 'typing' } }));
-  return { app, options, box, folder, view, api, type };
+  return { app, options, box, folder, view, api, type, onOpen };
 }
 
 it.each([false, true])('restores the new-session options with the message (edited folder: %s)', async edited => {
@@ -75,15 +76,26 @@ it('keeps an edited effort and restores the other choices for that provider', as
   await act(async () => view.unmount());
 });
 
-it('leaves an in-flight start alone when recovery becomes available', async () => {
-  const { app, box, folder, view, api, type } = await newSession();
+it.each([true, false])('recovers the unsent draft when an in-flight start settles (success: %s)', async success => {
+  const { app, box, folder, view, api, type, onOpen } = await newSession();
   await type();
-  vi.spyOn(api, 'newSession').mockReturnValue(new Promise(() => {}));
+  let finish!: () => void;
+  vi.spyOn(api, 'newSession').mockReturnValue(new Promise((resolve, reject) => {
+    finish = () => success ? resolve({ ok: true, session_id: 'sent' } as never) : reject(new Error('offline'));
+  }));
   await act(async () => { view.root.findByProps({ 'data-start': true }).props.onClick(); });
   expect(api.newSession).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/recent', prompt: 'typing' }));
   await act(app.come);
   expect(box().value).toBe('typing');
   expect(folder().value).toBe('/recent');
+  await act(async () => finish());
+  const remaining = success ? 'saved message' : 'typing\n\nsaved message';
+  expect(app.readDraft('draft:a')?.text).toBe(remaining);
+  expect(box().value).toBe(remaining);
+  expect(view.root.findByType((await import('../components/MessageImages')).DraftAttachments).props.images)
+    .toEqual([{ id: 1, path: '/saved.png', preview: '' }]);
+  expect(folder().value).toBe('/saved');
+  expect(onOpen).not.toHaveBeenCalled();
   await act(async () => view.unmount());
 });
 

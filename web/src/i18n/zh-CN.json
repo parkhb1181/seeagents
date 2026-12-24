@@ -1051,6 +1051,7 @@
     "full": "已打开 {n} 个面板。请关闭一个标签页后再添加。",
     "pickFolder": "选择文件夹",
     "invalidFolder": "请输入现有文件夹的绝对路径。",
+    "unavailableFolder": "文件夹不可用 · {folder}",
     "noFolders": "没有最近的文件夹",
     "browse": "浏览…",
     "pickFailed": "无法选择文件夹。",

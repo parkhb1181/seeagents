@@ -283,7 +283,18 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const starting = !startupPainted.current && !startupExpired &&
     (!restored || board.loading || dashboard.loading || initialApprovals === null || initialNotices === null);
   const covered = !solo && narrow && layout.sidebarOpen;
-  const reading = visible && windowFocused && !starting && !libraryView && !covered;
+  const [onScreen, setOnScreen] = useState<string | null>(null);
+  const observePane = useCallback((pane: HTMLElement | null) => {
+    if (!pane || typeof IntersectionObserver === 'undefined') return;
+    // Include clipping by the scrolling column. Edge contact alone has zero area.
+    const observer = new IntersectionObserver(entries => {
+      const { isIntersecting, intersectionRect } = entries[entries.length - 1];
+      setOnScreen(isIntersecting && intersectionRect.width > 0 && intersectionRect.height > 0 ? focusedKey : null);
+    }, { threshold: Number.EPSILON });
+    observer.observe(pane);
+    return () => { observer.disconnect(); setOnScreen(null); };
+  }, [focusedKey]);
+  const reading = visible && windowFocused && !starting && !libraryView && !covered && onScreen === focusedKey;
   const seenFor = useRef<string | null>(null);
   const metaRef = useRef(meta);
   metaRef.current = meta;
@@ -862,7 +873,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         index={index}
         count={count}
         focused={index === focus}
-        reading={index === focus && !libraryView && !(narrow && layout.sidebarOpen)}
+        observePane={index === focus ? observePane : undefined}
+        reading={index === focus && reading}
         requestNavigation={queueKey === paneKey(ref) && nextRequest ?
           <button type="button" className="link-btn agent-queue-next" onClick={() => openRequest({ provider: nextRequest.provider, id: nextRequest.id })}>{t('agents.next')}</button> : undefined}
         showClose

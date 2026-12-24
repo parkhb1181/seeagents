@@ -84,6 +84,33 @@ it.each(['modEnter', 'shiftEnter'] as const)('uses %s from the folder field and 
   expect(api.newSession).toHaveBeenCalledOnce();
 });
 
+it('polls phone sharing and never writes a stale list back with another edit', async () => {
+  location.hash = '#/temporary';
+  Object.assign(document, { documentElement: { dataset: {}, classList: { toggle: vi.fn() } } });
+  const stale = { ...DEFAULT_SETTINGS, phoneSessions: ['claude:a'] };
+  const saved = { ...DEFAULT_SETTINGS, phoneSessions: ['codex:b'], privacy: { ...DEFAULT_SETTINGS.privacy, localSessionsOnly: true } };
+  const read = vi.spyOn(api, 'getSettings').mockResolvedValue(stale);
+  const write = vi.spyOn(api, 'patchSettings').mockResolvedValue(saved);
+  let ctx!: ReturnType<typeof app.useSettings>;
+  function Probe() { ctx = app.useSettings(); return null; }
+  await act(async () => { view = create(<app.AppProviders><Probe /></app.AppProviders>); });
+  read.mockResolvedValue(saved);
+  await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+  expect(ctx.settings.phoneSessions).toEqual(saved.phoneSessions);
+  expect(ctx.settings.privacy.localSessionsOnly).toBe(true);
+  await act(async () => ctx.patch({ theme: 'dark', phoneSessions: stale.phoneSessions }));
+  expect(write).toHaveBeenCalledWith({ theme: 'dark' }, false);
+  write.mockRejectedValueOnce(new Error('offline'));
+  await act(async () => { await expect(ctx.setPhoneShared('codex:b', false)).rejects.toThrow('offline'); });
+  expect(write).toHaveBeenLastCalledWith({ phoneSessions: { 'codex:b': false } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(ctx.settings.phoneSessions).toEqual(saved.phoneSessions);
+  write.mockResolvedValueOnce(DEFAULT_SETTINGS);
+  await act(async () => { await ctx.setPhoneShared('codex:b', false); });
+  expect(ctx.settings.phoneSessions).toEqual([]);
+});
+
 it('follows saved send keys by poll and storage notice without replacing a local edit', async () => {
   location.hash = '#/temporary';
   Object.assign(document, { documentElement: { dataset: {}, classList: { toggle: vi.fn() } } });

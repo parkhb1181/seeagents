@@ -1002,6 +1002,34 @@ fn parse_validated(value: Value) -> Result<Settings, FieldError> {
 /// Apply a `PATCH /api/settings` body to `current`. Nothing changes unless the whole
 /// result is valid.
 pub fn apply_patch(current: &Settings, patch: &Value) -> Result<Settings, FieldError> {
+    // Only a PATCH can request a membership change. A malformed stored
+    // object must never be interpreted as permission to share a session.
+    let Some(edit) = patch.get("phoneSessions").and_then(Value::as_object) else {
+        return apply_fields(current, patch);
+    };
+    let Some((key, Value::Bool(shared))) = edit
+        .iter()
+        .next()
+        .filter(|(key, _)| edit.len() == 1 && phone_session_key(key))
+    else {
+        return Err(FieldError::new(
+            "phoneSessions",
+            "invalid",
+            "expected one provider:session-id and a boolean",
+        ));
+    };
+    let mut list = current.phone_sessions.clone();
+    if !shared {
+        list.retain(|session| session != key);
+    } else if !list.contains(key) {
+        list.push(key.clone());
+    }
+    let mut patch = patch.clone();
+    patch["phoneSessions"] = serde_json::json!(list);
+    apply_fields(current, &patch)
+}
+
+fn apply_fields(current: &Settings, patch: &Value) -> Result<Settings, FieldError> {
     if !patch.is_object() {
         return Err(FieldError::new(
             "",
@@ -1066,21 +1094,21 @@ pub fn from_stored(stored: &Value) -> Settings {
     let Some(map) = stored.as_object() else {
         return defaults;
     };
-    if let Ok(all) = apply_patch(&defaults, stored) {
+    if let Ok(all) = apply_fields(&defaults, stored) {
         return all;
     }
     let mut current = defaults;
     for (key, value) in map {
         let mut single = Map::new();
         single.insert(key.clone(), value.clone());
-        if let Ok(next) = apply_patch(&current, &Value::Object(single)) {
+        if let Ok(next) = apply_fields(&current, &Value::Object(single)) {
             current = next;
             continue;
         }
         // One damaged value must not take the rest of its group with it.
         for (field, value) in value.as_object().into_iter().flatten() {
             let single = serde_json::json!({ key.as_str(): { field.as_str(): value } });
-            if let Ok(next) = apply_patch(&current, &single) {
+            if let Ok(next) = apply_fields(&current, &single) {
                 current = next;
             }
         }
@@ -1650,6 +1678,37 @@ mod tests {
         for junk in [json!(null), json!("x"), json!([]), json!(7)] {
             assert_eq!(from_stored(&junk), Settings::default());
         }
+    }
+
+    #[test]
+    fn phone_session_edits_touch_only_the_requested_key() {
+        assert!(
+            from_stored(&json!({"phoneSessions": {"claude:a": true}}))
+                .phone_sessions
+                .is_empty()
+        );
+        let initial = json!({"phoneSessions": ["claude:a", "codex:keep"]});
+        let mut saved = apply_patch(&Settings::default(), &initial).unwrap();
+        for _ in 0..2 {
+            saved = apply_patch(&saved, &json!({"phoneSessions": {"claude:a": false}})).unwrap();
+            saved = apply_patch(&saved, &json!({"phoneSessions": {"codex:b": true}})).unwrap();
+        }
+        assert_eq!(saved.phone_sessions, ["codex:keep", "codex:b"]);
+        assert_eq!(
+            apply_patch(&saved, &initial).unwrap().phone_sessions,
+            ["claude:a", "codex:keep"]
+        );
+        for bad in [
+            json!({"bad": false}),
+            json!({"claude:a": 1}),
+            json!({"claude:a": true, "codex:b": false}),
+        ] {
+            assert!(apply_patch(&saved, &json!({"phoneSessions": bad})).is_err());
+        }
+        saved.phone_sessions = (0..MAX_PHONE_SESSIONS)
+            .map(|i| format!("codex:{i}"))
+            .collect();
+        assert!(apply_patch(&saved, &json!({"phoneSessions": {"claude:a": true}})).is_err());
     }
 
     #[test]

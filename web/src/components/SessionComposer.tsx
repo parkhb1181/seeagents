@@ -76,17 +76,13 @@ export function phoneNotice(wasShared: boolean, localSessionsOnly: boolean): TKe
   return localSessionsOnly ? 'composer.phoneShared' : 'composer.phoneSharedOpen';
 }
 
-/** `/phone`: saves the new share list; says what it did only once the desktop has it, and a failed save puts the old list back. */
-export function sharePhone({ list, key, shared, localSessionsOnly, save, patch, done, failed }: {
-  list: string[]; key: string; shared: boolean; localSessionsOnly: boolean;
-  save: (partial: { phoneSessions: string[] }) => Promise<void>;
-  patch: (partial: { phoneSessions: string[] }) => void;
+/** Announce the change only once the desktop confirms it. */
+export function sharePhone({ key, shared, save, done, failed }: {
+  key: string; shared: boolean;
+  save: (key: string, shared: boolean) => Promise<boolean>;
   done: (text: TKey) => void; failed: (e: unknown) => void;
 }) {
-  return save({ phoneSessions: shared ? list.filter(k => k !== key) : [...list, key] }).then(
-    () => done(phoneNotice(shared, localSessionsOnly)),
-    (e: unknown) => { patch({ phoneSessions: list }); failed(e); },
-  );
+  return save(key, !shared).then(local => done(phoneNotice(shared, local)), failed);
 }
 
 /** One `!command` run, kept above the composer and sent along with the next message. */
@@ -345,21 +341,16 @@ export const SessionComposer = memo(function SessionComposer({
   }, [text]);
 
   // Refresh when opening the picker: an ACP session may advertise commands later.
-  const { settings: appSettings, patch: patchSettings, save: saveSettings } = useSettings();
+  const { settings: appSettings, setPhoneShared } = useSettings();
   const localSessionsOnly = appSettings.privacy.localSessionsOnly;
   const phoneKey = `${session.provider}:${session.id}`;
   const phoneShared = (appSettings.phoneSessions ?? []).includes(phoneKey);
   /** `/phone`: share this session with a paired phone (local session mode), or stop. */
   const togglePhone = () => {
-    const list = appSettings.phoneSessions ?? [];
-    // The desktop keeps at most 50 shared sessions and only plain ids (settings.rs).
-    if (!phoneShared && (list.length >= 50 || !/^[A-Za-z0-9_-]{1,128}$/.test(session.id))) {
-      setNotice({ tone: 'error', text: t('composer.phoneLimit') });
-      return;
-    }
-    void sharePhone({ list, key: phoneKey, shared: phoneShared, localSessionsOnly, save: saveSettings, patch: patchSettings,
+    void sharePhone({ key: phoneKey, shared: phoneShared, save: setPhoneShared,
       done: (text) => setNotice({ tone: 'ok', text: t(text) }),
-      failed: (e) => setNotice({ tone: 'error', text: t('set.saveError', { msg: errorText(t, e) }) }) });
+      failed: (e) => setNotice({ tone: 'error', text: e instanceof ApiError && e.field === 'phoneSessions'
+        ? t('composer.phoneLimit') : t('set.saveError', { msg: errorText(t, e) }) }) });
   };
   const wantCommands = text.startsWith('/');
   useEffect(() => {

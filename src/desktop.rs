@@ -231,16 +231,6 @@ pub async fn board() -> Option<BoardBrief> {
     brief_from_board_json(&body)
 }
 
-/// Sessions open in the main window's panes (`provider:id`), from the saved layout.
-pub fn open_panes() -> Vec<String> {
-    settings::current()
-        .layout
-        .panes
-        .iter()
-        .map(|pane| format!("{}:{}", pane.provider, pane.id))
-        .collect()
-}
-
 /// UI language: the `language` setting, or the OS language when it is `system`.
 pub fn language() -> Lang {
     let settings = settings::current();

@@ -69,27 +69,25 @@ it('does not claim a session left the phone while local session mode is off', ()
 });
 
 it('says the share list changed only after the save succeeds', async () => {
-  let finish!: () => void;
-  const save = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
-  const patch = vi.fn(), done = vi.fn(), failed = vi.fn();
-  const pending = sharePhone({ list: ['claude:a', 'codex:b'], key: 'codex:b', shared: true, localSessionsOnly: false, save, patch, done, failed });
-  expect(save).toHaveBeenCalledWith({ phoneSessions: ['claude:a'] });
+  let finish!: (local: boolean) => void;
+  const save = vi.fn(() => new Promise<boolean>(resolve => { finish = resolve; }));
+  const done = vi.fn(), failed = vi.fn();
+  const pending = sharePhone({ key: 'codex:b', shared: true, save, done, failed });
+  expect(save).toHaveBeenCalledExactlyOnceWith('codex:b', false);
   await Promise.resolve();
   expect(done).not.toHaveBeenCalled();
-  finish();
+  finish(false);
   await pending;
   expect(done).toHaveBeenCalledExactlyOnceWith('composer.phoneUnsharedOpen');
-  expect(patch).not.toHaveBeenCalled();
   expect(failed).not.toHaveBeenCalled();
 });
 
-it('puts the old share list back and reports an error when the save fails', async () => {
+it('reports a failed share without writing a rollback', async () => {
   const error = new Error('offline');
   const save = vi.fn(async () => { throw error; });
-  const patch = vi.fn(), done = vi.fn(), failed = vi.fn();
-  await sharePhone({ list: ['claude:a'], key: 'codex:b', shared: false, localSessionsOnly: true, save, patch, done, failed });
-  expect(save).toHaveBeenCalledWith({ phoneSessions: ['claude:a', 'codex:b'] });
-  expect(patch).toHaveBeenCalledExactlyOnceWith({ phoneSessions: ['claude:a'] });
+  const done = vi.fn(), failed = vi.fn();
+  await sharePhone({ key: 'codex:b', shared: false, save, done, failed });
+  expect(save).toHaveBeenCalledExactlyOnceWith('codex:b', true);
   expect(failed).toHaveBeenCalledExactlyOnceWith(error);
   expect(done).not.toHaveBeenCalled();
 });

@@ -369,6 +369,7 @@ function PaneView({
       aria-label={t('pane.label', { n })}
       aria-current={focused && count > 1 ? 'true' : undefined}
       data-pane={index}
+      data-pane-key={here}
       style={style}
       tabIndex={-1}
       onMouseDownCapture={focused ? undefined : focusHere}

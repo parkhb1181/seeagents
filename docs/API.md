@@ -589,7 +589,8 @@ Account objects expose `has_credentials` and `last_error` (the last sync error).
 credentials stay in the account store. `last_synced_at` is the time of the last successful
 quota reading, or `null` if unknown. A failed refresh keeps the previous reading and its time.
 Overlapping refreshes and discovery keep the latest reading together with its timestamp.
-A failure that started before that reading cannot set `last_error`. A Codex response with
+A failure that started before that reading cannot set `last_error`, and a later failure
+does not discard it. A Codex response with
 credits alone updates the balance without confirming cached windows. An explicit
 `rate_limit: null` with no other limits clears the windows, including on reconnect.
 Window pace uses recent in-memory readings when

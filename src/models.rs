@@ -195,6 +195,28 @@ impl AccountRecord {
         self.quota_attempt_at()
             .is_some_and(|at| Some(at) < saved.quota_attempt_at())
     }
+
+    /// Take the later reading and the later failure, each ordered against its own kind:
+    /// a failure must not discard the reading before it. It shows only after that reading.
+    pub fn merge_quota(&mut self, new: &Self) {
+        if new.last_error.is_none() && new.last_synced_at > self.last_synced_at {
+            self.windows.clone_from(&new.windows);
+            self.last_synced_at = new.last_synced_at;
+            if self.failed_sync_started_at.is_none() {
+                self.last_error = None;
+            }
+        }
+        if new.last_error.is_some() && new.failed_sync_started_at > self.failed_sync_started_at {
+            self.last_error.clone_from(&new.last_error);
+            self.failed_sync_started_at = new.failed_sync_started_at;
+        }
+        if self.failed_sync_started_at.is_some()
+            && self.failed_sync_started_at <= self.last_synced_at
+        {
+            self.last_error = None;
+            self.failed_sync_started_at = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- Scheduled shows “Waiting for delivery” while a message is waiting to reach its session.
 - The desktop terminal ticket now identifies a running native CLI so clients can reconnect without launching it.
 - Scripts can share or unshare a single conversation through `PATCH /api/settings` without replacing the phone list.
 - Desktop chat previews up to four images from the session folder when an agent mentions their paths in a reply.
@@ -29,6 +30,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
+- New sessions recover the saved folder and options with a late draft, keeping edits made while waiting.
+- Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
 - Returning from Settings reconnects the session drawer to its running CLI. Closing the drawer ends that CLI.
 - On phones, New session reopens the unfinished draft for that desktop, including attachments and options.
 - Phone creation and history controls follow changes to Local session mode without a reload.

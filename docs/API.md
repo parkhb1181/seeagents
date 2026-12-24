@@ -338,6 +338,11 @@ and `resume: { session_id }`. Resuming needs the
 provider's CLI: a schedule never opens the app or uses the clipboard. A view adds `id`, `created_at`,
 `last_run`, `last_error`, `runs` and `next_run`. An unknown ID returns `404 not_found`.
 
+While a run is starting or waiting for delivery, the view includes a `claimed_at` timestamp,
+`next_run` is `null` and another run returns `already_starting`. Delivery, failure or withdrawal
+clears the claim. On restart the server clears interrupted claims, records the unconfirmed start
+in `last_error` and disables one-time schedules to avoid replaying them.
+
 | `when.kind` | Other fields |
 |---|---|
 | `once` | `at` with an RFC 3339 timestamp |

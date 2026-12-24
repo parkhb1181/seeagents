@@ -890,6 +890,7 @@
     "noSchedulesBody": "Try a daily summary of yesterday's commits, or a weekly dependency check.",
     "enabled": "Turned on",
     "starting": "Starting…",
+    "awaitingDelivery": "Waiting for delivery",
     "runNow": "Run now",
     "edit": "Edit",
     "delete": "Delete",

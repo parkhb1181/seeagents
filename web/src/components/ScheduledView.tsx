@@ -112,7 +112,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
                 <span className="muted small">{whenText(s.when, t, fmt)}</span>
                 <span className="grow" />
                 <Switch checked={s.enabled} label={`${t('library.enabled')} · ${s.name}`} onChange={(on) => toggle(s, on)} />
-                <IconButton label={`${t('library.runNow')} · ${s.name}`} title={t('library.runNow')} disabled={running.has(s.id)} onClick={() => void run(s.id)}>
+                <IconButton label={`${t('library.runNow')} · ${s.name}`} title={t('library.runNow')} disabled={running.has(s.id) || !!s.claimed_at} onClick={() => void run(s.id)}>
                   <Play size={14} aria-hidden="true" />
                 </IconButton>
                 {running.has(s.id) && <small role="status">{t('library.starting')}</small>}
@@ -124,7 +124,8 @@ export function ScheduledView({ folders }: { folders: string[] }) {
                 </IconButton>
               </span>
               <span className="muted small">
-                {folderName(s.cwd)} · {s.next_run ? t('library.nextRun', { at: fmt.format(new Date(s.next_run)) }) : t('library.noNextRun')}
+                {folderName(s.cwd)} · {s.claimed_at ? <span role="status">{t('library.awaitingDelivery')}</span>
+                  : s.next_run ? t('library.nextRun', { at: fmt.format(new Date(s.next_run)) }) : t('library.noNextRun')}
                 {s.last_run && ` · ${t('library.lastRun', { at: fmt.format(new Date(s.last_run)) })}`}
               </span>
               <span className="library-snippet">{s.prompt}</span>

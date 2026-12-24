@@ -890,6 +890,7 @@
     "noSchedulesBody": "可以试试每天早上总结昨天的提交，或每周检查依赖。",
     "enabled": "启用",
     "starting": "正在启动…",
+    "awaitingDelivery": "等待发送",
     "runNow": "立即运行",
     "edit": "编辑",
     "delete": "删除",

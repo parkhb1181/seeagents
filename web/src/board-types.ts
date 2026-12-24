@@ -559,6 +559,7 @@ export interface ScheduleInput {
 export interface Schedule extends ScheduleInput {
   id: string;
   created_at: string;
+  claimed_at?: string;
   last_run: string | null;
   last_error: string | null;
   runs: number;

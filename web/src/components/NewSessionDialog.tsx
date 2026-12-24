@@ -14,7 +14,7 @@ import { readDraft, saveDraft, watchDraft } from '../lib/composerDraft';
 import { clearNewSessionDraft, draftFolder, draftPicks, rememberPhoneDraft } from '../lib/draftPane';
 import { attachmentLines } from '../lib/attach';
 import { DraftAttachments } from './MessageImages';
-import { savedValue, saveValue } from '../lib/recoveryStorage';
+import { isUnsaved, onRecoveryKey, savedValue, saveValue } from '../lib/recoveryStorage';
 import { startSession } from '../lib/startSession';
 import { useUnsaved } from '../lib/useUnsaved';
 import type { LayoutPane } from '../types';
@@ -61,7 +61,8 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   const models = useModelCatalog('mount');
   const { update: updateMeta } = useSessionMeta();
   const { settings } = useSettings();
-  const [saved] = useState(() => savedValue<DraftOptions>('options:' + draftId));
+  const [saved, setSaved] = useState(() => savedValue<DraftOptions>('options:' + draftId));
+  const edited = useRef<{ provider?: BoardProvider; choice?: Partial<ModelPick>; account?: string; picked?: PermPicks }>({});
   const providers = (['claude', 'codex', 'antigravity'] as const).filter(p => settings.providers[p]);
   const [initial] = useState(() => {
     const requested = saved?.provider ?? initialProvider;
@@ -69,18 +70,16 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   });
   const [provider, setProvider] = useState(initial.provider);
   const [choice, setChoice] = useState(saved?.provider === initial.provider ? saved.choice : initial.choice);
-  const [opened] = useState(() => initialCwd ?? draftFolder(draftId));
-  const [cwd, setCwd] = useState(() => initialFolder(saved?.cwd, opened, folders));
-  const autoFolder = useRef(!saved && !opened?.trim() && !folders.length);
+  const [fallback, setFallback] = useState(() => initialFolder(undefined, initialCwd ?? draftFolder(draftId), folders));
+  const [folder, setFolder] = useState<string>();
+  const cwd = folder ?? saved?.cwd ?? fallback;
   useEffect(() => {
-    if (autoFolder.current && folders[0]) { setCwd(folders[0]); autoFolder.current = false; }
-  }, [folders]);
+    if (!fallback && folders[0]) setFallback(folders[0]);
+  }, [folders, fallback]);
   const [restored] = useState(() => readDraft(draftId));
   const [prompt, setPrompt] = useState(restored?.text ?? '');
   const [images, setImages] = useState(phoneMode() ? restored?.images ?? [] : []);
   const hasContent = Boolean(prompt.trim() || images.length);
-  // The saved draft was read only after this opened (see `onRecoveryKey`).
-  useEffect(() => watchDraft(draftId, () => setPrompt(readDraft(draftId)?.text ?? '')), [draftId]);
   // Without its request id a start repeated after a restart could run twice.
   const [draftUnsaved, optionsUnsaved, startUnsaved] = [useUnsaved('draft:' + draftId), useUnsaved('options:' + draftId), useUnsaved('start:' + draftId)];
   const unsaved = draftUnsaved || optionsUnsaved || startUnsaved;
@@ -91,9 +90,12 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [started, setStarted] = useState(false);
-  const [useWorktree, setUseWorktree] = useState(saved?.useWorktree ?? false);
-  const [branch, setBranch] = useState(saved?.branch ?? '');
-  const [base, setBase] = useState(saved?.base ?? '');
+  const [worktreeEdit, setUseWorktree] = useState<boolean>();
+  const [branchEdit, setBranch] = useState<string>();
+  const [baseEdit, setBase] = useState<string>();
+  const useWorktree = worktreeEdit ?? saved?.useWorktree ?? false;
+  const branch = branchEdit ?? saved?.branch ?? '';
+  const base = baseEdit ?? saved?.base ?? '';
   const [repo, setRepo] = useState<WorktreeListing | null>(null);
   const [baseError, setBaseError] = useState('');
   const [created, setCreated] = useState<WorktreeCreated | null>(saved?.created ?? null);
@@ -105,7 +107,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
     api.getWorktrees(cwd).then(r => { if (live) setRepo(r); }, e => { if (live) setBaseError(errText(e)); });
     return () => { live = false; };
   }, [cwd, useWorktree, created]);
-  const permission = useDraftPermissions(provider, true, draftPicks(saved, initial.provider));
+  const permission = useDraftPermissions(provider, true, draftPicks(saved, provider));
   // An empty override lets the execution server apply the account chosen in Account limits.
   const [pickedAccount, setAccount] = useState<string | null>(saved?.account ?? '');
   const readyList = useReadyAccounts(provider);
@@ -114,12 +116,36 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   // A branch name from the first words of the message until the user types one.
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
   const startLock = useRef(false);
+  useEffect(() => watchDraft(draftId, () => {
+    if (!startLock.current) setPrompt(readDraft(draftId)?.text ?? '');
+  }), [draftId]);
+  useEffect(() => onRecoveryKey(() => {
+    // saveWaiting won't overwrite an older copy with the open form's defaults.
+    if (startLock.current || started || !isUnsaved('options:' + draftId)) return;
+    const late = savedValue<DraftOptions>('options:' + draftId);
+    if (!late) return;
+    // Show the recovered destination even if the previous window had collapsed the form.
+    setConfiguring(true);
+    setSaved(created ? { ...late, cwd, useWorktree, branch, base, created } : late);
+    const changed = edited.current;
+    if (!created && folder === undefined && worktreeEdit === undefined && late.created && !terminal) {
+      setCreated(late.created);
+      setSetupRunning(Boolean(late.created.setup_job && !late.created.setup_job.done));
+    }
+    // A model, account or permission belongs to the provider it was picked for.
+    if (!providers.includes(late.provider) || (changed.provider && changed.provider !== late.provider)) return;
+    setProvider(late.provider);
+    setChoice({ ...late.choice, ...changed.choice });
+    setAccount(changed.account ?? late.account ?? '');
+    const picks = draftPicks(late, late.provider);
+    permission.reset(late.provider, changed.picked ? { ...picks, picked: { ...picks?.picked, ...changed.picked } } : picks);
+  }), [draftId, settings.providers, created, started, terminal, folder, worktreeEdit, cwd, useWorktree, branch, base]);
   const emptyPhoneDraft = phoneMode() && !hasContent;
   useEffect(() => {
     if (emptyPhoneDraft) { clearNewSessionDraft(draftId); return; }
     if (phoneMode()) rememberPhoneDraft(draftId, provider);
     saveValue('options:' + draftId, { configuring, picked: permission.draft, permissions: permission.inherited, provider, choice, cwd, terminal, useWorktree, branch, base, account: pickedAccount, created });
-  }, [draftId, emptyPhoneDraft, configuring, permission.draft, provider, choice, cwd, terminal, useWorktree, branch, base, pickedAccount, created]);
+  }, [draftId, saved, emptyPhoneDraft, configuring, permission.draft, provider, choice, cwd, terminal, useWorktree, branch, base, pickedAccount, created]);
   useEffect(() => {
     if (focused) (configuring ? pane.current : input.current)?.focus({ preventScroll: true });
   }, [focused, configuring]);
@@ -201,15 +227,25 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
             <input type="checkbox" checked={terminal} disabled={Boolean(prompt.trim()) && !terminal}
               onChange={e => setTerminal(e.target.checked)} />{t('tabs.terminal')}
           </label>}
-          {!created && <FolderField value={cwd} onChange={path => { autoFolder.current = false; setCwd(path); setBase(''); }}
+          {!created && <FolderField value={cwd} onChange={path => { setFolder(path); setBase(''); }}
             folders={folders} label={t('library.folder')} />}
           {!terminal && <>
-          <ProviderField options={providers} value={provider} onChange={(p) => { if (busy || p === provider) return; setProvider(p); setAccount(''); setChoice(newSessionDefaults(settings, p).choice); permission.reset(p); }} />
+          <ProviderField options={providers} value={provider} onChange={(p) => {
+            if (busy || p === provider) return;
+            edited.current = { provider: p };
+            setProvider(p); setAccount(''); setChoice(newSessionDefaults(settings, p).choice); permission.reset(p);
+          }} />
           {readyList === undefined && <p className="muted small">{t('common.loading')}</p>}
           {!phoneMode() && provider === 'claude' && readyList?.length === 0 && <p className="muted small">{t('profile.newSessionHint')}</p>}
-          {!phoneMode() && <AccountField ready={readyAccounts} value={account} onChange={setAccount} />}
+          {!phoneMode() && <AccountField ready={readyAccounts} value={account} onChange={id => {
+            edited.current.provider = provider; edited.current.account = id; setAccount(id);
+          }} />}
           <ModelFields models={models} provider={provider} {...choice}
-            onChange={change => setChoice(prev => ({ ...prev, ...change }))} />
+            onChange={change => {
+              edited.current.provider = provider;
+              edited.current.choice = { ...edited.current.choice, ...change };
+              setChoice(prev => ({ ...prev, ...change }));
+            }} />
           <div className="field">
             <span>{t('perm.title')}</span>
             {permission.axes ? (
@@ -219,7 +255,11 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
                   axes={permission.axes}
                   picks={permission.picks}
                   disabled={busy}
-                  onPick={permission.pick}
+                  onPick={(axis, option) => {
+                    edited.current.provider = provider;
+                    edited.current.picked = { ...edited.current.picked, [axis]: option };
+                    permission.pick(axis, option);
+                  }}
                 />
               </div>
             ) : <PermissionLoad failed={permission.failed} retry={permission.retry} />}

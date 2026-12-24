@@ -1,11 +1,47 @@
 import { renderToStaticMarkup } from 'react-dom/server';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { expect, it, vi } from 'vitest';
+import { api } from '../api';
 import type { Schedule } from '../types';
-import { onceAt, ScheduleForm } from './ScheduledView';
+import { onceAt, ScheduleForm, ScheduledView } from './ScheduledView';
 
 vi.mock('../state/app', async () => {
   const { DEFAULT_SETTINGS } = await import('../state/defaults');
   return { useSettings: () => ({ settings: { ...DEFAULT_SETTINGS, providers: { codex: true, claude: false, antigravity: true } } }) };
+});
+
+it('keeps Run now disabled after handoff until the list shows the claim has cleared', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('window', { dispatchEvent: vi.fn() });
+  const at = new Date().toISOString();
+  const row: Schedule = {
+    id: 's', name: 'Review', provider: 'codex', cwd: '/project', prompt: 'Review',
+    enabled: true, when: { kind: 'once', at }, created_at: at, resume: { session_id: 'busy' },
+    last_run: null, last_error: null, runs: 0, next_run: at,
+  };
+  const claimed = { ...row, claimed_at: at, next_run: null };
+  vi.spyOn(api, 'lostSchedules').mockResolvedValue({ lost: null });
+  const list = vi.spyOn(api, 'getSchedules').mockResolvedValue([row]);
+  vi.spyOn(api, 'runSchedule').mockResolvedValue(claimed);
+  let view!: ReactTestRenderer;
+  try {
+    await act(async () => { view = create(<ScheduledView folders={[]} />); });
+    const run = () => view.root.findByProps({ 'aria-label': 'Run now · Review' }).props;
+    await act(async () => run().onClick());
+    expect(run().disabled).toBe(true);
+    expect(JSON.stringify(view.toJSON())).toContain('Waiting for delivery');
+    expect(JSON.stringify(view.toJSON())).not.toContain('Not scheduled');
+    list.mockResolvedValue([{ ...row, enabled: false, next_run: null, last_error: 'Interrupted' }]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(run().disabled).toBe(false);
+    expect(JSON.stringify(view.toJSON())).toContain('Not scheduled');
+  } finally {
+    await act(async () => view?.unmount());
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
 });
 
 it('offers only the agents turned on in Settings for a new schedule', () => {

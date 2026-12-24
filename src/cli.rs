@@ -123,10 +123,7 @@ impl<'a> Command<'a> {
                     }
                 }
             }
-            Self::Delegate(args) => {
-                load_saved_settings().await;
-                return delegate(args).await;
-            }
+            Self::Delegate(args) => return delegate(args).await,
             Self::ApproveHook => return approve_hook().await,
             Self::Open => {
                 if let Err(message) = open_dashboard().await {
@@ -249,90 +246,103 @@ pub async fn running_server() -> Option<String> {
     server::verified_local_server(&http, &token).await.ok()
 }
 
-/// `seeagents delegate [options] TASK...`: run one task on another company's agent
-/// and print only its (capped) final answer. `-` as the task reads it from stdin.
-pub async fn delegate(args: &[String]) -> ExitCode {
-    let mut to = None;
-    let mut write = false;
-    let mut fresh = false;
+const DELEGATE_HELP: &str = "Usage: seeagents delegate [OPTIONS] TASK...
+Use - as the task to read it from stdin.
+
+  -t, --to auto|codex|claude|agy  Choose an agent (default auto)
+  -w, --write                     Allow file edits (required for agy)
+      --fresh                     Start a new session instead of resuming one
+  -C, --cd DIR                    Work in DIR (default current directory)
+      --max-chars N               Limit answer length (500–100000, default 6000)
+      --timeout SECS              Stop after SECS seconds (30–7200, default 1200)
+      --json                      Print the result as JSON
+  -h, --help                      Show this help before the task
+      --                          Treat all remaining arguments as task text";
+
+/// None requests help. Leave path resolution and stdin to the caller.
+fn parse_delegate(args: &[String]) -> Result<Option<(delegate::DelegateReq, bool)>, String> {
+    let mut req = delegate::DelegateReq {
+        to: None,
+        task: String::new(),
+        cwd: ".".into(),
+        write: false,
+        fresh: false,
+        max_chars: 6000,
+        timeout: std::time::Duration::from_secs(1200),
+    };
     let mut json = false;
-    let mut cwd = absolute_dir(".");
-    let mut max_chars = 6000usize;
-    let mut timeout = 1200u64;
-    let mut words: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let next = args.get(i + 1);
-        match a {
-            "--to" | "-t" if next.is_some() => {
-                let v = next.unwrap();
+    let mut words: Vec<&str> = Vec::new();
+    let mut options = args.iter().map(String::as_str);
+    while let Some(arg) = options.next() {
+        let before_task =
+            words.is_empty() || matches!(words.as_slice(), [word] if word.trim() == "-");
+        let mut value = || {
+            options
+                .next()
+                .ok_or_else(|| format!("{arg} requires a value"))
+        };
+        match arg {
+            "--help" | "-h" if before_task => return Ok(None),
+            "help" if args.len() == 1 => return Ok(None),
+            "--to" | "-t" => {
+                let v = value()?;
                 if v != "auto" {
-                    match delegate::Target::parse(v) {
-                        Some(t) => to = Some(t),
-                        None => {
-                            eprintln!(
-                                "seeagents delegate: unknown agent `{v}` (auto, codex, claude, agy)"
-                            );
-                            return ExitCode::from(2);
-                        }
-                    }
+                    req.to = Some(delegate::Target::parse(v).ok_or_else(|| {
+                        format!("unknown agent `{v}` (auto, codex, claude, agy)")
+                    })?);
                 }
-                i += 2;
             }
-            "--cd" | "-C" if next.is_some() => {
-                cwd = absolute_dir(next.unwrap());
-                i += 2;
-            }
-            "--max-chars" if next.is_some() => {
-                max_chars = next
-                    .unwrap()
-                    .parse()
-                    .unwrap_or(max_chars)
+            "--cd" | "-C" => req.cwd = value()?.into(),
+            "--max-chars" => {
+                req.max_chars = value()?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --max-chars value")?
                     .clamp(500, 100_000);
-                i += 2;
             }
-            "--timeout" if next.is_some() => {
-                timeout = next.unwrap().parse().unwrap_or(timeout).clamp(30, 7200);
-                i += 2;
+            "--timeout" => {
+                let secs = value()?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --timeout value")?
+                    .clamp(30, 7200);
+                req.timeout = std::time::Duration::from_secs(secs);
             }
-            "--write" | "-w" => {
-                write = true;
-                i += 1;
-            }
-            "--fresh" => {
-                fresh = true;
-                i += 1;
-            }
-            "--json" => {
-                json = true;
-                i += 1;
-            }
+            "--write" | "-w" => req.write = true,
+            "--fresh" => req.fresh = true,
+            "--json" => json = true,
             "--" => {
-                words.extend(args[i + 1..].iter().cloned());
+                words.extend(options);
                 break;
             }
-            _ => {
-                words.push(args[i].clone());
-                i += 1;
+            _ if before_task && arg.trim().is_empty() => continue,
+            _ if before_task && arg.starts_with('-') && arg != "-" => {
+                return Err(format!("unknown option `{arg}`"));
             }
+            _ => words.push(arg),
         }
     }
-    let mut task = words.join(" ");
-    if task.trim() == "-" {
-        use std::io::Read;
-        task.clear();
-        let _ = std::io::stdin().read_to_string(&mut task);
-    }
-    let req = delegate::DelegateReq {
-        to,
-        task,
-        cwd,
-        write,
-        fresh,
-        max_chars,
-        timeout: std::time::Duration::from_secs(timeout),
+    req.task = words.join(" ");
+    Ok(Some((req, json)))
+}
+
+pub async fn delegate(args: &[String]) -> ExitCode {
+    let (mut req, json) = match parse_delegate(args) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => {
+            println!("{DELEGATE_HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("seeagents delegate: {e}");
+            return ExitCode::from(2);
+        }
     };
+    load_saved_settings().await;
+    req.cwd = absolute_dir(req.cwd);
+    if req.task.trim() == "-" {
+        use std::io::Read;
+        req.task.clear();
+        let _ = std::io::stdin().read_to_string(&mut req.task);
+    }
     match delegate::run(req).await {
         Ok(result) => {
             if json {
@@ -354,8 +364,8 @@ pub async fn delegate(args: &[String]) -> ExitCode {
 
 /// `--cd` as one stable absolute path: delegated sessions are remembered per folder,
 /// so `--cd .` from two projects must not share one key.
-fn absolute_dir(raw: &str) -> std::path::PathBuf {
-    let path = std::path::PathBuf::from(raw);
+fn absolute_dir(raw: impl Into<std::path::PathBuf>) -> std::path::PathBuf {
+    let path = raw.into();
     // Windows: no `\\?\` verbatim prefix (some agent CLIs reject it); `absolute`
     // already resolves `.` and `..` there.
     #[cfg(unix)]
@@ -551,6 +561,89 @@ mod tests {
         ] {
             assert_eq!(Command::parse(&[first.to_owned(), "cook".to_owned()]), None);
         }
+    }
+
+    fn delegate_args(input: &str) -> Vec<String> {
+        input.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn delegate_help_only_before_the_task() {
+        for input in [
+            "--help",
+            "-h",
+            "help",
+            "--write -h task",
+            "--to claude --help",
+            "- --help",
+        ] {
+            assert!(parse_delegate(&delegate_args(input)).unwrap().is_none());
+        }
+        for (input, task) in [
+            ("explain the --help flag", "explain the --help flag"),
+            ("explain -h --unknown", "explain -h --unknown"),
+            ("- explain --timout 60", "- explain --timout 60"),
+            ("help me", "help me"),
+            ("--fresh help", "help"),
+            ("-- --help -h --write --to", "--help -h --write --to"),
+            ("--cd --help task", "task"),
+        ] {
+            let (req, _) = parse_delegate(&delegate_args(input)).unwrap().unwrap();
+            assert_eq!(req.task, task);
+            assert!(!req.write);
+        }
+    }
+
+    #[test]
+    fn delegate_blank_arguments_do_not_start_the_task() {
+        for prefix in ["", "  ", "-"] {
+            let mut args = vec![prefix.into(), " \t".into(), "--help".into()];
+            assert!(parse_delegate(&args).unwrap().is_none());
+            args[2] = "--timout".into();
+            assert!(parse_delegate(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn delegate_rejects_bad_options_and_values() {
+        for input in [
+            "--oops task",
+            "- --timout 60",
+            "-x",
+            "--fresh --oops",
+            "--to",
+            "task -t",
+            "--cd",
+            "-C",
+            "--max-chars",
+            "--timeout",
+            "--to other",
+            "-t -h",
+            "--max-chars x",
+            "task --timeout -1",
+            "--timeout --help",
+        ] {
+            assert!(parse_delegate(&delegate_args(input)).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn delegate_options_can_follow_words_and_stdin() {
+        let input = "-t codex read -C src -w this --fresh --max-chars 42 --timeout 9999 --json";
+        let (req, json) = parse_delegate(&delegate_args(input)).unwrap().unwrap();
+        assert_eq!(req.task, "read this");
+        assert_eq!(req.to, Some(delegate::Target::Codex));
+        assert_eq!(req.cwd, std::path::Path::new("src"));
+        assert!(req.write && req.fresh && json);
+        assert_eq!((req.max_chars, req.timeout.as_secs()), (500, 7200));
+
+        let input = "--to auto - --write --cd -h";
+        let (req, json) = parse_delegate(&delegate_args(input)).unwrap().unwrap();
+        assert_eq!(req.task, "-");
+        assert_eq!(req.to, None);
+        assert_eq!(req.cwd, std::path::Path::new("-h"));
+        assert!(req.write && !req.fresh && !json);
+        assert_eq!((req.max_chars, req.timeout.as_secs()), (6000, 1200));
     }
 
     #[test]

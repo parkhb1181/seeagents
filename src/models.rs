@@ -430,6 +430,9 @@ pub struct RemovedLogin {
     pub email: Option<String>,
     #[serde(default)]
     pub external_account_id: Option<String>,
+    // The original ID token is gone after deletion. Email alone may be shared or absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_user_id: Option<String>,
 }
 
 impl RemovedLogin {
@@ -438,6 +441,7 @@ impl RemovedLogin {
             id: account.id.clone(),
             provider: account.provider,
             email: account.email.clone().filter(|e| e.contains('@')),
+            codex_user_id: crate::providers::codex::user_id(account),
             external_account_id: account
                 .credentials
                 .as_ref()
@@ -454,7 +458,13 @@ impl RemovedLogin {
             return false;
         }
         if let (Some(a), Some(b)) = (&self.external_account_id, &other.external_account_id) {
-            return a == b;
+            return a == b
+                && (self.provider != ProviderKind::Codex
+                    || crate::providers::codex::person_matches(
+                        account,
+                        self.codex_user_id.as_deref(),
+                        self.email.as_deref(),
+                    ) != Some(false));
         }
         if let (Some(a), Some(b)) = (&self.email, &other.email) {
             return a.trim().to_lowercase() == b.trim().to_lowercase();
@@ -488,7 +498,13 @@ pub(crate) fn same_login(a: &AccountRecord, b: &AccountRecord) -> bool {
             .filter(|s| !s.is_empty())
     }
     if let (Some(left), Some(right)) = (external_id(a), external_id(b)) {
-        return left == right;
+        return left == right
+            && (a.provider != ProviderKind::Codex
+                || crate::providers::codex::person_matches(
+                    a,
+                    crate::providers::codex::user_id(b).as_deref(),
+                    b.email.as_deref(),
+                ) != Some(false));
     }
 
     a.email

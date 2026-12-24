@@ -18,17 +18,18 @@ pub fn discover_local() -> Option<AccountRecord> {
         .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
     let path = dir.join("auth.json");
     let raw = std::fs::read_to_string(&path).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
+    local_account(&serde_json::from_str(&raw).ok()?)
+}
+
+pub(crate) fn local_account(v: &Value) -> Option<AccountRecord> {
     let tokens = v.get("tokens")?;
     let access_token = tokens.get("access_token")?.as_str()?.trim().to_owned();
     if access_token.is_empty() {
         return None;
     }
 
-    let claims = tokens
-        .get("id_token")
-        .and_then(Value::as_str)
-        .and_then(decode_jwt_claims);
+    let id_token = tokens.get("id_token").and_then(Value::as_str);
+    let claims = id_token.and_then(decode_jwt_claims);
 
     let account_id = tokens
         .get("account_id")
@@ -75,7 +76,7 @@ pub fn discover_local() -> Option<AccountRecord> {
         credentials: Some(AccountCredentials {
             access_token: Some(access_token),
             refresh_token: None, // Never take ownership of native refresh token
-            id_token: None,
+            id_token: id_token.map(str::to_owned),
             external_account_id: Some(account_id),
             expires_at: None,
             project_id: None,
@@ -92,20 +93,80 @@ pub fn decode_jwt_claims(jwt: &str) -> Option<Value> {
     serde_json::from_slice(&decoded).ok()
 }
 
-// A workspace id can be shared by several people. Require both identities
-// before borrowing the CLI access token to read quota.
-fn matching_local_login(account: &AccountRecord, local: &AccountRecord) -> bool {
-    fn id(a: &AccountRecord) -> Option<&str> {
-        a.credentials.as_ref()?.external_account_id.as_deref()
+pub(crate) fn user_id(account: &AccountRecord) -> Option<String> {
+    if account.provider != ProviderKind::Codex {
+        return None;
     }
-    id(account)
-        .zip(id(local))
-        .is_some_and(|(a, b)| !a.trim().is_empty() && a == b)
-        && account
-            .email
-            .as_deref()
-            .zip(local.email.as_deref())
-            .is_some_and(|(a, b)| !a.trim().is_empty() && a.eq_ignore_ascii_case(b))
+    let claims = decode_jwt_claims(account.credentials.as_ref()?.id_token.as_deref()?)?;
+    // Optional: without either, people are told apart by email. `sub` would not do, a
+    // token that has only that would look like someone else.
+    let auth = &claims["https://api.openai.com/auth"];
+    [&auth["chatgpt_user_id"], &auth["user_id"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn person_matches(
+    account: &AccountRecord,
+    id: Option<&str>,
+    email: Option<&str>,
+) -> Option<bool> {
+    if let Some(id) = id
+        && let Some(other) = user_id(account)
+    {
+        return Some(id == other);
+    }
+    let (a, b) = (account.email.as_deref()?.trim(), email?.trim());
+    (!a.is_empty() && !b.is_empty()).then(|| a.eq_ignore_ascii_case(b))
+}
+
+fn workspace(account: &AccountRecord) -> Option<&str> {
+    account
+        .credentials
+        .as_ref()?
+        .external_account_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+}
+
+// Prefer a confirmed match over a legacy record with no comparable identity.
+// Resolve again at save time in case another login arrived during discovery.
+pub(crate) fn resolve_account_id(account: &mut AccountRecord, saved: &[AccountRecord]) {
+    let Some(team) = workspace(account) else {
+        return;
+    };
+    let id = user_id(account);
+    let mut legacy = None;
+    let mut by_email = None;
+    for old in saved.iter().filter(|a| {
+        a.provider == ProviderKind::Codex
+            && a.source == account.source
+            && workspace(a) == Some(team)
+    }) {
+        match person_matches(old, id.as_deref(), account.email.as_deref()) {
+            Some(true) if id.is_some() && user_id(old).is_none() => by_email = Some(old),
+            Some(true) => {
+                account.id.clone_from(&old.id);
+                return;
+            }
+            None if legacy.is_none() || old.id == account.id => legacy = Some(old),
+            _ => {}
+        }
+    }
+    if let Some(old) = by_email.or(legacy) {
+        account.id.clone_from(&old.id);
+    } else if saved.iter().any(|a| a.id == account.id) {
+        // The workspace-only id belongs to someone else. Keep both ids opaque.
+        account.id = format!("{}-{}", account.id, uuid::Uuid::new_v4());
+    }
+}
+
+// Borrowing credentials requires positive evidence of both workspace and person.
+pub(crate) fn matching_local_login(account: &AccountRecord, local: &AccountRecord) -> bool {
+    workspace(account).is_some_and(|w| workspace(local) == Some(w))
+        && person_matches(account, user_id(local).as_deref(), local.email.as_deref()) == Some(true)
 }
 
 async fn try_local_usage(
@@ -161,14 +222,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<bool, 
     // For LocalAuto, always re-read latest token from ~/.codex/auth.json first
     if account.source == AccountSource::LocalAuto
         && let Some(fresh) = discover_local()
-        && fresh
-            .credentials
-            .as_ref()
-            .and_then(|c| c.external_account_id.as_ref())
-            == account
-                .credentials
-                .as_ref()
-                .and_then(|c| c.external_account_id.as_ref())
+        && crate::models::same_login(account, &fresh)
     {
         account.credentials = fresh.credentials;
     }
@@ -629,6 +683,69 @@ fn parse_reset_credits(value: &Value) -> Vec<BankedResetCredit> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn member(id: &str, email: &str) -> AccountRecord {
+        let claims = json!({"email":email, "https://api.openai.com/auth":{
+            "chatgpt_account_id":"team", "chatgpt_user_id":id
+        }});
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        local_account(&json!({"tokens":{
+            "access_token":format!("test-{id}"), "id_token":format!("a.{payload}.b")
+        }}))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn workspace_members_do_not_hide_or_replace_each_other_on_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::load_from(dir.path());
+        let mut alice = member("a", "shared@example.org");
+        alice.billing.monthly_cost = Some(10.0);
+        let bob = member("b", "shared@example.org");
+        assert!(!matching_local_login(&alice, &bob));
+        assert!(matching_local_login(&bob, &member("b", "new@example.org")));
+        store.merge_found_account(alice.clone()).await.unwrap();
+        assert_eq!(
+            store.merge_found_account(bob.clone()).await.unwrap(),
+            Some(true)
+        );
+        let saved = store.snapshot().await.accounts;
+        assert_eq!(json!(saved[0]), json!(alice));
+        assert_ne!(saved[1].id, alice.id);
+        assert!(saved[1].billing.monthly_cost.is_none());
+        assert_eq!(
+            store.merge_found_account(bob.clone()).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(store.snapshot().await.accounts[1].id, saved[1].id);
+
+        let mut oauth = alice.clone();
+        oauth.id = "codex-oauth-team".into();
+        oauth.source = AccountSource::OAuth;
+        assert!(is_duplicate_login(&alice, std::slice::from_ref(&oauth)));
+        assert!(!is_duplicate_login(&bob, std::slice::from_ref(&oauth)));
+        store.upsert_account(oauth.clone()).await.unwrap();
+        store.delete_account(&oauth.id, &[]).await.unwrap();
+        assert_eq!(store.merge_found_account(alice).await.unwrap(), None);
+        assert_eq!(store.merge_found_account(bob).await.unwrap(), Some(false));
+        assert_eq!(store.snapshot().await.accounts[0].id, saved[1].id);
+    }
+
+    #[test]
+    fn workspace_members_with_only_email_are_distinct_even_after_removal() {
+        let alice = member("", "alice@example.org");
+        let bob = member("", "bob@example.org");
+        assert!(!same_login(&alice, &bob));
+        let removed = RemovedLogin::of(&alice);
+        assert!(!removed.matches(&bob));
+        assert!(removed.matches(&member("", "ALICE@example.org")));
+        // A saved local login that names nobody still takes the CLI's current token,
+        // but nobody else's account borrows one on that evidence.
+        let mut unnamed = alice.clone();
+        unnamed.email = None;
+        assert!(same_login(&unnamed, &alice));
+        assert!(!matching_local_login(&unnamed, &alice));
+    }
 
     #[test]
     fn local_usage_only_replaces_the_original_error_for_backoff() {

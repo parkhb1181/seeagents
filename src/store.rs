@@ -550,6 +550,9 @@ impl Store {
     ) -> Result<Option<(AccountRecord, bool)>, String> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
+        if discovery && account.provider == crate::models::ProviderKind::Codex {
+            crate::providers::codex::resolve_account_id(&mut account, &staged.accounts);
+        }
         // Before the ids are compared: another login of the same app may have this one's.
         if unasked && staged.removed_logins.iter().any(|r| r.matches(&account)) {
             return Ok(None);

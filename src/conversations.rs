@@ -36,7 +36,7 @@ pub struct SwitchReq {
 
 static WRITE: Mutex<()> = Mutex::new(());
 
-fn slug(p: ProviderKind) -> &'static str {
+pub(crate) fn slug(p: ProviderKind) -> &'static str {
     match p {
         ProviderKind::Codex => "codex",
         ProviderKind::Claude => "claude",
@@ -44,7 +44,7 @@ fn slug(p: ProviderKind) -> &'static str {
     }
 }
 
-fn load(dir: &Path) -> Result<Vec<Link>, String> {
+pub(crate) fn load(dir: &Path) -> Result<Vec<Link>, String> {
     let raw =
         store::read_optional(&dir.join("conversation-links.json")).map_err(|e| e.to_string())?;
     raw.map(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
@@ -177,7 +177,7 @@ fn capped(text: &str, size: usize) -> String {
     out
 }
 
-fn marker_line(marker: &str) -> String {
+pub(crate) fn marker_line(marker: &str) -> String {
     format!("[SeeAgents handoff {marker}]")
 }
 
@@ -228,9 +228,11 @@ fn brief(events: &[ChatEvent], cwd: &str, marker: &str) -> Result<String, String
     ))
 }
 
-fn ordered_sources(source: &Segment, links: &[Link]) -> Vec<Segment> {
+pub(crate) fn ordered_sources(source: &Segment, links: &[Link], limit: usize) -> Vec<Segment> {
     let mut chain = vec![source.clone()];
-    while let Some(parent) = links.iter().find(|l| Some(&l.to) == chain.last()) {
+    while chain.len() < limit
+        && let Some(parent) = links.iter().find(|l| Some(&l.to) == chain.last())
+    {
         if chain.contains(&parent.from) {
             break;
         }
@@ -245,7 +247,7 @@ fn handoff_history(
     links: &[Link],
     mut read: impl FnMut(&Segment, Option<u64>) -> Option<crate::board::SessionEvents>,
 ) -> Vec<ChatEvent> {
-    let chain = ordered_sources(source, links);
+    let chain = ordered_sources(source, links, usize::MAX);
     let seeds: Vec<_> = links
         .iter()
         .filter(|l| chain.contains(&l.to))

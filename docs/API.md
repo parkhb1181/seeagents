@@ -353,11 +353,16 @@ keep one source record together. For repeated reads of the same page, send its `
 
 ### `GET /api/sessions/{provider}/{id}/export`
 
-Downloads the full recorded transcript for the same session ID as `/events`, oldest first.
+Downloads the recorded conversation oldest first. For the current end of a handoff chain,
+the export follows completed links back up to 128 segments, labels each agent and model,
+and flags missing earlier files or omitted history. Requesting an older ID exports only
+that segment. Matching generated handoff prompts are omitted.
 The authenticated local response uses `text/markdown; charset=utf-8`, an attachment filename
 of the form `seeagents-<provider>-<id>.md` and `Cache-Control: no-store`. It includes session
-metadata, messages, tool calls and results (which may be clipped), and attachment names
-instead of file contents. Unreadable portions are flagged in the file. The same secret
+metadata, messages, tool calls and results (which may be clipped). Question answers and
+composer shell runs appear under the user. Web updates merge by call ID and action.
+Attachments use filenames without storage paths or generated IDs. Image uploads without
+an original name use `image.<ext>`. Unreadable portions are flagged in the file. The same secret
 redaction as `/events` applies, with additional email masking when `privacy.mask` is on.
 Missing sessions return `404 session_not_found`. Unavailable over phone RPC.
 

@@ -369,7 +369,14 @@ impl Emitter {
             text
         };
         // Mask the COMPLETE value before any length clipping.
-        let mut safe = redact(text);
+        let clean = |s: &str| {
+            if self.mode == Mode::Export {
+                redact(&super::export::attachment_names(s))
+            } else {
+                redact(s)
+            }
+        };
+        let mut safe = clean(text);
         if !allow_empty && safe.trim().is_empty() {
             return;
         }
@@ -389,7 +396,7 @@ impl Emitter {
             index: self.out.len(),
             kind,
             text: safe,
-            file: redact(file),
+            file: clean(file),
             failed,
             timestamp: self.timestamp.clone(),
             tool: if matches!(kind, "command" | "diff" | "tool") {
@@ -859,24 +866,45 @@ fn question_answer(text: &str) -> Option<String> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Mode {
+enum Mode {
     Page,
     Reply,
     Export,
 }
 
 fn parse_events(items: &[(u64, Value)], mode: Mode) -> Vec<ChatEvent> {
-    let mut events: Vec<ChatEvent> = Vec::new();
-    let mut turn_id = None;
-    let mut previous_mirror: Option<(&str, String)> = None;
-    let mut attachments = Vec::new();
-    // Calls of a question tool: their result is shown as the person's answer.
-    let mut questions: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut parser = EventParser::default();
     for (offset, record) in items {
+        parser.push(*offset, record, mode);
+    }
+    parser.events
+}
+
+#[derive(Default)]
+struct EventParser {
+    events: Vec<ChatEvent>,
+    turn_id: Option<String>,
+    previous_mirror: Option<(&'static str, String)>,
+    // Calls of a question tool: their result is shown as the person's answer.
+    questions: std::collections::HashSet<String>,
+    labels: Option<String>,
+}
+
+impl EventParser {
+    fn append_labels(&mut self) {
+        if let Some(labels) = self.labels.take()
+            && let Some(last) = self.events.last_mut()
+        {
+            last.text.push('\n');
+            last.text.push_str(&labels);
+        }
+    }
+
+    fn push(&mut self, offset: u64, record: &Value, mode: Mode) {
         let mut content = None;
         let mut emit = Emitter {
             mode,
-            offset: *offset,
+            offset,
             timestamp: record
                 .get("timestamp")
                 .or_else(|| record.get("created_at"))
@@ -893,7 +921,7 @@ fn parse_events(items: &[(u64, Value)], mode: Mode) -> Vec<ChatEvent> {
         // Codex records never have that field.
         let antigravity = record.get("step_index").is_some();
         if record_type == "turn_context" {
-            turn_id = record
+            self.turn_id = record
                 .pointer("/payload/turn_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
@@ -931,7 +959,7 @@ fn parse_events(items: &[(u64, Value)], mode: Mode) -> Vec<ChatEvent> {
                             .or_else(|| payload.get("input"))
                             .unwrap_or(&empty);
                         if QUESTION_TOOLS.contains(&name) && !emit.tool_use_id.is_empty() {
-                            questions.insert(emit.tool_use_id.clone());
+                            self.questions.insert(emit.tool_use_id.clone());
                         }
                         emit.tool(name, args);
                     }
@@ -945,7 +973,7 @@ fn parse_events(items: &[(u64, Value)], mode: Mode) -> Vec<ChatEvent> {
                             other => (other.to_string(), result_text_value(other)),
                         };
                         let (text, refused) = codex_result_text(&text);
-                        if questions.remove(&emit.tool_use_id)
+                        if self.questions.remove(&emit.tool_use_id)
                             && let Some(answer) = question_answer(&output)
                         {
                             emit.add("result", "", "", false);
@@ -977,7 +1005,7 @@ fn parse_events(items: &[(u64, Value)], mode: Mode) -> Vec<ChatEvent> {
                         if let Some(event) = emit.out.last_mut() {
                             event.turn_id = payload["turn_id"]
                                 .as_str()
-                                .or(turn_id.as_deref())
+                                .or(self.turn_id.as_deref())
                                 .map(str::to_owned);
                         }
                         None
@@ -1011,7 +1039,7 @@ fn parse_events(items: &[(u64, Value)], mode: Mode) -> Vec<ChatEvent> {
                     "assistant"
                 };
                 let Some(message) = record.get("message").filter(|m| m.is_object()) else {
-                    continue;
+                    return;
                 };
                 match message.get("content") {
                     Some(Value::String(text)) => {
@@ -1055,7 +1083,7 @@ fn parse_events(items: &[(u64, Value)], mode: Mode) -> Vec<ChatEvent> {
                                     if QUESTION_TOOLS.contains(&name)
                                         && !emit.tool_use_id.is_empty()
                                     {
-                                        questions.insert(emit.tool_use_id.clone());
+                                        self.questions.insert(emit.tool_use_id.clone());
                                     }
                                     let empty = Value::Object(Default::default());
                                     emit.tool(name, block.get("input").unwrap_or(&empty));
@@ -1081,7 +1109,8 @@ fn parse_events(items: &[(u64, Value)], mode: Mode) -> Vec<ChatEvent> {
                                                     | "web_fetch_tool_result_error"
                                             )
                                         );
-                                    match questions
+                                    match self
+                                        .questions
                                         .remove(&emit.tool_use_id)
                                         .then(|| question_answer(&text))
                                         .flatten()
@@ -1105,7 +1134,7 @@ fn parse_events(items: &[(u64, Value)], mode: Mode) -> Vec<ChatEvent> {
             _ => {}
         }
         let mirror = mirror_of(record);
-        let duplicate = match (&previous_mirror, &mirror) {
+        let duplicate = match (&self.previous_mirror, &mirror) {
             (Some((before, raw)), Some((after, next))) => before != after && raw == next,
             _ => false,
         };
@@ -1131,15 +1160,15 @@ fn parse_events(items: &[(u64, Value)], mode: Mode) -> Vec<ChatEvent> {
                     event.turn_id = p["turn_id"]
                         .as_str()
                         .map(str::to_owned)
-                        .or_else(|| turn_id.clone());
+                        .or_else(|| self.turn_id.clone());
                 }
             }
             if duplicate
-                && events.last().is_some_and(|previous| {
+                && self.events.last().is_some_and(|previous| {
                     previous.kind == event.kind && previous.text == event.text
                 })
             {
-                let previous = events.last_mut().unwrap();
+                let previous = self.events.last_mut().unwrap();
                 if previous.message_id.is_none() {
                     previous.message_id = event.message_id;
                 }
@@ -1148,32 +1177,82 @@ fn parse_events(items: &[(u64, Value)], mode: Mode) -> Vec<ChatEvent> {
                 }
                 continue;
             }
-            events.push(event);
+            self.append_labels();
+            self.events.push(event);
         }
         if mode == Mode::Export
             && let Some((role, content)) = content
             && let Some(labels) = super::export::attachments(content)
         {
-            if events
+            if self
+                .events
                 .last()
-                .is_some_and(|e| e.kind == role && (e.offset == *offset || duplicate))
+                .is_some_and(|e| e.kind == role && (e.offset == offset || duplicate))
             {
                 // Appending now would break the comparison with the next Codex mirror.
-                attachments.push((events.len() - 1, labels));
+                self.labels = Some(labels);
             } else {
                 emit.add(role, &labels, "", false);
-                events.extend(emit.out);
+                self.append_labels();
+                self.events.extend(emit.out);
             }
         }
         if has_output || mirror.is_some() {
-            previous_mirror = if duplicate { None } else { mirror };
+            self.previous_mirror = if duplicate { None } else { mirror };
         }
     }
-    for (index, labels) in attachments {
-        events[index].text.push('\n');
-        events[index].text.push_str(&labels);
+}
+
+/// Scan a fixed snapshot in order, retaining only the possible Codex mirror
+/// and outstanding question ids between records. Report gaps to the exporter.
+pub(super) fn export_events(
+    path: &Path,
+    mut visit: impl FnMut(ChatEvent) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let Ok(file) = File::open(path) else {
+        return Ok(false);
+    };
+    let size = file.metadata()?.len();
+    let mut reader = std::io::BufReader::new(file.take(size));
+    let mut parser = EventParser::default();
+    let mut line = Vec::new();
+    let mut offset = 0;
+    let mut complete = true;
+    while let Ok(Some(found)) = read_line_capped(&mut reader, &mut line, MAX_RECORD_BYTES) {
+        let start = offset;
+        match found {
+            CappedLine::Complete(n) => offset += n as u64,
+            CappedLine::Oversized(n) => {
+                offset += n as u64;
+                complete = false;
+                continue;
+            }
+            CappedLine::Partial { .. } => break,
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            complete = false;
+            continue;
+        };
+        if !record.is_object() {
+            complete = false;
+            continue;
+        }
+        parser.push(start, &record, Mode::Export);
+        let mut ready = parser.events.len();
+        if parser.previous_mirror.is_some() {
+            ready = ready.saturating_sub(1);
+        } else {
+            parser.append_labels();
+        }
+        for event in parser.events.drain(..ready) {
+            visit(event)?;
+        }
     }
-    events
+    parser.append_labels();
+    for event in parser.events {
+        visit(event)?;
+    }
+    Ok(complete && offset == size)
 }
 
 /// Antigravity tool calls whose only effect is the app's own progress UI.
@@ -1767,39 +1846,19 @@ pub fn read_events_page(
     limit: usize,
     before: Option<u64>,
 ) -> std::io::Result<EventPage> {
-    read_page(&mut File::open(path)?, jsonl, limit, before, Mode::Page).map(|(page, _)| page)
-}
-
-/// Both /events and export use the same record boundaries and cursor. Export
-/// retains the open file across pages and needs to know if any records were lost.
-pub(super) fn read_page(
-    file: &mut File,
-    jsonl: bool,
-    limit: usize,
-    before: Option<u64>,
-    mode: Mode,
-) -> std::io::Result<(EventPage, bool)> {
+    let file = &mut File::open(path)?;
     let size = file.metadata()?.len();
-    let shrank = before.is_some_and(|end| end > size);
     let size = before.map_or(size, |end| end.min(size));
     let mut window: u64 = 2 * 1024 * 1024;
     let mut buf = Vec::new();
     loop {
         let (offset, slice) = read_window(file, 0, size, window, &mut buf)?;
-        let mut incomplete = shrank;
         let mut events = if jsonl {
             let mut items = records(complete_json_lines(slice), offset);
-            if mode == Mode::Export {
-                // Invalid or unfinished JSON, a short read, or a whole window
-                // inside one oversized record would otherwise disappear.
-                incomplete |= offset + slice.len() as u64 != size
-                    || (offset == size && size > 0)
-                    || slice.split_inclusive(|b| *b == b'\n').count() != items.len();
-            }
             if let Some(previous) = mirror_at_window_start(file, offset, &items)? {
                 items.insert(0, previous);
             }
-            parse_events(&items, mode)
+            json_events(&items)
         } else {
             plain_events(slice, offset)
         };
@@ -1817,7 +1876,7 @@ pub(super) fn read_page(
                 None if offset < size => offset,
                 None => size.saturating_sub(window),
             });
-            return Ok(((events, has_older, cursor), incomplete));
+            return Ok((events, has_older, cursor));
         }
         window *= 2;
     }

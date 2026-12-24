@@ -200,6 +200,7 @@ async fn probe_local_rpc(
         profile_stats: None,
         last_synced_at: Some(Utc::now()),
         last_error: None,
+        failed_sync_started_at: None,
         enabled: true,
         credentials: None,
     })
@@ -267,6 +268,7 @@ pub async fn discover_keychain() -> Option<AccountRecord> {
         profile_stats: None,
         last_synced_at: None,
         last_error: None,
+        failed_sync_started_at: None,
         enabled: true,
         credentials: Some(AccountCredentials {
             access_token,
@@ -1003,6 +1005,7 @@ fn agy_account(usage: AgyUsage) -> AccountRecord {
         profile_stats: None,
         last_synced_at: Some(Utc::now()),
         last_error: None,
+        failed_sync_started_at: None,
         enabled: true,
         credentials: None,
     }

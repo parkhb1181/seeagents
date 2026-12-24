@@ -70,6 +70,7 @@ pub fn discover_local() -> Option<AccountRecord> {
         profile_stats: None,
         last_synced_at: None,
         last_error: None,
+        failed_sync_started_at: None,
         enabled: true,
         credentials: Some(AccountCredentials {
             access_token: Some(access_token),
@@ -111,7 +112,7 @@ async fn try_local_usage(
     client: &Client,
     account: &mut AccountRecord,
     original: String,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if let Some(local) = discover_local()
         && matching_local_login(account, &local)
         && let Some(creds) = local.credentials
@@ -126,9 +127,9 @@ async fn try_local_usage(
             Ok(usage) => usage,
             Err(err) => return Err(local_usage_error(original, err)),
         };
-        if parse_usage(&usage, account).is_ok() {
+        if let Ok(has_limits) = parse_usage(&usage, account) {
             apply_extras(credits, profile, account);
-            return Ok(());
+            return Ok(has_limits);
         }
     }
     Err(original)
@@ -156,7 +157,7 @@ fn apply_extras(
     }
 }
 
-pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
+pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<bool, String> {
     // For LocalAuto, always re-read latest token from ~/.codex/auth.json first
     if account.source == AccountSource::LocalAuto
         && let Some(fresh) = discover_local()
@@ -223,15 +224,15 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         (usage_res, credits_res, profile_res)
     };
 
-    match usage_res {
+    let has_limits = match usage_res {
         Err(err) if account.source == AccountSource::OAuth && unauthorized(&err) => {
             return try_local_usage(client, account, err).await;
         }
         result => parse_usage(&result?, account)?,
-    }
+    };
 
     apply_extras(credits_res, profile_res, account);
-    Ok(())
+    Ok(has_limits)
 }
 
 fn unauthorized(err: &str) -> bool {
@@ -383,7 +384,8 @@ fn validate_rate(rate: &Value) -> Result<(), String> {
     }
 }
 
-fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String> {
+/// Whether the response supplied limits, including an explicit null rate_limit.
+fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<bool, String> {
     let mut windows = Vec::new();
     let primary = value.get("rate_limit");
     if let Some(rate) = primary {
@@ -471,7 +473,7 @@ fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String>
     if has_limits {
         account.windows = windows;
     }
-    Ok(())
+    Ok(has_limits)
 }
 
 async fn fetch_profile_stats(
@@ -682,6 +684,33 @@ mod tests {
             serde_json::from_value(json!({"access_token":"a2","refresh_token":"r2"})).unwrap();
         assert_eq!(body.refresh_token.as_deref(), Some("r2"));
         assert_eq!(body.expires_in, None);
+    }
+
+    #[test]
+    fn quota_reading_credits_alone_do_not_confirm_cached_windows() {
+        let mut account = super::super::test_account(ProviderKind::Codex);
+        let previous = Utc::now() - chrono::Duration::days(1);
+        parse_usage(
+            &json!({"rate_limit":{"primary_window":{"used_percent":24}}}),
+            &mut account,
+        )
+        .unwrap();
+        account.last_synced_at = Some(previous);
+        account.last_error = Some("previous failure".into());
+        account.failed_sync_started_at = Some(previous + chrono::Duration::minutes(1));
+        let result = parse_usage(&json!({"credits":{"balance":"5"}}), &mut account);
+        super::super::finish_sync(&mut account, Utc::now(), result);
+        assert_eq!(account.extra_credits_balance, Some(5.0));
+        assert_eq!(account.windows[0].used_percent, Some(24.0));
+        assert_eq!(account.last_synced_at, Some(previous));
+        assert_eq!(account.last_error.as_deref(), Some("previous failure"));
+
+        let result = parse_usage(&json!({"rate_limit":null}), &mut account);
+        super::super::finish_sync(&mut account, Utc::now(), result);
+        assert!(account.windows.is_empty());
+        assert!(account.last_synced_at > Some(previous));
+        assert!(account.last_error.is_none());
+        assert!(account.failed_sync_started_at.is_none());
     }
 
     #[test]

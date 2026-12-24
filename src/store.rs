@@ -12,20 +12,24 @@ pub struct Store {
     server_lease: Option<Arc<crate::server::DataDirLease>>,
 }
 
-/// The limits read last, for a record whose own sync failed or did not run.
+/// A failed, skipped or superseded search cannot date or replace cached limits.
 fn keep_last_reading(account: &mut AccountRecord, known: &AccountRecord) {
+    let stale = account.older_quota_than(known);
     account.last_synced_at = known.last_synced_at;
-    if account.last_error.is_none() {
+    if stale || account.last_error.is_none() {
         account.last_error.clone_from(&known.last_error);
+        account.failed_sync_started_at = known.failed_sync_started_at;
     }
     account.windows.clone_from(&known.windows);
-    account.extra_credits_balance = known.extra_credits_balance;
-    if account.api_banked_resets.is_empty() {
+    if stale || account.extra_credits_balance.is_none() {
+        account.extra_credits_balance = known.extra_credits_balance;
+    }
+    if stale || account.api_banked_resets.is_empty() {
         account
             .api_banked_resets
             .clone_from(&known.api_banked_resets);
     }
-    if account.profile_stats.is_none() {
+    if stale || account.profile_stats.is_none() {
         account.profile_stats.clone_from(&known.profile_stats);
     }
 }
@@ -46,16 +50,28 @@ fn preserve_discovered_fields(account: &mut AccountRecord, previous: &AccountRec
     if previous.native_app_note.is_some() {
         account.native_app_note = previous.native_app_note.clone();
     }
+    let stale = account.older_quota_than(previous);
+    keep_longer_login(account, previous, stale);
+    if stale || account.last_error.is_some() || account.last_synced_at.is_none() {
+        keep_last_reading(account, previous);
+    }
 }
 
-/// Another folder can hold an older token of the same Claude login: the one that lasts
-/// longer stays. A token that does not say how long it lasts replaces only an expired one.
-fn keep_longer_login(account: &mut AccountRecord, previous: &AccountRecord) {
+/// A late search needs evidence of a longer-lived login to replace the saved one.
+/// Otherwise only Claude is compared: another folder can hold an older token of the same
+/// login, while the other providers have one place that always holds the current one.
+fn keep_longer_login(account: &mut AccountRecord, previous: &AccountRecord, stale: bool) {
     let expires = |a: &AccountRecord| a.credentials.as_ref().and_then(|c| c.expires_at);
-    if account.provider == crate::models::ProviderKind::Claude
-        && let Some(old) = expires(previous)
-        && old > expires(account).unwrap_or_else(|| chrono::Utc::now().timestamp())
-    {
+    let keep = if stale {
+        previous.credentials.is_some() && expires(account) <= expires(previous)
+    } else {
+        // A token with no expiry can replace an expired one.
+        account.provider == crate::models::ProviderKind::Claude
+            && expires(previous).is_some_and(|old| {
+                old > expires(account).unwrap_or_else(|| chrono::Utc::now().timestamp())
+            })
+    };
+    if keep {
         account.credentials.clone_from(&previous.credentials);
     }
 }
@@ -529,16 +545,9 @@ impl Store {
         let added;
         if let Some(existing) = staged.accounts.iter_mut().find(|a| a.id == account.id) {
             added = false;
-            // Background discovery leaves known accounts unsynced: keep the last
-            // reading and its status until the periodic refresh replaces them.
-            let unsynced = discovery && account.last_synced_at.is_none();
             if discovery {
                 preserve_discovered_fields(&mut account, existing);
-                keep_longer_login(&mut account, existing);
-            }
-            // Discovery syncs a fresh record, so its parser has no cached quota to retain:
-            // a failed sync keeps the last known limits instead of wiping them.
-            if account.last_error.is_some() || unsynced {
+            } else if account.last_error.is_some() {
                 keep_last_reading(&mut account, existing);
             }
             *existing = account.clone();
@@ -553,10 +562,6 @@ impl Store {
             account.id = previous.id.clone();
             added = false;
             preserve_discovered_fields(&mut account, previous);
-            keep_longer_login(&mut account, previous);
-            if account.last_error.is_some() || account.last_synced_at.is_none() {
-                keep_last_reading(&mut account, previous);
-            }
             *previous = account.clone();
         } else {
             added = true;
@@ -840,6 +845,106 @@ mod tests {
             let salvaged = Store::load_from(dir.path()).snapshot().await;
             assert_eq!(salvaged.accounts[0].last_synced_at, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn quota_reading_offline_refreshes_keep_the_later_result_in_either_order() {
+        let before: AccountRecord = serde_json::from_value(json!({
+            "id": "fixture", "provider": "codex", "source": "o_auth", "label": "test", "enabled": true,
+            "last_synced_at": "2026-12-09T10:00:00Z",
+            "windows": [{"id": "w", "label": "Weekly", "remaining_percent": 80.0}]
+        })).unwrap();
+        let t1 = before.last_synced_at.unwrap() + chrono::Duration::minutes(1);
+        let t2 = t1 + chrono::Duration::minutes(1);
+        let mut early = before.clone();
+        early.last_synced_at = Some(t1); // Same percentage as before.
+        let mut failed = before.clone();
+        failed.failed_sync_started_at = Some(t1);
+        failed.last_error = Some("first".into());
+        let mut late = before.clone();
+        late.last_synced_at = Some(t2);
+        late.windows[0].remaining_percent = Some(60.0);
+        let mut later_failure = failed.clone();
+        later_failure.failed_sync_started_at = Some(t2);
+        later_failure.last_error = Some("second".into());
+
+        // Offline processes read the same base, then each reopens the file to save.
+        for (older, newer) in [(&early, &late), (&failed, &late), (&failed, &later_failure)] {
+            for order in [[older, newer], [newer, older]] {
+                let dir = tempfile::tempdir().unwrap();
+                let open = || Store::open(dir.path().join("fixture.json"));
+                open().upsert_account(before.clone()).await.unwrap();
+                for result in order {
+                    crate::server::save_account_refresh(&open(), &before, result.clone())
+                        .await
+                        .unwrap();
+                }
+                let saved = open().snapshot().await.accounts.remove(0);
+                assert_eq!(saved.last_synced_at, newer.last_synced_at);
+                assert_eq!(
+                    saved.windows[0].remaining_percent,
+                    newer.windows[0].remaining_percent
+                );
+                assert_eq!(saved.last_error, newer.last_error);
+                assert_eq!(saved.failed_sync_started_at, newer.failed_sync_started_at);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_reading_late_discovery_keeps_newer_limits_and_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("fixture.json"));
+        let saved: AccountRecord = serde_json::from_value(json!({
+            "id":"test", "provider":"codex", "source":"local_auto", "label":"Codex local account",
+            "enabled":true, "last_synced_at":"2026-12-09T12:00:00Z",
+            "windows":[{"id":"w", "label":"Weekly", "remaining_percent":60.0}],
+            "credentials":{"access_token":"current"}
+        }))
+        .unwrap();
+        store.upsert_account(saved.clone()).await.unwrap();
+        let mut early = saved.clone();
+        early.last_synced_at = Some(saved.last_synced_at.unwrap() - chrono::Duration::hours(1));
+        early.windows[0].remaining_percent = Some(80.0);
+        early.label = "found".into();
+        early.plan = Some("plus".into());
+        for (expires, expected) in [(None, "current"), (Some(30), "new"), (Some(10), "new")] {
+            let creds = early.credentials.as_mut().unwrap();
+            creds.expires_at = expires;
+            creds.access_token = Some(if expires == Some(30) { "new" } else { "old" }.into());
+            store.merge_discovered_account(early.clone()).await.unwrap();
+            let current = store.snapshot().await.accounts.remove(0);
+            assert_eq!(current.last_synced_at, saved.last_synced_at);
+            assert_eq!(current.windows[0].remaining_percent, Some(60.0));
+            assert_eq!(current.label, "found");
+            assert_eq!(current.plan, early.plan);
+            assert_eq!(
+                current.credentials.unwrap().access_token.as_deref(),
+                Some(expected)
+            );
+        }
+        // A search that is not late takes the login it found, however long that lasts.
+        let mut relogin = early.clone();
+        relogin.last_synced_at = Some(saved.last_synced_at.unwrap() + chrono::Duration::hours(1));
+        let creds = relogin.credentials.as_mut().unwrap();
+        (creds.access_token, creds.expires_at) = (Some("relogin".into()), None);
+        let other = Store::open(dir.path().join("other.json"));
+        let mut lasting = saved.clone();
+        lasting.credentials.as_mut().unwrap().expires_at = Some(i64::MAX);
+        other.upsert_account(lasting).await.unwrap();
+        other.merge_discovered_account(relogin).await.unwrap();
+        let current = other.snapshot().await.accounts.remove(0);
+        assert_eq!(
+            current.credentials.unwrap().access_token.as_deref(),
+            Some("relogin")
+        );
+
+        early.failed_sync_started_at = early.last_synced_at.take();
+        early.last_error = Some("late failure".into());
+        store.merge_discovered_account(early).await.unwrap();
+        let current = store.snapshot().await.accounts.remove(0);
+        assert!(current.last_error.is_none());
+        assert_eq!(current.last_synced_at, saved.last_synced_at);
     }
 
     #[tokio::test]

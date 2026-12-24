@@ -67,6 +67,7 @@
     "placeholder": "명령 또는 세션 찾기",
     "newSession": "새 세션: {provider}",
     "diff": "Git 변경 사항 리뷰",
+    "pr": "PR #{n} {pr}",
     "terminal": "터미널 접기/펴기",
     "empty": "일치하는 항목이 없습니다. 다른 명령이나 세션 이름을 입력하세요.",
     "filters": "필터: provider:codex · project:billing · date:today (또는 YYYY-MM-DD)",

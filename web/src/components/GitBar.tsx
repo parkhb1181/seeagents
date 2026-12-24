@@ -5,6 +5,7 @@ import { api, ApiError } from '../api';
 import { Dialog } from './ui';
 import { useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
+import { openWebLink } from '../lib/recentPrs';
 import { useT, type TFn, type TKey } from '../i18n';
 import { fencedBlock, splitDraft } from '../lib/diff';
 import { errorText } from '../lib/apiError';
@@ -137,7 +138,7 @@ export function GitBar({
           onClick={(e) => {
             if (!desktop || !git.pr) return;
             e.preventDefault();
-            api.openUrl(git.pr.url).catch(() => {});
+            openWebLink(git.pr.url, git.pr.title).catch(() => {});
           }}
         >
           <GitPullRequest size={13} aria-hidden="true" /> #{git.pr.number} {prState(t, git.pr.state)}

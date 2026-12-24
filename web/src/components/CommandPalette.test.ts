@@ -1,8 +1,16 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { CommandPalette, buildPaletteItems, filterCommands, isPaletteKey, moveSelection, type Props } from './CommandPalette';
+import { GitBar } from './GitBar';
+import { Markdown } from './Markdown';
+import { LinkButtons } from './TranscriptBlocks';
+import { api } from '../api';
 import { translate } from '../i18n';
+import * as phone from '../lib/phone';
+import { openWebLink, recentPrs } from '../lib/recentPrs';
+import { prepareRecovery, savedValueKey, saveValue } from '../lib/recoveryStorage';
 import { buildBoard } from '../mock/fixtures';
 
 const props = (): Props => ({
@@ -82,5 +90,76 @@ describe('CommandPalette', () => {
     expect(isPaletteKey({ ...key, key: 'K' })).toBe(false);
     expect(isPaletteKey({ ...key, shiftKey: false })).toBe(false);
     expect(isPaletteKey({ ...key, altKey: true })).toBe(false);
+  });
+});
+
+describe('recent pull requests', () => {
+  const url = (n: number) => 'https://github.com/team/editor/pull/' + n;
+  const entries = () => buildPaletteItems(props(), t).filter(item => item.id.startsWith('pr-'));
+
+  beforeEach(async () => {
+    const rows = new Map([['seeagents.apiToken', 'fixture-login']]);
+    vi.stubGlobal('window', {});
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => rows.get(k) ?? null, setItem: (k: string, v: string) => rows.set(k, v),
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ key: btoa('X'.repeat(32)) })));
+    await prepareRecovery();
+    vi.spyOn(api, 'openUrl').mockResolvedValue({ ok: true });
+  });
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+  it('records GitBar and chat clicks, searches by number, repo and title, and reopens the exact URL', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const pr = { url: url(123), number: 123, title: 'Fix scrolling', state: 'OPEN', checks: [] };
+    vi.spyOn(api, 'getGit').mockResolvedValue({ branch: 'feature', gh: true, ahead: 0, behind: 0, pr });
+    let view!: ReactTestRenderer;
+    await act(async () => {
+      view = create(createElement(GitBar, { pane: { provider: 'codex', id: 'test' }, title: 'Session', dirty: false, onInsert: vi.fn(), onChanged: vi.fn() }));
+    });
+    expect(entries()).toEqual([]);
+    await act(async () => view.root.findByProps({ className: 'git-pr' }).props.onClick({ preventDefault: vi.fn() }));
+    await act(async () => view.update(createElement(Markdown, { text: '[review](' + url(42) + ')' })));
+    await act(async () => view.root.findByType('a').props.onClick({ preventDefault: vi.fn() }));
+    expect(entries().map(i => i.label)).toEqual(['PR #42 team/editor', 'PR #123 Fix scrolling']);
+    await act(async () => view.update(createElement(LinkButtons, { text: url(7) })));
+    await act(async () => view.root.findByType('button').props.onClick());
+    await act(async () => view.unmount());
+    expect(entries()[0].label).toBe('PR #7 team/editor');
+    const [item] = filterCommands(entries(), '#123 EDITOR scrolling');
+    await item.run();
+    expect(api.openUrl).toHaveBeenLastCalledWith(pr.url);
+    expect(entries()[0].label).toBe('PR #123 Fix scrolling');
+    vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+    expect(entries()).toEqual([]);
+  });
+
+  it('keeps ten distinct URLs in recency order and retains a known title on a chat visit', async () => {
+    for (let n = 1; n <= 11; n++) await openWebLink(url(n), 'Title ' + n);
+    await openWebLink(url(4));
+    expect(recentPrs().map(p => p.number)).toEqual([4, 11, 10, 9, 8, 7, 6, 5, 3, 2]);
+    expect(recentPrs()[0].title).toBe('Title 4');
+    await openWebLink(url(4) + '#discussion');
+    expect(recentPrs().map(p => p.number)).toEqual([4, 11, 10, 9, 8, 7, 6, 5, 3, 2]);
+    expect(recentPrs()[0]).toMatchObject({ url: url(4) + '#discussion', title: 'Title 4' });
+    await openWebLink('https://git.example.org/team/other/pull/4#discussion');
+    expect(recentPrs().slice(0, 2).map(p => p.repo)).toEqual(['team/other', 'team/editor']);
+  });
+
+  it('ignores corrupt storage, duplicates, invalid destinations and failed opens', async () => {
+    localStorage.setItem(savedValueKey('recent-prs')!, 'broken');
+    expect(entries()).toEqual([]);
+    saveValue('recent-prs', { url: url(1) });
+    expect(entries()).toEqual([]);
+    const http = url(2).replace('https:', 'http:');
+    await openWebLink(http);
+    await openWebLink('https://github.com/team/editor/issues/3');
+    vi.mocked(api.openUrl).mockRejectedValueOnce(new Error('failed'));
+    await expect(openWebLink(url(4))).rejects.toThrow();
+    expect(entries()).toEqual([]);
+    saveValue('recent-prs', [null, 1, { url: {} }, { url: http }, { url: 'javascript:alert(1)' },
+      { url: 'https://:80/o/r/pull/1' }, { url: url(2) + '#' + '한'.repeat(700) },
+      { url: url(5), title: {} }, { url: url(5) }]);
+    expect(entries().map(i => i.label)).toEqual(['PR #5 team/editor']);
   });
 });

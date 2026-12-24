@@ -1,7 +1,7 @@
 import { memo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { api } from '../api';
+import { openWebLink } from '../lib/recentPrs';
 import { useT } from '../i18n';
 import { phoneMode } from '../lib/phone';
 import { REDACTION } from '../lib/blocks';
@@ -38,7 +38,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
                 // default browser through the local server (a phone opens them itself).
                 if (!href || !/^https?:\/\//i.test(href) || phoneMode()) return;
                 e.preventDefault();
-                api.openUrl(href).catch(() => window.open(href, '_blank', 'noopener,noreferrer'));
+                openWebLink(href).catch(() => window.open(href, '_blank', 'noopener,noreferrer'));
               }}
             >
               {children}

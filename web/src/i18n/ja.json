@@ -67,6 +67,7 @@
     "placeholder": "コマンドやセッションを検索",
     "newSession": "新規セッション: {provider}",
     "diff": "Git の変更をレビュー",
+    "pr": "PR #{n} {pr}",
     "terminal": "ターミナルの表示切替",
     "empty": "一致する項目がありません。別のコマンド名やセッション名を入力してください。",
     "filters": "フィルター: provider:codex · project:billing · date:today (または YYYY-MM-DD)",

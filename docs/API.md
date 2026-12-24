@@ -550,8 +550,9 @@ On the terminal socket, send text frames such as `{"t":"in","d":"pwd\r"}` for in
 `{"t":"resize","cols":100,"rows":30}` to resize the terminal. Shell output arrives as
 binary frames. Disconnecting the socket leaves the shell alive; closing the tab, ending
 the shell, or shutting down the server ends it. A collapsed drawer reconnects through
-the session’s `/terminal` route. An unsent slash command stays in the client until the
-user clicks its button. Terminal routes are desktop/local only.
+the session’s `/terminal` route. Collapsing immediately returns an unsent queued
+command to the queue for retry or removal. Only a direct command stays on offer
+when the drawer reconnects. Terminal routes are desktop/local only.
 
 ## Accounts and quota advisor
 
@@ -725,8 +726,11 @@ the user selects a listed folder. In Local session mode, `/api/sessions/new` and
 that fork, set `resume_at` or specify a different `resume_id` return
 `403 local_session_creation`. Sends must resume the same shared session. If sharing
 ends before the send reaches the desktop, it returns `403 session_not_shared`.
-The phone keeps either refusal in the outbox with the reason unless the full
-message and its attachments are back in the composer.
+If the phone already knows Local session mode is on, it keeps a fork draft in
+the composer without sending it. Otherwise a send consumes the fork choice once,
+including a queued `/fork`. For either refusal from `/api/sessions/send`, the phone
+marks the outbox row as failed with the translated reason. Retry repeats the
+original request, including its fork choice, without restoring it to the composer.
 Handoff and rewind routes are unavailable over phone RPC in either mode.
 
 The relay has its own transport endpoints. [Phone protocol and transport details](REMOTE-PROTOCOL.md)

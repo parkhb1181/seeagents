@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- While Antigravity is sending a draft, you can queue an edit without sending the original twice, even after reopening the conversation.
 - After a relay outage, the desktop groups pending approvals into one notification per phone and sends any overflow after the relay’s 10-second window.
 - Scheduled shows “Waiting for delivery” while a message is waiting to reach its session.
 - The desktop terminal ticket identifies a running native CLI. Reopening the drawer reconnects or returns an unsent direct command to the message box if the CLI ended. Open again restarts the CLI and offers the command for you to send.
@@ -33,9 +34,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ### Fixed
 - New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. If another tab sent or changed the draft, New session shows the latest version before sending.
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
-- Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps it running, and × ends it.
+- Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps the CLI running and returns unsent queued commands to the queue for retry or removal. × ends the CLI.
 - On phones, New session reopens the draft for that desktop with its attachments, options and sending status. Choose a folder before sending if none was saved or the saved folder is unavailable.
-- Phone creation and history controls follow changes to Local session mode without a reload. The desktop blocks forks in this mode. The phone keeps refused messages in the composer or marks them as failed for retry.
+- Phone creation and history controls follow changes to Local session mode without a reload. If the phone detects this mode before sending a fork, it keeps the draft. If the desktop refuses a send, the outbox shows why and lets you retry the original message or fork.
 - Sharing a conversation with a phone in one window no longer undoes sharing changes made in another.
 - Selecting a conversation in the sidebar brings its pane back into view even if it already has focus. Finished conversations stay unread until at least part of their focused pane is on screen. Desktop completion notifications follow the same rule.
 - Reconnecting to the relay respects current sharing, privacy and notification settings and keeps the original notification time.

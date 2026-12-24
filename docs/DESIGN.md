@@ -130,7 +130,8 @@ POST /api/sessions/focus       <- { provider, id } -> focuses the owning termina
 Settings shape (camelCase JSON):
 ```
 { language: "system"|"ko"|"en"|"ja"|"zh-CN", theme: "system"|"light"|"dark", launchAtLogin: bool,
-  defaultView: "split"|"single"|"accounts", trayIcon: "faceAndPercent"|"face"|"percent", clock: "24h"|"12h",
+  defaultView: "split"|"single"|"accounts", sendKey: "enter"|"shiftEnter"|"modEnter",
+  trayIcon: "faceAndPercent"|"face"|"percent", clock: "24h"|"12h",
   providers: { codex: bool, claude: bool, antigravity: bool }, credentialVault: bool,
   sessions: { extraClaudeRoots: [str], extraCodexRoots: [str], claudePath: str|null, codexPath: str|null,
               staleMinutes: 30, doneHideMinutes: 0, boardHours: 720, processProbe: bool, restoreLayout: bool },

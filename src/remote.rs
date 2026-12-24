@@ -1795,6 +1795,7 @@ impl Remote {
                 "theme",
                 "clock",
                 "defaultView",
+                "sendKey",
                 "providers",
                 "layout",
                 "notifications",

@@ -32,6 +32,8 @@ pub struct Settings {
     pub launch_at_login: bool,
     /// `split` | `single` | `accounts`
     pub default_view: String,
+    /// Message shortcut: `enter` | `shiftEnter` | `modEnter` (Cmd on macOS, Ctrl elsewhere).
+    pub send_key: String,
     /// `faceAndPercent` | `face` | `percent`
     pub tray_icon: String,
     /// `24h` | `12h`
@@ -73,6 +75,7 @@ impl Default for Settings {
             theme: "system".into(),
             launch_at_login: false,
             default_view: "split".into(),
+            send_key: "enter".into(),
             tray_icon: "faceAndPercent".into(),
             clock: "24h".into(),
             providers: ProviderToggles::default(),
@@ -544,6 +547,11 @@ impl Settings {
             "defaultView",
             &self.default_view,
             &["split", "single", "accounts"],
+        )?;
+        one_of(
+            "sendKey",
+            &self.send_key,
+            &["enter", "shiftEnter", "modEnter"],
         )?;
         one_of(
             "trayIcon",
@@ -1273,7 +1281,7 @@ mod tests {
             value,
             json!({
                 "language": "system", "theme": "system", "launchAtLogin": false,
-                "defaultView": "split", "trayIcon": "faceAndPercent", "clock": "24h",
+                "defaultView": "split", "sendKey": "enter", "trayIcon": "faceAndPercent", "clock": "24h",
                 "providers": { "codex": true, "claude": true, "antigravity": true },
                 "credentialVault": true, "autoDelegate": false, "phoneApprovals": false,
                 "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false, "quietHours": true, "mutedProjects": [] },
@@ -1299,6 +1307,16 @@ mod tests {
             })
         );
         assert!(Settings::default().validate().is_ok());
+    }
+
+    #[test]
+    fn send_key_round_trips_and_defaults_for_old_or_invalid_settings() {
+        for key in ["enter", "shiftEnter", "modEnter"] {
+            let s = apply_patch(&Settings::default(), &json!({"sendKey": key})).unwrap();
+            assert_eq!(from_stored(&s.to_value()).send_key, key);
+        }
+        assert_eq!(from_stored(&json!({})).send_key, "enter");
+        assert_eq!(from_stored(&json!({"sendKey": "tab"})).send_key, "enter");
     }
 
     #[test]
@@ -1400,6 +1418,7 @@ mod tests {
         let base = Settings::default();
         let cases = [
             (json!({ "theme": "neon" }), "theme", "not_allowed"),
+            (json!({ "sendKey": "tab" }), "sendKey", "not_allowed"),
             (json!({ "language": "fr" }), "language", "not_allowed"),
             (json!({ "theme": 3 }), "theme", "wrong_type"),
             (

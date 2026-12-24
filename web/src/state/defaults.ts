@@ -8,6 +8,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'system',
   launchAtLogin: false,
   defaultView: 'split',
+  sendKey: 'enter',
   trayIcon: 'faceAndPercent',
   clock: '24h',
   providers: { codex: true, claude: true, antigravity: true },

@@ -5,6 +5,7 @@ import { forgetSetup, WorktreeSetup } from './Worktrees';
 import type { WorktreeCreated, WorktreeListing } from '../types';
 import { PermissionLoad, PermissionPicker, useDraftPermissions } from './PermissionModes';
 import { phoneMode } from '../lib/phone';
+import { handleMessageEnter } from '../lib/sendKey';
 import { useT, type TKey } from '../i18n';
 import type { BoardProvider } from '../types';
 import { ArrowUp, CornerDownLeft, Settings2, X } from 'lucide-react';
@@ -167,7 +168,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   return (
     <section ref={pane} tabIndex={-1} className={`pane draft-pane${focused ? ' focused' : ''}`} style={style}
       aria-label={t('library.newSession')} onKeyDown={e => {
-        if (e.defaultPrevented || e.key !== 'Enter' || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey
+        if (e.defaultPrevented || e.target === input.current || e.key !== 'Enter' || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey
           || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
         const target = e.target;
         if (!(target instanceof HTMLElement) || !e.currentTarget.contains(target)) return;
@@ -242,6 +243,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
         {unsaved && !terminal && <p className="inline-error small" role="status">{t('common.unsaved')}</p>}
         {!terminal && <textarea ref={input} className="draft-input" rows={2} value={prompt} readOnly={busy}
           aria-label={t('library.firstMessage')} placeholder={t('library.firstMessagePlaceholder')}
+          onKeyDown={e => handleMessageEnter(e, settings.sendKey, start, { newSession: true })}
           onChange={e => { setPrompt(e.target.value); saveDraft(draftId, e.target.value, []); }}
           />}
         <div className="draft-controls">

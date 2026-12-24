@@ -259,6 +259,7 @@ BoardSession {
   context: null | { used, window },         // context tokens in the latest request
   subagents: [SubagentSummary], subagent_counts, orphan_subagent,
   managed,                                  // SeeAgents runs this session
+  writer_app?: "terminal" | "desktop",      // detected external writer
   limit?: { reset_at: string | null }       // session hit a usage limit
 }
 SubagentSummary {
@@ -283,6 +284,12 @@ for up to 180 seconds. An ambiguous folder match leaves writer ownership unknown
 A quiet unfinished session without reliable activity evidence shows `unknown`. A confirmed
 absent writer past `staleMinutes` shows `stopped`.
 A live registered Claude session can appear before its transcript is available.
+
+On a managed session, `writer_app` appears only when another live process identifies
+the same session in Claude's PID registry or through an explicit `codex resume <uuid>`
+or `codex exec resume <uuid>`. SeeAgents excludes its own descendants. A unique
+working-directory match can identify a terminal only for an unmanaged session.
+Multi-session hosts such as Codex Desktop alone cannot identify a thread.
 
 ### History, search and workspace tools
 

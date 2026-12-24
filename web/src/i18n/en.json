@@ -404,6 +404,8 @@
     "removeImage": "Remove attachment",
     "fork": "Branch conversation",
     "forkOff": "Send in this conversation",
+    "codexQueueNote": "Open in {app}. Sending queues your message in that conversation.",
+    "sharedWriterNote": "Also open in {app}. Both windows write to the same conversation.",
     "takeoverNote": "Open in {app}. Sending brings this conversation over to SeeAgents (as a copy) and continues it here; no window comes up.",
     "toAppNote": "Pastes into {app}, which comes to the front for a moment.",
     "sendToApp": "Send to {app} instead",

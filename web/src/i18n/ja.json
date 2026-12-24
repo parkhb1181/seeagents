@@ -404,6 +404,8 @@
     "removeImage": "添付を外す",
     "fork": "会話を分岐",
     "forkOff": "現在の会話に送信",
+    "codexQueueNote": "{app}で開いています。送信すると、その会話のキューにメッセージが入ります。",
+    "sharedWriterNote": "{app}でも開いています。両方から同じ会話に書き込まれます。",
     "takeoverNote": "{app} で開いている会話です。送信するとこの会話を SeeAgents に持ってきて（コピー）続けます。ウィンドウは開きません。",
     "toAppNote": "{app}に貼り付けて送ります。そのウィンドウが一瞬前に出ます。",
     "sendToApp": "代わりに{app}へ送信",

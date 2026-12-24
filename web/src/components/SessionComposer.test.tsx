@@ -1,7 +1,43 @@
 import { renderToStaticMarkup as render } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
-import { LANGS, translate } from '../i18n';
-import { phoneNotice, sharePhone } from './SessionComposer';
+import type { BoardSession } from '../board-types';
+import { I18nContext, LANGS, translate, type Lang } from '../i18n';
+import { allSessions } from '../lib/status';
+import { createLiveStore } from '../lib/useLive';
+import { buildBoard } from '../mock/fixtures';
+import { SessionComposer, phoneNotice, sharePhone } from './SessionComposer';
+
+function composer(extra: Partial<BoardSession>, lang: Lang = 'en', activeRun = false) {
+  const session: BoardSession = { ...allSessions(buildBoard())[0], provider: 'codex', status: 'done',
+    needs: null, writer: 'alive', writer_app: 'terminal', managed: false, ...extra };
+  return render(<I18nContext.Provider value={{ lang, t: translate.bind(null, lang) }}>
+    <SessionComposer session={session} activeRun={activeRun} title={session.title}
+      outbox={{ add: vi.fn(), sent: vi.fn(), failed: vi.fn(), discard: vi.fn() }} onSwitch={vi.fn()}
+      getHistory={() => []} feed={createLiveStore()} refreshBoard={vi.fn()} />
+  </I18nContext.Provider>);
+}
+
+it.each(LANGS)('explains external Codex delivery and warns only about a second managed writer in %s', lang => {
+  const t = translate.bind(null, lang);
+  const queue = t('composer.codexQueueNote', { app: t('composer.appTerminal') });
+  expect(composer({}, lang)).toContain(`<p class="takeover-note">${queue}</p>`);
+  for (const provider of ['claude', 'codex'] as const) {
+    const html = composer({ provider, managed: true, writer_app: 'desktop' }, lang);
+    expect(html).toContain(t('composer.sharedWriterNote', { app: t('composer.appDesktop') }));
+    expect(html.match(/takeover-note/g)).toHaveLength(1);
+    expect(html).not.toContain(queue);
+  }
+});
+
+it('keeps the Claude takeover choice and skips unsupported or unconfirmed writer notes', () => {
+  const app = translate('en', 'composer.appTerminal');
+  expect(composer({ provider: 'claude' })).toContain(translate('en', 'composer.sendToApp', { app }));
+  expect(composer({ writer_app: null })).toContain(translate('en', 'composer.codexQueueNote', { app: translate('en', 'composer.appOther') }));
+  expect(composer({ managed: true, writer_app: null })).not.toContain('takeover-note');
+  expect(composer({ writer: 'unknown' })).not.toContain('takeover-note');
+  expect(composer({ status: 'needs' })).not.toContain('takeover-note');
+  expect(composer({}, 'en', true)).not.toContain('takeover-note');
+});
 
 it('does not claim a session left the phone while local session mode is off', () => {
   // Regression: with local session mode off the phone sees every session, yet

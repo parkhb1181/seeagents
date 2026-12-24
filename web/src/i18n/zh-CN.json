@@ -404,6 +404,8 @@
     "removeImage": "移除附件",
     "fork": "创建对话分支",
     "forkOff": "发送到当前对话",
+    "codexQueueNote": "此对话已在{app}中打开。发送后，消息会加入该对话的队列。",
+    "sharedWriterNote": "此对话也在{app}中打开。两边都会写入同一段对话。",
     "takeoverNote": "此对话在 {app} 中打开。发送后会把对话带到 SeeAgents（副本）并在这里继续，不会弹出窗口。",
     "toAppNote": "粘贴到{app}发送，该窗口会短暂置前。",
     "sendToApp": "改为发送到{app}",

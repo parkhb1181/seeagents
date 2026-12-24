@@ -404,6 +404,8 @@
     "removeImage": "첨부 빼기",
     "fork": "대화 분기",
     "forkOff": "현재 대화에 보내기",
+    "codexQueueNote": "{app}에서 열려 있습니다. 보내면 이 대화의 대기열에 추가됩니다.",
+    "sharedWriterNote": "{app}에도 열려 있습니다. 양쪽에서 보낸 메시지가 같은 대화에 기록됩니다.",
     "takeoverNote": "{app}에서 열려 있는 대화입니다. 보내면 SeeAgents로 가져와(복사본) 이어서 씁니다. 창은 뜨지 않습니다.",
     "toAppNote": "{app}에 직접 붙여넣어 보냅니다. 그 창이 잠깐 앞으로 나옵니다.",
     "sendToApp": "대신 {app}에 보내기",

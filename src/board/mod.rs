@@ -291,6 +291,9 @@ pub struct BoardSession {
     pub actively_running: bool,
     /// Result of writer detection for this session.
     pub writer: Writer,
+    /// On a managed session, only an independently identified second writer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer_app: Option<&'static str>,
     /// Status Claude Code reports about itself in `~/.claude/sessions/<pid>.json` (unverified pass-through).
     pub reported_status: Option<String>,
     /// Present when `status` is `needs`: what the session is waiting for and how we know.
@@ -1273,6 +1276,7 @@ fn registered_card(
         root_status: status,
         actively_running: status == Status::Running,
         writer: Writer::Alive,
+        writer_app: None,
         reported_status,
         needs: (status == Status::Needs)
             .then(|| needs_info(NeedsSource::Registry, &TailState::default())),
@@ -1534,6 +1538,7 @@ fn build_board_recording(
             actively_running: root_status == Status::Running,
             root_status,
             writer,
+            writer_app: None,
             reported_status,
             needs,
             doing: doing_line(&lines),
@@ -1683,6 +1688,31 @@ fn build_board_recording(
             .chain(groups.stopped.iter_mut())
             .chain(groups.done.iter_mut())
             .collect();
+        let owned_pid = |pid| {
+            owned_sessions
+                .iter()
+                .any(|s| s.state.live() && s.pid == Some(pid))
+        };
+        for session in all.iter_mut().filter(|s| s.writer == Writer::Alive) {
+            let kind = match session.provider {
+                "claude" => LogKind::Claude,
+                "codex" => LogKind::Codex,
+                _ => continue,
+            };
+            session.writer_app = if session.managed {
+                snapshot
+                    .foreign_writer(kind, &session.id)
+                    .filter(|(pid, _)| !owned_pid(*pid))
+                    .map(|(_, app)| app)
+            } else {
+                // Only single-session CLIs can be attributed by directory.
+                Some(
+                    snapshot
+                        .identified_writer(kind, &session.id)
+                        .map_or("terminal", |(_, app)| app),
+                )
+            };
+        }
         disambiguate_titles(&mut all, &prompt_lines);
     }
 
@@ -1717,7 +1747,7 @@ fn build_board_recording(
             claude_reliable: snapshot.reliable_claude,
             codex_reliable: snapshot.reliable_codex,
             claude_pid_registry: snapshot.claude_registry_present,
-            note: "Writer detection checks whether the owning agent process is alive (pid registry / working directory), not which file it has open. An ambiguous process match is unknown. Input waits require a waiting report, approval request or question.",
+            note: "Writer detection checks whether the owning agent process is alive (pid registry / resume ID / working directory), not which file it has open. An ambiguous process match is unknown. Input waits require a waiting report, approval request or question.",
         },
         groups,
     }
@@ -1882,9 +1912,7 @@ pub struct SessionOwner {
     pub desktop_hosted: bool,
 }
 
-/// Find the process that owns `id`: Claude Code's pid registry first, then an agent
-/// process of the same kind in the session's working directory (the N-th newest
-/// session of a directory goes with the N-th newest process there).
+/// Find the process that owns `id` by session ID, then by a unique directory match.
 pub fn session_owner_from(
     roots: &Roots,
     provider: &str,
@@ -1917,40 +1945,24 @@ pub fn session_owner_from(
             .filter(|cwd| !cwd.is_empty()),
         ..SessionOwner::default()
     };
-    if kind == LogKind::Claude
-        && let Some(entry) = snapshot.claude_sessions.get(id).filter(|e| e.alive)
-    {
+    if let Some((pid, app)) = snapshot.identified_writer(kind, id) {
         owner.found = true;
-        owner.pid = Some(entry.pid);
-        owner.desktop_hosted = entry
-            .entrypoint
-            .as_deref()
-            .is_some_and(|e| e.to_ascii_lowercase().contains("desktop"));
+        owner.pid = Some(pid);
+        owner.desktop_hosted = app == "desktop";
         return owner;
     }
     let (Some(_), Some(cwd)) = (target, owner.cwd.as_deref()) else {
         return owner;
     };
     let cwd = process::normalize_path(cwd);
-    let registered: Vec<u32> = snapshot
-        .claude_sessions
-        .values()
-        .filter(|e| e.alive)
-        .map(|e| e.pid)
-        .collect();
-    let registered_sessions: Vec<&str> = snapshot
-        .claude_sessions
-        .values()
-        .filter(|e| e.alive)
-        .map(|e| e.session_id.as_str())
-        .collect();
+    let registered = snapshot.identified_pids();
     // Sessions of this kind in this directory that the registry does not explain, newest first.
     let peers: Vec<&Candidate> = candidates
         .iter()
         .filter(|c| {
             c.kind == kind
                 && process::normalize_path(&c.parsed.cwd) == cwd
-                && !registered_sessions.contains(&c.parsed.id.as_str())
+                && snapshot.identified_writer(kind, &c.parsed.id).is_none()
         })
         .collect();
     let owners: Vec<&process::AgentProcess> = snapshot
@@ -2887,6 +2899,69 @@ mod tests {
         roots.codex_sessions = None;
         assert_eq!(board(&roots).total_sessions, 2);
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn managed_writer_app_requires_a_foreign_process_with_the_same_id() {
+        use crate::models::ProviderKind::{Claude, Codex};
+        use crate::sessions::owned::registry::{Record, Role};
+        let (base, roots) = temp_roots("other-writer");
+        let id = "019fcc07-ad86-7b30-bed8-2012d9471d60";
+        let mut claude = Record::new(Claude, id, Role::Session);
+        claude.pid = Some(10);
+        let records = [claude, Record::new(Codex, id, Role::Thread)];
+        let now = SystemTime::now();
+        let apps = |snapshot: &ProcessSnapshot, owned: &[Record]| {
+            let board = build_board_recording(&roots, now, snapshot, false, owned, |_, _| {});
+            let sessions = all(&board);
+            ["claude", "codex"].map(|provider| {
+                sessions
+                    .iter()
+                    .find(|s| s.provider == provider)
+                    .unwrap()
+                    .writer_app
+            })
+        };
+        assert_eq!(apps(&ProcessSnapshot::unreliable(), &records), [None, None]);
+        let mut snapshot = ProcessSnapshot::reliable_empty();
+        for (pid, alive, entrypoint, expected) in [
+            (10, true, "cli", None),
+            (11, false, "cli", None),
+            (11, true, "cli", Some("terminal")),
+            (12, true, "claude-desktop", Some("desktop")),
+        ] {
+            let entry = process::ClaudeSessionPid {
+                pid,
+                session_id: id.into(),
+                status: None,
+                alive,
+                entrypoint: Some(entrypoint.into()),
+            };
+            snapshot.claude_sessions.insert(id.into(), entry);
+            assert_eq!(apps(&snapshot, &records), [expected, None]);
+        }
+        let claude = roots.claude_projects.as_ref().unwrap();
+        let codex = roots.codex_sessions.as_ref().unwrap();
+        write(
+            &claude.join(format!("p/{id}.jsonl")),
+            &claude_rows(id, ""),
+            1,
+        );
+        write(&codex.join("rollout.jsonl"), &codex_rows(id), 1);
+        snapshot.processes.push(process::AgentProcess {
+            pid: 22,
+            kind: LogKind::Codex,
+            cwd: Some("/synthetic/project".into()),
+            start_time: 100,
+            multi_session_host: false,
+        });
+        // A unique cwd suffices for the ordinary external route, never for a second writer.
+        let both = [Some("desktop"), Some("terminal")];
+        assert_eq!(apps(&snapshot, &[]), both);
+        assert_eq!(apps(&snapshot, &records), [Some("desktop"), None]);
+        snapshot.codex_resumes.insert(id.into(), vec![22]);
+        assert_eq!(apps(&snapshot, &records), both);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

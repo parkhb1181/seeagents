@@ -110,7 +110,7 @@ accept `lang` ∈ {ko,en,ja,zh-CN} and fall back to `en`.
 
 Real buttons/links, visible focus ring (2px ink + 2px accent offset), `aria-current` on selected nav/pane,
 `role="switch"` toggles, live region announcing status changes politely, all icons-only controls have labels,
-keyboard: `Ctrl+K` search, `Ctrl+\` split, `Ctrl+1..9` focus pane, `Ctrl+W` close pane, `Ctrl+Shift+U` next
+keyboard: `Ctrl+K` search, `Ctrl+\` split, `Ctrl+1..9` focus pane, `Ctrl+W` close pane, `Ctrl+Shift+J` (or `U`) next
 needs-input, `Esc` closes overlays. Respect `prefers-reduced-motion`.
 
 ## 6. API contract (backend ↔ web)

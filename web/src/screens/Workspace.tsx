@@ -14,7 +14,7 @@ import type { AgentTarget, OpenAgent } from '../components/AgentsButton';
 import { AgentPanel } from '../components/AgentPanel';
 import { Sidebar } from '../components/Sidebar';
 import { CommandPalette, isPaletteKey, PALETTE_KEY } from '../components/CommandPalette';
-import { ShortcutsDialog, hasWorkspaceModifier, isHelpKey } from '../components/Shortcuts';
+import { ShortcutsDialog, hasWorkspaceModifier, isHelpKey, isNextNeedsKey } from '../components/Shortcuts';
 import { RecoveryNotice } from '../components/RecoveryNotice';
 import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
@@ -703,6 +703,12 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     setPalette(true);
   }, []);
 
+  const openNextNeeds = useCallback(() => {
+    const next = nextNeeds(activeSessions, focusedKey);
+    if (next) openRequest({ provider: next.provider, id: next.id });
+    else setAnnounce(t('state.noNeeds'));
+  }, [activeSessions, focusedKey, openRequest, t]);
+
   // ── keyboard shortcuts ──
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -760,16 +766,14 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
           e.preventDefault();
           dispatch({ type: 'close', index: focus });
         }
-      } else if (key === 'u' && e.shiftKey) {
+      } else if (isNextNeedsKey(e)) {
         e.preventDefault();
-        const next = nextNeeds(activeSessions, focusedKey);
-        if (next) openRequest({ provider: next.provider, id: next.id });
-        else setAnnounce(t('state.noNeeds'));
+        openNextNeeds();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [byKey, activeSessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openRequest, openNew, endDrag, openInWindow, t, palette, showPalette, libraryView]);
+  }, [byKey, activeSessions, paneNumbers, layout.panes.length, focus, openNextNeeds, open, openNew, endDrag, openInWindow, palette, showPalette, libraryView]);
 
   const focusPane = useCallback((index: number) => dispatch({ type: 'focus', index }), []);
   const closePane = useCallback((index: number) => {
@@ -1047,6 +1051,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
             onClose={() => setPalette(false)}
             onNew={showNewSession}
             onSession={open}
+            onNextNeeds={openNextNeeds}
             onSidebar={toggleSidebar}
             onPane={(command) => {
               setLibraryView(null);

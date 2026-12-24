@@ -6,6 +6,13 @@ export const MOD = MAC ? '⌘' : 'Ctrl';
 
 export const paletteKeys = [MOD, 'Shift', 'P'];
 
+export const nextNeedsKeys = [MOD, 'Shift', 'J'];
+
+/** Next session waiting for an answer: J as in the Claude app, U as before. */
+export function isNextNeedsKey(e: Pick<KeyboardEvent, 'key' | 'shiftKey'>) {
+  return e.shiftKey && /^[ju]$/i.test(e.key);
+}
+
 export function hasWorkspaceModifier(e: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey'>) {
   return MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
 }
@@ -18,7 +25,7 @@ const GROUPS: { title: TKey; rows: [TKey, string[]][] }[] = [
       ['set.scSearch', [MOD, 'K']],
       ['palette.title', paletteKeys],
       ['set.scSplit', [MOD, '\\']],
-      ['set.scNeeds', [MOD, 'Shift', 'U']],
+      ['set.scNeeds', nextNeedsKeys],
       ['set.scFocus', [MOD, '1–9']],
       ['set.scClose', [MOD, 'W']],
       ['keys.help', ['?']],

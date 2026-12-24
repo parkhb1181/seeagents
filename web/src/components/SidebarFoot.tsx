@@ -3,6 +3,7 @@ import { AlertTriangle, Gauge, Settings as Gear, Zap } from 'lucide-react';
 import { useT } from '../i18n';
 import { dateFormat, fmtPercent, fmtTime, maskEmails, quotaLevel, rankedAccounts, secondsUntil, type Lang } from '../lib/format';
 import { percentLeft, accountHeadline, headlineWindow, windowLabel } from '../lib/quota';
+import { syncTimeText } from './QuotaDetails';
 import { QuotaRing, useWindowNames } from './QuotaRing';
 import { useDashboard, useSettings } from '../state/app';
 import type { PublicAccount } from '../types';
@@ -67,6 +68,7 @@ export function SidebarFoot({ compact, accountsOpen, agents }: { compact: boolea
             const windowName = win ? windowLabel(win, names) : t('acct.noData');
             const tip = [
               maskEmails(`${a.provider_name} · ${a.label || name}${a.email ? ` (${a.email})` : ''}`, settings.privacy.mask),
+              a.last_error && `${t('usage.syncFailed')} · ${syncTimeText(a, t, lang)}`,
               `${t(pooled ? 'quota.bestPool' : 'quota.tightest')}: ${windowName} ${pct == null ? '' : t('acct.left', { pct: Math.round(pct) })}`.trim(),
               reset && t('quota.resetsAt', { when: reset }),
               ...exhausted.map((w) => t('quota.poolExhausted', { label: windowLabel(w, names) })),
@@ -81,7 +83,7 @@ export function SidebarFoot({ compact, accountsOpen, agents }: { compact: boolea
                     <ProviderMark provider={a.provider} size={11} />
                     {a.id === top && <Zap size={10} aria-hidden="true" className="foot-zap" />}
                     <span>{maskEmails(name, settings.privacy.mask)}</span>
-                    {exhausted.length > 0 && <AlertTriangle size={10} aria-hidden="true" className="foot-warn" />}
+                    {(a.last_error || exhausted.length > 0) && <AlertTriangle size={10} aria-hidden="true" className="foot-warn" />}
                   </span>
                   <span className="foot-limit">
                     {[windowName, reset].filter(Boolean).join(' · ')}

@@ -2,20 +2,30 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
 import { csvText, dailyTokens, projectFolderName, UsageTables, UsageView } from './UsageView';
+import { SidebarFoot } from './SidebarFoot';
+import { Accounts } from '../screens/Accounts';
+import { Tray } from '../screens/Tray';
+import { overallQuota } from '../lib/format';
 import * as poll from '../lib/poll';
 import type { PublicAccount, UsageRow } from '../types';
 
 const accounts = [{
   id: 'active', provider: 'codex', provider_name: 'Codex', label: 'Work account', plan: 'Plus',
   email: 'demo@example.com', enabled: true, last_synced_at: null, last_error: null,
-  windows: [{ id: 'weekly', label: 'Weekly', remaining_percent: 74, resets_at: null }], window_paces: [],
+  windows: [{ id: 'weekly', label: 'Weekly', remaining_percent: 74, resets_at: null }], window_paces: [], banked_resets: [],
 }, {
-  id: 'paused', enabled: false, label: 'Paused account', windows: [],
+  id: 'paused', enabled: false, provider: 'codex', label: 'Paused account', windows: [], window_paces: [], banked_resets: [],
 }] as PublicAccount[];
+
+const dashboard = () => ({
+  data: { accounts, recommendations: [], news: { feed_items: [] }, generated_at: new Date().toISOString() },
+  error: null, loading: false, refresh: () => {},
+});
 
 vi.mock('../state/app', async importOriginal => ({
   ...await importOriginal<typeof import('../state/app')>(),
-  useDashboard: () => ({ data: { accounts }, error: null, loading: false, refresh: () => {} }),
+  useDashboard: () => dashboard(),
+  useData: () => ({ board: { data: null, loading: false }, dashboard: dashboard() }),
 }));
 
 const row: UsageRow = {
@@ -81,6 +91,39 @@ it('keeps current quota and range controls in separate sections even during load
   expect(stats).toContain('30 days');
   expect(stats).toContain('90 days');
   expect(stats).toContain('CSV');
+});
+
+it('excludes failed readings from overall quota', () => {
+  const good = accounts[0];
+  const failed = { ...good, id: 'failed', last_error: 'offline', windows: [{ ...good.windows[0], remaining_percent: 0 }] };
+  expect(overallQuota([good, failed])).toBe(74);
+  expect(overallQuota([failed])).toBeNull();
+});
+
+it('dates failed readings on the account card, in current quota, the tray and the sidebar', () => {
+  const account = accounts[0];
+  account.last_error = 'offline';
+  try {
+    const earlier = new Date(Date.now() - 2 * 86_400_000).toISOString();
+    for (const [time, expected] of [[null, 'Last successful sync time unknown'], [earlier, 'Synced 2 days ago']]) {
+      account.last_synced_at = time;
+      const card = renderToStaticMarkup(createElement(Accounts, {}));
+      expect(card).toContain(`Sync failed: offline · ${expected}</p>`);
+      const usage = renderToStaticMarkup(createElement(UsageView));
+      expect(usage).toContain(`Sync failed · </span>${expected}`);
+      const warning = `Sync failed · ${expected}`;
+      const tray = renderToStaticMarkup(createElement(Tray));
+      expect(tray).toContain(warning);
+      expect(tray).toContain('Dashboard updated now');
+      expect(tray).not.toContain('Synced now');
+      const foot = renderToStaticMarkup(createElement(SidebarFoot, { compact: false, accountsOpen: false }));
+      expect(foot).toContain('foot-warn');
+      expect(foot.match(/<li [^>]*title="([^"]*)"/)?.[1]).toContain(warning);
+      expect(foot.match(/<span class="sr-only">([^<]*)/)?.[1]).toContain(warning);
+    }
+  } finally {
+    account.last_error = account.last_synced_at = null;
+  }
 });
 
 it('shortens project labels for both path separators without merging same-named projects', () => {

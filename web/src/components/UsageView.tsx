@@ -6,9 +6,9 @@ import { usePoll } from '../lib/poll';
 import { shareSnapshot } from '../lib/share';
 import { useT } from '../i18n';
 import type { UsageRow } from '../types';
-import { QuotaDetails } from './QuotaDetails';
+import { QuotaDetails, syncTimeText } from './QuotaDetails';
 import { useDashboard, useSettings } from '../state/app';
-import { maskEmail, maskEmails, accountName, fmtRelative, fmtCompact as compact, numberFormat } from '../lib/format';
+import { maskEmail, maskEmails, accountName, fmtCompact as compact, numberFormat } from '../lib/format';
 import { ProviderMark, Skeleton, SlowSkeleton, StateCard } from './ui';
 
 const tokensOf = (r: UsageRow) => r.input + r.output + r.cache_write + r.cache_read;
@@ -89,7 +89,7 @@ function CurrentQuotaSection() {
                 </div>
                 <span className="muted small">
                   {a.last_error && <span className="quota-sync-warning" title={maskEmails(a.last_error, mask)}>{t('usage.syncFailed')} · </span>}
-                  {t('acct.synced', { when: fmtRelative(a.last_synced_at, lang) })}
+                  {syncTimeText(a, t, lang)}
                 </span>
               </header>
               <QuotaDetails account={a} clock={settings.clock} compact />

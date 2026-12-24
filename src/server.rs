@@ -2170,7 +2170,6 @@ async fn patch_account(
                         extra_note: None,
                     });
                 }
-                acc.last_synced_at = Some(Utc::now());
             }
             if req.weekly_remaining.is_some() || req.weekly_resets_at.is_some() {
                 let remaining = req.weekly_remaining.map(|r| r.clamp(0.0, 100.0));
@@ -2195,6 +2194,8 @@ async fn patch_account(
                         extra_note: None,
                     });
                 }
+            }
+            if req.session_remaining.is_some() || req.weekly_remaining.is_some() {
                 acc.last_synced_at = Some(Utc::now());
             }
         })

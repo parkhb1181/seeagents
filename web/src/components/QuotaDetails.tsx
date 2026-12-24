@@ -7,6 +7,12 @@ import type { PublicAccount, WindowPace } from '../types';
 import { QuotaRing, useWindowNames } from './QuotaRing';
 import './quota.css';
 
+export function syncTimeText(account: PublicAccount, t: TFn, lang: Lang) {
+  return account.last_synced_at
+    ? t('acct.synced', { when: fmtRelative(account.last_synced_at, lang) })
+    : t('acct.syncTimeUnknown');
+}
+
 /** Plot real readings against a uniform-use guideline, not fabricated history. */
 export function pacePoints(p: WindowPace) {
   const start = Date.parse(p.started_at);
@@ -154,7 +160,7 @@ export function QuotaDetails({ account, clock, pacesOnly = false, compact = fals
   });
   return (
     <div className={`quota-details${compact ? ' quota-details-compact' : ''} prov-tone-${account.provider}`}>
-      {pacesOnly && <span className="muted small">{t("acct.synced", { when: fmtRelative(account.last_synced_at, lang) })}</span>}
+      {pacesOnly && <span className="muted small">{syncTimeText(account, t, lang)}</span>}
       {!compact && !pacesOnly && credits != null && <p>
         {t('quota.credits')}: <strong>{credits}</strong>
       </p>}

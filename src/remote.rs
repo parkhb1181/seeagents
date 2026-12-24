@@ -215,7 +215,8 @@ const MAX_APPROVAL_PUSHES: usize = 256;
 /// 32-character nonce, unpadded base64 ciphertext and 16-byte secretbox tag.
 const PUSH_PLAIN_LIMIT: usize = (3000 - r#"{"n":"","c":""}"#.len() - 32) * 3 / 4 - 16;
 /// Leave a margin past the relay's ten-second per-device coalescing window.
-const APPROVAL_SPACING: Duration = Duration::from_secs(11);
+const PUSH_SPACING: Duration = Duration::from_secs(11);
+const MAX_ORDINARY_PUSHES: usize = 3;
 
 /// One event for paired phones (sealed per device before it leaves).
 #[derive(Debug, Clone, Serialize)]
@@ -237,17 +238,16 @@ impl PhoneEvent {
         self.device.as_deref().is_none_or(|d| d == device)
     }
 
-    /// Ok(true) means the relay write completed for this particular phone.
     async fn send_to(
         &self,
         remote: &Remote,
         device: &str,
         kind: &str,
         tx: &mut (impl futures_util::Sink<tokio_tungstenite::tungstenite::Message> + Unpin),
-    ) -> Result<bool, ()> {
+    ) -> Result<(), ()> {
         use futures_util::SinkExt;
         let Some(key) = remote.device_key_on(device, Via::Relay) else {
-            return Ok(false);
+            return Ok(());
         };
         let Some((payload, approvals)) = self.relay_payload(
             device,
@@ -255,7 +255,7 @@ impl PhoneEvent {
             remote.scope().as_deref(),
             &crate::settings::current(),
         ) else {
-            return Ok(false);
+            return Ok(());
         };
         let env = pc::seal_json(&key, &payload);
         let frame = json!({ "type": kind, "device": device, "env": env });
@@ -263,10 +263,12 @@ impl PhoneEvent {
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;
-        for id in &approvals {
-            remote.push_sent(id, device);
+        if kind == "push"
+            && let Some(batch) = self.data["push"].as_array()
+        {
+            remote.push_sent(device, &approvals, batch);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// The receiver survives disconnects. Recheck each frame, including after
@@ -354,13 +356,16 @@ impl PhoneEvent {
         }
         // A request that still waits is current however long ago it was asked.
         let approvals = wanted.iter().any(|n| n.kind == Kind::Approval);
+        if approvals {
+            wanted.retain(|n| n.kind == Kind::Approval);
+        }
         let ts = if approvals { now } else { wanted.first()?.at }.timestamp_millis();
         let mut payload = json!({ "type": "push", "notices": [], "ts": ts });
         let mut remaining = PUSH_PLAIN_LIMIT - payload.to_string().len();
         let shown = payload["notices"].as_array_mut()?;
         let mut ids = Vec::new();
         for n in wanted {
-            if !approvals && shown.len() == 3 {
+            if !approvals && shown.len() == MAX_ORDINARY_PUSHES {
                 break;
             }
             let mut item = json!({
@@ -475,6 +480,9 @@ struct ApprovalPush {
 
 struct Inner {
     approval_pushes: VecDeque<ApprovalPush>,
+    ordinary_pushes: HashMap<String, VecDeque<Value>>,
+    // The relay coalesces across reconnects and relay task restarts, too.
+    next_push: HashMap<String, tokio::time::Instant>,
     seen: HashMap<String, DeviceReplay>,
     saved: Saved,
     dispatch: Option<Dispatch>,
@@ -974,6 +982,8 @@ impl Remote {
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 approval_pushes: VecDeque::new(),
+                ordinary_pushes: HashMap::new(),
+                next_push: HashMap::new(),
                 seen: HashMap::new(),
                 saved,
                 dispatch: None,
@@ -1336,6 +1346,8 @@ impl Remote {
         }
         self.update_saved(&mut inner, |s| s.devices.retain(|d| d.id != id))?;
         inner.seen.remove(id);
+        inner.ordinary_pushes.remove(id);
+        inner.next_push.remove(id);
         crate::phone_live::stop(id);
         self.notify(PhoneEvent {
             kind: "board",
@@ -2041,7 +2053,22 @@ impl Remote {
             && let Some(list) = event.data["push"].as_array()
         {
             let mut inner = self.lock();
-            for notice in list.iter().filter(|n| n["kind"] == "approval") {
+            let devices: HashSet<_> = inner
+                .saved
+                .devices
+                .iter()
+                .filter(|d| d.via == Via::Relay.as_str() && event.for_device(&d.id))
+                .map(|d| d.id.clone())
+                .collect();
+            for notice in list {
+                if notice["kind"] != "approval" {
+                    for device in &devices {
+                        let recent = inner.ordinary_pushes.entry(device.clone()).or_default();
+                        recent.push_front(notice.clone());
+                        recent.truncate(MAX_ORDINARY_PUSHES);
+                    }
+                    continue;
+                }
                 if inner
                     .approval_pushes
                     .iter()
@@ -2049,52 +2076,78 @@ impl Remote {
                 {
                     continue;
                 }
-                let devices = inner
-                    .saved
-                    .devices
-                    .iter()
-                    .filter(|d| d.via == Via::Relay.as_str() && event.for_device(&d.id))
-                    .map(|d| d.id.clone())
-                    .collect();
                 if inner.approval_pushes.len() >= MAX_APPROVAL_PUSHES {
                     inner.approval_pushes.pop_front();
                 }
                 inner.approval_pushes.push_back(ApprovalPush {
                     notice: notice.clone(),
-                    devices,
+                    devices: devices.clone(),
                 });
             }
         }
         let _ = self.events.send(event);
     }
 
-    fn pending_pushes(&self) -> HashMap<String, Vec<Value>> {
+    fn ready_phones(&self) -> Vec<String> {
         let mut inner = self.lock();
+        let now = tokio::time::Instant::now();
+        inner.next_push.retain(|_, at| *at > now);
         inner.approval_pushes.retain(|p| {
             p.notice["approval"]
                 .as_str()
                 .is_some_and(crate::approvals::is_pending)
         });
-        let mut phones = HashMap::<String, Vec<Value>>::new();
-        for push in &inner.approval_pushes {
-            for device in &push.devices {
-                phones
-                    .entry(device.clone())
-                    .or_default()
-                    .push(push.notice.clone());
-            }
-        }
-        phones
+        inner
+            .saved
+            .devices
+            .iter()
+            .filter(|d| !inner.next_push.contains_key(&d.id))
+            .filter(|d| {
+                inner.ordinary_pushes.contains_key(&d.id)
+                    || inner
+                        .approval_pushes
+                        .iter()
+                        .any(|p| p.devices.contains(&d.id))
+            })
+            .map(|d| d.id.clone())
+            .collect()
     }
 
-    fn push_sent(&self, id: &str, device: &str) {
-        if let Some(p) = self
-            .lock()
+    // Take the snapshot after the activity check and any writes to other phones.
+    fn pending_pushes(&self, device: &str) -> Vec<Value> {
+        let inner = self.lock();
+        inner
             .approval_pushes
-            .iter_mut()
-            .find(|p| p.notice["approval"] == id)
-        {
-            p.devices.remove(device);
+            .iter()
+            .filter(|p| p.devices.contains(device))
+            .map(|p| &p.notice)
+            .chain(inner.ordinary_pushes.get(device).into_iter().flatten())
+            .cloned()
+            .collect()
+    }
+
+    fn push_sent(&self, device: &str, approvals: &[String], batch: &[Value]) {
+        let mut inner = self.lock();
+        if approvals.is_empty() {
+            // New notices may have arrived while writing this ordinary batch.
+            if let Some(recent) = inner.ordinary_pushes.get_mut(device) {
+                recent.retain(|n| !batch.contains(n));
+                if recent.is_empty() {
+                    inner.ordinary_pushes.remove(device);
+                }
+            }
+        } else {
+            for p in &mut inner.approval_pushes {
+                if approvals.iter().any(|id| p.notice["approval"] == *id) {
+                    p.devices.remove(device);
+                }
+            }
+        }
+        if inner.saved.devices.iter().any(|d| d.id == device) {
+            inner.next_push.insert(
+                device.to_owned(),
+                tokio::time::Instant::now() + PUSH_SPACING,
+            );
         }
     }
 
@@ -2378,7 +2431,7 @@ async fn relay_loop_with<S, F>(
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
     let mut backoff = 2u64;
-    // Keep recent page events across reconnects. Approval pushes have their own queue.
+    // Keep recent page events across reconnects. Pushes have their own queues.
     let Some(me) = remote.upgrade() else { return };
     let mut events = me.events.subscribe();
     drop(me);
@@ -2388,8 +2441,6 @@ async fn relay_loop_with<S, F>(
     let (reply_tx, mut replies) = tokio::sync::mpsc::unbounded_channel::<(u64, Option<Value>)>();
     let mut inflight = 0usize;
     let mut connection = 0u64;
-    // The relay coalesces across reconnects, too.
-    let mut next_push = HashMap::new();
     loop {
         if remote.strong_count() == 0 {
             return;
@@ -2431,35 +2482,24 @@ async fn relay_loop_with<S, F>(
         }
         // Do not allow an unresponsive peer or a slow local API request to
         // starve event delivery and heartbeats indefinitely.
-        let mut check_approvals = true;
+        let mut check_pushes = true;
         'connected: while announced.is_some() {
-            if check_approvals {
-                check_approvals = false;
+            if check_pushes {
+                check_pushes = false;
                 let Some(me) = remote.upgrade() else { return };
-                let pushes = me.pending_pushes();
-                if !pushes.is_empty()
+                let phones = me.ready_phones();
+                if !phones.is_empty()
                     && (crate::settings::current().phone_notify.when_active || user_away().await)
                 {
-                    for (device, notices) in pushes {
-                        if next_push
-                            .get(&device)
-                            .is_some_and(|at| *at > tokio::time::Instant::now())
-                        {
-                            continue;
-                        }
+                    for device in phones {
                         let event = PhoneEvent {
                             kind: "notice",
                             push: true,
                             device: None,
-                            data: json!({"push":notices}),
+                            data: json!({"push":me.pending_pushes(&device)}),
                         };
-                        match event.send_to(&me, &device, "push", &mut tx).await {
-                            Err(()) => break 'connected,
-                            Ok(false) => continue,
-                            Ok(true) => {
-                                next_push
-                                    .insert(device, tokio::time::Instant::now() + APPROVAL_SPACING);
-                            }
+                        if event.send_to(&me, &device, "push", &mut tx).await.is_err() {
+                            break 'connected;
                         }
                     }
                 }
@@ -2497,8 +2537,8 @@ async fn relay_loop_with<S, F>(
                     reply
                 }
                 event = events.recv() => {
-                    check_approvals = event.is_err();
-                    let mut event = match event {
+                    check_pushes = event.as_ref().map_or(true, |event| event.push);
+                    let event = match event {
                         Ok(event) => event,
                         // Events were missed (a burst, or a long time offline). Keep
                         // the connection and its RPCs: phones reload the board, and
@@ -2513,21 +2553,8 @@ async fn relay_loop_with<S, F>(
                         Err(broadcast::error::RecvError::Closed) => return,
                     };
                     let Some(me) = remote.upgrade() else { return };
-                    let devices = me.devices_on(Via::Relay);
-                    for kind in ["event", "push"] {
-                        if kind == "push" {
-                            if !event.push { break; }
-                            // Approval pushes go through the per-phone queue only.
-                            if let Some(list) = event.data["push"].as_array_mut() {
-                                let before = list.len();
-                                list.retain(|n| n["kind"] != "approval");
-                                check_approvals = list.len() != before;
-                                if list.is_empty() { break; }
-                            }
-                        }
-                        for (device, _) in &devices {
-                            if event.send_to(&me, device, kind, &mut tx).await.is_err() { break 'connected; }
-                        }
+                    for (device, _) in me.devices_on(Via::Relay) {
+                        if event.send_to(&me, &device, "event", &mut tx).await.is_err() { break 'connected; }
                     }
                     continue;
                 }
@@ -2542,11 +2569,8 @@ async fn relay_loop_with<S, F>(
                 // Fires at once after connecting, then every 3 s.
                 _ = check_devices.tick() => {
                     let now = tokio::time::Instant::now();
-                    next_push.retain(|_, at| {
-                        check_approvals |= *at <= now;
-                        *at > now
-                    });
                     let Some(me) = remote.upgrade() else { return };
+                    check_pushes = me.lock().next_push.values().any(|at| *at <= now);
                     let ids = me.relay_devices();
                     drop(me);
                     if announced.as_ref() != Some(&ids) {
@@ -4188,6 +4212,78 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn ordinary_pushes_share_the_approval_window_but_page_events_do_not() {
+        use futures_util::StreamExt;
+        use tokio::time::{Instant, advance, timeout};
+        let remote = Remote::in_memory();
+        let (device, key) = pair(&remote, &offer_secret(&remote));
+        let (task, mut connections) = test_relay(&remote, Arc::new(true.into()));
+        let mut ws = connections.recv().await.unwrap();
+        // Finish the initial device announcement before the first live notice.
+        ws.next().await.unwrap().unwrap();
+        tokio::task::yield_now().await;
+        let approval = waiting_approval("request");
+        let notify = |seq: u64, kind: &str, session: &str| {
+            let list = json!([{"seq":seq, "kind":kind, "at":Utc::now(), "title":session,
+                "key":format!("antigravity:{session}"), "approval":(kind == "approval").then_some(&approval)}]);
+            remote.notify(PhoneEvent {
+                kind: "notice",
+                data: json!({"notices":list, "push":list}),
+                push: true,
+                device: None,
+            });
+        };
+        let mut next = async || loop {
+            let msg = timeout(Duration::from_secs(15), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            if frame["type"] == "push" || frame["type"] == "event" {
+                assert_eq!(frame["device"], device);
+                let env = serde_json::from_value(frame["env"].clone()).unwrap();
+                break pc::open_json::<Value>(&key, &env).unwrap();
+            }
+        };
+        let start = Instant::now();
+        notify(1, "failed", "first");
+        assert_eq!(next().await["type"], "notice");
+        assert_eq!(next().await["notices"][0]["title"], "first");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        advance(Duration::from_secs(2)).await;
+        notify(2, "approval", "request");
+        assert_eq!(next().await["type"], "notice");
+        advance(Duration::from_secs(2)).await;
+        notify(3, "needs", "other");
+        assert_eq!(next().await["type"], "notice");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let push = next().await;
+        assert_eq!(push["notices"][0]["title"], "request");
+        assert_eq!(push["notices"].as_array().unwrap().len(), 1);
+        assert!(start.elapsed() > Duration::from_secs(10));
+        let second = Instant::now();
+        assert_eq!(next().await["notices"][0]["title"], "other");
+        assert!(second.elapsed() > Duration::from_secs(10));
+        for (i, session) in ["oldest", "older", "newest", "private"].iter().enumerate() {
+            notify(4 + i as u64, "failed", session);
+            assert_eq!(next().await["type"], "notice");
+        }
+        assert_eq!(remote.pending_pushes(&device).len(), 3);
+        remote.set_scope(Some(HashSet::from([
+            "antigravity:older".into(),
+            "antigravity:newest".into(),
+        ])));
+        assert_eq!(next().await["type"], "board");
+        let push = next().await;
+        assert_eq!(push["notices"].as_array().unwrap().len(), 2);
+        assert_eq!(push["notices"][0]["title"], "newest");
+        assert_eq!(push["notices"][1]["title"], "older");
+        task.abort();
+        crate::approvals::close_owned(&approval);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn approval_pushes_fit_one_envelope_per_phone_per_window() {
         use futures_util::StreamExt;
         let remote = Remote::in_memory();
@@ -4241,9 +4337,9 @@ mod tests {
             }
         }
         tokio::task::yield_now().await;
-        let pending = remote.pending_pushes();
-        assert_eq!(pending[&device].len(), 1);
-        assert_eq!(pending[&device][0]["approval"], ids[0]);
+        let pending = remote.pending_pushes(&device);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["approval"], ids[0]);
         task.abort();
         for id in ids {
             crate::approvals::close_owned(&id);

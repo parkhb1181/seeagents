@@ -10,7 +10,7 @@ import { useT, type TKey } from '../i18n';
 import type { BoardProvider } from '../types';
 import { ArrowUp, CornerDownLeft, Settings2, X } from 'lucide-react';
 import { newTerminalRef } from '../lib/terminals';
-import { readDraft, saveDraft, watchDraft } from '../lib/composerDraft';
+import { readDraft, sameDraft, saveDraft, watchDraft } from '../lib/composerDraft';
 import { clearNewSessionDraft, draftFolder, draftPicks, finishNewSessionDraft, rememberPhoneDraft } from '../lib/draftPane';
 import { attachmentLines } from '../lib/attach';
 import { DraftAttachments } from './MessageImages';
@@ -93,7 +93,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   const pane = useRef<HTMLElement>(null);
   const [showSettings, setConfiguring] = useState(saved?.configuring ?? true);
   const configuring = showSettings || (phoneMode() && !folders.includes(cwd));
-  const [terminal, setTerminal] = useState(!phoneMode() && Boolean(saved?.terminal));
+  const [terminal, setTerminal] = useState(!phoneMode() && !hasContent && Boolean(saved?.terminal));
   const [busy, setBusy] = useState(() => starts.has(draftId));
   const [error, setError] = useState<string | null>(null);
   const [started, setStarted] = useState(false);
@@ -124,6 +124,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
   const reloadDraft = () => {
     const draft = readDraft(draftId);
+    if (draft?.text.trim() || draft?.images.length) setTerminal(false);
     setPrompt(draft?.text ?? '');
     setImages(draft?.images ?? []);
   };
@@ -214,6 +215,10 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
         setConfiguring(false);
         return;
       }
+      // Another tab may have sent or edited this draft while the form was open.
+      // readDraft also knows about drafts that could only be saved in memory.
+      const current = readDraft(draftId);
+      if (!current || !sameDraft(current, { text: prompt, images })) return;
       const chosen = startChoice(choice);
       const r = await startSession(draftId, {
         provider, cwd: target || null, prompt: images.length ? `${prompt}\n\n${attachmentLines(images.map(i => i.path))}`.trim() : prompt,
@@ -257,7 +262,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
       {!configuring && <div className="draft-space" />}
         {(configuring || created) && <fieldset aria-label={t('nav.settings')} className="draft-settings form-stack" hidden={!configuring} disabled={busy}>
           {!phoneMode() && !created && <label className="check-row">
-            <input type="checkbox" checked={terminal} disabled={Boolean(prompt.trim()) && !terminal}
+            <input type="checkbox" checked={terminal} disabled={hasContent}
               onChange={e => setTerminal(e.target.checked)} />{t('tabs.terminal')}
           </label>}
           {!created && <FolderField value={cwd} onChange={path => { setFolder(path); setBase(''); }}

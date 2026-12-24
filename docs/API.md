@@ -723,7 +723,10 @@ by a session on the board. A folder no longer on the board returns
 `403 folder_not_on_board`. The phone shows that saved folder as unavailable until
 the user selects a listed folder. In Local session mode, `/api/sessions/new` and sends
 that fork, set `resume_at` or specify a different `resume_id` return
-`403 local_session_creation`. Sends must resume the same shared session.
+`403 local_session_creation`. Sends must resume the same shared session. If sharing
+ends before the send reaches the desktop, it returns `403 session_not_shared`.
+The phone keeps either refusal in the outbox with the reason unless the full
+message and its attachments are back in the composer.
 Handoff and rewind routes are unavailable over phone RPC in either mode.
 
 The relay has its own transport endpoints. [Phone protocol and transport details](REMOTE-PROTOCOL.md)

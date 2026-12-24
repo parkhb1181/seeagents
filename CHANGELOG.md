@@ -31,11 +31,11 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
-- New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft.
+- New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. If another tab sent or changed the draft, New session shows the latest version before sending.
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
 - Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps it running, and × ends it.
-- On phones, New session reopens the draft for that desktop with its attachments, options and sending status. If the saved folder is unavailable, choose another before sending.
-- Phone creation and history controls follow changes to Local session mode without a reload. The desktop also blocks forks in this mode, and the phone keeps the draft.
+- On phones, New session reopens the draft for that desktop with its attachments, options and sending status. Choose a folder before sending if none was saved or the saved folder is unavailable.
+- Phone creation and history controls follow changes to Local session mode without a reload. The desktop blocks forks in this mode. The phone keeps refused messages in the composer or marks them as failed for retry.
 - Sharing a conversation with a phone in one window no longer undoes sharing changes made in another.
 - Finished conversations stay unread until at least part of their focused pane is on screen. Desktop completion notifications follow the same rule.
 - Reconnecting to the relay respects current sharing, privacy and notification settings and keeps the original notification time.

@@ -4587,13 +4587,33 @@ async fn post_open_session_folder(
 async fn post_terminal_ticket(
     Path((provider, id)): Path<(String, String)>,
 ) -> axum::response::Response {
+    let provider = provider.to_ascii_lowercase();
+    // Legacy Codex drawers can name a rollout instead of its recorded thread.
+    let mut native = crate::terminal::native_ticket(&provider, &id);
+    if native.is_none()
+        && provider == "codex"
+        && sessions::is_session_id(&id)
+        && crate::terminal::has_native_codex()
+    {
+        let alias = id.clone();
+        if let Ok(Ok(recorded)) = tokio::task::spawn_blocking(move || {
+            sessions::recorded_session_id(ProviderKind::Codex, &alias)
+        })
+        .await
+        {
+            native = crate::terminal::native_ticket(&provider, &recorded);
+        }
+    }
+    if let Some((ticket, term)) = native {
+        return Json(serde_json::json!({ "ticket": ticket, "term": term })).into_response();
+    }
     // Canonical folder: the board cache and the transcript fallback can spell the
     // same folder differently (casing, `\\?\` prefix, separators), and the shell
     // already running under this id must match it on the next attach.
-    let cwd = crate::remote::board_cwd(&provider.to_ascii_lowercase(), &id).await;
+    let cwd = crate::remote::board_cwd(&provider, &id).await;
     match cwd.as_deref().and_then(crate::terminal::checked_dir) {
         Some(cwd) => {
-            let term = crate::terminal::session_term_id(&provider.to_ascii_lowercase(), &id);
+            let term = crate::terminal::session_term_id(&provider, &id);
             Json(serde_json::json!({
                 "ticket": crate::terminal::issue(term.clone(), cwd),
                 "term": term,
@@ -5001,6 +5021,28 @@ async fn get_session_events(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drawer_reattaches_to_a_running_native_terminal_even_on_a_cold_board() {
+        use crate::terminal;
+        let _gate = crate::sessions::owned::test_gate::slot().await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let term = terminal::native_id("claude", &id);
+        let mut command = portable_pty::CommandBuilder::new("/bin/cat");
+        command.env_clear();
+        terminal::open_native(&term, &std::env::temp_dir(), command).unwrap();
+        let drawer = || post_terminal_ticket(Path(("claude".into(), id.clone())));
+        let response = drawer().await;
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(terminal::close(&term));
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["term"], term);
+        assert_eq!(drawer().await.status(), StatusCode::NOT_FOUND);
+        assert!(!terminal::native_open("claude", &id));
+    }
 
     #[tokio::test]
     async fn export_unknown_session_is_not_found() {

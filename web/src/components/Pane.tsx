@@ -132,6 +132,8 @@ function PaneView({
   const [native, setNative] = useState('');
   const [nativeAck, setNativeAck] = useState<{ sent: () => void; closed: () => void } | null>(null);
   useEffect(() => {
+    // Reopening should only look up the terminal, never repeat a launch request.
+    if (!terminal || !session) setNative('');
     if (!nativeAck) return;
     if (!terminal || !native || !session) {
       nativeAck.closed();

@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- The desktop terminal ticket now identifies a running native CLI so clients can reconnect without launching it.
 - Scripts can share or unshare a single conversation through `PATCH /api/settings` without replacing the phone list.
 - Desktop chat previews up to four images from the session folder when an agent mentions their paths in a reply.
 - Reopen the last 10 pull requests you opened on desktop from the command palette. Search by number, repository or title.
@@ -28,6 +29,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
+- Returning from Settings reconnects the session drawer to its running CLI. Closing the drawer ends that CLI.
+- On phones, New session reopens the unfinished draft for that desktop, including attachments and options.
+- Phone creation and history controls follow changes to Local session mode without a reload.
 - Sharing a conversation with a phone in one window no longer undoes sharing changes made in another.
 - Finished conversations stay unread until you view their focused pane. Desktop completion notifications follow the same rule.
 - Reconnecting to the relay respects current phone sharing and notification settings and keeps the original notification time.

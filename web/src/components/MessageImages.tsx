@@ -1,7 +1,8 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { useT } from '../i18n';
-import { FileText } from 'lucide-react';
+import type { DraftImage } from '../lib/composerDraft';
+import { FileText, X } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
 import { sessionKey } from '../lib/status';
 import type { PaneRef } from '../types';
@@ -57,4 +58,27 @@ export function UserMessageContent({ text, recordText }: { text: string; recordT
     {names.length > 0 && <span className="tx-thumbnails">{names.map((name, i) =>
       attachedFilename(name) ? <span key={name + i} className="tx-file"><FileText size={14} />{attachedFilename(name)}</span> : <Thumbnail key={name + i} name={name} index={i} />)}</span>}
   </>;
+}
+
+export function DraftAttachments({ images, remove }: { images: DraftImage[]; remove: (id: number) => void }) {
+  const { t } = useT();
+  return (
+    <ul className="attach-strip" aria-label={t('composer.attach')}>
+      {images.map((img, index) => !img.path ? <li key={img.id} className="attach-pending" aria-busy="true" /> : (
+        <li key={img.id} className={attachedFilename(img.path) ? 'attach-file' : undefined}>
+          {attachedFilename(img.path) ? <span title={attachedFilename(img.path)}><FileText size={16} />{attachedFilename(img.path)}</span> : img.preview ? <img src={img.preview} alt={t('composer.imageAlt')} /> :
+            <Thumbnail name={img.path.split(/[\\/]/).at(-1)!} index={index} />}
+          <button
+            type="button"
+            className="attach-remove"
+            aria-label={t('composer.removeImage')}
+            title={t('composer.removeImage')}
+            onClick={() => remove(img.id)}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
 }

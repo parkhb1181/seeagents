@@ -11,6 +11,12 @@ import { enqueue, queueEntries, savedQueueMode, saveQueueMode } from '../lib/ses
 import { NewSessionPane } from './NewSessionDialog';
 import { DEFAULT_SETTINGS } from '../state/defaults';
 import { SessionComposer } from './SessionComposer';
+import * as phone from '../lib/phone';
+import { PhoneWorkspace } from '../screens/PhoneWorkspace';
+import { readDraft, saveDraft } from '../lib/composerDraft';
+import { parseHash, parseOpenKey } from '../lib/route';
+import { phoneDraftPane } from '../lib/draftPane';
+import { ProviderField } from './SessionFields';
 
 const session = { ...allSessions(buildBoard()).find(s => s.provider === 'claude')!, status: 'idle' as const, root_status: undefined, needs: null, managed: true, writer: undefined } as unknown as Parameters<typeof SessionComposer>[0]['session'];
 const key = 'claude:' + session.id;
@@ -82,6 +88,94 @@ it.each(['modEnter', 'shiftEnter'] as const)('uses %s from the folder field and 
   expect(api.newSession).not.toHaveBeenCalled();
   await press({ [modifier]: true });
   expect(api.newSession).toHaveBeenCalledOnce();
+});
+
+it('reopens the phone draft after leaving the form and drops it on discard', async () => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  vi.stubGlobal('location', new URL('https://phone.test'));
+  const host = (desktop: string) => ({ desktop, key: btoa(desktop.repeat(32)), device: 'phone', name: 'phone', via: 'lan' });
+  const pairing = vi.spyOn(phone, 'loadCreds').mockReturnValue(host('A'));
+  vi.spyOn(app, 'usePhoneApprovals').mockReturnValue({ approvals: [], verified: true });
+  const settings = app.useSettings;
+  vi.spyOn(app, 'useSettings').mockImplementation(() => ({ ...settings(), loaded: true }));
+  vi.spyOn(app, 'useDashboard').mockReturnValue({ loading: false } as ReturnType<typeof app.useDashboard>);
+  vi.spyOn(app, 'useBoard').mockReturnValue({ data: buildBoard(), loading: false } as ReturnType<typeof app.useBoard>);
+  vi.spyOn(app, 'useData').mockImplementation(() => ({ board: app.useBoard(), dashboard: app.useDashboard() }));
+  Object.assign(window, { dispatchEvent: vi.fn() });
+  Object.assign(document, { querySelector: () => null });
+  vi.stubGlobal('history', { state: { phoneList: true }, back: vi.fn(), pushState: (_: unknown, __: string, hash: string) => { location.hash = hash; } });
+  const open = async () => {
+    location.hash = '#/';
+    await act(async () => { view = create(<PhoneWorkspace openParam={null} />); });
+    const button = view.root.findAllByType('button').find(b => b.children.join('') === 'New session')!;
+    expect(button.props.disabled).toBeFalsy();
+    await act(async () => button.props.onClick());
+    const key = parseHash(location.hash).open;
+    await act(async () => { view.update(<PhoneWorkspace openParam={key} />); });
+    return parseOpenKey(key)!.id;
+  };
+  const id = await open();
+  saveDraft('claude:existing', 'keep', []);
+  await act(async () => view.root.findByType(ProviderField).props.onChange('codex'));
+  await act(async () => view.root.findByType('textarea').props.onChange({ target: { value: 'unfinished' } }));
+  await act(async () => view.unmount());
+  pairing.mockReturnValue(host('B'));
+  expect(phoneDraftPane('claude').id).not.toBe(id);
+  pairing.mockReturnValue(host('A'));
+  expect(await open()).toBe(id);
+  expect(view.root.findByType(ProviderField).props.value).toBe('codex');
+  expect(view.root.findByType('textarea').props.value).toBe('unfinished');
+  await act(async () => view.root.findByType(NewSessionPane).props.onClose());
+  expect(readDraft(id)).toBeUndefined();
+  expect(savedValue('options:' + id)).toBeUndefined();
+  await act(async () => view.unmount());
+  const empty = await open();
+  expect(empty).not.toBe(id);
+  expect(savedValue('options:' + empty)).toBeUndefined();
+  await act(async () => view.root.findByType('textarea').props.onChange({ target: { value: '  ' } }));
+  expect(readDraft(empty)).toBeUndefined();
+  expect(readDraft('claude:existing')?.text).toBe('keep');
+});
+
+it('keeps phone attachments when editing a restored new session and includes them on send', async () => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  vi.spyOn(app, 'useDashboard').mockReturnValue({ loading: false } as ReturnType<typeof app.useDashboard>);
+  const id = 'draft:with-image';
+  const image = { id: 1, path: '/attachments/photo.png', preview: '' };
+  saveDraft(id, '', [image]);
+  await act(async () => {
+    view = create(<NewSessionPane draftId={id} folders={['/w']} focused initialProvider="claude" onClose={vi.fn()} onOpen={onSwitch} />);
+  });
+  await act(async () => view.root.findByType('textarea').props.onChange({ target: { value: 'look' } }));
+  expect(readDraft(id)?.images).toEqual([image]);
+  expect(phoneDraftPane('claude').id).toBe(id);
+  await act(async () => view.root.findByProps({ 'data-start': true }).props.onClick());
+  expect(api.newSession).toHaveBeenCalledWith(expect.objectContaining({ prompt: 'look\n\n[Attached image: /attachments/photo.png]' }));
+  expect(readDraft(id)).toBeUndefined();
+  expect(phoneDraftPane('claude').id).not.toBe(id);
+});
+
+it('follows only the desktop privacy mode on the normal phone settings poll', async () => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  location.hash = '#/temporary';
+  Object.assign(document, { documentElement: { dataset: {}, classList: { toggle: vi.fn() } } });
+  const read = vi.spyOn(api, 'getSettings').mockResolvedValue(DEFAULT_SETTINGS);
+  const write = vi.spyOn(api, 'patchSettings');
+  let ctx!: ReturnType<typeof app.useSettings>;
+  function Probe() { ctx = app.useSettings(); return null; }
+  await act(async () => { view = create(<app.AppProviders><Probe /></app.AppProviders>); });
+  await act(async () => ctx.patch({ theme: 'dark', sendKey: 'modEnter' }));
+  for (const localSessionsOnly of [true, false]) {
+    read.mockResolvedValue({ privacy: { localSessionsOnly }, theme: 'light', sendKey: 'enter' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+    expect(ctx.settings.privacy.localSessionsOnly).toBe(localSessionsOnly);
+    await act(async () => ctx.patch({ privacy: { localSessionsOnly: !localSessionsOnly, mask: true } }));
+    expect(ctx.settings.privacy.localSessionsOnly).toBe(localSessionsOnly);
+    expect(ctx.settings.privacy.mask).toBe(true);
+    expect(ctx.settings.theme).toBe('dark');
+    expect(ctx.settings.sendKey).toBe('modEnter');
+  }
+  expect(write).not.toHaveBeenCalled();
 });
 
 it('polls phone sharing and never writes a stale list back with another edit', async () => {

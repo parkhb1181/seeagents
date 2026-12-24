@@ -98,6 +98,12 @@ function readLocal(key: string): DeepPartial<Settings> | undefined {
   }
 }
 
+function phonePreferences(patch: DeepPartial<Settings>) {
+  if (patch.privacy?.localSessionsOnly === undefined) return patch;
+  const { localSessionsOnly: _mode, ...privacy } = patch.privacy;
+  return { ...patch, privacy };
+}
+
 function preferences(saved: DeepPartial<Settings>) {
   return {
     phoneSessions: saved.phoneSessions ?? [],
@@ -125,7 +131,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('hashchange', change);
   }, []);
   const [initialOverrides] = useState<DeepPartial<Settings>>(() =>
-    phone ? readLocal(phoneStorageKey(PHONE_OVERRIDES_KEY)) ?? {} : {});
+    phone ? phonePreferences(readLocal(phoneStorageKey(PHONE_OVERRIDES_KEY)) ?? {}) : {});
   const [settings, setSettings] = useState<Settings>(() => phone
     ? deepMerge(DEFAULT_SETTINGS, initialOverrides) : DEFAULT_SETTINGS);
   const [meta, setMeta] = useState<Meta | null>(null);
@@ -173,7 +179,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
         if (store.current === 'phone') {
           const overrides = readLocal(phoneStorageKey(PHONE_OVERRIDES_KEY));
           const legacy = !overrides && readLocal(LOCAL_KEY);
-          phoneOverrides.current = overrides ?? legacyPhonePreferences(legacy || undefined, confirmed.current);
+          phoneOverrides.current = overrides ? phonePreferences(overrides) : legacyPhonePreferences(legacy || undefined, confirmed.current);
           if (legacy) {
             try {
               localStorage.setItem(phoneStorageKey(PHONE_OVERRIDES_KEY), JSON.stringify(phoneOverrides.current));
@@ -239,9 +245,12 @@ export function AppProviders({ children }: { children: ReactNode }) {
   );
   useEffect(() => {
     if (!observedPreferences) return;
-    const { redactSecrets: observedRedaction, theme, sendKey } = observedPreferences;
-    if (store.current === 'remote') {
-      const { phoneSessions, localSessionsOnly } = observedPreferences;
+    const { redactSecrets: observedRedaction, theme, sendKey, localSessionsOnly } = observedPreferences;
+    if (store.current === 'phone') {
+      confirmed.current = deepMerge(confirmed.current, { privacy: { localSessionsOnly } });
+      setSettings(s => s.privacy.localSessionsOnly === localSessionsOnly ? s : deepMerge(s, { privacy: { localSessionsOnly } }));
+    } else if (store.current === 'remote') {
+      const { phoneSessions } = observedPreferences;
       confirmed.current = deepMerge(confirmed.current, { phoneSessions, privacy: { localSessionsOnly } });
       const followMode = pending.current?.privacy?.localSessionsOnly === undefined &&
         saving.current?.privacy?.localSessionsOnly === undefined;
@@ -358,6 +367,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
 
   const patch = useCallback(
     ({ phoneSessions: _list, ...partial }: DeepPartial<Settings>) => {
+      if (store.current === 'phone') partial = phonePreferences(partial);
       setSettings((s) => deepMerge(s, partial));
       pending.current = deepMerge(pending.current ?? {}, partial);
       clearTimeout(timer.current);

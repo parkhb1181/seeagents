@@ -1259,6 +1259,8 @@ mod tests {
             ("claude-sonnet-5", Some(Default1m)),
             ("claude-haiku-5-5", Some(Default1m)),
             ("claude-opus-5-5", Some(Default1m)),
+            ("claude-opus-5-6", Some(Default1m)),
+            ("claude-sonnet-5-6", Some(Default1m)),
             ("claude-opus-4-7-20260101", Some(Default1m)),
             ("claude-opus-4-6", Some(Optional1m)),
             ("claude-sonnet-4-6", Some(Optional1m)),

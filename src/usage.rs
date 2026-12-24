@@ -80,6 +80,7 @@ pub fn price(model: &str) -> Option<[f64; 4]> {
         ("fable-5-1", 10.0, 50.0, 1.0),
         ("mythos-5-1", 10.0, 50.0, 1.0),
         ("fable-5", 10.0, 50.0, 1.0),
+        ("opus-5-6", 4.0, 20.0, 0.20),
         ("opus-5-5", 4.0, 20.0, 0.20),
         ("opus-5", 5.0, 25.0, 0.50),
         ("opus-4-8", 5.0, 25.0, 0.50),
@@ -88,6 +89,7 @@ pub fn price(model: &str) -> Option<[f64; 4]> {
         ("opus-4-5", 5.0, 25.0, 0.50),
         ("opus-4-1", 15.0, 75.0, 1.50),
         ("opus-4", 15.0, 75.0, 1.50),
+        ("sonnet-5-6", 2.0, 10.0, 0.10),
         ("sonnet-5-5", 2.0, 10.0, 0.10),
         ("sonnet-5", 2.0, 10.0, 0.20),
         ("sonnet-4-6", 3.0, 15.0, 0.30),
@@ -117,6 +119,7 @@ fn family(model: &str, prefix: &str) -> bool {
 /// Sources: https://developers.openai.com/api/docs/pricing and
 /// https://ai.google.dev/gemini-api/docs/pricing (standard text, <=200k Gemini prompts).
 const OTHER_TABLE: &[(&str, f64, f64, f64)] = &[
+    ("gpt-6.3-astra", 8.0, 40.0, 0.40),
     ("gpt-6.2-astra", 8.0, 40.0, 0.40),
     ("gpt-6.2-sol", 2.0, 10.0, 0.10),
     ("gpt-6.1-sol", 2.0, 10.0, 0.10),
@@ -627,6 +630,8 @@ mod tests {
     #[test]
     fn prices_known_models_only() {
         assert_eq!(price("claude-opus-5-5"), Some([4.0, 20.0, 5.0, 0.20]));
+        assert_eq!(price("claude-opus-5-6"), Some([4.0, 20.0, 5.0, 0.20]));
+        assert_eq!(price("claude-sonnet-5-6"), Some([2.0, 10.0, 2.5, 0.10]));
         assert_eq!(price("claude-sonnet-4-5-20250929").map(|p| p[0]), Some(3.0));
         assert_eq!(price("claude-opus-4-20250514").map(|p| p[1]), Some(75.0));
         assert_eq!(price("claude-opus-4-5-20251101").map(|p| p[1]), Some(25.0));
@@ -660,6 +665,10 @@ mod tests {
         assert_eq!(
             price_for("claude-opus-5-5", none).map(|p| p.1),
             Some("list")
+        );
+        assert_eq!(
+            price_for("gpt-6.3-astra", none),
+            Some(([8.0, 40.0, 10.0, 0.40], "list"))
         );
         assert_eq!(
             price_for("gpt-6.2-sol", none),

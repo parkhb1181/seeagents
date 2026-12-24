@@ -155,6 +155,7 @@
     "archiveFinished": "Archive all unpinned finished sessions ({n})",
     "archiveEmpty": "No archived sessions",
     "clearSelection": "Clear selection",
+    "exportMarkdown": "Export as Markdown",
     "openFolder": "Open folder",
     "pinDrop": "Drop here to pin",
     "searchAll": "Search conversations for “{q}”",

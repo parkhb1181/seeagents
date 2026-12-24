@@ -7,7 +7,7 @@ import { useT } from '../i18n';
 import { dateFormat, maskEmails } from '../lib/format';
 import { FolderHeading, type ChangeFolder, type FolderMode } from './FolderHeading';
 import { Menu } from './Menu';
-import { SessionNameInput, sessionMenuItems, openSessionFolder } from './SessionMenu';
+import { SessionNameInput, sessionMenuItems } from './SessionMenu';
 import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
 import { Dialog, ProviderMark } from './ui';
 import { projectKey, sessionKey } from '../lib/status';
@@ -184,10 +184,10 @@ export function HistorySessionRow({ item, paneNo, onOpen, onOpenNew, stack = fal
         ...sessionMenuItems(t, item, m, {
           update: change => update(key, change),
           rename: () => setRenaming(true),
-          openFolder: phoneMode() || stack ? undefined : () => openSessionFolder(item, setError),
+          reportLocalError: phoneMode() || stack ? undefined : setError,
         }),
       ]} />}
-      {error && <Dialog title={t('sidebar.openFolder')} onClose={() => setError(null)}><InlineError>{error}</InlineError></Dialog>}
+      {error && <Dialog title={t('ev.error')} onClose={() => setError(null)}><InlineError>{error}</InlineError></Dialog>}
     </li>
   );
 }

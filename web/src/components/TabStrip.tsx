@@ -16,7 +16,7 @@ import { popoverPosition } from '../lib/popover';
 import type { BoardProvider, BoardSession, HistoryItem, LayoutPane, PaneRef, TerminalRef } from '../types';
 import { Dialog, ProviderMark, StatusDot } from './ui';
 import { Menu, MenuItemButton, navigateMenu } from './Menu';
-import { SessionNameInput, sessionMenuItems, openSessionFolder } from './SessionMenu';
+import { SessionNameInput, sessionMenuItems } from './SessionMenu';
 import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
 import type { ArchiveSession } from '../lib/archive';
 import './tabs.css';
@@ -228,7 +228,7 @@ export function TabStrip(props: TabStripProps) {
                 ...sessionMenuItems(t, session, m, {
                   update: change => update(key, change),
                   rename: () => setRenaming(session),
-                  openFolder: phoneMode() ? undefined : () => openSessionFolder(session, setFolderError),
+                  reportLocalError: phoneMode() ? undefined : setFolderError,
                 }),
                 { key: 'close', label: t('tabs.close', { title }), separator: true, onSelect: () => onClose(i) },
               ]} />}
@@ -250,7 +250,7 @@ export function TabStrip(props: TabStripProps) {
       {props.onArrange && props.panes.length > 1 && <IconButton className="tab-arrange" label={t('tabs.arrange')} onClick={props.onArrange}>
         <Grid2X2 size={16} aria-hidden="true" />
       </IconButton>}
-      {folderError && <Dialog title={t('sidebar.openFolder')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
+      {folderError && <Dialog title={t('ev.error')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
     </div>
   );
 }

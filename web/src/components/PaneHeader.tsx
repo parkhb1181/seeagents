@@ -1,5 +1,5 @@
 import { agentNames, handoffTargets } from '../lib/conversations';
-import { SessionNameInput } from './SessionMenu';
+import { exportSessionItem, SessionNameInput } from './SessionMenu';
 import { SessionLabel } from './SessionLabel';
 import { IconButton } from './common';
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
@@ -183,6 +183,9 @@ export function PaneHeader({
   ) : [];
   const viewItems = compact ? paneViewItems(viewActions, t) : [];
   const moreItems = [{ key: 'rename', label: t('sidebar.rename'), onSelect: beginRename }, ...viewItems, ...copyItems.map((item, i) => (i === 0 && viewItems.length ? { ...item, separator: true } : item))];
+  if (!mobile && hasTranscript) {
+    moreItems.push(exportSessionItem(t, paneRef, text => setNotice({ tone: 'error', text })));
+  }
   if (handoff) {
     const targets = handoffTargets(paneRef.provider, providers);
     for (const target of targets) {

@@ -2,6 +2,7 @@ import { SegmentedControl, InlineError, Button } from './common';
 import { useMemo, useState } from 'react';
 import { Download } from 'lucide-react';
 import { api } from '../api';
+import { downloadBlob } from '../lib/actions';
 import { usePoll } from '../lib/poll';
 import { shareSnapshot } from '../lib/share';
 import { useT } from '../i18n';
@@ -177,11 +178,7 @@ function UsageStatistics() {
       [csvText(r.day), csvText(r.provider), csvText(r.model), csvText(r.project), r.input, r.output, r.cache_write, r.cache_read, r.cost?.toFixed(4) ?? '', r.price_source ?? ''].join(','),
     );
     const blob = new Blob([notice ? `# ${notice}\n` : '', [head, ...body].join('\n')], { type: 'text/csv' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `seeagents-usage-${days}d.csv`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+    downloadBlob(blob, `seeagents-usage-${days}d.csv`);
   };
   const selectedIndex = byDay.findIndex(d => d.day === selectedDay);
   const selected = byDay[Math.max(0, selectedIndex)];

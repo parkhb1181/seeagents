@@ -173,7 +173,7 @@ settings that did not take effect; sending them again tries again.
 | Field | Allowed | Effect in the backend |
 |---|---|---|
 | `language` | `system` `ko` `en` `ja` `zh-CN` | default `lang` of advisor text |
-| `theme`, `defaultView`, `trayIcon`, `clock`, `privacy.mask`, `sessions.restoreLayout`, `updates.channel` | see defaults | stored for the UI / shell |
+| `theme`, `defaultView`, `trayIcon`, `clock`, `sessions.restoreLayout`, `updates.channel` | see defaults | stored for the UI / shell |
 | `sendKey` | `enter` (default) `shiftEnter` `modEnter` | message shortcut in the UI. `modEnter` uses Cmd+Enter on macOS and Ctrl+Enter elsewhere. Alt+Enter always inserts a newline. |
 | `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 16 session `{provider,id}` or terminal `{provider:"terminal",id,cwd}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
 | `layout.rows`, `sizes`, `heights` | arrays of positive integers, omitted when empty | `rows` gives the number of panes per column and sums to the pane count (default one per column). `sizes` has one width per column and `heights` one height per pane. Weights are 1–10000 and default to equal. |
@@ -199,7 +199,8 @@ settings that did not take effect; sending them again tries again.
 | `prices` | array of up to 40 objects `{model,input,output,cacheWrite?,cacheRead?}` | USD per million tokens; longest model prefix wins. Optional cache rates default to input. |
 | `notifications.quietHours` | `{enabled, start, end}` | `enabled` is boolean. Start and end are local times in `HH:MM` format. |
 | `refresh.quota` | `"adaptive"` or `60` `120` `300` `900` `1800` (seconds) | background quota refresh interval; adaptive = 10 min while the API is in use, 15 min otherwise; an account that answers 429 is left alone for 15 min, doubling up to 2 h |
-| `privacy.redactSecrets` | bool | controls masking on board and transcript-event paths. See Redaction for the legacy list and detail exceptions. |
+| `privacy.mask` | bool | hides identifying details in the UI and masks email addresses in Markdown exports |
+| `privacy.redactSecrets` | bool | controls masking on board, transcript events and Markdown exports. See Redaction for the legacy list and detail exceptions. |
 | `privacy.telemetry` | must be `false` | there is no telemetry |
 | `updates.auto` | bool | toggles the desktop shell's background update check/download and stores the backend updater preferences |
 
@@ -339,6 +340,16 @@ are oldest first and use the event fields below. Pass the returned `next_before`
 until it is null. `limit` defaults to 400 (range 1–400). A page can include extra events to
 keep one source record together. For repeated reads of the same page, send its `ETag` in
 `If-None-Match` to receive `304` when unchanged. Missing sessions return `404 session_not_found`.
+
+### `GET /api/sessions/{provider}/{id}/export`
+
+Downloads the full recorded transcript for the same session ID as `/events`, oldest first.
+The authenticated local response uses `text/markdown; charset=utf-8`, an attachment filename
+of the form `seeagents-<provider>-<id>.md` and `Cache-Control: no-store`. It includes session
+metadata, messages, tool calls and results (which may be clipped), and attachment names
+instead of file contents. Unreadable portions are flagged in the file. The same secret
+redaction as `/events` applies, with additional email masking when `privacy.mask` is on.
+Missing sessions return `404 session_not_found`. Unavailable over phone RPC.
 
 ### `GET /api/sessions/{provider}/{id}/subagents/{agent_id}`
 Newest 400 events of one subagent transcript, redacted. `provider`: `claude` | `codex`.

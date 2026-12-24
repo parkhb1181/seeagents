@@ -86,6 +86,18 @@ pub fn native_open(provider: &str, id: &str) -> bool {
         .contains_key(&native_id(provider, id))
 }
 
+/// Restore only an existing CLI. A native ticket cannot spawn a process on attach.
+pub(crate) fn native_ticket(provider: &str, id: &str) -> Option<(String, String)> {
+    let term = native_id(provider, id);
+    let cwd = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&term)?
+        .cwd
+        .clone();
+    Some((issue(term.clone(), cwd), term))
+}
+
 pub fn open_native(id: &str, cwd: &Path, command: CommandBuilder) -> Result<(), String> {
     open_with_shell(id, cwd, move |pty, _| {
         pty.spawn_command(command).map_err(|e| e.to_string())

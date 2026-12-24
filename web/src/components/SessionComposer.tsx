@@ -1,15 +1,15 @@
-import { Thumbnail } from './MessageImages';
+import { DraftAttachments } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
-import { CornerDownLeft, FileText, Plus, Sparkles, Square, SquareArrowOutUpRight, X } from 'lucide-react';
+import { CornerDownLeft, Plus, Sparkles, Square, SquareArrowOutUpRight, X } from 'lucide-react';
 import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, watchQueue, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
 import { VoiceInput } from './VoiceInput';
 import { phoneMode } from '../lib/phone';
 import { handleMessageEnter, SEND_KEYS } from '../lib/sendKey';
-import { attachedFilename, imageForUpload, attachmentLines, MAX_FILE_BYTES, PHONE_MAX_BYTES } from '../lib/attach';
+import { imageForUpload, attachmentLines, MAX_FILE_BYTES, PHONE_MAX_BYTES } from '../lib/attach';
 import { useT, type TKey } from '../i18n';
 import { sessionKey } from '../lib/status';
 import { useSessionMeta, useSettings } from '../state/app';
@@ -1113,25 +1113,7 @@ export const SessionComposer = memo(function SessionComposer({
             {!onPhone && <kbd>Tab</kbd>}
           </button>
         )}
-        {(images.length > 0 || attaching > 0) && (
-          <ul className="attach-strip" aria-label={t('composer.attach')}>
-            {images.map((img) => !img.path ? <li key={img.id} className="attach-pending" aria-busy="true" /> : (
-              <li key={img.id} className={attachedFilename(img.path) ? 'attach-file' : undefined}>
-                {attachedFilename(img.path) ? <span title={attachedFilename(img.path)}><FileText size={16} />{attachedFilename(img.path)}</span> : img.preview ? <img src={img.preview} alt={t('composer.imageAlt')} /> :
-                  <Thumbnail name={img.path.split(/[\\/]/).at(-1)!} index={images.indexOf(img)} />}
-                <button
-                  type="button"
-                  className="attach-remove"
-                  aria-label={t('composer.removeImage')}
-                  title={t('composer.removeImage')}
-                  onClick={() => setImages((l) => l.filter((x) => x.id !== img.id))}
-                >
-                  <X size={12} aria-hidden="true" />
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
+        {images.length > 0 && <DraftAttachments images={images} remove={id => setImages(list => list.filter(i => i.id !== id))} />}
       </div>
       <div className={`composer-box${locked ? ' locked' : ''}${bash ? ' bash' : ''}`}>
         {shown.length > 0 && (

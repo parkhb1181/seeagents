@@ -37,11 +37,13 @@ export function TerminalDrawer({ pane, native, onQueuedNativeSent, onCollapse }:
   const endedEarly = useRef(false);
   const box = useRef<HTMLDivElement>(null);
   const nativeMode = Boolean(native);
+  const [attachedNative, setAttachedNative] = useState(false);
   const [connectError, setConnectError] = useState('');
   const connect = useCallback(
     () =>
       (nativeMode ? api.nativeTerminal(pane.provider, pane.id) : api.terminalTicket(pane.provider, pane.id)).then((r) => {
         setConnectError('');
+        setAttachedNative(Boolean(r.term?.startsWith('native-')));
         if (r.term) termId.current = r.term;
         if (r.term && endedEarly.current) void api.closeTerminal(r.term).catch(() => undefined);
         return r;
@@ -90,7 +92,7 @@ export function TerminalDrawer({ pane, native, onQueuedNativeSent, onCollapse }:
     setEnding(true);
     setEndError(null);
     try {
-      if (nativeMode && !termId.current) { endedEarly.current = true; onCollapse(); return; }
+      if (!termId.current && (nativeMode || !connectError)) { endedEarly.current = true; onCollapse(); return; }
       await api.closeTerminal(termId.current ?? sessionTermId(pane.provider, pane.id));
       onCollapse();
     } catch (error) {
@@ -152,7 +154,7 @@ export function TerminalDrawer({ pane, native, onQueuedNativeSent, onCollapse }:
         <TerminalPanel
           connect={connect}
           connKey={`${pane.provider}:${pane.id}`}
-          nativeCommand={native} onQueuedNativeSent={onQueuedNativeSent} resume={native ? undefined : pane}
+          nativeCommand={native} onQueuedNativeSent={onQueuedNativeSent} resume={nativeMode || attachedNative ? undefined : pane}
           actions={
             <>
               <IconButton label={t('terminal.collapse')} onClick={onCollapse}>

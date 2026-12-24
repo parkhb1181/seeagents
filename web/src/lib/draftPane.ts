@@ -1,5 +1,6 @@
 import type { BoardProvider, LayoutPane, PaneRef } from '../types';
 import { saveDraft } from './composerDraft';
+import { phoneMode } from './phone';
 import type { DraftPicks, PermPicks } from './perm';
 import { newReceiptId, savedValue, saveValue } from './recoveryStorage';
 
@@ -10,7 +11,18 @@ export function newDraftPane(provider: BoardProvider): PaneRef {
   return { provider, id: 'draft:' + newReceiptId() };
 }
 
+// Recovery storage is scoped to the phone's pairing with this desktop.
+const PHONE_DRAFT = 'phone:new-session';
+export function phoneDraftPane(provider: BoardProvider): PaneRef {
+  return savedValue<PaneRef>(PHONE_DRAFT) ?? newDraftPane(provider);
+}
+
+export function rememberPhoneDraft(id: string, provider: BoardProvider) {
+  saveValue(PHONE_DRAFT, { id, provider });
+}
+
 export function clearNewSessionDraft(id: string) {
+  if (phoneMode() && savedValue<PaneRef>(PHONE_DRAFT)?.id === id) saveValue(PHONE_DRAFT);
   saveDraft(id, '', []);
   saveValue('options:' + id);
   saveValue('folder:' + id);

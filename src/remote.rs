@@ -2969,6 +2969,7 @@ mod tests {
             ("POST", "/api/sessions/claude/abc/git/commit"),
             ("POST", "/api/sessions/claude/abc/git/push"),
             ("POST", "/api/sessions/claude/abc/terminal"),
+            ("POST", "/api/sessions/claude/abc/native-terminal"),
             ("POST", "/api/terminal/ticket"),
             ("DELETE", "/api/terminal/term-1"),
             ("POST", "/api/attachments?x=1"),
@@ -4097,13 +4098,17 @@ mod tests {
     async fn settings_only_return_phone_preferences() {
         let remote = Remote::in_memory();
         remote.lock().dispatch = Some((Router::new().route("/api/settings", get(|| async {
-            Json(json!({"language":"ko", "theme":"dark", "externalNotify":{"url":"fixture"}, "unknown":"private"}))
+            Json(json!({"language":"ko", "theme":"dark", "privacy":{"localSessionsOnly":true},
+                "phoneSessions":["claude:private"], "externalNotify":{"url":"fixture"}, "unknown":"private"}))
         })), "127.0.0.1:4747".parse().unwrap()));
         let (code, prefs) = remote
             .dispatch("GET", "/api/settings?x=1", Value::Null)
             .await;
         assert_eq!(code, 200);
-        assert_eq!(prefs, json!({"language":"ko", "theme":"dark"}));
+        assert_eq!(
+            prefs,
+            json!({"language":"ko", "theme":"dark", "privacy":{"localSessionsOnly":true}})
+        );
     }
 
     #[tokio::test]

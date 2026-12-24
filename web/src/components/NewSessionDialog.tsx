@@ -11,7 +11,9 @@ import type { BoardProvider } from '../types';
 import { ArrowUp, CornerDownLeft, Settings2, X } from 'lucide-react';
 import { newTerminalRef } from '../lib/terminals';
 import { readDraft, saveDraft, watchDraft } from '../lib/composerDraft';
-import { clearNewSessionDraft, draftFolder, draftPicks } from '../lib/draftPane';
+import { clearNewSessionDraft, draftFolder, draftPicks, rememberPhoneDraft } from '../lib/draftPane';
+import { attachmentLines } from '../lib/attach';
+import { DraftAttachments } from './MessageImages';
 import { savedValue, saveValue } from '../lib/recoveryStorage';
 import { startSession } from '../lib/startSession';
 import { useUnsaved } from '../lib/useUnsaved';
@@ -73,7 +75,10 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   useEffect(() => {
     if (autoFolder.current && folders[0]) { setCwd(folders[0]); autoFolder.current = false; }
   }, [folders]);
-  const [prompt, setPrompt] = useState(() => readDraft(draftId)?.text ?? '');
+  const [restored] = useState(() => readDraft(draftId));
+  const [prompt, setPrompt] = useState(restored?.text ?? '');
+  const [images, setImages] = useState(phoneMode() ? restored?.images ?? [] : []);
+  const hasContent = Boolean(prompt.trim() || images.length);
   // The saved draft was read only after this opened (see `onRecoveryKey`).
   useEffect(() => watchDraft(draftId, () => setPrompt(readDraft(draftId)?.text ?? '')), [draftId]);
   // Without its request id a start repeated after a restart could run twice.
@@ -109,14 +114,17 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   // A branch name from the first words of the message until the user types one.
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
   const startLock = useRef(false);
+  const emptyPhoneDraft = phoneMode() && !hasContent;
   useEffect(() => {
+    if (emptyPhoneDraft) { clearNewSessionDraft(draftId); return; }
+    if (phoneMode()) rememberPhoneDraft(draftId, provider);
     saveValue('options:' + draftId, { configuring, picked: permission.draft, permissions: permission.inherited, provider, choice, cwd, terminal, useWorktree, branch, base, account: pickedAccount, created });
-  }, [draftId, configuring, permission.draft, provider, choice, cwd, terminal, useWorktree, branch, base, pickedAccount, created]);
+  }, [draftId, emptyPhoneDraft, configuring, permission.draft, provider, choice, cwd, terminal, useWorktree, branch, base, pickedAccount, created]);
   useEffect(() => {
     if (focused) (configuring ? pane.current : input.current)?.focus({ preventScroll: true });
   }, [focused, configuring]);
   const canStart = enabled && !busy && (terminal ? Boolean(cwd.trim()) : providers.includes(provider)
-    && permission.ready && readyList !== undefined && (configuring || Boolean(prompt.trim())) && (!phoneMode() || folders.includes(cwd))
+    && permission.ready && readyList !== undefined && (configuring || hasContent) && (!phoneMode() || folders.includes(cwd))
     && !setupRunning && (!useWorktree || Boolean(created || repo)));
   const start = async () => {
     if (startLock.current || !canStart) return;
@@ -145,13 +153,13 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
           return;
         }
       }
-      if (!prompt.trim()) {
+      if (!hasContent) {
         setConfiguring(false);
         return;
       }
       const chosen = startChoice(choice);
       const r = await startSession(draftId, {
-        provider, cwd: target || null, prompt,
+        provider, cwd: target || null, prompt: images.length ? `${prompt}\n\n${attachmentLines(images.map(i => i.path))}`.trim() : prompt,
         ...chosen,
         permission: permission.picks,
         ...(account ? { account } : {}),
@@ -245,10 +253,20 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
       <div className="draft-composer">
         {error && <InlineError>{t('common.failed', { msg: WT_ERR[error] ? t(WT_ERR[error]) : error })}</InlineError>}
         {unsaved && !terminal && <p className="inline-error small" role="status">{t('common.unsaved')}</p>}
+        {images.length > 0 && <DraftAttachments images={images} remove={id => {
+          if (busy) return;
+          const next = images.filter(i => i.id !== id);
+          setImages(next);
+          saveDraft(draftId, prompt, next);
+        }} />}
         {!terminal && <textarea ref={input} className="draft-input" rows={2} value={prompt} readOnly={busy}
           aria-label={t('library.firstMessage')} placeholder={t('library.firstMessagePlaceholder')}
           onKeyDown={e => handleMessageEnter(e, settings.sendKey, start, { newSession: true })}
-          onChange={e => { setPrompt(e.target.value); saveDraft(draftId, e.target.value, []); }}
+          onChange={e => {
+            const text = e.target.value;
+            setPrompt(text);
+            saveDraft(draftId, phoneMode() && !text.trim() && !images.length ? '' : text, images);
+          }}
           />}
         <div className="draft-controls">
           {!configuring && <button type="button" className="draft-config-btn" aria-expanded={false}

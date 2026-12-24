@@ -2263,7 +2263,6 @@ fn plan(t: &Thread, choice: &Choice) -> Plan {
 /// Start a turn, join the running one with `turn/steer`, or queue the message
 /// behind it. A failure tells a refused message from one Codex may still have taken.
 async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), StartFailed> {
-    clear_error(CODEX, thread);
     let plan = {
         let mut st = state();
         match st.threads.get_mut(thread) {
@@ -2294,6 +2293,7 @@ async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), Sta
         }
         Plan::Steer(id) => id,
     };
+    clear_error(CODEX, thread);
     live::sent(CODEX, thread, prompt);
     match request(
         "turn/steer",
@@ -2375,6 +2375,7 @@ async fn start_turn(
             "Not sent: the schedule of this message was deleted, turned off or changed.".into(),
         ))
     } else {
+        clear_error(CODEX, thread);
         request(
             "turn/start",
             turn_params(thread, prompt, choice),
@@ -2427,7 +2428,9 @@ async fn start_turn(
                 set_busy(CODEX, thread, false);
                 live::ended(CODEX, thread);
             }
-            set_error(CODEX, thread, &e);
+            if !forgotten || !reserved {
+                set_error(CODEX, thread, &e);
+            }
             start_queued(thread, next);
             Err(StartFailed {
                 message: e,

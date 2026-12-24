@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 
-it('restores the draft, uploaded image and unresolved sends after a window restart', async () => {
+function mockStorage() {
   const rows = new Map<string, string>([['seeagents.apiToken', 'fixture-login']]);
   const storage = {
     get length() { return rows.size; },
@@ -15,6 +15,41 @@ it('restores the draft, uploaded image and unresolved sends after a window resta
   vi.stubGlobal('localStorage', storage);
   vi.stubGlobal('location', new URL('http://127.0.0.1:4747'));
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({key: btoa('X'.repeat(32))})));
+  return rows;
+}
+
+it('moves only an uncertain send to the server-resolved fork for its receipt', async () => {
+  mockStorage();
+  const recovery = await import('./recoveryStorage');
+  await recovery.prepareRecovery();
+  const { createPendingOutbox } = await import('./live');
+  const box = createPendingOutbox(true);
+  const source = 'codex:source', target = 'codex:fork';
+  const old = { kind: 'user', offset: 200, index: 0, text: 'old', file: '', failed: false, timestamp: '' };
+  const id = box.add(source, 'fork', 'fork', [old]);
+  const pending = box.get()[0];
+  const row = { ...pending, key: target, cursor: undefined };
+  box.restore([pending], [row]);
+  expect(box.get()).toEqual([pending]);
+  expect(recovery.readRecoveryRows(source)).toEqual([pending]);
+  box.sent(id, source);
+  box.restore([pending], [row]);
+  expect(box.get()[0]).toMatchObject({ key: source, state: 'sent' });
+  expect(recovery.readRecoveryRows(source)).toMatchObject([{ state: 'sent' }]);
+  box.uncertain(id);
+  box.restore([row]);
+  expect(box.get()[0].key).toBe(source);
+  box.restore([pending], [row]);
+  expect(box.get()).toEqual([{ ...row, state: 'unconfirmed' }]);
+  expect(recovery.readRecoveryRows(source)).toEqual([]);
+  expect(recovery.readRecoveryRows(target)).toMatchObject([{ id, key: target }]);
+  box.reconcile(target, [{ ...old, offset: 1, text: 'fork', timestamp: new Date(pending.at).toISOString() }]);
+  expect(box.get()).toEqual([]);
+  expect(recovery.readRecoveryRows(target)).toEqual([]);
+});
+
+it('restores the draft, uploaded image and unresolved sends after a window restart', async () => {
+  const rows = mockStorage();
   const session = 'codex:restart';
   const draft = '아직 보내지 않은 초안';
   const body = '전송 확인을 기다리는 메시지';

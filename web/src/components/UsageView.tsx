@@ -143,7 +143,9 @@ function UsageStatistics() {
   const { settings, pricesApplied } = useSettings();
   const [days, setDays] = useState(30);
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
-  const { data, error, refresh } = usePoll(signal => api.getUsage(days, signal), 30_000, {
+  const { data, error, refresh } = usePoll(async signal => ({
+    ...await api.getUsage(days, signal), today: new Date().setHours(0, 0, 0, 0),
+  }), 30_000, {
     key: JSON.stringify([days, pricesApplied]), pauseWhenHidden: true, share: shareSnapshot,
   });
   const rows = data?.rows ?? null;
@@ -151,7 +153,8 @@ function UsageStatistics() {
   const count = skipped ? skipped.oversized + skipped.unparsable + skipped.unreadable_files : 0;
   const notice = count > 0 ? t('usage.partial', { n: count }) : '';
   const money = useMemo(() => new Intl.NumberFormat(lang, { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }), [lang]);
-  const byDay = useMemo(() => dailyTokens(rows, days), [rows, days]);
+  const today = data?.today;
+  const byDay = useMemo(() => dailyTokens(rows, days, new Date(today ?? Date.now())), [rows, days, today]);
 
   const { total, cost, unpriced } = useMemo(() => {
     const list = rows ?? [];

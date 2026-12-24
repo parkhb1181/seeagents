@@ -57,16 +57,23 @@ fn preserve_discovered_fields(account: &mut AccountRecord, previous: &AccountRec
         || account.last_synced_at < previous.last_synced_at
     {
         keep_last_reading(account, previous);
-    } else if previous.failed_sync_started_at > account.last_synced_at {
+    } else if previous.failed_sync_started_at > account.last_synced_at
+        && !other_email(account, previous)
+    {
         account.last_error.clone_from(&previous.last_error);
         account.failed_sync_started_at = previous.failed_sync_started_at;
     }
 }
 
-/// `agy` always has the same id: a late search can still carry the login used before.
+/// `agy` always has the same id, whoever is signed in.
+fn other_email(a: &AccountRecord, b: &AccountRecord) -> bool {
+    matches!((&a.email, &b.email), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
+}
+
+/// A late search can still carry the login used before. Only readings tell which came
+/// first: the saved login keeps failing once someone else signs in.
 fn late_other_login(account: &AccountRecord, saved: &AccountRecord) -> bool {
-    account.older_quota_than(saved)
-        && matches!((&account.email, &saved.email), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
+    other_email(account, saved) && account.last_synced_at < saved.last_synced_at
 }
 
 /// A late search needs evidence of a longer-lived login to replace the saved one.
@@ -986,6 +993,12 @@ mod tests {
         let saved = after(&[], Some(other)).await;
         assert_eq!(saved.email.as_deref(), Some("new@example.com"));
         assert_eq!(left(&saved), Some(80.0));
+        // The saved login failing because someone else signed in does not keep them out.
+        let mut switched = read(1, 10.0);
+        switched.email = Some("next@example.com".into());
+        let saved = after(&[failed(2)], Some(switched)).await;
+        assert_eq!(saved.email.as_deref(), Some("next@example.com"));
+        assert_eq!((left(&saved), saved.last_error), (Some(10.0), None));
     }
 
     #[tokio::test]

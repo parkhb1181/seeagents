@@ -26,6 +26,7 @@ export const DEFAULT_SETTINGS: Settings = {
     doneHideMinutes: 0,
     boardHours: 720,
     processProbe: true,
+    keepAwake: false,
     restoreLayout: true,
     autoCompact: true,
     compactIdleMinutes: 54,

@@ -135,6 +135,7 @@ pub struct SessionSettings {
     pub board_hours: u32,
     /// Look at the process table to tell running from stopped. Off = never report "stopped".
     pub process_probe: bool,
+    pub keep_awake: bool,
     pub restore_layout: bool,
     /// Sessions SeeAgents runs itself are let go after this long without a message.
     pub owned_idle_minutes: u32,
@@ -165,6 +166,7 @@ impl Default for SessionSettings {
             done_hide_minutes: 0,
             board_hours: 720,
             process_probe: true,
+            keep_awake: false,
             restore_layout: true,
             owned_idle_minutes: 60,
             owned_max: 8,
@@ -1290,7 +1292,7 @@ mod tests {
                 "sessions": {
                     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
                     "staleMinutes": 30, "doneHideMinutes": 0, "boardHours": 720,
-                    "processProbe": true, "restoreLayout": true,
+                    "processProbe": true, "keepAwake": false, "restoreLayout": true,
                     "ownedIdleMinutes": 60, "ownedMax": 8,
                     "autoCompact": true, "compactIdleMinutes": 54, "compactMinTokens": 200000,
                     "autoContinueOtherAccount": false, "promptSuggestions": true
@@ -1307,6 +1309,18 @@ mod tests {
             })
         );
         assert!(Settings::default().validate().is_ok());
+    }
+
+    #[test]
+    fn keep_awake_is_opt_in() {
+        let old = from_stored(&json!({"sessions": {"processProbe": false}}));
+        assert!(!old.sessions.keep_awake);
+        let enabled = apply_patch(&old, &json!({"sessions": {"keepAwake": true}})).unwrap();
+        assert!(from_stored(&enabled.to_value()).sessions.keep_awake);
+        assert_eq!(
+            apply_patch(&enabled, &json!({"sessions": {"keepAwake": false}})).unwrap(),
+            old
+        );
     }
 
     #[test]

@@ -696,6 +696,8 @@
     "export": "导出",
     "delegate": "自动跨模型委派",
     "delegateDesc": "Claude Code 和 Codex 会自动把审查和独立任务交给对方（只返回简短答复，选择剩余额度更多的一方）。开启时会在 ~/.claude 和 ~/.codex 写入技能文件，关闭时删除。",
+    "keepAwake": "智能体工作时防止电脑自动睡眠",
+    "keepAwakeDesc": "在 macOS 和 Windows 上，SeeAgents 执行任务时会阻止电脑自动睡眠。等待你输入时不生效，屏幕仍可自动关闭。",
     "suggest": "推荐下一条消息",
     "suggestDesc": "Claude 每轮回复结束后，在输入框上方显示可能的下一条消息。会多用少量额度。更改从下一条消息起生效。",
     "nReset": "额度恢复倒计时",

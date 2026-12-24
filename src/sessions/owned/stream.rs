@@ -1461,7 +1461,7 @@ async fn spawn(
                 .with_cwd(cwd);
             rec.key = pending_key(&token);
             registry::put(rec);
-            Some(run)
+            Some((run, crate::sessions::UnnamedTurn::start()))
         }
     };
 
@@ -1704,7 +1704,7 @@ struct Reader {
     /// The session the process holds, once known.
     watched: Option<String>,
     /// A new Antigravity conversation, held until it names itself.
-    unnamed: Option<Owned>,
+    unnamed: Option<(Owned, crate::sessions::UnnamedTurn)>,
     /// Initial permission picks, waiting for the CLI to name the session.
     pending_picks: perm::Picks,
     first_message: Option<live::UserMsg>,
@@ -1739,7 +1739,7 @@ impl Reader {
         let seen = parse_line(cli, line);
         if self.watched.is_none()
             && let Some(id) = seen.id
-            && let Some(run) = self.unnamed.take()
+            && let Some((run, _turn)) = self.unnamed.take()
         {
             // Before publishing the newly named conversation, keep the picks
             // that were used to start its process.

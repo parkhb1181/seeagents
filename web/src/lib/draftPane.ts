@@ -41,7 +41,7 @@ export function finishNewSessionDraft(id: string, sent: ComposerDraft) {
       const at = images.findIndex(i => i.path === image.path);
       if (at >= 0) images.splice(at, 1);
     }
-    if (text || images.length) {
+    if (text.trim() || images.length) {
       saveDraft(id, text, images);
       return true;
     }

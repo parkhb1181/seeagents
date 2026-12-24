@@ -16,6 +16,7 @@ import { PhoneWorkspace } from '../screens/PhoneWorkspace';
 import { readDraft, saveDraft } from '../lib/composerDraft';
 import { parseHash, parseOpenKey } from '../lib/route';
 import { phoneDraftPane } from '../lib/draftPane';
+import { DraftAttachments } from './MessageImages';
 import { ProviderField } from './SessionFields';
 
 const session = { ...allSessions(buildBoard()).find(s => s.provider === 'claude')!, status: 'idle' as const, root_status: undefined, needs: null, managed: true, writer: undefined } as unknown as Parameters<typeof SessionComposer>[0]['session'];
@@ -25,9 +26,10 @@ let view: ReactTestRenderer;
 let box: { value: string };
 const onSwitch = vi.fn();
 const message = (text: string) => ({ kind: 'message' as const, text, payload: { provider: 'claude' as const, session_id: session.id, cwd: '/w', prompt: text } });
-const mount = () => act(async () => {
+const makeOutbox = () => ({ add: vi.fn(() => 1), sent: vi.fn(), failed: vi.fn(), discard: vi.fn() });
+const mount = (outbox = makeOutbox()) => act(async () => {
   view = create(<SessionComposer session={session} activeRun={false} title="Fixture"
-    outbox={{ add: () => 1, sent: vi.fn(), failed: vi.fn(), discard: vi.fn() }} onSwitch={onSwitch}
+    outbox={outbox} onSwitch={onSwitch}
     getHistory={() => []} feed={createLiveStore()} refreshBoard={vi.fn()} />, {
     createNodeMock: element => element.type === 'textarea' ? box : { focus: () => {}, style: {}, querySelector: () => null, scrollIntoView: () => {} },
   });
@@ -138,12 +140,73 @@ it('reopens the phone draft after leaving the form and drops it on discard', asy
 });
 
 function openPhoneDraft(id: string, onOpen = onSwitch) {
-  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  return openDraft(id, true, onOpen);
+}
+
+function openDraft(id: string, mobile = false, onOpen = onSwitch) {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(mobile);
   vi.spyOn(app, 'useDashboard').mockReturnValue({ loading: false } as ReturnType<typeof app.useDashboard>);
   return act(async () => {
-    view = create(<NewSessionPane draftId={id} folders={['/w']} focused initialProvider="claude" onClose={vi.fn()} onOpen={onOpen} />);
+    view = create(<NewSessionPane draftId={id} folders={['/w']} focused initialProvider={mobile ? 'claude' : 'codex'} onClose={vi.fn()} onOpen={onOpen} />);
   });
 }
+
+it.each(['sent', 'edited', 'attachment'])('rechecks a new-session draft another tab changed (%s)', async change => {
+  const id = 'draft:stale-' + change;
+  saveDraft(id, 'first', []);
+  await openDraft(id);
+  const image = { id: 1, path: '/new.png', preview: '' };
+  const stored = change === 'sent' ? undefined : { text: change === 'edited' ? 'second' : 'first', images: change === 'attachment' ? [image] : [] };
+  saveValue('draft:' + id, stored);
+  await act(async () => view.root.findByProps({ 'data-start': true }).props.onClick());
+  expect(api.newSession).not.toHaveBeenCalled();
+  expect(view.root.findByType('textarea').props.value).toBe(stored?.text ?? '');
+  if (change === 'attachment') expect(view.root.findByType(DraftAttachments).props.images).toEqual([image]);
+  expect(readDraft(id)).toEqual(stored);
+});
+
+it('can start a desktop draft when storage is full', async () => {
+  await openDraft('draft:full');
+  vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('full'); });
+  await act(async () => view.root.findByType('textarea').props.onChange({ target: { value: 'only here' } }));
+  await act(async () => view.root.findByProps({ 'data-start': true }).props.onClick());
+  expect(api.newSession).toHaveBeenCalledWith(expect.objectContaining({ prompt: 'only here' }));
+  expect(onSwitch).toHaveBeenCalledOnce();
+});
+
+it('treats an attachment alone as a desktop message when choosing Terminal', async () => {
+  const id = 'draft:attachment';
+  saveDraft(id, '', [{ id: 1, path: '/saved.png', preview: '' }]);
+  await openDraft(id);
+  expect(view.root.findAllByProps({ type: 'checkbox' })[0].props.disabled).toBe(true);
+  await act(async () => view.root.findByProps({ 'data-start': true }).props.onClick());
+  expect(api.newSession).toHaveBeenCalledWith(expect.objectContaining({ prompt: '[Attached image: /saved.png]' }));
+  expect(onSwitch).toHaveBeenCalledOnce();
+});
+
+it('shows a message recovered while opening a desktop terminal', async () => {
+  const id = 'draft:late-terminal';
+  vi.spyOn(api, 'folderTerminalTicket').mockImplementation(async () => {
+    saveDraft(id, 'recovered', []);
+    return {} as never;
+  });
+  await openDraft(id);
+  await act(async () => view.root.findAllByProps({ type: 'checkbox' })[0].props.onChange({ target: { checked: true } }));
+  await act(async () => view.root.findByProps({ 'data-start': true }).props.onClick());
+  expect(onSwitch).not.toHaveBeenCalled();
+  expect(view.root.findByType('textarea').props.value).toBe('recovered');
+});
+
+it('opens a terminal with only whitespace in the new-session prompt', async () => {
+  vi.spyOn(api, 'folderTerminalTicket').mockResolvedValue({} as never);
+  await openDraft('draft:terminal');
+  await act(async () => view.root.findByType('textarea').props.onChange({ target: { value: '  ' } }));
+  await act(async () => view.root.findAllByProps({ type: 'checkbox' })[0].props.onChange({ target: { checked: true } }));
+  await act(async () => view.root.findByProps({ 'data-start': true }).props.onClick());
+  expect(api.folderTerminalTicket).toHaveBeenCalledOnce();
+  expect(onSwitch).toHaveBeenCalledWith(expect.objectContaining({ provider: 'terminal', cwd: '/w' }));
+  expect(readDraft('draft:terminal')).toBeUndefined();
+});
 
 it.each(['sent', 'edited', 'failed'])('delivers a pending phone start to the reopened draft (%s)', async result => {
   const id = 'draft:' + result;
@@ -202,16 +265,16 @@ it.each(['sent', 'failed'])('gives a start that ended with no form open to the n
   }
 });
 
-it('requires a fresh phone folder choice when the saved folder disappears', async () => {
+it.each(['/gone', ''])('requires a fresh phone folder choice for saved folder %j', async cwd => {
   const id = 'draft:missing-folder';
   saveDraft(id, 'first', []);
-  saveValue('options:' + id, { cwd: '/gone', configuring: false });
+  saveValue('options:' + id, { cwd, configuring: false });
   await openPhoneDraft(id);
   const start = () => view.root.findByProps({ 'data-start': true }).props;
   expect(start().disabled).toBe(true);
   const select = view.root.findByType('select');
-  const unavailable = select.findByProps({ value: '/gone', disabled: true });
-  expect(unavailable.children.join('')).toContain('unavailable');
+  const unavailable = select.findByProps({ value: cwd, disabled: true });
+  expect(unavailable.children.join('')).toContain(cwd ? 'unavailable' : 'Choose a folder');
   await act(async () => select.props.onChange({ target: { value: '/w' } }));
   expect(start().disabled).toBe(false);
   await act(async () => start().onClick());
@@ -363,6 +426,101 @@ it('keeps Enter for editing and sends the typed text with Shift+Enter even with 
   expect(api.sendPrompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: '/ren' }));
 });
 
+const sendButton = () => view.root.findByProps({ className: 'icon-act btn-send' }).props;
+const typeMessage = (value: string) => act(async () => {
+  box.value = value;
+  view.root.findByType('textarea').props.onChange({ target: box });
+});
+
+it('still clears an ordinary desktop send immediately and queues the next message', async () => {
+  let finish!: () => void;
+  vi.mocked(api.sendPrompt).mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve({ ok: true, auto_sent: true, mode: 'owned' } as never);
+  }));
+  await mount();
+  await typeMessage('first');
+  await act(async () => { sendButton().onClick(); });
+  expect(readDraft(key)).toBeUndefined();
+  await typeMessage('second');
+  await act(async () => { sendButton().onClick(); });
+  expect(queueEntries(key)).toMatchObject([{ text: 'second' }]);
+  await act(async () => finish());
+  await wait();
+  expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => [p.prompt, p.fork])).toEqual([['first', undefined], ['second', undefined]]);
+});
+
+it('restores an immediately refused phone message before discarding its row', async () => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  vi.mocked(api.sendPrompt).mockRejectedValueOnce(new ApiError(403, 'session_not_shared'));
+  const outbox = makeOutbox();
+  await mount(outbox);
+  await typeMessage('first');
+  await act(async () => sendButton().onClick());
+  expect(view.root.findByType('textarea').props.value).toBe('first');
+  expect(readDraft(key)?.text).toBe('first');
+  expect(outbox.discard).toHaveBeenCalledWith(1);
+});
+
+it('keeps a refused phone message and its attachment separate from the next draft', async () => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  const outbox = makeOutbox();
+  let refuse!: () => void;
+  vi.mocked(api.sendPrompt).mockReturnValueOnce(new Promise((_, reject) => {
+    refuse = () => reject(new ApiError(403, 'session_not_shared'));
+  }));
+  saveDraft(key, 'first', [{ id: 1, path: '/sent.png', preview: '' }]);
+  await mount(outbox);
+  await act(async () => { sendButton().onClick(); });
+  await typeMessage('second');
+  await act(async () => refuse());
+  expect(outbox.add).toHaveBeenCalledWith('first', expect.stringContaining('/sent.png'), undefined);
+  expect(outbox.discard).not.toHaveBeenCalled();
+  expect(outbox.failed).toHaveBeenCalledWith(1, expect.stringContaining('not shared'), expect.any(Function));
+  expect(readDraft(key)).toEqual({ text: 'second', images: [] });
+});
+
+async function pendingPhoneFork() {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  saveValue('draft-mode:' + key, 'fork');
+  let finish!: () => void;
+  vi.mocked(api.sendPrompt).mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve({ ok: true, auto_sent: true, session_id: 'branch', mode: 'owned' } as never);
+  }));
+  await mount();
+  await typeMessage('branch message');
+  await act(async () => { sendButton().onClick(); });
+  return () => act(async () => finish());
+}
+
+it('blocks Send and Enter while a phone fork is pending and keeps edits', async () => {
+  const finish = await pendingPhoneFork();
+  const field = () => view.root.findByType('textarea').props;
+  expect(field().value).toBe('branch message');
+  expect(sendButton().disabled).toBe(true);
+  const nativeEvent = { key: 'Enter' };
+  await act(async () => {
+    field().onKeyDown({ ...nativeEvent, nativeEvent, currentTarget: box, preventDefault: vi.fn() });
+    sendButton().onClick();
+  });
+  expect(queueEntries(key)).toEqual([]);
+  await typeMessage('follow-up');
+  await finish();
+  expect(api.sendPrompt).toHaveBeenCalledOnce();
+  expect(field().value).toBe('follow-up');
+  expect(sendButton().disabled).toBeFalsy();
+});
+
+it('clears the saved phone fork before switching away from the source', async () => {
+  const finish = await pendingPhoneFork();
+  onSwitch.mockImplementationOnce(() => view.unmount());
+  await finish();
+  expect(onSwitch).toHaveBeenCalledWith({ provider: 'claude', id: 'branch' });
+  await mount();
+  await typeMessage('ordinary');
+  await act(async () => sendButton().onClick());
+  expect(vi.mocked(api.sendPrompt).mock.calls[1][0].fork).toBeUndefined();
+});
+
 it.each([true, false])('keeps a phone fork as a draft when Local session mode changes (poll arrived: %s)', async polled => {
   vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
   const settings = app.useSettings;
@@ -378,8 +536,7 @@ it.each([true, false])('keeps a phone fork as a draft when Local session mode ch
   if (!polled) vi.mocked(api.sendPrompt).mockRejectedValueOnce(new ApiError(403, 'local_session_creation'));
   box.value = 'for the branch';
   await act(async () => view.root.findByType('textarea').props.onChange({ target: box }));
-  const send = () => act(async () => view.root.findByProps({ className: 'icon-act btn-send' }).props.onClick());
-  await send();
+  await act(async () => sendButton().onClick());
   expect(api.sendPrompt).toHaveBeenCalledTimes(polled ? 0 : 1);
   expect(view.root.findByType('textarea').props.value).toBe(box.value);
   expect(readDraft(key)?.text).toBe(box.value);

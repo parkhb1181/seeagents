@@ -185,7 +185,7 @@ export const SessionComposer = memo(function SessionComposer({
   const [restored] = useState(() => readDraft(sessionKey(session)));
   const [text, setText] = useState(restored?.text ?? '');
   const [busy, setBusy] = useState(false);
-  const sendLock = useRef(false);
+  const sendLock = useRef<boolean | 'phoneFork'>(false);
   const stopLock = useRef(false);
   const compactLock = useRef(false);
   const [stopping, setStopping] = useState(false);
@@ -473,8 +473,9 @@ export const SessionComposer = memo(function SessionComposer({
     && !compacting && !requestCompact && !stopping && !forkNext && !newNext;
   const autoFollowUp = acceptsTurnInput && !text.trimStart().startsWith('/') && !bash;
   const queueAction = queue.length > 0 || (!autoFollowUp && (waitingForTurn || busy));
-  const shouldQueue = () => waitingForTurn || busy || sendLock.current || queueEntries(key).length > 0;
+  const shouldQueue = () => waitingForTurn || busy || Boolean(sendLock.current) || queueEntries(key).length > 0;
   const send = (override?: string, queued?: Extract<QueueEntry, { kind: 'message' }>, mode: 'auto' | 'now' = 'auto') => {
+    if (override === undefined && sendLock.current === 'phoneFork') return;
     const immediate = mode === 'now';
     // A queued message follows a `/fork` or `/new` queued before it, never a mode the
     // draft has switched on since (that would send it to another session).
@@ -571,7 +572,7 @@ export const SessionComposer = memo(function SessionComposer({
         outbox.failed(pendingId, t('composer.resendDraft'), deliver);
         return;
       }
-      sendLock.current = true;
+      sendLock.current = phoneFork && override === undefined ? 'phoneFork' : true;
       setBusy(true);
       return api
         .sendPrompt({ ...payload, ...(!onPhone && receipt ? { receipt } : {}) })
@@ -587,7 +588,10 @@ export const SessionComposer = memo(function SessionComposer({
             return;
           }
           if (holdDraft) clearSubmitted();
-          if (phoneFork) clearFork();
+          if (phoneFork) {
+            if (override === undefined && draftMode === 'fork') saveDraftMode(key, null);
+            clearFork();
+          }
           // Transfer the pending message before switching: the source pane
           // can unmount and the target must show it from its very first render.
           outbox.sent(pendingId, sessionKey(target));
@@ -609,9 +613,16 @@ export const SessionComposer = memo(function SessionComposer({
         })
         .catch((e: unknown) => {
           if (onPhone && e instanceof ApiError && e.status === 403 && (e.message === 'local_session_creation' || isNotShared(e))) {
-            outbox.discard(pendingId);
-            if (queued) throw e;
-            if (!holdDraft && override === undefined) restoreSubmitted();
+            // Never mix a refused message's attachments into the next draft.
+            const intact = holdDraft && input.current?.value === text && imageSlots.current === images;
+            const empty = !holdDraft && !imageSlots.current.length && !readDraft(key);
+            if (override === undefined && input.current && (intact || empty)) {
+              if (empty) {
+                saveDraft(key, text, images);
+                restoreSubmitted();
+              }
+              outbox.discard(pendingId);
+            } else outbox.failed(pendingId, errorText(t, e), deliver);
             return fail(e);
           }
           if (e instanceof ApiError && e.status === 413) {
@@ -1236,7 +1247,7 @@ export const SessionComposer = memo(function SessionComposer({
           <IconButton
             className="icon-act btn-send"
             label={queueAction && !locked ? t('composer.queueSend') : t('composer.send')}
-            disabled={locked || (busy && (newNext || bash)) || (newNext && !draftPermission.ready) || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
+            disabled={locked || sendLock.current === 'phoneFork' || (busy && (newNext || bash)) || (newNext && !draftPermission.ready) || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
             onClick={() => send()}
           >
             <CornerDownLeft size={18} aria-hidden="true" />

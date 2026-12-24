@@ -4826,6 +4826,7 @@ async fn get_session_export(Path((provider, id)): Path<(String, String)>) -> imp
         let settings = settings::current();
         board::export::session(
             &board::Roots::from_settings(&settings),
+            owned::registry::data_dir().as_deref(),
             &provider.to_ascii_lowercase(),
             &id,
             settings.privacy.mask,

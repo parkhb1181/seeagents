@@ -1,16 +1,21 @@
-//! Render the same session as /events. Pages arrive newest first, so spool only
-//! rendered Markdown to an anonymous file and stream its pages in reverse order.
+//! Stream records in order, spooling masked Markdown and web details to an
+//! anonymous file. A late web update replaces the span at its first position.
 use super::{
-    ChatEvent, EVENT_LIMIT, LogKind, Roots, antigravity, cached_session_path, format_title,
-    parse_session, provider_title, redact, renamed_title, transcript, transcript_title,
+    ChatEvent, LogKind, Roots, antigravity, cached_session_path, format_title, parse_session,
+    prompt_title, provider_title, redact, renamed_title, transcript,
 };
+use crate::conversations::{load, marker_line, ordered_sources, slug};
 use axum::body::Body;
+use regex::Regex;
 use serde_json::Value;
 use std::{
+    borrow::Cow,
+    collections::HashMap,
     fmt::Write as _,
     fs::File,
     io::{self, SeekFrom, Write},
     path::Path,
+    sync::LazyLock,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -31,11 +36,40 @@ fn filename(provider: &str, id: &str) -> String {
     format!("seeagents-{}-{}.md", safe(provider), safe(id))
 }
 
-fn header(roots: &Roots, provider: &str, id: &str, path: &Path, agent: &str) -> String {
+/// Only SeeAgents upload names have this UUID prefix. Images are stored
+/// without the original name, so retain just the type and extension.
+pub(super) fn attachment_names(text: &str) -> Cow<'_, str> {
+    static UPLOAD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?:(?:(?:[A-Za-z]:|~)?[/\\]+(?:[^/\\\r\n"<>\[\]]*[^/\\\s"<>\[\]][/\\]+)*?)?attachments[/\\]+)?"#,
+            r"[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}",
+            r"(?:--|(\.(?:png|jpg|gif|webp))\b)",
+        ))
+        .unwrap()
+    });
+    if !text.contains('-') {
+        return Cow::Borrowed(text);
+    }
+    UPLOAD.replace_all(text, |c: &regex::Captures| {
+        c.get(1)
+            .map_or_else(String::new, |ext| format!("image{}", ext.as_str()))
+    })
+}
+
+fn header(
+    roots: &Roots,
+    provider: &str,
+    id: &str,
+    path: &Path,
+    agent: &str,
+    segment: bool,
+) -> (Option<String>, String) {
     let (parsed, native) = if provider == antigravity::PROVIDER {
         (
             antigravity::export_metadata(roots, path, id),
-            antigravity::native_title(path, id),
+            (!segment)
+                .then(|| antigravity::native_title(path, id))
+                .flatten(),
         )
     } else {
         let kind = if provider == "claude" {
@@ -45,27 +79,29 @@ fn header(roots: &Roots, provider: &str, id: &str, path: &Path, agent: &str) -> 
         };
         (
             parse_session(kind, path),
-            provider_title(roots, kind, path, id),
+            (!segment)
+                .then(|| provider_title(roots, kind, path, id))
+                .flatten(),
         )
     };
     let parsed = parsed.unwrap_or_default();
-    let title = renamed_title(roots, provider, id)
-        .or(native)
-        .unwrap_or_else(|| transcript_title(&parsed));
     let field = |value: &str| {
         if value.is_empty() {
             "—".to_string()
         } else {
-            redact(value).replace('\n', " ")
+            redact(&attachment_names(value)).replace('\n', " ")
         }
     };
-    format!(
-        "# {}\n\n- Provider: {agent}\n- Model: {}\n- Folder: {}\n- Started: {}\n\n",
-        format_title(if title.is_empty() { agent } else { &title }),
+    if segment {
+        return (None, format!("**{agent} · {}**\n\n", field(&parsed.model)));
+    }
+    let metadata = format!(
+        "- Provider: {agent}\n- Model: {}\n- Folder: {}\n- Started: {}\n\n",
         field(&parsed.model),
         field(&parsed.cwd),
         field(&parsed.timestamp)
-    )
+    );
+    (native, metadata)
 }
 
 /// Native content blocks carry binary data or URLs. Keep only a display name.
@@ -80,7 +116,7 @@ pub(super) fn attachments(blocks: &Value) -> Option<String> {
         let name = ["filename", "name", "title"]
             .iter()
             .find_map(|key| block[*key].as_str())
-            .map(format_title)
+            .map(|s| format_title(&attachment_names(s)))
             .unwrap_or_default();
         let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
         labels.push(if name.is_empty() {
@@ -104,10 +140,6 @@ fn render(out: &mut String, event: &ChatEvent) {
                     .and_then(|s| s.strip_suffix(']'))
                 {
                     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-                    let name = name
-                        .split_once("--")
-                        .filter(|(id, _)| uuid::Uuid::parse_str(id).is_ok())
-                        .map_or(name, |(_, name)| name);
                     writeln!(out, "[Attachment: {name}]").unwrap();
                 } else {
                     writeln!(out, "{line}").unwrap();
@@ -117,33 +149,185 @@ fn render(out: &mut String, event: &ChatEvent) {
         }
         "assistant" => write!(out, "{text}\n\n").unwrap(),
         "interrupted" => out.push_str("_Interrupted_\n\n"),
-        "result" if text.is_empty() && !event.failed => {}
         "command" | "result" | "tool" | "diff" => {
             let label = if event.tool.is_empty() {
                 event.kind
             } else {
                 &event.tool
             };
-            let mut block = label.to_owned();
-            if event.failed {
-                block.push_str(" (failed)");
-            }
-            if !event.file.is_empty() {
-                write!(block, " {}", event.file).unwrap();
-            }
-            if !text.is_empty() && text != label {
-                write!(block, "\n{text}").unwrap();
-            }
-            let longest = block.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-            let fence = "`".repeat(3.max(longest + 1));
-            write!(out, "{fence}\n{block}\n{fence}\n\n").unwrap();
+            tool_block(out, label, text, &event.file, event.failed);
         }
         _ => {}
     }
 }
 
+fn tool_block(out: &mut String, label: &str, text: &str, file: &str, failed: bool) {
+    let mut block = label.to_owned();
+    if failed {
+        block.push_str(" (failed)");
+    }
+    if !file.is_empty() {
+        write!(block, " {}", file).unwrap();
+    }
+    if !text.is_empty() && text != label {
+        write!(block, "\n{text}").unwrap();
+    }
+    let longest = block.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    write!(out, "{fence}\n{block}\n{fence}\n\n").unwrap();
+}
+
+struct Page {
+    offset: u64,
+    len: usize,
+    // Web details stay on disk. Only the label and final status are needed
+    // to fence the query when this page is sent.
+    web_tool: Option<String>,
+    status: &'static str,
+}
+
+struct Spool {
+    file: File,
+    offset: u64,
+    pages: Vec<Page>,
+    mask: bool,
+}
+
+impl Spool {
+    fn save(&mut self, mut text: String) -> io::Result<Page> {
+        if self.mask && text.contains('@') {
+            text = redact::mask_emails(&text);
+        }
+        self.file.write_all(text.as_bytes())?;
+        let page = Page {
+            offset: self.offset,
+            len: text.len(),
+            web_tool: None,
+            status: "",
+        };
+        self.offset += page.len as u64;
+        Ok(page)
+    }
+
+    fn append(&mut self, text: String) -> io::Result<()> {
+        if !text.is_empty() {
+            let page = self.save(text)?;
+            self.pages.push(page);
+        }
+        Ok(())
+    }
+
+    fn segment(
+        &mut self,
+        path: &Path,
+        agent: &str,
+        seed: Option<&str>,
+    ) -> io::Result<Option<String>> {
+        let mut prompt = None;
+        let mut web_ids: HashMap<String, HashMap<Option<usize>, usize>> = HashMap::new();
+        let mut pending: Vec<(usize, Option<u64>)> = Vec::new();
+        let mut last_role = None;
+        let mut buffer = String::new();
+        let complete = transcript::export_events(path, |event| {
+            if event.kind == "user" && seed.is_some_and(|s| event.text.starts_with(s)) {
+                return Ok(());
+            }
+            // The metadata reader already shortened the first request. Derive
+            // the fallback from the full, cleaned event before shortening it.
+            if prompt.is_none() && event.kind == "user" {
+                prompt = Some(prompt_title(&super::plain_request(&event.text)));
+            }
+            // As in buildBlocks, later snapshots update the original web
+            // action, even after intervening messages or other tool calls.
+            let new_turn = matches!(event.kind, "user" | "interrupted");
+            if new_turn || (event.step_index.is_some() && event.kind != "result") {
+                pending.retain(|&(index, step)| {
+                    let page = &mut self.pages[index];
+                    if page.status == "running"
+                        && (new_turn || (step.is_some() && step < event.step_index))
+                    {
+                        page.status = if event.kind == "interrupted" {
+                            "failed"
+                        } else {
+                            "done"
+                        };
+                    }
+                    page.status == "running"
+                });
+            }
+            if let Some(parts) = web_ids.get(&event.tool_use_id) {
+                if let Some(web) = &event.web
+                    && let Some(&index) = parts.get(&web.part)
+                {
+                    let page = &mut self.pages[index];
+                    let terminal = page.status != "running" && web.status == "running";
+                    if !terminal {
+                        page.status = web.status;
+                    }
+                    if page.len == 0 || (!terminal && !event.text.trim().is_empty()) {
+                        let update = self.save(event.text)?;
+                        self.pages[index].offset = update.offset;
+                        self.pages[index].len = update.len;
+                    }
+                    return Ok(());
+                }
+                if event.kind == "result" {
+                    for &index in parts.values() {
+                        self.pages[index].status = if event.failed { "failed" } else { "done" };
+                    }
+                    return Ok(());
+                }
+            }
+            if event.kind == "result" && event.text.is_empty() && !event.failed {
+                return Ok(());
+            }
+            let role = if event.kind == "user" || event.tool_use_id.starts_with("bash-input:") {
+                "User"
+            } else {
+                agent
+            };
+            if last_role != Some(role) {
+                write!(buffer, "## {role}\n\n").unwrap();
+                last_role = Some(role);
+            }
+            if let Some(web) = &event.web
+                && !event.tool_use_id.is_empty()
+            {
+                self.append(std::mem::take(&mut buffer))?;
+                web_ids
+                    .entry(event.tool_use_id)
+                    .or_default()
+                    .insert(web.part, self.pages.len());
+                let mut page = self.save(event.text)?;
+                if web.status == "running" {
+                    pending.push((self.pages.len(), event.step_index));
+                }
+                page.web_tool = Some(if self.mask {
+                    redact::mask_emails(&event.tool)
+                } else {
+                    event.tool
+                });
+                page.status = web.status;
+                self.pages.push(page);
+            } else {
+                render(&mut buffer, &event);
+                if buffer.len() >= 64 * 1024 {
+                    self.append(std::mem::take(&mut buffer))?;
+                }
+            }
+            Ok(())
+        })?;
+        if !complete {
+            buffer.push_str("> Part of this transcript could not be read.\n\n");
+        }
+        self.append(buffer)?;
+        Ok(prompt)
+    }
+}
+
 pub(crate) fn session(
     roots: &Roots,
+    dir: Option<&Path>,
     provider: &str,
     id: &str,
     mask: bool,
@@ -151,89 +335,100 @@ pub(crate) fn session(
     let Some(path) = cached_session_path(roots, provider, id) else {
         return Ok(None);
     };
-    let agent = match provider {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        _ => "Antigravity",
-    };
     let redacting = redact::is_enabled();
-    let mut header = header(roots, provider, id, &path, agent);
-    let mut spool = tempfile::tempfile()?;
-    let mut pages = Vec::new();
-    let mut offset = 0;
-    let mut save = |mut page: String| -> io::Result<()> {
-        if mask && page.contains('@') {
-            page = redact::mask_emails(&page);
-        }
-        spool.write_all(page.as_bytes())?;
-        pages.push((offset, page.len()));
-        offset += page.len() as u64;
-        Ok(())
+    let mut spool = Spool {
+        file: tempfile::tempfile()?,
+        offset: 0,
+        pages: Vec::new(),
+        mask,
     };
-    let mut file = File::open(path).ok();
-    let mut before = None;
-    let mut first_role = None;
-    let mut incomplete = file.is_none();
-    let role = |event: &ChatEvent| if event.kind == "user" { "User" } else { agent };
-    while let Some(file) = file.as_mut() {
-        let Ok(((events, older, cursor), skipped)) =
-            transcript::read_page(file, true, EVENT_LIMIT, before, transcript::Mode::Export)
-        else {
-            incomplete = true;
-            break;
+    let mut links = dir
+        .map(load)
+        .transpose()
+        .map_err(io::Error::other)?
+        .unwrap_or_default();
+    links.retain(|l| !l.pending);
+    let incoming = |p: &str, sid: &str| {
+        links
+            .iter()
+            .find(|l| slug(l.to.provider) == p && l.to.id == sid)
+    };
+    let link = incoming(provider, id);
+    let mut chain = link
+        .filter(|l| !links.iter().any(|next| next.from == l.to))
+        .map(|l| ordered_sources(&l.to, &links, 128))
+        .unwrap_or_default();
+    let joined = chain.len() > 1;
+    let mut title = renamed_title(roots, provider, id).or_else(|| link.map(|l| l.title.clone()));
+    if joined && links.iter().any(|l| l.to == chain[0]) {
+        spool.append("> Part of this transcript could not be read.\n\n".to_owned())?;
+    }
+    chain.pop(); // The requested file was already resolved above.
+    let earlier = chain.iter().map(|s| {
+        let p = slug(s.provider);
+        (p, s.id.as_str(), cached_session_path(roots, p, &s.id))
+    });
+    let mut prompt = None;
+    let mut fallback = provider;
+    for (p, sid, file) in earlier.chain([(provider, id, Some(path))]) {
+        let agent = match p {
+            "claude" => "Claude",
+            "codex" => "Codex",
+            _ => "Antigravity",
         };
-        incomplete |= skipped;
-        // Defer the first heading until we know whether this turn began on
-        // the preceding page. Tool calls and their results belong to the agent.
-        let mut page = String::new();
-        let mut last = None;
-        for event in &events {
-            let role = role(event);
-            if last.is_some() && last != Some(role) {
-                write!(page, "## {role}\n\n").unwrap();
-            }
-            last = Some(role);
-            render(&mut page, event);
-        }
-        if let Some(first) = events.first() {
-            if let Some(role) = first_role
-                && last != first_role
-            {
-                write!(page, "## {role}\n\n").unwrap();
-            }
-            first_role = Some(role(first));
-            save(page)?;
-        }
-        if !older {
-            break;
-        }
-        let Some(next) = cursor.filter(|&n| before.is_none_or(|end| n < end)) else {
-            incomplete = true;
-            break;
+        fallback = agent;
+        let Some(segment_path) = file else {
+            spool.append(format!(
+                "**{agent} · —**\n\n> Earlier transcript file is missing.\n\n"
+            ))?;
+            continue;
         };
-        before = Some(next);
+        let seed = incoming(p, sid).map(|l| format!("{}\n", marker_line(&l.marker)));
+        let (native, metadata) = header(roots, p, sid, &segment_path, agent, joined);
+        title = title.or(native);
+        spool.append(metadata)?;
+        prompt = prompt.or(spool.segment(&segment_path, agent, seed.as_deref())?);
     }
-    if incomplete {
-        header.push_str("> Part of this transcript could not be read.\n\n");
-    }
-    if let Some(role) = first_role {
-        write!(header, "## {role}\n\n").unwrap();
-    }
-    save(header)?;
+    // A saved handoff or provider title may itself be a clipped attachment line.
+    let title = title
+        .filter(|t| !(t.contains("[Attached ") && t.ends_with('…')))
+        .or(prompt)
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| fallback.to_owned());
+    let heading = spool.save(format!("# {}\n\n", format_title(&attachment_names(&title))))?;
+    spool.pages.insert(0, heading);
 
     // Avoid sending pages prepared under a less restrictive privacy setting.
     if redacting != redact::is_enabled() || (!mask && crate::settings::current().privacy.mask) {
         return Err(io::Error::other("privacy settings changed during export"));
     }
-    let file = tokio::fs::File::from_std(spool);
+    let file = tokio::fs::File::from_std(spool.file);
+    let pages = spool.pages.into_iter();
     let stream =
         futures_util::stream::try_unfold((file, pages), |(mut file, mut pages)| async move {
-            let Some((offset, len)) = pages.pop() else {
+            let Some(Page {
+                offset,
+                len,
+                web_tool,
+                status,
+            }) = pages.next()
+            else {
                 return Ok::<_, io::Error>(None);
             };
             file.seek(SeekFrom::Start(offset)).await?;
             let mut page = vec![0; len];
             file.read_exact(&mut page).await?;
+            if let Some(tool) = web_tool {
+                let mut block = String::new();
+                tool_block(
+                    &mut block,
+                    &tool,
+                    &String::from_utf8_lossy(&page),
+                    "",
+                    status == "failed",
+                );
+                page = block.into_bytes();
+            }
             Ok(Some((page, (file, pages))))
         });
     Ok(Some(Export {
@@ -245,15 +440,204 @@ pub(crate) fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::EVENT_LIMIT;
     use crate::board::transcript::tests::{codex_rows, jsonl};
     use serde_json::json;
 
     async fn markdown(roots: &Roots, provider: &str) -> String {
-        let export = session(roots, provider, "demo", true).unwrap().unwrap();
+        let export = session(
+            roots,
+            roots.claude_projects.as_deref(),
+            provider,
+            "demo",
+            true,
+        )
+        .unwrap()
+        .unwrap();
         let bytes = axum::body::to_bytes(export.body, 8 * 1024 * 1024)
             .await
             .unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn fixture() -> (tempfile::TempDir, Roots) {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            claude_projects: Some(dir.path().into()),
+            codex_sessions: Some(dir.path().into()),
+            ..Default::default()
+        };
+        (dir, roots)
+    }
+
+    #[tokio::test]
+    async fn attachment_names_in_title_tools_results_and_diffs() {
+        let (dir, roots) = fixture();
+        let id = "002cbfcd-39dd-4f9e-85a9-92cb68069c80";
+        let doc = format!(
+            "/Users/alice/Library/Application Support/{}/seeagents/attachments/{id}--my notes.txt",
+            "long-folder/".repeat(10)
+        );
+        let image = format!(r"C:\Users\alice\attachments\{id}.png");
+        std::fs::write(dir.path().join("demo.jsonl"), jsonl(&[
+            json!({"type":"user","message":{"content":format!("[Attached file: {doc}]\n[Attached image: {image}]")}}),
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"r","name":"Read","input":{"file_path":doc}},
+                {"type":"tool_use","id":"w","name":"Write","input":{"file_path":doc,"content":"ok"}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r","content":format!("read {doc} and {image}")}]}}),
+            json!({"type":"assistant","message":{"content":format!("See {doc} and /work/notes.txt\ncp /work/in {doc}")}}),
+        ])).unwrap();
+        let md = markdown(&roots, "claude").await;
+        assert!(
+            !md.contains("alice") && !md.contains(id) && !md.contains("attachments"),
+            "{md}"
+        );
+        assert!(md.lines().next().unwrap().contains("my notes.txt"));
+        assert!(md.contains("Read my notes.txt") && md.contains("Write my notes.txt"));
+        assert!(md.contains("read my notes.txt and image.png"));
+        assert!(md.contains("See my notes.txt and /work/notes.txt"));
+        assert!(md.contains("cp /work/in my notes.txt"));
+    }
+
+    #[tokio::test]
+    async fn only_the_head_includes_earlier_segments_and_skips_matching_seeds() {
+        let (dir, roots) = fixture();
+        let a = json!({"provider":"antigravity","id":"gone"});
+        let b = json!({"provider":"claude","id":"demo"});
+        let c = json!({"provider":"codex","id":"demo"});
+        let link = |from: &Value, to: &Value, marker: &str, pending: bool| {
+            json!({
+                "from":from,"to":to,"marker":marker,"title":"My chat","started_at":1,"pending":pending,"source_id":from["id"]
+            })
+        };
+        std::fs::write(
+            dir.path().join("conversation-links.json"),
+            json!([
+                link(&b, &c, "bc", false),
+                link(&a, &b, "ab", false),
+                link(&c, &a, "ca", true)
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("demo.jsonl"),
+            jsonl(&[
+                json!({"type":"user","message":{"content":"[SeeAgents handoff ab]\nold seed"}}),
+                json!({"type":"assistant","message":{"model":"sonnet","content":"early reply"}}),
+            ]),
+        )
+        .unwrap();
+        let mut rows = codex_rows("demo");
+        rows.truncate(2);
+        rows.extend([
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"[SeeAgents handoff bc]\nnew seed"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"[SeeAgents handoff other]\nkeep this"}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"late reply"}}),
+        ]);
+        std::fs::write(dir.path().join("rollout-demo.jsonl"), jsonl(&rows)).unwrap();
+        let md = markdown(&roots, "codex").await;
+        let mut rest = md.as_str();
+        for part in [
+            "Antigravity",
+            "file is missing",
+            "Claude · sonnet",
+            "early reply",
+            "Codex · gpt-6-astra",
+            "keep this",
+            "late reply",
+        ] {
+            rest = rest
+                .split_once(part)
+                .unwrap_or_else(|| panic!("missing {part} in {md}"))
+                .1;
+        }
+        assert!(!md.contains("seed") && !md.contains("handoff bc") && !md.contains("handoff ab"));
+        let old = markdown(&roots, "claude").await;
+        assert!(
+            old.contains("early reply")
+                && !old.contains("late reply")
+                && !old.contains("Antigravity")
+        );
+        let cycle = [
+            link(&a, &b, "ab", false),
+            link(&b, &c, "bc", false),
+            link(&c, &a, "ca", false),
+        ];
+        std::fs::write(
+            dir.path().join("conversation-links.json"),
+            json!(cycle).to_string(),
+        )
+        .unwrap();
+        let links = load(dir.path()).unwrap();
+        assert_eq!(ordered_sources(&links[1].to, &links, 128).len(), 3);
+        assert_eq!(ordered_sources(&links[1].to, &links, 2).len(), 2);
+        assert!(!markdown(&roots, "codex").await.contains("early reply"));
+    }
+
+    #[tokio::test]
+    async fn question_answer_begins_a_new_window() {
+        let (dir, roots) = fixture();
+        let mut data = jsonl(&[json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"q","name":"AskUserQuestion","input":{}}]}})]);
+        let mut tail = jsonl(&[json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"q","content":"User has answered your questions: \"Color?\"=\"Blue\"."}]}})]);
+        tail.extend(jsonl(&vec![
+            json!({"type":"assistant","message":{"content":"reply"}});
+            EVENT_LIMIT - 1
+        ]));
+        tail.extend(b"{}");
+        tail.resize(2 * 1024 * 1024 - 1, b' ');
+        tail.push(b'\n');
+        data.extend(tail);
+        std::fs::write(dir.path().join("demo.jsonl"), data).unwrap();
+        let md = markdown(&roots, "claude").await;
+        assert!(md.contains("## User\n\nBlue\n\n## Claude"));
+        assert!(!md.contains("answered your questions") && !md.contains("could not be read"));
+    }
+
+    #[tokio::test]
+    async fn composer_shell_command_and_output_belong_to_the_user() {
+        let (dir, roots) = fixture();
+        std::fs::write(dir.path().join("demo.jsonl"), jsonl(&[
+            json!({"type":"user","message":{"content":"<bash-input>pwd</bash-input>\n<bash-stdout>/work</bash-stdout>\n\nReview"}}),
+        ])).unwrap();
+        let md = markdown(&roots, "claude").await;
+        assert!(
+            md.contains("## User\n\n```\nBash\npwd") && md.contains("/work\n```\n\nReview"),
+            "{md}"
+        );
+        assert!(!md.contains("## Claude"));
+    }
+
+    #[tokio::test]
+    async fn web_updates_merge_at_first_position_across_pages_by_id_and_part() {
+        let (dir, roots) = fixture();
+        let mut rows = codex_rows("demo");
+        rows.push(json!({"type":"event_msg","payload":{"type":"web_search_begin","call_id":"s"}}));
+        rows.extend(vec![
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"checking"}});
+            EVENT_LIMIT
+        ]);
+        rows.extend([
+            json!({"type":"response_item","payload":{"type":"web_search_call","id":"s","status":"in_progress","action":{"query":"Rust docs"}}}),
+            json!({"type":"event_msg","payload":{"type":"web_search_end","call_id":"s","action":{"query":"Rust docs"}}}),
+            json!({"type":"response_item","payload":{"type":"web_search_call","id":"s","status":"completed","action":{"query":"Rust docs"}}}),
+            json!({"type":"event_msg","payload":{"type":"web_search_begin","call_id":"s","query":"stale"}}),
+            json!({"type":"event_msg","payload":{"type":"web_search_begin","call_id":"f","query":"keep detail"}}),
+            json!({"type":"event_msg","payload":{"type":"web_search_end","call_id":"f","status":"failed"}}),
+            json!({"type":"event_msg","payload":{"type":"web_search_begin","call_id":"i","query":"interrupted query"}}),
+            json!({"type":"event_msg","payload":{"type":"turn_aborted"}}),
+            json!({"type":"event_msg","payload":{"type":"web_search_begin","call_id":"i","query":"stale"}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"web.run","call_id":"batch","arguments":{"search_query":[{"q":"first query"},{"q":"second query"}]}}}),
+        ]);
+        std::fs::write(dir.path().join("rollout-demo.jsonl"), jsonl(&rows)).unwrap();
+        let md = markdown(&roots, "codex").await;
+        assert_eq!(md.matches("web_search\n").count(), 1);
+        assert!(md.find("Rust docs").unwrap() < md.find("checking").unwrap());
+        assert!(!md.contains("stale") && md.contains("first query") && md.contains("second query"));
+        assert!(md.contains("web_search (failed)\nkeep detail"));
+        assert!(md.contains("web_search (failed)\ninterrupted query"));
     }
 
     #[test]

@@ -107,7 +107,7 @@ static LONG_RUN: LazyLock<Regex> = LazyLock::new(|| build(r"[A-Za-z0-9+=_-]{32,}
 static URL_PASSWORD: LazyLock<Regex> =
     LazyLock::new(|| build(r"(?P<pre>://[^\s/:@]+:)[^\s/@]+(?P<post>@)"));
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
-    build(r"(?i)(?P<local>[A-Z0-9._%+-]+)@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b")
+    build(r"(?i)(?P<local>[A-Z0-9._%+-]+)@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}(?![A-Z0-9_])")
 });
 /// Recognizable phone shapes only: `+CC ...`, Korean `0NN-NNNN-NNNN` / `01N########`,
 /// and `(NNN) NNN-NNNN`. Dates, IP addresses and plain numbers do not match. The
@@ -498,6 +498,16 @@ pub fn summary_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn email_before_korean_and_japanese_particles() {
+        for suffix in ["으로 보내주세요", "に送ってください"] {
+            let text = format!("alice@example.com{suffix}");
+            let expected = format!("{MASK}{suffix}");
+            assert_eq!(mask_emails(&text), expected);
+            assert_eq!(redact_always(&text), expected);
+        }
+    }
 
     // Ported from agent-board tests/test_data.py::test_redaction
     #[test]

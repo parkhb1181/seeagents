@@ -79,7 +79,9 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
     }
     // Still backing off after 429s: keep the last reading instead of asking again,
     // and say so, so that a manual refresh does not look like it succeeded.
-    if let Some(until) = backoff_until(&account.id, Utc::now()) {
+    let started = Utc::now();
+    if let Some(until) = backoff_until(&account.id, started) {
+        account.failed_sync_started_at = Some(started);
         account.last_error = Some(format!(
             "Rate limited (HTTP 429). Next check after {}.",
             until.with_timezone(&chrono::Local).format("%H:%M")
@@ -89,10 +91,18 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
 
     let result = match account.provider {
         ProviderKind::Codex => codex::sync(client, account).await,
-        ProviderKind::Claude => claude::sync(client, account).await,
-        ProviderKind::Antigravity => antigravity::sync(client, account).await,
+        ProviderKind::Claude => claude::sync(client, account).await.map(|()| true),
+        ProviderKind::Antigravity => antigravity::sync(client, account).await.map(|()| true),
     };
 
+    finish_sync(account, started, result);
+}
+
+fn finish_sync(
+    account: &mut AccountRecord,
+    started: chrono::DateTime<Utc>,
+    result: Result<bool, String>,
+) {
     let now = Utc::now();
     note_result(
         &account.id,
@@ -100,12 +110,16 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
         now,
     );
     match result {
-        Ok(()) => {
+        Ok(true) => {
             account.last_synced_at = Some(now);
             account.last_error = None;
+            account.failed_sync_started_at = None;
         }
+        // Codex only reported credits. Nothing changed about the last quota check.
+        Ok(false) => {}
         Err(err) => {
             account.last_error = Some(err);
+            account.failed_sync_started_at = Some(started);
         }
     }
 }
@@ -189,6 +203,7 @@ mod backoff_tests {
         account.last_synced_at = Some(previous);
         sync_account(&Client::new(), &mut account).await;
         assert_eq!(account.last_synced_at, Some(previous));
+        assert!(account.failed_sync_started_at > Some(previous));
         assert_eq!(account.last_error.as_deref(), Some("No Codex credentials"));
     }
 

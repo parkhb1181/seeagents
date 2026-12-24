@@ -282,6 +282,7 @@ async fn discover_in(
         profile_stats: None,
         last_synced_at: None,
         last_error: None,
+        failed_sync_started_at: None,
         enabled: true,
         credentials: Some(AccountCredentials {
             access_token: Some(access_token),

@@ -501,6 +501,7 @@ impl OAuthManager {
             profile_stats: None,
             last_synced_at: None,
             last_error: None,
+            failed_sync_started_at: None,
             enabled: true,
             credentials: Some(AccountCredentials {
                 access_token: Some(access_token),
@@ -586,6 +587,7 @@ impl OAuthManager {
             profile_stats: None,
             last_synced_at: None,
             last_error: None,
+            failed_sync_started_at: None,
             enabled: true,
             credentials: Some(AccountCredentials {
                 access_token: Some(tokens.access_token),
@@ -681,6 +683,7 @@ impl OAuthManager {
             profile_stats: None,
             last_synced_at: None,
             last_error: None,
+            failed_sync_started_at: None,
             enabled: true,
             credentials: Some(AccountCredentials {
                 access_token: Some(tokens.access_token),
@@ -844,9 +847,16 @@ fn merge_reconnected(existing: &mut AccountRecord, new: &AccountRecord, explicit
     if existing.plan.is_none() {
         existing.plan.clone_from(&new.plan);
     }
-    if !new.windows.is_empty() {
-        existing.windows.clone_from(&new.windows);
+    if new.older_quota_than(existing) {
+        return;
     }
+    if new.last_synced_at.is_some() && new.last_error.is_none() {
+        existing.windows.clone_from(&new.windows);
+        existing.last_synced_at = new.last_synced_at;
+    }
+    // An earlier failure belongs to the login that was just replaced.
+    existing.last_error.clone_from(&new.last_error);
+    existing.failed_sync_started_at = new.failed_sync_started_at;
     if !new.api_banked_resets.is_empty() {
         existing
             .api_banked_resets
@@ -858,8 +868,6 @@ fn merge_reconnected(existing: &mut AccountRecord, new: &AccountRecord, explicit
     if new.profile_stats.is_some() {
         existing.profile_stats.clone_from(&new.profile_stats);
     }
-    existing.last_synced_at = new.last_synced_at.or(existing.last_synced_at);
-    existing.last_error.clone_from(&new.last_error);
 }
 
 #[derive(Deserialize)]
@@ -1152,6 +1160,31 @@ mod tests {
         assert_eq!(saved.id, "new-id");
         assert_eq!(store.snapshot().await.accounts.len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quota_reading_reconnect_distinguishes_missing_from_cleared_limits() {
+        let mut old: AccountRecord = serde_json::from_value(json!({
+            "id":"test", "provider":"codex", "source":"o_auth", "label":"test", "enabled":true,
+            "last_synced_at":"2026-12-09T10:00:00Z",
+            "windows":[{"id":"w", "label":"Weekly", "remaining_percent":40.0}]
+        }))
+        .unwrap();
+        let previous = old.last_synced_at;
+        let mut new = old.clone();
+        new.windows.clear();
+        new.last_synced_at = None;
+        new.extra_credits_balance = Some(5.0);
+        old.last_error = Some("sign in again".into());
+        merge_reconnected(&mut old, &new, false);
+        assert!(old.last_error.is_none());
+        assert_eq!(old.windows.len(), 1);
+        assert_eq!(old.last_synced_at, previous);
+        assert_eq!(old.extra_credits_balance, Some(5.0));
+        new.last_synced_at = Some(previous.unwrap() + chrono::Duration::hours(1));
+        merge_reconnected(&mut old, &new, false);
+        assert!(old.windows.is_empty());
+        assert_eq!(old.last_synced_at, new.last_synced_at);
     }
 
     #[test]

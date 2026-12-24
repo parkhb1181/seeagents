@@ -178,9 +178,23 @@ pub struct AccountRecord {
     /// When quota was last read successfully, even if a later refresh failed.
     pub last_synced_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    /// Failures have no reading time. Order them by request start, even across processes.
+    #[serde(default)]
+    pub failed_sync_started_at: Option<DateTime<Utc>>,
     pub enabled: bool,
     #[serde(default)]
     pub credentials: Option<AccountCredentials>,
+}
+
+impl AccountRecord {
+    pub fn quota_attempt_at(&self) -> Option<DateTime<Utc>> {
+        self.last_synced_at.max(self.failed_sync_started_at)
+    }
+
+    pub fn older_quota_than(&self, saved: &Self) -> bool {
+        self.quota_attempt_at()
+            .is_some_and(|at| Some(at) < saved.quota_attempt_at())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

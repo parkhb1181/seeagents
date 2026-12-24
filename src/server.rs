@@ -1655,10 +1655,8 @@ pub(crate) async fn save_account_refresh(
         .is_some())
 }
 
-/// Three-way merge of a refresh: every field the refresh changed is taken unless the
-/// stored record changed that same field meanwhile (a label or billing edit keeps the
-/// rotated tokens and new quotas). Nothing is taken when the account was reconnected
-/// meanwhile (other credentials).
+/// Merge quota as one result, even when two attempts saw identical percentages.
+/// Other fields keep concurrent edits. A reconnect invalidates the request.
 fn merge_refresh(
     before: &AccountRecord,
     current: &AccountRecord,
@@ -1672,11 +1670,19 @@ fn merge_refresh(
     let Ok(serde_json::Value::Object(theirs)) = serde_json::to_value(refreshed) else {
         return None;
     };
-    if base.get("credentials") != mine.get("credentials") {
+    if base.get("credentials") != mine.get("credentials")
+        && theirs.get("credentials") != mine.get("credentials")
+    {
         return None;
     }
+    let newer = refreshed.quota_attempt_at() > current.quota_attempt_at();
     for (key, value) in theirs {
-        if base.get(&key) == mine.get(&key) {
+        let take = match key.as_str() {
+            "windows" | "last_synced_at" => newer && refreshed.last_error.is_none(),
+            "last_error" | "failed_sync_started_at" => newer,
+            _ => base.get(&key) == mine.get(&key),
+        };
+        if take {
             mine.insert(key, value);
         }
     }
@@ -2091,6 +2097,7 @@ async fn post_manual_account(
         profile_stats: None,
         last_synced_at: Some(Utc::now()),
         last_error: None,
+        failed_sync_started_at: None,
         enabled: true,
         credentials: None,
     };

@@ -675,6 +675,7 @@ mod tests {
             profile_stats: None,
             last_synced_at: None,
             last_error: None,
+            failed_sync_started_at: None,
             enabled: true,
             credentials: None,
         }

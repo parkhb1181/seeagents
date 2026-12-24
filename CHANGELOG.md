@@ -8,6 +8,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Review notes stay after a restart or a change of agent until they are put in a message.
 - Handing a conversation to another agent shows the folder, branch and number of uncommitted files first.
 - After a Claude turn, a likely next message is offered above the message box (Tab puts it in the box).
+- List prices and context windows for Claude Opus 5.6, Claude Sonnet 5.6 and GPT-6.3 Astra.
 
 ### Changed
 - The app comes with the licence texts of the software it is built with (`THIRD-PARTY-NOTICES.txt`).

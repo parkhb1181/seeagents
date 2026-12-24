@@ -1,3 +1,4 @@
+import { useDocumentVisible, useWindowFocused } from '../lib/useLive';
 import { useNarrowScreen } from '../lib/phoneViewport';
 import { conversationMap, type ConversationLink } from '../lib/conversations';
 import { usePoll, refreshErrorStatus } from '../lib/poll';
@@ -277,11 +278,21 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   // Looking at a finished session in the focused pane marks it seen (blue dot → grey ring).
   // Keyed on the finish time only, so "Mark as unread" on the open session sticks.
   const focusedSession = focusedKey ? byKey.get(focusedKey) : undefined;
+  const visible = useDocumentVisible();
+  const windowFocused = useWindowFocused();
+  const starting = !startupPainted.current && !startupExpired &&
+    (!restored || board.loading || dashboard.loading || initialApprovals === null || initialNotices === null);
+  const covered = !solo && narrow && layout.sidebarOpen;
+  const reading = visible && windowFocused && !starting && !libraryView && !covered;
   const seenFor = useRef<string | null>(null);
   const metaRef = useRef(meta);
   metaRef.current = meta;
   useEffect(() => {
-    if (libraryView || !focusedSession || focusedSession.status !== 'done') return;
+    if (!focusedSession || focusedSession.status !== 'done') {
+      seenFor.current = null;
+      return;
+    }
+    if (!reading) return;
     const key = sessionKey(focusedSession);
     const mark = `${key}@${focusedSession.updated_at}`;
     if (seenFor.current === mark) return;
@@ -289,7 +300,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     if (isUnseen(focusedSession, metaRef.current[key], baseline)) {
       updateMeta(key, { unread: false, seenAt: new Date().toISOString() });
     }
-  }, [focusedSession, baseline, updateMeta, libraryView]);
+  }, [focusedSession, baseline, updateMeta, reading]);
 
   // Restore before paint, so a saved rail does not flash as a full sidebar.
   useLayoutEffect(() => {
@@ -963,7 +974,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   }
 
   if (!startupPainted.current) {
-    if (!startupExpired && (!restored || board.loading || dashboard.loading || initialApprovals === null || initialNotices === null)) {
+    if (starting) {
       return <div className="center-state" aria-busy="true"><Skeleton lines={6} /></div>;
     }
     startupPainted.current = true;
@@ -1009,7 +1020,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
             onTrashed={closeTrashed}
           />
         )}
-        <main id="main" className="panes-wrap" inert={!solo && narrow && layout.sidebarOpen}>
+        <main id="main" className="panes-wrap" inert={covered}>
           {blockedLink && <a className="banner" href={soloHash(blockedLink.provider, blockedLink.id)} target="_blank" rel="noopener"
             onClick={() => setBlockedLink(null)}>{t('sidebar.openWindow')} · {byKey.get(paneKey(blockedLink))?.title ?? blockedLink.id}</a>}
           {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} origin={approvalOrigin} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : visibleKeys)} />}

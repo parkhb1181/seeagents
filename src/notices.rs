@@ -7,7 +7,7 @@
 //! computer right now.
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Mutex, OnceLock},
@@ -18,7 +18,7 @@ const KEEP: usize = 50;
 /// The same session (or prompt) does not push twice within this long.
 pub const COOLDOWN: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     /// A session waits for the user (input or a choice in its own window).
@@ -29,7 +29,7 @@ pub enum Kind {
     Done,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Notice {
     /// Increases by one per notice (per process run).
     pub seq: u64,

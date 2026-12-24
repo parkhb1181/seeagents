@@ -136,8 +136,8 @@ The full `Settings` object with defaults filled in. Defaults:
   "language": "system", "theme": "system", "launchAtLogin": false,
   "defaultView": "split", "sendKey": "enter", "trayIcon": "faceAndPercent", "clock": "24h",
   "providers": { "codex": true, "claude": true, "antigravity": true },
-  "credentialVault": true, "autoDelegate": false, "phoneApprovals": false,
-  "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false },
+  "credentialVault": true, "autoDelegate": false, "phoneApprovals": false, "phoneSessions": [],
+  "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false, "quietHours": true, "mutedProjects": [] },
   "externalNotify": { "kind": "off", "url": "" },
   "sessions": {
     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
@@ -153,7 +153,7 @@ The full `Settings` object with defaults filled in. Defaults:
     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
   },
   "refresh": { "quota": "adaptive" },
-  "privacy": { "mask": false, "redactSecrets": true, "telemetry": false },
+  "privacy": { "localSessionsOnly": false, "mask": false, "redactSecrets": true, "telemetry": false },
   "updates": { "auto": true, "channel": "stable" },
   "prices": []
 }
@@ -181,7 +181,9 @@ settings that did not take effect; sending them again tries again.
 | `providers.*` | bool | filters board providers. Discovery does not look for logins of a provider that is off. Bulk refresh skips disabled providers and accounts. Refresh by account ID answers `409 provider_disabled` for a provider that is off. |
 | `credentialVault` | bool | off = discovery never reads the OS credential store |
 | `autoDelegate`, `phoneApprovals` | bool | manages the cross-agent delegation skill and the Claude Code phone approval hook, respectively |
-| `phoneNotify.*` | bool | selects which notices trigger phone pushes and whether to push while the user is active |
+| `privacy.localSessionsOnly` | bool | When enabled, paired phones can access only sessions in `phoneSessions`. Turning it off keeps the list but allows the whole board. |
+| `phoneSessions` | Up to 50 keys of the form `claude:id`, `codex:id` or `antigravity:id`. IDs use 1–128 ASCII letters, digits, underscores or hyphens. | Send `{"phoneSessions":{"codex:abc":true}}` to share one session or `false` to stop sharing it. The server applies exactly one key under the settings lock. Repeating the same change has no effect. An array replaces the entire list. Responses always contain the array. Desktop windows follow changes on their preference poll. |
+| `phoneNotify.*` | booleans, plus `mutedProjects` (folder names) | Selects push kinds, whether to push while active and whether to observe desktop quiet hours. Before relay delivery the desktop checks sharing, kinds, muted projects and quiet hours again. A push carries the time of its notice and is dropped after 15 minutes, except an approval that still waits. An open phone page lists every notice of the sessions it may see. |
 | `externalNotify.kind`, `externalNotify.url` | `off`, `ntfy` or `webhook`, and a destination URL | forwards selected notices when configured. Not checked on save: a URL that is not `https` (or `http` to `localhost` / `127.0.0.1`) is stored but never sent to |
 | `sessions.extraClaudeRoots` / `extraCodexRoots` | ≤ 16 absolute paths (or `~/…`) | scanned in addition to `~/.claude/projects` / `~/.codex/sessions`; the folder itself or its parent is accepted |
 | `sessions.promptSuggestions` | Boolean (default true) | Ask Claude for a likely next message after each turn (`suggestion` in the live view). |

@@ -516,7 +516,7 @@ export const api = {
 
   // ── settings / meta ──
   getSettings: (signal?: AbortSignal) => request<DeepPartial<Settings>>('/api/settings', { signal }),
-  patchSettings: (patch: DeepPartial<Settings>, keepalive = false) =>
+  patchSettings: (patch: DeepPartial<Settings> | { phoneSessions: Record<string, boolean> }, keepalive = false) =>
     request<Settings & { notApplied?: string[] }>('/api/settings', { method: 'PATCH', body: patch, keepalive }),
   getMeta: (signal?: AbortSignal) => request<Meta>('/api/meta', { signal }),
 

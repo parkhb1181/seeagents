@@ -207,6 +207,9 @@ impl Saved {
     }
 }
 
+/// The service worker shows a push older than this without its text (`web/public/sw.js`).
+const PUSH_FRESH: chrono::Duration = chrono::Duration::minutes(15);
+
 /// One event for paired phones (sealed per device before it leaves).
 #[derive(Debug, Clone, Serialize)]
 pub struct PhoneEvent {
@@ -225,6 +228,101 @@ impl PhoneEvent {
     /// Whether `device` gets this event.
     fn for_device(&self, device: &str) -> bool {
         self.device.as_deref().is_none_or(|d| d == device)
+    }
+
+    /// The receiver survives disconnects. Recheck each frame, including after
+    /// the event send has yielded and before minting any lock-screen ticket.
+    fn relay_payload(
+        &self,
+        device: &str,
+        push: bool,
+        scope: Option<&HashSet<String>>,
+        settings: &crate::settings::Settings,
+    ) -> Option<Value> {
+        use crate::notices::{Kind, Notice, push_allowed, quiet_now};
+
+        if !self.for_device(device) || (push && !self.push) {
+            return None;
+        }
+        if self.kind == "live"
+            && let Some(scope) = scope
+            && !shared(
+                scope,
+                self.data["provider"].as_str()?,
+                self.data["id"].as_str()?,
+            )
+        {
+            return None;
+        }
+        if self.kind != "notice" {
+            return Some(
+                json!({ "ts": Utc::now().timestamp_millis(), "type": self.kind, "data": self.data }),
+            );
+        }
+        let in_scope =
+            |n: &Notice| scope.is_none_or(|s| n.key.as_ref().is_some_and(|key| s.contains(key)));
+        let read = |field: &str| -> Vec<Notice> {
+            self.data[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| Notice::deserialize(n).ok())
+                .filter(in_scope)
+                .collect()
+        };
+
+        // Never expand the original push selection (away status and cooldown).
+        let now = Utc::now();
+        let mut wanted = read("push");
+        if quiet_now(settings) {
+            wanted.clear();
+        }
+        wanted.retain(|n| push_allowed(n, &settings.phone_notify));
+        if !wanted.is_empty() {
+            let pending = crate::approvals::pending();
+            wanted.retain(|n| {
+                if n.kind != Kind::Approval {
+                    return now - n.at < PUSH_FRESH;
+                }
+                pending.iter().any(|a| {
+                    Some(&a.id) == n.approval.as_ref()
+                        && n.key.as_deref() == Some(&format!("{}:{}", a.provider, a.session_id))
+                })
+            });
+        }
+        if !push {
+            // An open phone page lists every notice of a shared session, pushed or not.
+            let notices = read("notices");
+            if notices.is_empty() {
+                return None;
+            }
+            return Some(json!({
+                "ts": now.timestamp_millis(), "type": "notice",
+                "data": { "notices": notices, "push": wanted },
+            }));
+        }
+        // A request that still waits is current however long ago it was asked.
+        let ts = if wanted.iter().any(|n| n.kind == Kind::Approval) {
+            now
+        } else {
+            wanted.first()?.at
+        }
+        .timestamp_millis();
+        let mut shown: Vec<_> = wanted
+            .iter()
+            .take(3)
+            .map(|n| {
+                json!({
+                    "kind": n.kind, "key": n.key, "project": n.project, "title": n.title,
+                })
+            })
+            .collect();
+        if shown.len() == 1
+            && let Some(id) = &wanted[0].approval
+        {
+            lock_screen_answer(&mut shown[0], id, device);
+        }
+        Some(json!({ "type": "push", "notices": shown, "ts": ts }))
     }
 }
 
@@ -2219,31 +2317,17 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                     };
                     let Some(me) = remote.upgrade() else { return };
                     let devices = me.devices_on(Via::Relay);
-                    drop(me);
                     let mut broken = false;
-                    for (device, key) in devices {
-                        if !event.for_device(&device) {
-                            continue;
-                        }
-                        let env = pc::seal_json(&key, &json!({ "ts": Utc::now().timestamp_millis(), "type": event.kind, "data": event.data }));
-                        let frame = json!({ "type": "event", "device": device, "env": env });
-                        if !matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(frame.to_string().into()))).await, Ok(Ok(()))) { broken = true; break; }
-                        if event.push {
-                            // What the notification says, sealed for this phone only.
-                            let shown: Vec<Value> = event.data["push"]
-                                .as_array()
-                                .map(|l| l.iter().take(3).map(|n| json!({
-                                    "kind": n["kind"], "key": n["key"], "project": n["project"], "title": n["title"],
-                                })).collect())
-                                .unwrap_or_default();
-                            let mut shown = shown;
-                            // Allow / Deny on the lock screen for a safe request (`phone_act`).
-                            if shown.len() == 1 && let Some(first) = shown.first_mut() {
-                                lock_screen_answer(first, &event.data["push"][0], &device);
-                            }
-                            let env = pc::seal_json(&key, &json!({ "type": "push", "notices": shown, "ts": Utc::now().timestamp_millis() }));
-                            let push = json!({ "type": "push", "device": device, "env": env });
-                            if !matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(push.to_string().into()))).await, Ok(Ok(()))) { broken = true; break; }
+                    'devices: for (device, _) in devices {
+                        for kind in ["event", "push"] {
+                            let Some(key) = me.device_key_on(&device, Via::Relay) else { break };
+                            let Some(payload) = event.relay_payload(
+                                &device, kind == "push", me.scope().as_deref(), &crate::settings::current(),
+                            ) else { break };
+                            let env = pc::seal_json(&key, &payload);
+                            let frame = json!({ "type": kind, "device": device, "env": env });
+                            if !matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(frame.to_string().into()))).await, Ok(Ok(()))) { broken = true; break 'devices; }
+                            if !event.push { break; }
                         }
                     }
                     if broken { break; }
@@ -2308,10 +2392,7 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
 
 /// Add a one-time Allow / Deny ticket to a pushed approval notice, when that request
 /// is still waiting and safe to answer without opening the app.
-fn lock_screen_answer(shown: &mut Value, notice: &Value, device: &str) {
-    let Some(id) = notice.get("approval").and_then(Value::as_str) else {
-        return;
-    };
+fn lock_screen_answer(shown: &mut Value, id: &str, device: &str) {
     let pending = crate::approvals::pending();
     let Some(a) = pending.iter().find(|a| a.id == id) else {
         return;
@@ -3694,6 +3775,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_relay_events_respect_current_scope_and_preferences() {
+        let remote = Remote::in_memory();
+        let mut events = remote.events.subscribe();
+        let device = "fixture".to_owned();
+        // Only the still-pending approval should survive the disconnection.
+        let approval = crate::approvals::open_owned(
+            crate::approvals::Ask {
+                provider: "codex",
+                session_id: "waiting",
+                tool: "Read",
+                detail: None,
+                input: &Value::Null,
+                questions: None,
+                allow_always: false,
+                cwd: None,
+            },
+            Box::new(|_| Box::pin(async { true })),
+        );
+        let at = Utc::now() - chrono::Duration::minutes(2);
+        let notices = json!([
+            {"seq":1, "at":at, "kind":"failed", "key":"codex:removed", "title":"fixture"},
+            {"seq":2, "at":at, "kind":"done", "key":"codex:waiting", "title":"fixture"},
+            {"seq":3, "at":at, "kind":"approval", "key":"codex:waiting", "approval":"answered", "title":"fixture"},
+            {"seq":4, "at":at, "kind":"approval", "key":"codex:waiting", "project":"muted", "approval":approval, "title":"fixture"}
+        ]);
+        remote.notify(PhoneEvent {
+            kind: "live",
+            data: json!({"provider":"codex","id":"removed"}),
+            push: false,
+            device: Some(device.clone()),
+        });
+        remote.notify(PhoneEvent {
+            kind: "notice",
+            data: json!({ "notices": notices, "push": notices }),
+            push: true,
+            device: None,
+        });
+        remote.set_scope(Some(HashSet::from(["codex:waiting".into()])));
+        let prefs = crate::settings::Settings::default();
+        let payload = |event: &PhoneEvent, push, settings: &crate::settings::Settings| {
+            event.relay_payload(&device, push, remote.scope().as_deref(), settings)
+        };
+        let live = events.recv().await.unwrap();
+        let notice = events.recv().await.unwrap();
+        let event = payload(&notice, false, &prefs).unwrap();
+        // The open page lists all notices of a shared session, and none of another.
+        let listed = event["data"]["notices"].as_array().unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().all(|n| n["key"] == "codex:waiting"));
+        let list = event["data"]["push"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["approval"], approval);
+        let push = payload(&notice, true, &prefs).unwrap();
+        // Still waiting, so current.
+        assert!(push["ts"].as_i64().unwrap() > at.timestamp_millis());
+        assert_eq!(push["notices"].as_array().unwrap().len(), 1);
+        assert_eq!(push["notices"][0]["kind"], "approval");
+
+        assert!(payload(&live, false, &prefs).is_none());
+        let mut muted = prefs.clone();
+        muted.phone_notify.muted_projects.push("Muted".into());
+        assert!(payload(&notice, true, &muted).is_none());
+        let mut quiet = prefs.clone();
+        let hours = &mut quiet.notifications.quiet_hours;
+        hours.enabled = true;
+        let now = chrono::Local::now();
+        hours.start = (now - chrono::Duration::hours(1))
+            .format("%H:%M")
+            .to_string();
+        hours.end = (now + chrono::Duration::hours(1))
+            .format("%H:%M")
+            .to_string();
+        assert!(payload(&notice, true, &quiet).is_none());
+        let event = payload(&notice, false, &quiet).unwrap();
+        assert_eq!(event["data"]["notices"].as_array().unwrap().len(), 3);
+        assert!(event["data"]["push"].as_array().unwrap().is_empty());
+        crate::approvals::close_owned(&approval);
+        assert!(payload(&notice, true, &prefs).is_none());
+
+        // What happened keeps its time, and is not pushed once the phone would hide it.
+        let failed = |minutes| {
+            let at = Utc::now() - chrono::Duration::minutes(minutes);
+            let list = json!([{"seq":5, "at":at, "kind":"failed", "key":"codex:waiting", "title":"fixture"}]);
+            let event = PhoneEvent {
+                kind: "notice",
+                data: json!({ "notices": list, "push": list }),
+                push: true,
+                device: None,
+            };
+            (at, event)
+        };
+        let (at, event) = failed(10);
+        let push = payload(&event, true, &prefs).unwrap();
+        assert_eq!(push["ts"], at.timestamp_millis());
+        assert!(payload(&failed(20).1, true, &prefs).is_none());
+        remote.set_scope(Some(HashSet::new()));
+        assert!(payload(&event, false, &prefs).is_none());
+    }
+
+    #[tokio::test]
     async fn relay_reconnect_delivers_what_happened_while_offline() {
         use futures_util::StreamExt;
         let remote = Remote::in_memory();
@@ -3720,7 +3901,7 @@ mod tests {
         // Something happens while the desktop waits to reconnect.
         remote.notify(PhoneEvent {
             kind: "notice",
-            data: json!({ "notices": [], "push": [] }),
+            data: json!({ "notices": [{"seq":1,"at":Utc::now(),"kind":"failed","key":"codex:fixture","title":"fixture"}], "push": [] }),
             push: false,
             device: None,
         });

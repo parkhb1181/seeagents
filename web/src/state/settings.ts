@@ -97,6 +97,8 @@ export async function replayUnconfirmed(send: (patch: Patch) => Promise<unknown>
       let patch: Patch;
       try { patch = JSON.parse(raw); } catch { continue; }
       if (!patch || typeof patch !== 'object' || Array.isArray(patch)) continue;
+      // Older windows journaled whole share lists. Replaying one can undo a revocation.
+      delete patch.phoneSessions;
       while (Object.keys(patch).length) {
         try {
           await send(patch);

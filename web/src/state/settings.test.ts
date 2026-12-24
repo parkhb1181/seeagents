@@ -85,9 +85,10 @@ it('replays an outstanding window patch and removes it only after acknowledgemen
   vi.stubGlobal('navigator', {});
   try {
     const body = { theme: 'dark' as const, clock: '24h' as const };
-    const key = recordUnconfirmed(null, body)!;
+    const old = { ...body, phoneSessions: ['claude:a'] };
+    const key = recordUnconfirmed(null, old)!;
     await expect(replayUnconfirmed(async () => { throw Error('offline'); })).rejects.toThrow('offline');
-    expect(JSON.parse(data[key])).toEqual(body);
+    expect(JSON.parse(data[key])).toEqual(old);
     const send = vi.fn().mockResolvedValue(undefined);
     await replayUnconfirmed(send);
     expect(send).toHaveBeenCalledWith(body);

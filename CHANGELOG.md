@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- Scripts can share or unshare a single conversation through `PATCH /api/settings` without replacing the phone list.
 - Desktop chat previews up to four images from the session folder when an agent mentions their paths in a reply.
 - Reopen the last 10 pull requests you opened on desktop from the command palette. Search by number, repository or title.
 - Chat shows the latest progress message for running Codex MCP tools and elapsed time for Claude tools that report it.
@@ -27,6 +28,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
+- Sharing a conversation with a phone in one window no longer undoes sharing changes made in another.
+- Finished conversations stay unread until you view their focused pane. Desktop completion notifications follow the same rule.
+- Reconnecting to the relay respects current phone sharing and notification settings and keeps the original notification time.
 - Codex logins for different people in the same ChatGPT workspace now keep separate credentials, billing and quota.
 - Overlapping quota checks and account searches keep the latest reading. Codex credit updates no longer make old percentages look current, and reconnecting clears limits Codex explicitly removed.
 - Claude messages with shell output and attachments leave the queue, fork delivery warnings follow the message, queued Codex turns show their own result, and Usage rolls over at local midnight.

@@ -368,6 +368,10 @@ function observeWindowFocus(notify: () => void) {
 }
 const windowFocused = () => document.hasFocus();
 
+export function useWindowFocused() {
+  return useSyncExternalStore(observeWindowFocus, windowFocused, () => false);
+}
+
 /** Opening a prior session after a restart has no managed process to follow. */
 export async function restoreDisplayedReply(store: LiveStore, provider: BoardProvider, id: string, signal: AbortSignal) {
   const baseline = store.get();
@@ -388,7 +392,7 @@ export async function restoreDisplayedReply(store: LiveStore, provider: BoardPro
 }
 
 export function useFollowLive(store: LiveStore, provider: BoardProvider, id: string, enabled: boolean, refresh: () => void, focused = true, restore = false) {
-  const activeWindow = useSyncExternalStore(observeWindowFocus, windowFocused, () => false);
+  const activeWindow = useWindowFocused();
   const stream = phoneMode() || focused && activeWindow;
   const follow = useRef<ReturnType<typeof startLiveFollow> | null>(null);
   useEffect(() => {

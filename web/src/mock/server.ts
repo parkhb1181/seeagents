@@ -326,7 +326,14 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   }
   if (seg[0] === 'remote') return mockRemote(method, seg, data);
   if (seg[0] === 'settings') {
-    if (method === 'PATCH') settings = deepMerge(settings, body as DeepPartial<Settings>);
+    if (method === 'PATCH') {
+      if (data.phoneSessions && !Array.isArray(data.phoneSessions)) {
+        const [key, shared] = Object.entries(data.phoneSessions)[0];
+        const list = new Set(settings.phoneSessions);
+        if (shared) list.add(key); else list.delete(key);
+        settings = { ...settings, phoneSessions: [...list] };
+      } else settings = deepMerge(settings, body as DeepPartial<Settings>);
+    }
     return settings;
   }
   if (seg[0] === 'dashboard' || seg[0] === 'refresh') return dashboard();

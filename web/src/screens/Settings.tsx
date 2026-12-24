@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Bell, CircleHelp, Download, Keyboard, MessagesSquare, Settings as Gear, Shield, SlidersHorizontal, Smartphone, Users, X } from 'lucide-react';
 import { DelegateModelPicker, NewSessionModelPicker } from '../components/DelegateModelPicker';
 import { api } from '../api';
-import { MOD } from '../components/Shortcuts';
+import { MOD, nextNeedsKeys } from '../components/Shortcuts';
 import { phoneMode } from '../lib/phone';
 import { PriceEditor, ThresholdEditor } from '../components/QuotaSettings';
 import { AddAccountDialog } from '../components/AccountDialogs';
@@ -495,7 +495,7 @@ export function Settings() {
         { kind: 'info', mono: true, label: t('set.scSearch'), value: `${MOD} + K` },
         { kind: 'info', mono: true, label: t('palette.title'), value: `${MOD} + Shift + P` },
         { kind: 'info', mono: true, label: t('set.scSplit'), value: `${MOD} + \\` },
-        { kind: 'info', mono: true, label: t('set.scNeeds'), value: `${MOD} + Shift + U` },
+        { kind: 'info', mono: true, label: t('set.scNeeds'), value: `${nextNeedsKeys.join(' + ')} (${MOD} + Shift + U)` },
         { kind: 'info', mono: true, label: t('set.scFocus'), value: `${MOD} + 1 – 9` },
         { kind: 'info', mono: true, label: t('set.scClose'), value: `${MOD} + W` },
         { kind: 'info', mono: true, label: t('set.scEsc'), value: 'Esc' },

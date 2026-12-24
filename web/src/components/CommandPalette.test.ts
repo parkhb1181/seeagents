@@ -9,7 +9,7 @@ const props = (): Props => ({
   sessions: Object.values(buildBoard().groups).flat(),
   providers: { claude: true, codex: true, antigravity: true },
   canTogglePane: true, canToggleSidebar: true, mask: true,
-  onClose: vi.fn(), onNew: vi.fn(), onSession: vi.fn(), onSidebar: vi.fn(),
+  onClose: vi.fn(), onNew: vi.fn(), onSession: vi.fn(), onNextNeeds: vi.fn(), onSidebar: vi.fn(),
   onPane: vi.fn(), onLibrary: vi.fn(), onTheme: vi.fn(), onHelp: vi.fn(),
 });
 const t = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate('en', key, params);
@@ -35,6 +35,7 @@ describe('CommandPalette', () => {
     execute('review');
     execute('terminal');
     execute('sidebar');
+    execute('next-needs');
     execute('search');
     execute('usage');
     execute('theme-dark');
@@ -45,6 +46,7 @@ describe('CommandPalette', () => {
     expect(p.onPane).toHaveBeenCalledWith('review');
     expect(p.onPane).toHaveBeenCalledWith('terminal');
     expect(p.onSidebar).toHaveBeenCalled();
+    expect(p.onNextNeeds).toHaveBeenCalled();
     expect(p.onLibrary).toHaveBeenCalledWith('search');
     expect(p.onLibrary).toHaveBeenCalledWith('usage');
     expect(p.onTheme).toHaveBeenCalledWith('dark');

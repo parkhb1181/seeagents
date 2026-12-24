@@ -1,6 +1,6 @@
 import { EmptyState } from './common';
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { Command, Search, Settings, PanelLeft, GitCompare, TerminalSquare, Users, ChartColumn, SunMoon, Keyboard } from 'lucide-react';
+import { BellRing, Command, Search, Settings, PanelLeft, GitCompare, TerminalSquare, Users, ChartColumn, SunMoon, Keyboard } from 'lucide-react';
 import { useT, type TKey, type TParams } from '../i18n';
 import { api } from '../api';
 import { maskEmails } from '../lib/format';
@@ -45,6 +45,7 @@ export interface Props {
   onClose: () => void;
   onNew: (provider: BoardProvider) => void;
   onSession: (ref: PaneRef) => void;
+  onNextNeeds: () => void;
   onSidebar: () => void;
   onPane: (command: PaneCommand) => void;
   onLibrary: (view: 'search' | 'usage') => void;
@@ -60,6 +61,7 @@ export function buildPaletteItems(props: Props, t: (key: TKey, params?: TParams)
   for (const [provider, name] of [['claude', 'Claude Code'], ['codex', 'Codex'], ['antigravity', 'Antigravity']] as const) {
     if (props.providers[provider]) add('new-' + provider, t('palette.newSession', { provider: name }), <ProviderMark provider={provider} />, () => props.onNew(provider), 'new session');
   }
+  add('next-needs', t('set.scNeeds'), icon(BellRing), props.onNextNeeds, 'next needs input waiting');
   add('settings', t('nav.settings'), icon(Settings), () => { location.hash = '#/settings'; }, 'settings preferences');
   add('accounts', t('nav.accounts'), icon(Users), () => { location.hash = '#/accounts'; }, 'accounts');
   if (props.canToggleSidebar) add('sidebar', t('nav.toggleSidebar'), icon(PanelLeft), props.onSidebar, 'sidebar toggle');

@@ -30,7 +30,7 @@ it('leaves a finished pane unread until visible in a focused window, including a
     disconnect() {}
   });
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  vi.stubGlobal('window', new EventTarget());
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { matchMedia: () => ({ matches: false }) }));
   vi.stubGlobal('location', new URL('http://localhost/'));
   vi.stubGlobal('navigator', {});
   vi.stubGlobal('matchMedia', () => Object.assign(new EventTarget(), { matches: false }));
@@ -40,15 +40,26 @@ it('leaves a finished pane unread until visible in a focused window, including a
   }));
   const data = buildBoard();
   const done = allSessions(data).find(s => s.status === 'done')!;
+  data.groups = { running: [], needs: [], failed: [], stopped: [], unknown: [], done: [done] };
   const key = sessionKey(done);
   const baseline = '2000-01-01T00:00:00Z';
   const update = vi.fn();
   vi.spyOn(api, 'conversationLinks').mockResolvedValue([]);
   vi.spyOn(api, 'getApprovals').mockResolvedValue([]);
   vi.spyOn(app, 'useData').mockReturnValue({ board: { data }, dashboard: {} } as ReturnType<typeof app.useData>);
-  vi.spyOn(app, 'useSettings').mockReturnValue({ settings: DEFAULT_SETTINGS, loaded: true } as ReturnType<typeof app.useSettings>);
+  vi.spyOn(app, 'useBoard').mockReturnValue(app.useData().board);
+  vi.spyOn(app, 'useDashboard').mockReturnValue(app.useData().dashboard);
+  const settings = { ...DEFAULT_SETTINGS, layout: { ...DEFAULT_SETTINGS.layout, panes: [{ provider: done.provider, id: done.id }] } };
+  const useSettings = app.useSettings;
+  vi.spyOn(app, 'useSettings').mockImplementation(() => ({ ...useSettings(), settings, loaded: true }));
   vi.spyOn(app, 'useSessionMeta').mockReturnValue({ meta: {}, baseline, update, updateMany: vi.fn() });
-  await act(async () => { view = create(<Workspace openParam={null} solo={key} />, { createNodeMock: el => el.type === 'section' ? el.props : null }); });
+  const column = { scrollTop: 0, scrollHeight: 600, clientHeight: 300, getBoundingClientRect: () => ({ top: 0, bottom: 300 }) };
+  const pane = { closest: () => column, getBoundingClientRect: () => ({ top: -column.scrollTop, bottom: 300 - column.scrollTop }) };
+  const strip = { clientWidth: 800, querySelector: () => pane, getBoundingClientRect: () => ({}) };
+  await act(async () => {
+    view = create(<Workspace openParam={null} />, { createNodeMock: el =>
+      (el.props as { className?: string }).className === 'panes' ? strip : el.type === 'section' ? el.props : null });
+  });
   expect(observe).toHaveBeenCalledWith(expect.objectContaining({ 'data-id': done.id }));
   await act(async () => intersect(100));
   expect(isUnseen(done, undefined, baseline)).toBe(true);
@@ -61,6 +72,10 @@ it('leaves a finished pane unread until visible in a focused window, including a
   await act(async () => intersect(0));
   focused = true;
   await act(async () => { window.dispatchEvent(new Event('focus')); });
+  expect(update).not.toHaveBeenCalled();
+  column.scrollTop = 300;
+  await act(async () => view.root.findByProps({ 'data-session-key': key }).props.onClick({}));
+  expect(column.scrollTop).toBe(0);
   expect(update).not.toHaveBeenCalled();
   await act(async () => intersect(1));
   expect(update).toHaveBeenCalledExactlyOnceWith(key, { unread: false, seenAt: expect.any(String) });

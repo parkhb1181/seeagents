@@ -5,9 +5,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
-- After a relay outage, the desktop retries pending approval pushes for each phone still waiting for one.
+- After a relay outage, the desktop groups pending approvals into one notification per phone and sends any overflow after the relay’s 10-second window.
 - Scheduled shows “Waiting for delivery” while a message is waiting to reach its session.
-- The desktop terminal ticket identifies a running native CLI. Reopening the drawer reconnects and offers any unsent slash command for you to send.
+- The desktop terminal ticket identifies a running native CLI. Reopening the drawer reconnects or returns an unsent direct command to the message box if the CLI ended. Open again restarts the CLI and offers the command for you to send.
 - Scripts can share or unshare a single conversation through `PATCH /api/settings` without replacing the phone list.
 - Desktop chat previews up to four images from the session folder when an agent mentions their paths in a reply.
 - Reopen the last 10 pull requests you opened on desktop from the command palette. Search by number, repository or title.
@@ -37,7 +37,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - On phones, New session reopens the draft for that desktop with its attachments, options and sending status. Choose a folder before sending if none was saved or the saved folder is unavailable.
 - Phone creation and history controls follow changes to Local session mode without a reload. The desktop blocks forks in this mode. The phone keeps refused messages in the composer or marks them as failed for retry.
 - Sharing a conversation with a phone in one window no longer undoes sharing changes made in another.
-- Finished conversations stay unread until at least part of their focused pane is on screen. Desktop completion notifications follow the same rule.
+- Selecting a conversation in the sidebar brings its pane back into view even if it already has focus. Finished conversations stay unread until at least part of their focused pane is on screen. Desktop completion notifications follow the same rule.
 - Reconnecting to the relay respects current sharing, privacy and notification settings and keeps the original notification time.
 - Codex logins for different people in the same ChatGPT workspace now keep separate credentials, billing and quota.
 - Overlapping quota checks and account searches keep the latest reading. Codex credit updates no longer make old percentages look current, and reconnecting clears limits Codex explicitly removed.

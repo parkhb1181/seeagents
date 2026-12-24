@@ -241,6 +241,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const focus = Math.min(layout.focus, Math.max(0, layout.panes.length - 1));
   const focusedRef: LayoutPane | undefined = layout.panes[focus];
   const focusedKey = focusedRef ? paneKey(focusedRef) : null;
+  // Selecting the focused pane again leaves the layout unchanged.
+  const [reselection, revealFocused] = useReducer(n => n + 1, 0);
 
   useLayoutEffect(() => {
     const strip = panesRef.current;
@@ -258,7 +260,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       if (cell.top < col.top) column.scrollTop += cell.top - col.top;
       else if (cell.bottom > col.bottom) column.scrollTop += cell.bottom - col.bottom;
     }
-  }, [focus, layout.panes, layout.sidebarOpen, narrow, libraryView, restored, board.loading, dashboard.loading, initialApprovals, initialNotices, startupExpired]);
+  }, [focus, reselection, layout.panes, layout.sidebarOpen, narrow, libraryView, restored, board.loading, dashboard.loading, initialApprovals, initialNotices, startupExpired]);
 
   // The split's width, for the columns that fit. The element mounts after the startup skeleton.
   const sizing = useRef<{ el: HTMLElement; observer: ResizeObserver } | null>(null);
@@ -311,7 +313,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     if (isUnseen(focusedSession, metaRef.current[key], baseline)) {
       updateMeta(key, { unread: false, seenAt: new Date().toISOString() });
     }
-  }, [focusedSession, baseline, updateMeta, reading]);
+  }, [focusedSession, baseline, updateMeta, reading, reselection]);
 
   // Restore before paint, so a saved rail does not flash as a full sidebar.
   useLayoutEffect(() => {
@@ -440,6 +442,10 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const openKeeping = useCallback((ref: PaneRef): boolean => {
     const { panes, focus: at } = layoutRef.current;
     const here = panes[at];
+    if (here && paneKey(here) === paneKey(ref) && !phoneMode()) {
+      seenFor.current = null;
+      revealFocused();
+    }
     // Closing a new-session tab deletes what was written in it.
     const keep = panes.filter(pane => {
       const draft = isDraftPane(pane) ? readDraft(pane.id) : undefined;

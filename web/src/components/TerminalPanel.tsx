@@ -28,7 +28,7 @@ export function TerminalPanel({
   onState,
 }: {
   /** A single-use ticket for the terminal's WebSocket. */
-  connect: () => Promise<{ ticket: string }>;
+  connect: (reopen: boolean) => Promise<{ ticket: string }>;
   /** Attach again when this changes. */
   connKey: string;
   /** The session whose CLI "Resume here" types in. */
@@ -52,7 +52,7 @@ export function TerminalPanel({
   const connectRef = useRef(connect);
   connectRef.current = connect;
   const [state, setState] = useState<TerminalState>('connecting');
-  const [attempt, setAttempt] = useState(0);
+  const [attempt, setAttempt] = useState({ reopen: false });
   useEffect(() => onState?.(state), [state, onState]);
 
   useEffect(() => {
@@ -108,7 +108,7 @@ export function TerminalPanel({
       typed = term.onData((d) => term.write(d === '\r' ? '\r\n$ ' : d));
     } else {
       const gate = replayGate((d) => send({ t: 'in', d }));
-      connectRef.current().then(
+      connectRef.current(attempt.reopen).then(
         ({ ticket }) => {
           if (!live) return;
           const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -140,7 +140,7 @@ export function TerminalPanel({
             if (!live) return;
             // Fell behind a burst of output: the shell is still running, attach again
             // and get its scrollback instead of showing "closed".
-            if (e.code === LAGGED_CLOSE) setAttempt((n) => n + 1);
+            if (e.code === LAGGED_CLOSE) setAttempt({ reopen: false });
             else setState(cur => cur === 'error' ? cur : 'closed');
           };
           ws.onerror = () => live && setState('error');
@@ -211,7 +211,7 @@ export function TerminalPanel({
           </Button>
         )}
         {(state === 'closed' || state === 'error') && (
-          <Button type="button" small variant="primary" onClick={() => setAttempt((n) => n + 1)}>
+          <Button type="button" small variant="primary" onClick={() => setAttempt({ reopen: true })}>
             {t('terminal.reopen')}
           </Button>
         )}

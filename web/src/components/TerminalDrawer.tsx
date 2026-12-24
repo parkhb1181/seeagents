@@ -35,7 +35,7 @@ export function TerminalDrawer({ pane, launchNative, native, queued, onNativeSen
   native?: string;
   queued: boolean;
   onNativeSent: () => void;
-  /** The CLI ended meanwhile: the queue gets its command back instead of waiting. */
+  /** The CLI ended meanwhile: return the command to the queue or composer. */
   onNativeGone: () => void;
   onCollapse: (ended?: boolean) => void;
 }) {
@@ -48,17 +48,19 @@ export function TerminalDrawer({ pane, launchNative, native, queued, onNativeSen
   const [attachedNative, setAttachedNative] = useState<boolean>();
   const [connectError, setConnectError] = useState('');
   const connect = useCallback(
-    () =>
-      (launchNative && !termId.current ? api.nativeTerminal(pane.provider, pane.id) : api.terminalTicket(pane.provider, pane.id)).then((r) => {
+    (reopen: boolean) => {
+      const start = reopen ? (attachedNative ?? launchNative) : launchNative && !termId.current;
+      return (start ? api.nativeTerminal(pane.provider, pane.id) : api.terminalTicket(pane.provider, pane.id)).then((r) => {
         setConnectError('');
         setAttachedNative(Boolean(r.term?.startsWith('native-')));
         if (r.term) termId.current = r.term;
         if (r.term && endedEarly.current) void api.closeTerminal(r.term).catch(() => undefined);
         return r;
-      }).catch(error => { setConnectError(error instanceof Error ? error.message : String(error)); throw error; }),
-    [pane.provider, pane.id, launchNative],
+      }).catch(error => { setConnectError(error instanceof Error ? error.message : String(error)); throw error; });
+    },
+    [pane.provider, pane.id, launchNative, attachedNative],
   );
-  useEffect(() => { if (queued && attachedNative === false) onNativeGone(); }, [queued, attachedNative]);
+  useEffect(() => { if (native && attachedNative === false) onNativeGone(); }, [native, attachedNative]);
   useEffect(() => {
     try {
       localStorage.setItem(HEIGHT_KEY, String(Math.round(height)));
@@ -164,7 +166,7 @@ export function TerminalDrawer({ pane, launchNative, native, queued, onNativeSen
           connect={connect}
           connKey={`${pane.provider}:${pane.id}`}
           nativeCommand={attachedNative ? native : undefined} queued={queued} onNativeSent={onNativeSent}
-          resume={launchNative || attachedNative ? undefined : pane}
+          resume={(attachedNative ?? launchNative) ? undefined : pane}
           actions={
             <>
               <IconButton label={t('terminal.collapse')} onClick={() => onCollapse()}>

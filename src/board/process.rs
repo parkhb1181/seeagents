@@ -7,7 +7,8 @@
 //! Signals, strongest first:
 //! 1. Claude Code's own registry `~/.claude/sessions/<pid>.json`
 //!    (`pid`, `sessionId`, `cwd`, `procStart`, `status`) checked against the live process table.
-//! 2. A live `claude` / `codex` CLI process whose working directory equals the session's cwd.
+//! 2. An explicit Codex resume by thread ID.
+//! 3. A live `claude` / `codex` CLI process whose working directory equals the session's cwd.
 //!
 //! When the probe cannot prove absence the snapshot is marked unreliable and
 //! callers must fall back to mtime thresholds and never report `stopped`.
@@ -17,7 +18,7 @@ use super::status::Writer;
 use super::tokens::LogKind;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
@@ -53,6 +54,10 @@ pub struct ProcessSnapshot {
     pub processes: Vec<AgentProcess>,
     /// Session id -> registry entry (only for sessions with a registry file).
     pub claude_sessions: HashMap<String, ClaudeSessionPid>,
+    /// Explicit thread ID -> CLI pids (including wrappers), processes of others first.
+    pub codex_resumes: HashMap<String, Vec<u32>>,
+    /// Agent processes below SeeAgents: sessions it runs, and what the user runs in its terminals.
+    pub descendants: HashSet<u32>,
     /// Claude Code's pid registry directory exists, so a missing entry means "no owner".
     pub claude_registry_present: bool,
     /// The process table could be read, and every single-session agent process exposed its cwd.
@@ -80,6 +85,40 @@ impl ProcessSnapshot {
             LogKind::Claude => self.reliable_claude,
             LogKind::Codex => self.reliable_codex,
         }
+    }
+
+    /// The process that names this session itself, not one matched by folder.
+    pub(super) fn identified_writer(&self, kind: LogKind, id: &str) -> Option<(u32, &'static str)> {
+        match kind {
+            LogKind::Claude => {
+                let entry = self.claude_sessions.get(id).filter(|e| e.alive)?;
+                let desktop = entry
+                    .entrypoint
+                    .as_deref()
+                    .is_some_and(|e| e.to_ascii_lowercase().contains("desktop"));
+                Some((entry.pid, if desktop { "desktop" } else { "terminal" }))
+            }
+            LogKind::Codex => self
+                .codex_resumes
+                .get(id)?
+                .first()
+                .map(|&pid| (pid, "terminal")),
+        }
+    }
+
+    /// A second writer on a session SeeAgents runs. Its own processes never count.
+    pub(super) fn foreign_writer(&self, kind: LogKind, id: &str) -> Option<(u32, &'static str)> {
+        self.identified_writer(kind, id)
+            .filter(|(pid, _)| !self.descendants.contains(pid))
+    }
+
+    pub(super) fn identified_pids(&self) -> Vec<u32> {
+        self.claude_sessions
+            .values()
+            .filter(|e| e.alive)
+            .map(|e| e.pid)
+            .chain(self.codex_resumes.values().flatten().copied())
+            .collect()
     }
 }
 
@@ -140,6 +179,31 @@ pub fn is_multi_session_host(cmd: &[String], exe_path: &str) -> bool {
         || exe.contains("/claude-data/")
 }
 
+/// Only the thread argument of a resume command. A UUID in a prompt, a fork
+/// or a queue request does not mean the process owns that conversation.
+fn codex_resume_id(cmd: &[String]) -> Option<String> {
+    let exe = file_name_lower(cmd.first()?);
+    let skip = if matches!(strip_exe(&exe), "node" | "bun") {
+        2
+    } else {
+        1
+    };
+    let args = cmd.get(skip..)?;
+    let args = match args {
+        [exec, rest @ ..] if exec == "exec" => rest,
+        _ => args,
+    };
+    let [resume, id, rest @ ..] = args else {
+        return None;
+    };
+    (resume == "resume"
+        && uuid::Uuid::parse_str(id).is_ok()
+        && !rest
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--last" | "--ephemeral")))
+    .then(|| id.clone())
+}
+
 /// Compare paths the way the OS does: separators unified, trailing separator dropped,
 /// case-insensitive on Windows.
 pub fn normalize_path(path: &str) -> String {
@@ -166,21 +230,14 @@ pub struct SessionProbe<'a> {
 /// A cwd match is decisive only when both the process and session are unique.
 pub fn attribute_writers(sessions: &[SessionProbe], snapshot: &ProcessSnapshot) -> Vec<Writer> {
     let mut writers = vec![Writer::Absent; sessions.len()];
-    let registry_pids: Vec<u32> = snapshot
-        .claude_sessions
-        .values()
-        .filter(|e| e.alive)
-        .map(|e| e.pid)
-        .collect();
+    let registry_pids = snapshot.identified_pids();
 
-    // 1. Claude Code's own registry.
+    // 1. An explicit session ID.
     let mut attributed = vec![false; sessions.len()];
     for (i, session) in sessions.iter().enumerate() {
-        if session.kind == LogKind::Claude
-            && snapshot
-                .claude_sessions
-                .get(session.session_id)
-                .is_some_and(|e| e.alive)
+        if snapshot
+            .identified_writer(session.kind, session.session_id)
+            .is_some()
         {
             writers[i] = Writer::Alive;
             attributed[i] = true;
@@ -294,7 +351,22 @@ pub fn parse_claude_session_pid(doc: &Value, live: &HashMap<u32, u64>) -> Option
     })
 }
 
-fn read_claude_registry(dir: &Path, live: &HashMap<u32, u64>) -> HashMap<String, ClaudeSessionPid> {
+/// Which entry speaks for a session listed twice: a live one, then one that is not ours,
+/// so our own process never hides a second writer.
+fn speaks_over(
+    new: &ClaudeSessionPid,
+    old: Option<&ClaudeSessionPid>,
+    ours: &HashSet<u32>,
+) -> bool {
+    let rank = |e: &ClaudeSessionPid| (e.alive, !ours.contains(&e.pid));
+    old.is_none_or(|old| rank(new) > rank(old))
+}
+
+fn read_claude_registry(
+    dir: &Path,
+    live: &HashMap<u32, u64>,
+    ours: &HashSet<u32>,
+) -> HashMap<String, ClaudeSessionPid> {
     let mut map = HashMap::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return map;
@@ -329,16 +401,24 @@ fn read_claude_registry(dir: &Path, live: &HashMap<u32, u64>) -> HashMap<String,
             {
                 parsed.alive = false;
             }
-            // Prefer a live entry if a session id appears twice.
-            let replace = map
-                .get(&parsed.session_id)
-                .is_none_or(|old: &ClaudeSessionPid| !old.alive);
-            if replace {
+            if speaks_over(&parsed, map.get(&parsed.session_id), ours) {
                 map.insert(parsed.session_id.clone(), parsed);
             }
         }
     }
     map
+}
+
+/// Walk only the cached table, and give up on an excessively deep or cyclic chain.
+fn descends_from(mut pid: u32, own: u32, parent: impl Fn(u32) -> Option<u32>) -> bool {
+    for _ in 0..16 {
+        match parent(pid) {
+            Some(p) if p == own => return true,
+            Some(p) => pid = p,
+            None => return false,
+        }
+    }
+    false
 }
 
 fn probe() -> ProcessSnapshot {
@@ -358,17 +438,12 @@ fn probe() -> ProcessSnapshot {
     let mut live: HashMap<u32, u64> = HashMap::new();
     let table_readable = !system.processes().is_empty();
     let (mut claude_ok, mut codex_ok) = (table_readable, table_readable);
-    let own = sysinfo::Pid::from_u32(std::process::id());
-    // Our own app-server serves only sessions SeeAgents runs, which the board knows.
-    let ours = |mut pid: sysinfo::Pid| {
-        for _ in 0..16 {
-            match system.process(pid).and_then(|p| p.parent()) {
-                Some(parent) if parent == own => return true,
-                Some(parent) => pid = parent,
-                None => return false,
-            }
-        }
-        false
+    let own = std::process::id();
+    let parent = |pid| {
+        system
+            .process(sysinfo::Pid::from_u32(pid))?
+            .parent()
+            .map(|p| p.as_u32())
     };
     let mut found = Vec::new();
 
@@ -382,6 +457,10 @@ fn probe() -> ProcessSnapshot {
         let Some(kind) = agent_kind_of(&name, &cmd) else {
             continue;
         };
+        let ours = descends_from(pid.as_u32(), own, parent);
+        if ours {
+            snapshot.descendants.insert(pid.as_u32());
+        }
         if kind == LogKind::Claude {
             live.insert(pid.as_u32(), process.start_time());
         }
@@ -390,8 +469,16 @@ fn probe() -> ProcessSnapshot {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let host = is_multi_session_host(&cmd, &exe);
-        if host && ours(*pid) {
+        // Our own app-server serves only sessions SeeAgents runs, which the board knows.
+        if host && ours {
             continue;
+        }
+        if kind == LogKind::Codex
+            && !host
+            && let Some(id) = codex_resume_id(&cmd)
+        {
+            let pids = snapshot.codex_resumes.entry(id).or_default();
+            pids.insert(if ours { pids.len() } else { 0 }, pid.as_u32());
         }
         let cwd = process.cwd().map(Path::to_path_buf);
         if cwd.is_none() && !host {
@@ -417,7 +504,7 @@ fn probe() -> ProcessSnapshot {
     if let Some(home) = dirs::home_dir() {
         let registry = home.join(".claude").join("sessions");
         snapshot.claude_registry_present = registry.is_dir();
-        snapshot.claude_sessions = read_claude_registry(&registry, &live);
+        snapshot.claude_sessions = read_claude_registry(&registry, &live, &snapshot.descendants);
     }
     let configured = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|s| !s.is_empty())
@@ -425,12 +512,12 @@ fn probe() -> ProcessSnapshot {
     for home in configured.into_iter().chain(crate::profiles::homes()) {
         let registry = home.join("sessions");
         snapshot.claude_registry_present |= registry.is_dir();
-        for (id, entry) in read_claude_registry(&registry, &live) {
-            if snapshot
-                .claude_sessions
-                .get(&id)
-                .is_none_or(|old| !old.alive)
-            {
+        for (id, entry) in read_claude_registry(&registry, &live, &snapshot.descendants) {
+            if speaks_over(
+                &entry,
+                snapshot.claude_sessions.get(&id),
+                &snapshot.descendants,
+            ) {
                 snapshot.claude_sessions.insert(id, entry);
             }
         }
@@ -593,6 +680,78 @@ mod tests {
             start_time: 100,
             multi_session_host: false,
         }
+    }
+
+    #[test]
+    fn our_own_processes_stay_known_but_are_never_the_second_writer() {
+        // 11 and 12 run below SeeAgents (12 in its terminal panel), 21 does not.
+        let parents = HashMap::from([(11, 10), (12, 11), (21, 20)]);
+        let ours: HashSet<u32> = [11, 12, 21]
+            .into_iter()
+            .filter(|&pid| descends_from(pid, 10, |p| parents.get(&p).copied()))
+            .collect();
+        assert_eq!(ours, HashSet::from([11, 12]));
+        assert!(!descends_from(1, 10, |_| Some(1)), "a cycle ends");
+        let live = HashMap::from([(11, 100), (12, 100), (21, 100)]);
+        let dir = tempfile::tempdir().unwrap();
+        for (pid, id) in [(11, "same"), (21, "same"), (12, "panel")] {
+            let entry = json!({"pid":pid,"sessionId":id});
+            std::fs::write(dir.path().join(format!("{pid}.json")), entry.to_string()).unwrap();
+        }
+        let snapshot = ProcessSnapshot {
+            claude_sessions: read_claude_registry(dir.path(), &live, &ours),
+            descendants: ours,
+            ..ProcessSnapshot::reliable_empty()
+        };
+        let foreign = |id| snapshot.foreign_writer(LogKind::Claude, id);
+        assert_eq!(foreign("same"), Some((21, "terminal")));
+        assert_eq!(foreign("panel"), None);
+        // A session in our terminal panel still has a live writer.
+        assert_eq!(
+            snapshot.identified_writer(LogKind::Claude, "panel"),
+            Some((12, "terminal"))
+        );
+        let probe = SessionProbe {
+            kind: LogKind::Claude,
+            session_id: "panel",
+            cwd: "/work",
+        };
+        assert_eq!(attribute_writers(&[probe], &snapshot), [Writer::Alive]);
+    }
+
+    #[test]
+    fn codex_resume_identifies_one_thread_without_reusing_its_directory() {
+        let id = "019fcc07-ad86-7b30-bed8-2012d9471d60";
+        for cmd in [
+            args(&["codex", "resume", id]),
+            args(&["node", "codex.js", "exec", "resume", id, "hello"]),
+        ] {
+            assert_eq!(codex_resume_id(&cmd).as_deref(), Some(id));
+        }
+        for cmd in [
+            args(&["codex", "exec", id]),
+            args(&["codex", "fork", id]),
+            args(&["codex", "queue", "--thread", id]),
+            args(&["codex", "resume", "--last", id]),
+            args(&["codex", "resume", "name", id]),
+            args(&["codex", "app-server", id]),
+        ] {
+            assert_eq!(codex_resume_id(&cmd), None);
+        }
+        let mut snapshot = ProcessSnapshot::reliable_empty();
+        snapshot
+            .processes
+            .push(process(7, LogKind::Codex, Some("/work")));
+        snapshot.codex_resumes.insert(id.into(), vec![7]);
+        let sessions = [id, "other"].map(|session_id| SessionProbe {
+            kind: LogKind::Codex,
+            session_id,
+            cwd: "/work",
+        });
+        assert_eq!(
+            attribute_writers(&sessions, &snapshot),
+            [Writer::Alive, Writer::Absent]
+        );
     }
 
     #[test]

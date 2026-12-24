@@ -1042,6 +1042,12 @@ export const SessionComposer = memo(function SessionComposer({
             <IconButton label={t('composer.queueRemove')} disabled={queueExecuting(entry.id)} onClick={() => void changeQueued(key, entry.id)}><X size={12} /></IconButton>
           </li>)}</ol>
         </div>}
+        {session.managed && session.writer === 'alive' && session.writer_app && (
+          <p className="takeover-note">{t('composer.sharedWriterNote', { app })}</p>
+        )}
+        {external && session.provider === 'codex' && !needs && !newNext && !forkNext && !bash && (
+          <p className="takeover-note">{t('composer.codexQueueNote', { app })}</p>
+        )}
         {external && session.provider === 'claude' && !needs && (
           <p className="takeover-note">
             {toApp ? t('composer.toAppNote', { app }) : t('composer.takeoverNote', { app })}{' '}

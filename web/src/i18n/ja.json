@@ -890,6 +890,7 @@
     "noSchedulesBody": "毎朝の前日のコミット要約や、毎週の依存関係チェックなどを任せてみてください。",
     "enabled": "有効",
     "starting": "開始中…",
+    "awaitingDelivery": "送信待ち",
     "runNow": "今すぐ実行",
     "edit": "編集",
     "delete": "削除",

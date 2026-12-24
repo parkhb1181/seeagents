@@ -1057,6 +1057,7 @@ mod tests {
         for _ in 0..2 {
             restart();
             let s = &list()[0].schedule;
+            assert!(s.claimed_at.is_none() && !s.enabled);
             assert_eq!((s.last_run, s.runs), (None, 0));
             assert!(s.last_error.as_deref().unwrap().contains("did not start"));
             assert!(claim("s", now, true).is_err());

@@ -15,7 +15,7 @@ import type { BoardSession, PaneRef, SessionMeta, SubagentSummary } from '../typ
 import { SubagentTally } from './SubagentTally';
 import type { SplitSide } from '../lib/layout';
 import { Menu } from './Menu';
-import { SessionNameInput, sessionMenuItems, openSessionFolder } from './SessionMenu';
+import { SessionNameInput, sessionMenuItems } from './SessionMenu';
 import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
 import { archiveChange, restoreArchive } from '../lib/archive';
 import { AgentMark, ProviderMark, StatusDot } from './ui';
@@ -163,7 +163,7 @@ export const SessionRow = memo(function SessionRow({
   const metadataItems = menuOpen ? sessionMenuItems(t, s, m, {
     update: change => actions.update(key, change),
     rename: () => actions.rename(key),
-    openFolder: onPhone ? undefined : () => openSessionFolder(s, actions.folderError),
+    reportLocalError: onPhone ? undefined : actions.folderError,
   }) : [];
   const openRef = (r: PaneRef) => actions.open(r);
   if (renaming) {

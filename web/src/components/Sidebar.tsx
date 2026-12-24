@@ -560,7 +560,7 @@ export const Sidebar = memo(function Sidebar({
       </div>
       {foot}
       {pinDialog && <PinGroupDialog action={pinDialog} onClose={() => setPinDialog(null)} />}
-      {folderError && <Dialog title={t(folderError === t('composer.focusFail') ? 'composer.goWindow' : 'sidebar.openFolder')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
+      {folderError && <Dialog title={t(folderError === t('composer.focusFail') ? 'composer.goWindow' : 'ev.error')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
       {worktreeCwd && <WorktreesDialog cwd={worktreeCwd} sessions={sessions} onOpen={onOpen} onClose={() => setWorktreeCwd(null)} />}
       {trashing && (
         <ConfirmDialog title={t('sidebar.trashTitle')} onClose={() => openTrash(null)}

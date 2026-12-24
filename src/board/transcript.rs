@@ -324,7 +324,7 @@ fn web_status(value: &Value, default: &'static str) -> &'static str {
 }
 
 struct Emitter {
-    full_assistant: bool,
+    mode: Mode,
     offset: u64,
     timestamp: String,
     /// Tool whose call is being emitted (empty outside `tool`).
@@ -373,8 +373,12 @@ impl Emitter {
         if !allow_empty && safe.trim().is_empty() {
             return;
         }
-        let truncated = !(self.full_assistant && kind == "assistant")
-            && safe.chars().nth(MAX_EVENT_CHARS).is_some();
+        let full = match self.mode {
+            Mode::Page => false,
+            Mode::Reply => kind == "assistant",
+            Mode::Export => matches!(kind, "assistant" | "user"),
+        };
+        let truncated = !full && safe.chars().nth(MAX_EVENT_CHARS).is_some();
         let body_hash = (truncated && kind == "assistant").then(|| body_hash(&safe));
         if truncated {
             safe = safe.chars().take(MAX_EVENT_CHARS).collect();
@@ -612,7 +616,7 @@ impl Emitter {
 
 /// Turn parsed records into redacted conversation events.
 pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
-    parse_events(items, false)
+    parse_events(items, Mode::Page)
 }
 
 fn body_hash(safe: &str) -> String {
@@ -701,7 +705,7 @@ fn read_reply(mut file: File, offset: u64, index: usize, hash: &str) -> Option<S
         return None;
     }
     let record = serde_json::from_slice(&bytes).ok()?;
-    let event = parse_events(&[(offset, record)], true)
+    let event = parse_events(&[(offset, record)], Mode::Reply)
         .into_iter()
         .nth(index)?;
     if event.kind != "assistant" || body_hash(&event.text) != hash {
@@ -854,15 +858,24 @@ fn question_answer(text: &str) -> Option<String> {
     (!picked.is_empty()).then(|| picked.join("\n"))
 }
 
-fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Page,
+    Reply,
+    Export,
+}
+
+fn parse_events(items: &[(u64, Value)], mode: Mode) -> Vec<ChatEvent> {
     let mut events: Vec<ChatEvent> = Vec::new();
     let mut turn_id = None;
     let mut previous_mirror: Option<(&str, String)> = None;
+    let mut attachments = Vec::new();
     // Calls of a question tool: their result is shown as the person's answer.
     let mut questions: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (offset, record) in items {
+        let mut content = None;
         let mut emit = Emitter {
-            full_assistant,
+            mode,
             offset: *offset,
             timestamp: record
                 .get("timestamp")
@@ -902,6 +915,7 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                             _ => None,
                         };
                         if let Some(role) = role {
+                            content = Some((role, &payload["content"]));
                             let text = payload.get("content").map(text_content).unwrap_or_default();
                             emit.add(role, &text, "", false);
                         }
@@ -981,6 +995,7 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
             // queued command (not a `user` record). Task notifications and messages
             // from peer agents or a coordinator are not the person's.
             ("attachment", _) if is_typed_mid_turn(record) => {
+                content = Some(("user", &record["attachment"]["prompt"]));
                 let text = record
                     .pointer("/attachment/prompt")
                     .map(text_content)
@@ -1010,6 +1025,7 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                         }
                     }
                     Some(Value::Array(blocks)) => {
+                        content = Some((role, &message["content"]));
                         for (block_index, block) in blocks.iter().enumerate() {
                             emit.tool_use_id.clear();
                             match block.get("type").and_then(Value::as_str) {
@@ -1094,7 +1110,7 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
             _ => false,
         };
         let has_output = !emit.out.is_empty();
-        for mut event in emit.out {
+        for mut event in emit.out.drain(..) {
             // Byte offsets can move when agy rewrites an earlier record.
             // Preserve the provider step on every event, including USER_INPUT
             // and results, so the send cursor has a stable identity.
@@ -1134,9 +1150,28 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
             }
             events.push(event);
         }
+        if mode == Mode::Export
+            && let Some((role, content)) = content
+            && let Some(labels) = super::export::attachments(content)
+        {
+            if events
+                .last()
+                .is_some_and(|e| e.kind == role && (e.offset == *offset || duplicate))
+            {
+                // Appending now would break the comparison with the next Codex mirror.
+                attachments.push((events.len() - 1, labels));
+            } else {
+                emit.add(role, &labels, "", false);
+                events.extend(emit.out);
+            }
+        }
         if has_output || mirror.is_some() {
             previous_mirror = if duplicate { None } else { mirror };
         }
+    }
+    for (index, labels) in attachments {
+        events[index].text.push('\n');
+        events[index].text.push_str(&labels);
     }
     events
 }
@@ -1732,19 +1767,39 @@ pub fn read_events_page(
     limit: usize,
     before: Option<u64>,
 ) -> std::io::Result<EventPage> {
-    let mut file = File::open(path)?;
+    read_page(&mut File::open(path)?, jsonl, limit, before, Mode::Page).map(|(page, _)| page)
+}
+
+/// Both /events and export use the same record boundaries and cursor. Export
+/// retains the open file across pages and needs to know if any records were lost.
+pub(super) fn read_page(
+    file: &mut File,
+    jsonl: bool,
+    limit: usize,
+    before: Option<u64>,
+    mode: Mode,
+) -> std::io::Result<(EventPage, bool)> {
     let size = file.metadata()?.len();
+    let shrank = before.is_some_and(|end| end > size);
     let size = before.map_or(size, |end| end.min(size));
     let mut window: u64 = 2 * 1024 * 1024;
     let mut buf = Vec::new();
     loop {
-        let (offset, slice) = read_window(&mut file, 0, size, window, &mut buf)?;
+        let (offset, slice) = read_window(file, 0, size, window, &mut buf)?;
+        let mut incomplete = shrank;
         let mut events = if jsonl {
             let mut items = records(complete_json_lines(slice), offset);
-            if let Some(previous) = mirror_at_window_start(&mut file, offset, &items)? {
+            if mode == Mode::Export {
+                // Invalid or unfinished JSON, a short read, or a whole window
+                // inside one oversized record would otherwise disappear.
+                incomplete |= offset + slice.len() as u64 != size
+                    || (offset == size && size > 0)
+                    || slice.split_inclusive(|b| *b == b'\n').count() != items.len();
+            }
+            if let Some(previous) = mirror_at_window_start(file, offset, &items)? {
                 items.insert(0, previous);
             }
-            json_events(&items)
+            parse_events(&items, mode)
         } else {
             plain_events(slice, offset)
         };
@@ -1762,7 +1817,7 @@ pub fn read_events_page(
                 None if offset < size => offset,
                 None => size.saturating_sub(window),
             });
-            return Ok((events, has_older, cursor));
+            return Ok(((events, has_older, cursor), incomplete));
         }
         window *= 2;
     }

@@ -459,6 +459,11 @@ pub fn redact(text: &str) -> String {
     }
 }
 
+/// Exports also honour the UI's independent email masking setting.
+pub(super) fn mask_emails(text: &str) -> String {
+    sub(&EMAIL, text, false, |_, _| Some(MASK.to_owned()))
+}
+
 /// Mask regardless of the user setting. Used for anything written to the log file.
 pub fn redact_always(text: &str) -> String {
     redact_with(text, false)

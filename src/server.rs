@@ -998,6 +998,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             get(get_subagent_events),
         )
         .route("/sessions/{provider}/{id}/events", get(get_session_events))
+        .route("/sessions/{provider}/{id}/export", get(get_session_export))
         .route(
             "/sessions/{provider}/{id}/open-folder",
             post(post_open_session_folder),
@@ -4819,6 +4820,44 @@ fn events_etag(etag: &str, redacting: bool) -> String {
     )
 }
 
+async fn get_session_export(Path((provider, id)): Path<(String, String)>) -> impl IntoResponse {
+    use axum::http::header;
+    let result = tokio::task::spawn_blocking(move || {
+        let settings = settings::current();
+        board::export::session(
+            &board::Roots::from_settings(&settings),
+            &provider.to_ascii_lowercase(),
+            &id,
+            settings.privacy.mask,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(export))) => (
+            [
+                (header::CONTENT_TYPE, "text/markdown; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    &format!("attachment; filename=\"{}\"", export.filename),
+                ),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            export.body,
+        )
+            .into_response(),
+        Ok(Ok(None)) => error_json(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "No such session.",
+        ),
+        _ => error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The transcript could not be exported.",
+        ),
+    }
+}
+
 async fn get_session_events(
     Path((provider, id)): Path<(String, String)>,
     Query(q): Query<EventsQuery>,
@@ -4903,6 +4942,13 @@ async fn get_session_events(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn export_unknown_session_is_not_found() {
+        let path = Path(("antigravity".to_string(), uuid::Uuid::new_v4().to_string()));
+        let response = get_session_export(path).await.into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 
     #[test]
     fn new_session_request_keeps_permission_picks() {

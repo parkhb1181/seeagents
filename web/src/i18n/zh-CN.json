@@ -155,6 +155,7 @@
     "archiveFinished": "归档所有未置顶的已完成会话（{n}）",
     "archiveEmpty": "没有已归档的会话",
     "clearSelection": "清除选择",
+    "exportMarkdown": "导出为 Markdown",
     "openFolder": "打开文件夹",
     "pinDrop": "拖到这里以固定",
     "searchAll": "在对话内容中搜索“{q}”",

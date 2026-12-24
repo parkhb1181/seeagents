@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Bell, CircleHelp, Download, Keyboard, MessagesSquare, Settings as Gear, Shield, SlidersHorizontal, Smartphone, Users, X } from 'lucide-react';
 import { DelegateModelPicker, NewSessionModelPicker } from '../components/DelegateModelPicker';
 import { api } from '../api';
+import { downloadBlob } from '../lib/actions';
 import { MOD, nextNeedsKeys } from '../components/Shortcuts';
 import { phoneMode } from '../lib/phone';
 import { SEND_KEYS } from '../lib/sendKey';
@@ -188,12 +189,7 @@ export function Settings() {
   const exportDiagnostics = async () => {
     const responsiveness = await api.getResponsiveness().catch(() => undefined);
     const body = { ...diagnostics(s, meta, saveError !== null), responsiveness };
-    const url = URL.createObjectURL(new Blob([JSON.stringify(body, null, 2)], { type: 'application/json' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'seeagents-diagnostics.json';
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([JSON.stringify(body, null, 2)], { type: 'application/json' }), 'seeagents-diagnostics.json');
   };
 
   const errorText = (e: unknown) => pairingError(t, e);

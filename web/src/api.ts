@@ -258,6 +258,12 @@ export const api = {
   resetAccount: (provider: ProviderKind) => post('/api/accounts/' + provider + '/use-default'),
   getResponsiveness: () => request<unknown[]>('/api/diagnostics/responsiveness', { signal: AbortSignal.timeout(2000) }),
   // ── workspace ──
+  async exportSession(provider: string, id: string) {
+    const res = await fetchLocalApi(`/api/sessions/${enc(provider)}/${enc(id)}/export`, { cache: 'no-store' });
+    if (!res.ok) throw responseError(res.status, await res.json().catch(() => null));
+    const filename = /filename="([a-zA-Z0-9_-]+\.md)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1];
+    return { blob: await res.blob(), filename: filename ?? 'seeagents.md' };
+  },
   openSessionFolder: (provider: string, id: string) =>
     post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/open-folder`),
   getBoard: (signal?: AbortSignal) => request<BoardSnapshot>('/api/board', { signal }),

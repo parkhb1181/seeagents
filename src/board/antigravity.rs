@@ -1029,6 +1029,17 @@ pub(crate) fn native_title(path: &Path, id: &str) -> Option<String> {
         .find(|s| !s.is_empty())
 }
 
+pub(super) fn export_metadata(roots: &Roots, path: &Path, id: &str) -> Option<super::Parsed> {
+    let scan = scan(path)?;
+    Some(super::Parsed {
+        request: scan.request.clone(),
+        model: scan.model.clone(),
+        timestamp: scan.first_ts.clone(),
+        cwd: conversation_cwd(roots, id).unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
 /// Working folder of a conversation (`Some("")` = known conversation, folder unknown).
 pub(super) fn conversation_cwd(roots: &Roots, id: &str) -> Option<String> {
     let path = transcript_of(roots, id)?;

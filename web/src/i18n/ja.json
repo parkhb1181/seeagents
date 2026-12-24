@@ -155,6 +155,7 @@
     "archiveFinished": "固定されていない完了済みセッションをすべてアーカイブ ({n})",
     "archiveEmpty": "アーカイブ済みのセッションはありません",
     "clearSelection": "選択を解除",
+    "exportMarkdown": "Markdown で書き出す",
     "openFolder": "フォルダーを開く",
     "pinDrop": "ここにドロップして固定",
     "searchAll": "会話の内容から「{q}」を検索",

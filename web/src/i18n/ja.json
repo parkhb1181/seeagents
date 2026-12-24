@@ -1051,6 +1051,7 @@
     "full": "{n} 個のペインが開いています。タブを閉じて追加してください。",
     "pickFolder": "フォルダーを選択",
     "invalidFolder": "存在するフォルダーの絶対パスを入力してください。",
+    "unavailableFolder": "使用できないフォルダー · {folder}",
     "noFolders": "最近のフォルダーなし",
     "browse": "参照…",
     "pickFailed": "フォルダーを選択できませんでした。",

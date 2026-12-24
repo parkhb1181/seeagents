@@ -1051,6 +1051,7 @@
     "full": "패널 {n}개가 모두 열려 있습니다. 탭을 닫아 공간을 확보하세요.",
     "pickFolder": "폴더 선택",
     "invalidFolder": "존재하는 폴더의 절대 경로를 입력하세요.",
+    "unavailableFolder": "사용할 수 없는 폴더 · {folder}",
     "noFolders": "최근 폴더 없음",
     "browse": "찾아보기…",
     "pickFailed": "폴더를 선택하지 못했습니다.",

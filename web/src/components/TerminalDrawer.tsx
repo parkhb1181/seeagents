@@ -29,27 +29,36 @@ function savedHeight(): number {
  * The session folder's terminal, folded out under the conversation (which stays
  * visible). Folding it away keeps the shell running; the × ends it.
  */
-export function TerminalDrawer({ pane, native, onQueuedNativeSent, onCollapse }: { pane: PaneRef; native?: string; onQueuedNativeSent?: () => void; onCollapse: () => void }) {
+export function TerminalDrawer({ pane, launchNative, native, queued, onNativeSent, onNativeGone, onCollapse }: {
+  pane: PaneRef;
+  launchNative: boolean;
+  native?: string;
+  queued: boolean;
+  onNativeSent: () => void;
+  /** The CLI ended meanwhile: the queue gets its command back instead of waiting. */
+  onNativeGone: () => void;
+  onCollapse: (ended?: boolean) => void;
+}) {
   const { t } = useT();
   const [height, setHeight] = useState(savedHeight);
   const termId = useRef<string | null>(null);
   /** Ended before the server named the terminal: close it as soon as it does. */
   const endedEarly = useRef(false);
   const box = useRef<HTMLDivElement>(null);
-  const nativeMode = Boolean(native);
-  const [attachedNative, setAttachedNative] = useState(false);
+  const [attachedNative, setAttachedNative] = useState<boolean>();
   const [connectError, setConnectError] = useState('');
   const connect = useCallback(
     () =>
-      (nativeMode ? api.nativeTerminal(pane.provider, pane.id) : api.terminalTicket(pane.provider, pane.id)).then((r) => {
+      (launchNative && !termId.current ? api.nativeTerminal(pane.provider, pane.id) : api.terminalTicket(pane.provider, pane.id)).then((r) => {
         setConnectError('');
         setAttachedNative(Boolean(r.term?.startsWith('native-')));
         if (r.term) termId.current = r.term;
         if (r.term && endedEarly.current) void api.closeTerminal(r.term).catch(() => undefined);
         return r;
       }).catch(error => { setConnectError(error instanceof Error ? error.message : String(error)); throw error; }),
-    [pane.provider, pane.id, nativeMode],
+    [pane.provider, pane.id, launchNative],
   );
+  useEffect(() => { if (queued && attachedNative === false) onNativeGone(); }, [queued, attachedNative]);
   useEffect(() => {
     try {
       localStorage.setItem(HEIGHT_KEY, String(Math.round(height)));
@@ -92,9 +101,9 @@ export function TerminalDrawer({ pane, native, onQueuedNativeSent, onCollapse }:
     setEnding(true);
     setEndError(null);
     try {
-      if (!termId.current && (nativeMode || !connectError)) { endedEarly.current = true; onCollapse(); return; }
+      if (!termId.current && (launchNative || !connectError)) { endedEarly.current = true; onCollapse(true); return; }
       await api.closeTerminal(termId.current ?? sessionTermId(pane.provider, pane.id));
-      onCollapse();
+      onCollapse(true);
     } catch (error) {
       setEndError(t('terminal.endFailed', { msg: error instanceof Error ? error.message : String(error) }));
     } finally {
@@ -154,10 +163,11 @@ export function TerminalDrawer({ pane, native, onQueuedNativeSent, onCollapse }:
         <TerminalPanel
           connect={connect}
           connKey={`${pane.provider}:${pane.id}`}
-          nativeCommand={native} onQueuedNativeSent={onQueuedNativeSent} resume={nativeMode || attachedNative ? undefined : pane}
+          nativeCommand={attachedNative ? native : undefined} queued={queued} onNativeSent={onNativeSent}
+          resume={launchNative || attachedNative ? undefined : pane}
           actions={
             <>
-              <IconButton label={t('terminal.collapse')} onClick={onCollapse}>
+              <IconButton label={t('terminal.collapse')} onClick={() => onCollapse()}>
                 <ChevronDown size={16} aria-hidden="true" />
               </IconButton>
               <IconButton label={t('terminal.end')} disabled={ending} onClick={end}>

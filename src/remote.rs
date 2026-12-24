@@ -4007,7 +4007,8 @@ mod tests {
     fn waiting_approval(session_id: &str) -> String {
         crate::approvals::open_owned(
             crate::approvals::Ask {
-                provider: "codex",
+                // Not Codex: a test of its shared server ends every Codex request at once.
+                provider: "antigravity",
                 session_id,
                 tool: "Read",
                 detail: None,
@@ -4030,9 +4031,9 @@ mod tests {
         let at = Utc::now() - chrono::Duration::minutes(2);
         let notices = json!([
             {"seq":1, "at":at, "kind":"failed", "key":"codex:removed", "title":"fixture"},
-            {"seq":2, "at":at, "kind":"done", "key":"codex:waiting", "title":"fixture"},
-            {"seq":3, "at":at, "kind":"approval", "key":"codex:waiting", "approval":"answered", "title":"fixture"},
-            {"seq":4, "at":at, "kind":"approval", "key":"codex:waiting", "project":"muted", "approval":approval, "title":"fixture"}
+            {"seq":2, "at":at, "kind":"done", "key":"antigravity:waiting", "title":"fixture"},
+            {"seq":3, "at":at, "kind":"approval", "key":"antigravity:waiting", "approval":"answered", "title":"fixture"},
+            {"seq":4, "at":at, "kind":"approval", "key":"antigravity:waiting", "project":"muted", "approval":approval, "title":"fixture"}
         ]);
         remote.notify(PhoneEvent {
             kind: "live",
@@ -4046,7 +4047,7 @@ mod tests {
             push: true,
             device: None,
         });
-        remote.set_scope(Some(HashSet::from(["codex:waiting".into()])));
+        remote.set_scope(Some(HashSet::from(["antigravity:waiting".into()])));
         let prefs = crate::settings::Settings::default();
         let payload = |event: &PhoneEvent, push, settings: &crate::settings::Settings| {
             event.relay_payload(&device, push, remote.scope().as_deref(), settings)
@@ -4057,7 +4058,7 @@ mod tests {
         // The open page lists all notices of a shared session, and none of another.
         let listed = event["data"]["notices"].as_array().unwrap();
         assert_eq!(listed.len(), 3);
-        assert!(listed.iter().all(|n| n["key"] == "codex:waiting"));
+        assert!(listed.iter().all(|n| n["key"] == "antigravity:waiting"));
         let list = event["data"]["push"].as_array().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["approval"], approval);
@@ -4091,7 +4092,7 @@ mod tests {
         // What happened keeps its time, and is not pushed once the phone would hide it.
         let failed = |minutes| {
             let at = Utc::now() - chrono::Duration::minutes(minutes);
-            let list = json!([{"seq":5, "at":at, "kind":"failed", "key":"codex:waiting", "title":"fixture"}]);
+            let list = json!([{"seq":5, "at":at, "kind":"failed", "key":"antigravity:waiting", "title":"fixture"}]);
             let event = PhoneEvent {
                 kind: "notice",
                 data: json!({ "notices": list, "push": list }),
@@ -4149,7 +4150,7 @@ mod tests {
         drop(connections.recv().await.unwrap());
         tokio::time::sleep(Duration::from_millis(100)).await;
         let approval = waiting_approval("overflow");
-        let list = json!([{"seq":1,"at":Utc::now(),"kind":"approval","key":"codex:overflow",
+        let list = json!([{"seq":1,"at":Utc::now(),"kind":"approval","key":"antigravity:overflow",
             "approval":approval,"title":"Read file"}]);
         remote.notify(PhoneEvent {
             kind: "notice",

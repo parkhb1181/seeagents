@@ -1051,6 +1051,7 @@
     "full": "All {n} panes are open. Close a tab to add another.",
     "pickFolder": "Choose a folder",
     "invalidFolder": "Enter an existing absolute folder path.",
+    "unavailableFolder": "Folder unavailable · {folder}",
     "noFolders": "No recent folders",
     "browse": "Browse…",
     "pickFailed": "Could not choose a folder.",

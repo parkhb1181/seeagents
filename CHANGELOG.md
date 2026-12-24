@@ -7,7 +7,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ### Added
 - After a relay outage, the desktop retries pending approval pushes for each phone still waiting for one.
 - Scheduled shows “Waiting for delivery” while a message is waiting to reach its session.
-- The desktop terminal ticket now identifies a running native CLI so clients can reconnect without launching it.
+- The desktop terminal ticket identifies a running native CLI. Reopening the drawer reconnects and offers any unsent slash command for you to send.
 - Scripts can share or unshare a single conversation through `PATCH /api/settings` without replacing the phone list.
 - Desktop chat previews up to four images from the session folder when an agent mentions their paths in a reply.
 - Reopen the last 10 pull requests you opened on desktop from the command palette. Search by number, repository or title.
@@ -31,13 +31,13 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
-- New sessions recover the saved folder and options with a late draft, keeping edits made while waiting.
+- New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft.
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
-- Returning from Settings reconnects the session drawer to its running CLI. Closing the drawer ends that CLI.
-- On phones, New session reopens the unfinished draft for that desktop, including attachments and options.
+- Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps it running, and × ends it.
+- On phones, New session reopens the draft for that desktop with its attachments, options and sending status. If the saved folder is unavailable, choose another before sending.
 - Phone creation and history controls follow changes to Local session mode without a reload. The desktop also blocks forks in this mode, and the phone keeps the draft.
 - Sharing a conversation with a phone in one window no longer undoes sharing changes made in another.
-- Finished conversations stay unread until you view their focused pane. Desktop completion notifications follow the same rule.
+- Finished conversations stay unread until at least part of their focused pane is on screen. Desktop completion notifications follow the same rule.
 - Reconnecting to the relay respects current sharing, privacy and notification settings and keeps the original notification time.
 - Codex logins for different people in the same ChatGPT workspace now keep separate credentials, billing and quota.
 - Overlapping quota checks and account searches keep the latest reading. Codex credit updates no longer make old percentages look current, and reconnecting clears limits Codex explicitly removed.

@@ -1,5 +1,5 @@
 import { InlineError, Button, IconButton } from './common';
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { api, ApiError } from '../api';
 import { forgetSetup, WorktreeSetup } from './Worktrees';
 import type { WorktreeCreated, WorktreeListing } from '../types';
@@ -11,7 +11,7 @@ import type { BoardProvider } from '../types';
 import { ArrowUp, CornerDownLeft, Settings2, X } from 'lucide-react';
 import { newTerminalRef } from '../lib/terminals';
 import { readDraft, saveDraft, watchDraft } from '../lib/composerDraft';
-import { clearNewSessionDraft, draftFolder, draftPicks, rememberPhoneDraft } from '../lib/draftPane';
+import { clearNewSessionDraft, draftFolder, draftPicks, finishNewSessionDraft, rememberPhoneDraft } from '../lib/draftPane';
 import { attachmentLines } from '../lib/attach';
 import { DraftAttachments } from './MessageImages';
 import { isUnsaved, onRecoveryKey, savedValue, saveValue } from '../lib/recoveryStorage';
@@ -28,6 +28,12 @@ import { startChoice } from './ModelCard';
 import { initialFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { useSessionMeta, useSettings } from '../state/app';
 import { sessionKey } from '../lib/status';
+
+// Browser Back can replace the form while its request is still in flight.
+interface StartResult { open?: LayoutPane; started?: boolean; error?: string }
+const starts = new Map<string, { finish?: (result: StartResult) => void }>();
+// No form was open when these ended (Settings, say): the draft's next form takes the result.
+const settled = new Map<string, StartResult>();
 
 interface DraftOptions {
   configuring: boolean;
@@ -78,16 +84,17 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   }, [folders, fallback]);
   const [restored] = useState(() => readDraft(draftId));
   const [prompt, setPrompt] = useState(restored?.text ?? '');
-  const [images, setImages] = useState(phoneMode() ? restored?.images ?? [] : []);
+  const [images, setImages] = useState(restored?.images ?? []);
   const hasContent = Boolean(prompt.trim() || images.length);
   // Without its request id a start repeated after a restart could run twice.
   const [draftUnsaved, optionsUnsaved, startUnsaved] = [useUnsaved('draft:' + draftId), useUnsaved('options:' + draftId), useUnsaved('start:' + draftId)];
   const unsaved = draftUnsaved || optionsUnsaved || startUnsaved;
   const input = useRef<HTMLTextAreaElement>(null);
   const pane = useRef<HTMLElement>(null);
-  const [configuring, setConfiguring] = useState(saved?.configuring ?? true);
+  const [showSettings, setConfiguring] = useState(saved?.configuring ?? true);
+  const configuring = showSettings || (phoneMode() && !folders.includes(cwd));
   const [terminal, setTerminal] = useState(!phoneMode() && Boolean(saved?.terminal));
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(() => starts.has(draftId));
   const [error, setError] = useState<string | null>(null);
   const [started, setStarted] = useState(false);
   const [worktreeEdit, setUseWorktree] = useState<boolean>();
@@ -115,13 +122,17 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   const account = selectedAccount(readyAccounts, pickedAccount);
   // A branch name from the first words of the message until the user types one.
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
-  const startLock = useRef(false);
+  const reloadDraft = () => {
+    const draft = readDraft(draftId);
+    setPrompt(draft?.text ?? '');
+    setImages(draft?.images ?? []);
+  };
   useEffect(() => watchDraft(draftId, () => {
-    if (!startLock.current) setPrompt(readDraft(draftId)?.text ?? '');
+    if (!starts.has(draftId)) reloadDraft();
   }), [draftId]);
-  useEffect(() => onRecoveryKey(() => {
+  const recoverOptions = () => {
     // saveWaiting won't overwrite an older copy with the open form's defaults.
-    if (startLock.current || started || !isUnsaved('options:' + draftId)) return;
+    if (started || !isUnsaved('options:' + draftId)) return;
     const late = savedValue<DraftOptions>('options:' + draftId);
     if (!late) return;
     // Show the recovered destination even if the previous window had collapsed the form.
@@ -139,6 +150,9 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
     setAccount(changed.account ?? late.account ?? '');
     const picks = draftPicks(late, late.provider);
     permission.reset(late.provider, changed.picked ? { ...picks, picked: { ...picks?.picked, ...changed.picked } } : picks);
+  };
+  useEffect(() => onRecoveryKey(() => {
+    if (!starts.has(draftId)) recoverOptions();
   }), [draftId, settings.providers, created, started, terminal, folder, worktreeEdit, cwd, useWorktree, branch, base]);
   const emptyPhoneDraft = phoneMode() && !hasContent;
   useEffect(() => {
@@ -152,17 +166,34 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   const canStart = enabled && !busy && (terminal ? Boolean(cwd.trim()) : providers.includes(provider)
     && permission.ready && readyList !== undefined && (configuring || hasContent) && (!phoneMode() || folders.includes(cwd))
     && !setupRunning && (!useWorktree || Boolean(created || repo)));
+  const finish = ({ open, started, error }: StartResult) => {
+    setBusy(false);
+    if (open) return onOpen(open);
+    if (started) return setStarted(true);
+    if (error) setError(error);
+    reloadDraft();
+    recoverOptions();
+  };
+  useLayoutEffect(() => {
+    const result = settled.get(draftId);
+    if (result) { settled.delete(draftId); finish(result); return; }
+    const pending = starts.get(draftId);
+    if (!pending) return;
+    pending.finish = finish;
+    return () => { if (pending.finish === finish) pending.finish = undefined; };
+  });
   const start = async () => {
-    if (startLock.current || !canStart) return;
-    startLock.current = true;
+    if (starts.has(draftId) || !canStart) return;
+    const pending = { finish };
+    starts.set(draftId, pending);
+    const result: StartResult = {};
     setBusy(true);
     setError(null);
     try {
       if (terminal) {
         const term = newTerminalRef(cwd.trim());
         await api.folderTerminalTicket(term.id, term.cwd);
-        clearNewSessionDraft(draftId);
-        onOpen(term);
+        if (!finishNewSessionDraft(draftId, { text: '', images: [] })) result.open = term;
         return;
       }
       let target = created?.path || cwd;
@@ -192,12 +223,14 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
       });
       // The chips and the next messages keep what the session was started with.
       if (r.session_id && chosen) updateMeta(sessionKey({ provider, id: r.session_id }), chosen);
-      clearNewSessionDraft(draftId);
-      if (r.session_id) {
-        onOpen({ provider, id: r.session_id });
-      } else setStarted(true);
-    } catch (e) { setError(e instanceof ApiError && e.status === 413 ? t('composer.tooLong') : errText(e)); }
-    finally { startLock.current = false; setBusy(false); }
+      if (finishNewSessionDraft(draftId, { text: prompt, images })) return;
+      if (r.session_id) result.open = { provider, id: r.session_id };
+      else result.started = true;
+    } catch (e) { result.error = e instanceof ApiError && e.status === 413 ? t('composer.tooLong') : errText(e); }
+    finally {
+      starts.delete(draftId);
+      if (pending.finish) pending.finish(result); else settled.set(draftId, result);
+    }
   };
   return (
     <section ref={pane} tabIndex={-1} className={`pane draft-pane${focused ? ' focused' : ''}`} style={style}
@@ -314,6 +347,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
             <Settings2 size={15} />{t('nav.settings')}
           </button>}
           <span className="draft-choice">{terminal ? t('tabs.terminal') : choice.model || agentNames[provider]}</span>
+          {busy && <span role="status">{t('tx.sending')}</span>}
           {configuring || terminal ? <Button data-start type="button" small variant="primary" disabled={!canStart} onClick={start}>
             {t('library.saveAndStart')} <CornerDownLeft size={14} aria-hidden="true" />
           </Button> :

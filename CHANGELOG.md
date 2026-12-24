@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- After a relay outage, the desktop retries pending approval pushes for each phone still waiting for one.
 - Scheduled shows “Waiting for delivery” while a message is waiting to reach its session.
 - The desktop terminal ticket now identifies a running native CLI so clients can reconnect without launching it.
 - Scripts can share or unshare a single conversation through `PATCH /api/settings` without replacing the phone list.
@@ -34,10 +35,10 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
 - Returning from Settings reconnects the session drawer to its running CLI. Closing the drawer ends that CLI.
 - On phones, New session reopens the unfinished draft for that desktop, including attachments and options.
-- Phone creation and history controls follow changes to Local session mode without a reload.
+- Phone creation and history controls follow changes to Local session mode without a reload. The desktop also blocks forks in this mode, and the phone keeps the draft.
 - Sharing a conversation with a phone in one window no longer undoes sharing changes made in another.
 - Finished conversations stay unread until you view their focused pane. Desktop completion notifications follow the same rule.
-- Reconnecting to the relay respects current phone sharing and notification settings and keeps the original notification time.
+- Reconnecting to the relay respects current sharing, privacy and notification settings and keeps the original notification time.
 - Codex logins for different people in the same ChatGPT workspace now keep separate credentials, billing and quota.
 - Overlapping quota checks and account searches keep the latest reading. Codex credit updates no longer make old percentages look current, and reconnecting clears limits Codex explicitly removed.
 - Claude messages with shell output and attachments leave the queue, fork delivery warnings follow the message, queued Codex turns show their own result, and Usage rolls over at local midnight.

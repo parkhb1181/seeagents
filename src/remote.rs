@@ -209,6 +209,8 @@ impl Saved {
 
 /// The service worker shows a push older than this without its text (`web/public/sw.js`).
 const PUSH_FRESH: chrono::Duration = chrono::Duration::minutes(15);
+/// Bound the retry list even if approvals arrive continuously while offline.
+const MAX_APPROVAL_PUSHES: usize = 256;
 
 /// One event for paired phones (sealed per device before it leaves).
 #[derive(Debug, Clone, Serialize)]
@@ -228,6 +230,35 @@ impl PhoneEvent {
     /// Whether `device` gets this event.
     fn for_device(&self, device: &str) -> bool {
         self.device.as_deref().is_none_or(|d| d == device)
+    }
+
+    /// Ok(true) means the relay write completed for this particular phone.
+    async fn send_to(
+        &self,
+        remote: &Remote,
+        device: &str,
+        kind: &str,
+        tx: &mut (impl futures_util::Sink<tokio_tungstenite::tungstenite::Message> + Unpin),
+    ) -> Result<bool, ()> {
+        use futures_util::SinkExt;
+        let Some(key) = remote.device_key_on(device, Via::Relay) else {
+            return Ok(false);
+        };
+        let Some(payload) = self.relay_payload(
+            device,
+            kind == "push",
+            remote.scope().as_deref(),
+            &crate::settings::current(),
+        ) else {
+            return Ok(false);
+        };
+        let env = pc::seal_json(&key, &payload);
+        let frame = json!({ "type": kind, "device": device, "env": env });
+        tokio::time::timeout(Duration::from_secs(10), tx.send(frame.to_string().into()))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        Ok(true)
     }
 
     /// The receiver survives disconnects. Recheck each frame, including after
@@ -255,9 +286,11 @@ impl PhoneEvent {
             return None;
         }
         if self.kind != "notice" {
-            return Some(
-                json!({ "ts": Utc::now().timestamp_millis(), "type": self.kind, "data": self.data }),
-            );
+            let mut frame = json!({ "ts": Utc::now().timestamp_millis(), "type": self.kind, "data": self.data });
+            if self.kind == "live" {
+                crate::phone_live::protect_frame(&mut frame["data"], settings.privacy);
+            }
+            return Some(frame);
         }
         let in_scope =
             |n: &Notice| scope.is_none_or(|s| n.key.as_ref().is_some_and(|key| s.contains(key)));
@@ -290,9 +323,16 @@ impl PhoneEvent {
                 })
             });
         }
+        // Compare muted projects before masking their display names.
+        for n in &mut wanted {
+            n.protect_text(settings.privacy);
+        }
         if !push {
             // An open phone page lists every notice of a shared session, pushed or not.
-            let notices = read("notices");
+            let mut notices = read("notices");
+            for n in &mut notices {
+                n.protect_text(settings.privacy);
+            }
             if notices.is_empty() {
                 return None;
             }
@@ -395,7 +435,16 @@ impl Drop for StreamSlot {
     }
 }
 
+/// Only approvals originally selected for push. A successful write removes one
+/// recipient. Keep the ID until the approval closes to ignore repeat announcements.
+#[derive(Clone)]
+struct ApprovalPush {
+    notice: Value,
+    devices: HashSet<String>,
+}
+
 struct Inner {
+    approval_pushes: VecDeque<ApprovalPush>,
     seen: HashMap<String, DeviceReplay>,
     saved: Saved,
     dispatch: Option<Dispatch>,
@@ -709,7 +758,10 @@ fn scope_refusal(
     let parts: Vec<&str> = route.split('/').collect();
     let pick = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("");
     let ok = match parts.as_slice() {
-        ["", "api", "history"] | ["", "api", "worktrees"] | ["", "api", "sessions", "new"] => false,
+        ["", "api", "history"] | ["", "api", "worktrees"] => false,
+        ["", "api", "sessions", "new"] => {
+            return Some((403, json!({"error": "local_session_creation"})));
+        }
         ["", "api", "sessions", "send" | "stop"] => {
             shared(scope, pick("provider"), pick("session_id"))
         }
@@ -891,6 +943,7 @@ impl Remote {
         let (events, _) = broadcast::channel(64);
         Arc::new(Self {
             inner: Mutex::new(Inner {
+                approval_pushes: VecDeque::new(),
                 seen: HashMap::new(),
                 saved,
                 dispatch: None,
@@ -1598,7 +1651,7 @@ impl Remote {
         device: &str,
         method: &str,
         path: &str,
-        body: Value,
+        mut body: Value,
         rid: &str,
     ) -> (u16, Value) {
         let Some(scope) = self.scope() else {
@@ -1608,6 +1661,16 @@ impl Remote {
         };
         if let Some(refused) = scope_refusal(&scope, method, path, &body) {
             return refused;
+        }
+        if split_query(path).0 == "/api/sessions/send" {
+            if body["fork"] == true
+                || !body["resume_at"].is_null()
+                || (!body["resume_id"].is_null() && body["resume_id"] != body["session_id"])
+            {
+                return (403, json!({"error": "local_session_creation"}));
+            }
+            // verified_resume must also reject a recording that resolves to another ID.
+            body["resume_id"] = body["session_id"].clone();
         }
         let (status, mut value) = self
             .dispatch_phone_all(device, method, path, body, rid)
@@ -1943,7 +2006,62 @@ impl Remote {
 
     /// Tell paired phones something changed.
     pub fn notify(&self, event: PhoneEvent) {
+        // Live frames can evict a notice from the broadcast ring while offline.
+        if event.push
+            && let Some(list) = event.data["push"].as_array()
+        {
+            let mut inner = self.lock();
+            for notice in list.iter().filter(|n| n["kind"] == "approval") {
+                if inner
+                    .approval_pushes
+                    .iter()
+                    .any(|p| p.notice["approval"] == notice["approval"])
+                {
+                    continue;
+                }
+                let devices = inner
+                    .saved
+                    .devices
+                    .iter()
+                    .filter(|d| d.via == Via::Relay.as_str() && event.for_device(&d.id))
+                    .map(|d| d.id.clone())
+                    .collect();
+                if inner.approval_pushes.len() >= MAX_APPROVAL_PUSHES {
+                    inner.approval_pushes.pop_front();
+                }
+                inner.approval_pushes.push_back(ApprovalPush {
+                    notice: notice.clone(),
+                    devices,
+                });
+            }
+        }
         let _ = self.events.send(event);
+    }
+
+    fn pending_pushes(&self) -> Vec<ApprovalPush> {
+        let mut inner = self.lock();
+        inner.approval_pushes.retain(|p| {
+            p.notice["approval"]
+                .as_str()
+                .is_some_and(crate::approvals::is_pending)
+        });
+        inner
+            .approval_pushes
+            .iter()
+            .filter(|p| !p.devices.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    fn push_sent(&self, id: &Value, device: &str) {
+        if let Some(p) = self
+            .lock()
+            .approval_pushes
+            .iter_mut()
+            .find(|p| &p.notice["approval"] == id)
+        {
+            p.devices.remove(device);
+        }
     }
 
     /// Watch the board and approvals; tell phones when something changes, and wake
@@ -2192,16 +2310,41 @@ pub(crate) async fn board_cwd(provider: &str, id: &str) -> Option<String> {
 // ── relay client ──
 
 async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secret: String) {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let ws_url = format!(
         "{}/v1/desktop/{desktop_id}",
         url.replacen("https://", "wss://", 1)
             .replacen("http://", "ws://", 1)
     );
+    relay_loop_with(remote, url, crate::notices::user_away, || async {
+        let mut request = ws_url.as_str().into_client_request().ok()?;
+        let auth = HeaderValue::from_str(&format!("Bearer {secret}")).ok()?;
+        request.headers_mut().insert(header::AUTHORIZATION, auth);
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        .ok()?
+        .ok()
+        .map(|(ws, _)| ws)
+    })
+    .await;
+}
+
+async fn relay_loop_with<S, F>(
+    remote: Weak<Remote>,
+    url: String,
+    user_away: impl AsyncFn() -> bool,
+    connect: impl Fn() -> F,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Future<Output = Option<tokio_tungstenite::WebSocketStream<S>>>,
+{
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
     let mut backoff = 2u64;
-    // Subscribed once: what happens while the relay is unreachable (an approval
-    // request's push, say) is sent after reconnecting instead of being lost.
+    // Keep recent page events across reconnects. Approval pushes have their own queue.
     let Some(me) = remote.upgrade() else { return };
     let mut events = me.events.subscribe();
     drop(me);
@@ -2215,22 +2358,7 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
         if remote.strong_count() == 0 {
             return;
         }
-        let request = ws_url.as_str().into_client_request().map(|mut r| {
-            if let Ok(v) = HeaderValue::from_str(&format!("Bearer {secret}")) {
-                r.headers_mut().insert(header::AUTHORIZATION, v);
-            }
-            r
-        });
-        let connected = match request {
-            Ok(r) => {
-                tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(r))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-            }
-            Err(_) => None,
-        };
-        let Some((ws, _)) = connected else {
+        let Some(ws) = connect().await else {
             tokio::time::sleep(Duration::from_secs(backoff)).await;
             backoff = (backoff * 2).min(60);
             continue;
@@ -2267,7 +2395,32 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
         }
         // Do not allow an unresponsive peer or a slow local API request to
         // starve event delivery and heartbeats indefinitely.
-        loop {
+        let mut check_approvals = true;
+        'connected: while announced.is_some() {
+            if check_approvals {
+                check_approvals = false;
+                let Some(me) = remote.upgrade() else { return };
+                let pushes = me.pending_pushes();
+                if !pushes.is_empty()
+                    && (crate::settings::current().phone_notify.when_active || user_away().await)
+                {
+                    for push in pushes {
+                        let event = PhoneEvent {
+                            kind: "notice",
+                            push: true,
+                            device: None,
+                            data: json!({"push":[push.notice]}),
+                        };
+                        for device in push.devices {
+                            match event.send_to(&me, &device, "push", &mut tx).await {
+                                Err(()) => break 'connected,
+                                Ok(false) => continue,
+                                Ok(true) => me.push_sent(&push.notice["approval"], &device),
+                            }
+                        }
+                    }
+                }
+            }
             let reply = tokio::select! {
                 frame = rx.next() => {
                     let Some(Ok(frame)) = frame else { break };
@@ -2301,7 +2454,8 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                     reply
                 }
                 event = events.recv() => {
-                    let event = match event {
+                    check_approvals = event.is_err();
+                    let mut event = match event {
                         Ok(event) => event,
                         // Events were missed (a burst, or a long time offline). Keep
                         // the connection and its RPCs: phones reload the board, and
@@ -2317,20 +2471,21 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                     };
                     let Some(me) = remote.upgrade() else { return };
                     let devices = me.devices_on(Via::Relay);
-                    let mut broken = false;
-                    'devices: for (device, _) in devices {
-                        for kind in ["event", "push"] {
-                            let Some(key) = me.device_key_on(&device, Via::Relay) else { break };
-                            let Some(payload) = event.relay_payload(
-                                &device, kind == "push", me.scope().as_deref(), &crate::settings::current(),
-                            ) else { break };
-                            let env = pc::seal_json(&key, &payload);
-                            let frame = json!({ "type": kind, "device": device, "env": env });
-                            if !matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(frame.to_string().into()))).await, Ok(Ok(()))) { broken = true; break 'devices; }
+                    for kind in ["event", "push"] {
+                        if kind == "push" {
                             if !event.push { break; }
+                            // Approval pushes go through the per-phone queue only.
+                            if let Some(list) = event.data["push"].as_array_mut() {
+                                let before = list.len();
+                                list.retain(|n| n["kind"] != "approval");
+                                check_approvals = list.len() != before;
+                                if list.is_empty() { break; }
+                            }
+                        }
+                        for (device, _) in &devices {
+                            if event.send_to(&me, device, kind, &mut tx).await.is_err() { break 'connected; }
                         }
                     }
-                    if broken { break; }
                     continue;
                 }
                 _ = ping.tick() => {
@@ -2765,16 +2920,17 @@ async fn lan_events(
                         Ok(event) if !event.for_device(&device) => continue,
                         Ok(event) => {
                             // A phone removed on the computer stops hearing anything at once.
-                            let still_paired = weak
-                                .upgrade()
-                                .is_some_and(|r| r.device_key_on(&device, Via::Lan).is_some());
-                            if !still_paired {
-                                return None;
-                            }
-                            let env = pc::seal_json(
-                                &key,
-                                &json!({ "ts": Utc::now().timestamp_millis(), "type": event.kind, "data": event.data }),
-                            );
+                            let remote = weak.upgrade()?;
+                            remote.device_key_on(&device, Via::Lan)?;
+                            let Some(payload) = event.relay_payload(
+                                &device,
+                                false,
+                                remote.scope().as_deref(),
+                                &crate::settings::current(),
+                            ) else {
+                                continue;
+                            };
+                            let env = pc::seal_json(&key, &payload);
                             let data = serde_json::to_string(&env).unwrap_or_default();
                             return Some((
                                 Ok::<Event, Infallible>(Event::default().data(data)),
@@ -3230,7 +3386,8 @@ mod tests {
             )
             .route(
                 "/api/sessions/send",
-                post(move || {
+                post(move |Json(body): Json<Value>| {
+                    assert_eq!(body["resume_id"], "abc");
                     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     async { Json(json!({ "ok": true })) }
                 }),
@@ -3290,6 +3447,27 @@ mod tests {
             call("s2", "POST", "/api/sessions/stop", to("xyz")).await["status"],
             403
         );
+        for (rid, path) in [
+            ("handoff", "/api/sessions/handoff"),
+            ("rewind", "/api/sessions/claude/abc/rewind"),
+            ("fork", "/api/sessions/claude/abc/fork"),
+        ] {
+            assert_eq!(call(rid, "POST", path, to("abc")).await["status"], 403);
+        }
+        for (rid, extra) in [
+            ("resume", json!({"resume_id": "xyz"})),
+            ("branch", json!({"fork": true})),
+            ("at", json!({"fork": true, "resume_at": "turn"})),
+            ("point", json!({"resume_at": "turn"})),
+        ] {
+            let mut body = to("abc");
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let reply = call(rid, "POST", "/api/sessions/send", body).await;
+            assert_eq!(reply["status"], 403, "{rid}");
+            assert_eq!(reply["body"]["error"], "local_session_creation");
+        }
         assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(
             call("s3", "POST", "/api/sessions/send", to("abc")).await["status"],
@@ -3775,16 +3953,62 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn retained_relay_events_respect_current_scope_and_preferences() {
-        let remote = Remote::in_memory();
-        let mut events = remote.events.subscribe();
-        let device = "fixture".to_owned();
-        // Only the still-pending approval should survive the disconnection.
-        let approval = crate::approvals::open_owned(
+    #[test]
+    fn retained_text_uses_delivery_privacy() {
+        let raw = "person@example.org sk-abcdefghijklmnop";
+        let list = json!([{"seq": 1, "at": Utc::now(), "kind": "failed",
+            "key": "codex:fixture", "title": raw, "project": raw}]);
+        let notice = PhoneEvent {
+            kind: "notice",
+            data: json!({"notices": list, "push": list}),
+            push: true,
+            device: None,
+        };
+        let live = PhoneEvent {
+            kind: "live",
+            data: json!({"id":"fixture", "provider":"codex", "snap":{
+                "user":{"text":raw}, "text":raw, "suggestion":raw,
+                "running_tools":[{"name":raw, "message":raw}],
+                "approvals":[{"id":"a", "tool":raw, "detail":raw, "project":raw,
+                    "questions":[{"question":raw, "header":raw, "multiSelect":false, "other":false, "options":[{"label":raw,"description":raw}]}]}]
+            }}),
+            push: false,
+            device: None,
+        };
+        let mut settings = crate::settings::Settings::default();
+        for (redact, mask, expected) in [
+            (false, false, raw),
+            (true, false, "[REDACTED] [REDACTED]"),
+            (false, true, "[REDACTED] sk-abcdefghijklmnop"),
+        ] {
+            settings.privacy.redact_secrets = redact;
+            settings.privacy.mask = mask;
+            let page = notice.relay_payload("p", false, None, &settings).unwrap();
+            let push = notice.relay_payload("p", true, None, &settings).unwrap();
+            for n in [
+                &page["data"]["notices"][0],
+                &page["data"]["push"][0],
+                &push["notices"][0],
+            ] {
+                assert_eq!(n["title"], expected);
+                assert_eq!(n["project"], expected);
+                assert_eq!(n["key"], "codex:fixture");
+            }
+            let frame = live.relay_payload("p", false, None, &settings).unwrap();
+            let snap = &frame["data"]["snap"];
+            assert_eq!(snap["text"], expected);
+            assert_eq!(snap["approvals"][0]["id"], "a");
+            if redact || mask {
+                assert!(!snap.to_string().contains("person@"));
+            }
+        }
+    }
+
+    fn waiting_approval(session_id: &str) -> String {
+        crate::approvals::open_owned(
             crate::approvals::Ask {
                 provider: "codex",
-                session_id: "waiting",
+                session_id,
                 tool: "Read",
                 detail: None,
                 input: &Value::Null,
@@ -3793,7 +4017,16 @@ mod tests {
                 cwd: None,
             },
             Box::new(|_| Box::pin(async { true })),
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn retained_relay_events_respect_current_scope_and_preferences() {
+        let remote = Remote::in_memory();
+        let mut events = remote.events.subscribe();
+        let device = "fixture".to_owned();
+        // Only the still-pending approval should survive the disconnection.
+        let approval = waiting_approval("waiting");
         let at = Utc::now() - chrono::Duration::minutes(2);
         let notices = json!([
             {"seq":1, "at":at, "kind":"failed", "key":"codex:removed", "title":"fixture"},
@@ -3873,6 +4106,117 @@ mod tests {
         assert!(payload(&failed(20).1, true, &prefs).is_none());
         remote.set_scope(Some(HashSet::new()));
         assert!(payload(&event, false, &prefs).is_none());
+    }
+
+    fn test_relay(
+        remote: &Arc<Remote>,
+        away: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (
+        JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>>,
+    ) {
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(relay_loop_with(
+            Arc::downgrade(remote),
+            "https://relay.example".into(),
+            async move || away.load(std::sync::atomic::Ordering::Relaxed),
+            move || {
+                let tx = tx.clone();
+                async move {
+                    // Less than one push: dropping the reader fails the next write.
+                    let (client, server) = tokio::io::duplex(64);
+                    tx.send(WebSocketStream::from_raw_socket(server, Role::Server, None).await)
+                        .await
+                        .ok()?;
+                    Some(WebSocketStream::from_raw_socket(client, Role::Client, None).await)
+                }
+            },
+        ));
+        (task, rx)
+    }
+
+    #[tokio::test]
+    async fn approval_survives_live_overflow_once_per_phone() {
+        use futures_util::StreamExt;
+        let remote = Remote::in_memory();
+        let phones = [
+            pair(&remote, &offer_secret(&remote)),
+            pair(&remote, &offer_secret(&remote)),
+        ];
+        let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (task, mut connections) = test_relay(&remote, away.clone());
+        drop(connections.recv().await.unwrap());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let approval = waiting_approval("overflow");
+        let list = json!([{"seq":1,"at":Utc::now(),"kind":"approval","key":"codex:overflow",
+            "approval":approval,"title":"Read file"}]);
+        remote.notify(PhoneEvent {
+            kind: "notice",
+            data: json!({"notices":list, "push":list}),
+            push: true,
+            device: None,
+        });
+        for _ in 0..65 {
+            remote.notify(PhoneEvent {
+                kind: "live",
+                data: Value::Null,
+                push: false,
+                device: Some("another-phone".into()),
+            });
+        }
+        let mut pushed = HashSet::new();
+        // First reconnect while active. Next, lose the connection after one push.
+        // Only the other phone should get a push on the following connection.
+        for expected in [0, 1, 2] {
+            away.store(expected > 0, std::sync::atomic::Ordering::Relaxed);
+            let mut ws = tokio::time::timeout(Duration::from_secs(8), connections.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let msg = ws.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap()["type"],
+                "devices"
+            );
+            // A marker behind the backlog.
+            remote.notify(PhoneEvent {
+                kind: "board",
+                data: json!("end"),
+                push: false,
+                device: Some(phones[0].0.clone()),
+            });
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                if frame["type"] == "ping" {
+                    continue;
+                }
+                let (device, key) = phones
+                    .iter()
+                    .find(|(id, _)| frame["device"] == *id)
+                    .unwrap();
+                let env = serde_json::from_value(frame["env"].clone()).unwrap();
+                let data: Value = pc::open_json(key, &env).unwrap();
+                if data["data"] == "end" {
+                    break;
+                }
+                if frame["type"] == "push" {
+                    assert_eq!(data["notices"][0]["title"], "Read file");
+                    assert!(pushed.insert(device));
+                    if expected == 1 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(pushed.len(), expected);
+        }
+        task.abort();
+        crate::approvals::close_owned(&approval);
     }
 
     #[tokio::test]

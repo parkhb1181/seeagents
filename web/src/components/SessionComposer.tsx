@@ -499,14 +499,21 @@ export const SessionComposer = memo(function SessionComposer({
         if (!commands) return;
       }
     }
-    if (newNext && (queued ? queuedMode === 'new' : override === undefined)) return startNew(queued);
+    const starting = newNext && (queued ? queuedMode === 'new' : override === undefined);
+    const branching = queued ? queued.payload.fork || queuedMode === 'fork' : (override === undefined && forkNext) || takeOver;
+    if (!canNew && (starting || branching)) {
+      const error = new ApiError(403, 'local_session_creation');
+      if (queued) throw error;
+      return fail(error);
+    }
+    if (starting) return startNew(queued);
     const payload: Parameters<typeof api.sendPrompt>[0] = queued ? { ...queued.payload, ...(queuedMode === 'fork' ? { fork: true, route: undefined } : {}) } : {
       provider: session.provider,
       session_id: session.id,
       cwd: session.cwd,
       prompt: override === undefined ? withContext(raw) : raw,
       ...choice,
-      ...((override === undefined && forkNext) || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
+      ...(branching ? { fork: true } : live ? { route: 'live' as const } : {}),
     };
     // A follow-up to a running Codex / Claude turn the queue would only join at once:
     // send it straight away instead of flashing it through the queue.
@@ -532,7 +539,9 @@ export const SessionComposer = memo(function SessionComposer({
     // until the server confirms delivery, including any attached images.
     const receipt = outbox.receipt?.(pendingId);
     const localCopyMissing = Boolean(receipt && !hasRecoveryRow(key, receipt.id));
-    const holdDraft = session.provider === 'antigravity' || localCopyMissing;
+    // The desktop may enter Local session mode before the next phone settings poll.
+    const phoneFork = onPhone && payload.fork;
+    const holdDraft = phoneFork || session.provider === 'antigravity' || localCopyMissing;
     const submittedMenu = menuDraft.current;
     const clearSubmitted = () => {
       if (override !== undefined) return;
@@ -550,8 +559,11 @@ export const SessionComposer = memo(function SessionComposer({
       setImages((current) => (current.length ? current : images));
     };
     if (!holdDraft) clearSubmitted();
-    if (override === undefined || queuedMode === 'fork') setForkNext(false);
-    if (queuedMode === 'fork') { setModeFromQueue(false); shareQueueMode(null); }
+    const clearFork = () => {
+      if (override === undefined || queuedMode === 'fork') setForkNext(false);
+      if (queuedMode === 'fork') { setModeFromQueue(false); shareQueueMode(null); }
+    };
+    if (!phoneFork) clearFork();
     setNotice(null);
     let manualPaste = false;
     const deliver = () => {
@@ -575,6 +587,7 @@ export const SessionComposer = memo(function SessionComposer({
             return;
           }
           if (holdDraft) clearSubmitted();
+          if (phoneFork) clearFork();
           // Transfer the pending message before switching: the source pane
           // can unmount and the target must show it from its very first render.
           outbox.sent(pendingId, sessionKey(target));
@@ -595,6 +608,12 @@ export const SessionComposer = memo(function SessionComposer({
           if (done) setNotice({ tone: 'ok', text: done });
         })
         .catch((e: unknown) => {
+          if (onPhone && e instanceof ApiError && e.status === 403 && (e.message === 'local_session_creation' || isNotShared(e))) {
+            outbox.discard(pendingId);
+            if (queued) throw e;
+            if (!holdDraft && override === undefined) restoreSubmitted();
+            return fail(e);
+          }
           if (e instanceof ApiError && e.status === 413) {
             if (override === undefined) restoreSubmitted();
             outbox.failed(pendingId, t('composer.tooLong'), deliver);

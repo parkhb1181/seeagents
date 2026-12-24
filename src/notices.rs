@@ -47,6 +47,15 @@ pub struct Notice {
     is_question: bool,
 }
 
+impl Notice {
+    pub(crate) fn protect_text(&mut self, privacy: crate::settings::PrivacySettings) {
+        crate::board::redact::phone_text(&mut self.title, privacy);
+        if let Some(project) = &mut self.project {
+            crate::board::redact::phone_text(project, privacy);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Log {
     seq: u64,
@@ -95,10 +104,14 @@ fn record_with(
 /// Notices after `since` (oldest first), and the newest sequence number.
 pub fn since(since: u64) -> (Vec<Notice>, u64) {
     let l = log().lock().unwrap_or_else(|e| e.into_inner());
-    (
-        l.list.iter().filter(|n| n.seq > since).cloned().collect(),
-        l.seq,
-    )
+    let mut notices: Vec<_> = l.list.iter().filter(|n| n.seq > since).cloned().collect();
+    let last = l.seq;
+    drop(l);
+    let privacy = crate::settings::current().privacy;
+    for n in &mut notices {
+        n.protect_text(privacy);
+    }
+    (notices, last)
 }
 
 /// Whether this kind of notice should wake the phone, by the user's choices.

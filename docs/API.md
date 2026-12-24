@@ -183,7 +183,7 @@ settings that did not take effect; sending them again tries again.
 | `autoDelegate`, `phoneApprovals` | bool | manages the cross-agent delegation skill and the Claude Code phone approval hook, respectively |
 | `privacy.localSessionsOnly` | bool | When enabled, paired phones can access only sessions in `phoneSessions`. Turning it off keeps the list but allows the whole board. The phone reads this flag on its normal 15-second settings poll while visible. Only the desktop can change it. |
 | `phoneSessions` | Up to 50 keys of the form `claude:id`, `codex:id` or `antigravity:id`. IDs use 1–128 ASCII letters, digits, underscores or hyphens. | Send `{"phoneSessions":{"codex:abc":true}}` to share one session or `false` to stop sharing it. The server applies exactly one key under the settings lock. Repeating the same change has no effect. An array replaces the entire list. Desktop responses contain the array. Phone RPC omits it. Desktop windows follow changes on their preference poll. |
-| `phoneNotify.*` | booleans, plus `mutedProjects` (folder names) | Selects push kinds, whether to push while active and whether to observe desktop quiet hours. Before relay delivery the desktop checks sharing, kinds, muted projects and quiet hours again. A push carries the time of its notice and is dropped after 15 minutes, except an approval that still waits. An open phone page lists every notice of the sessions it may see. |
+| `phoneNotify.*` | booleans, plus `mutedProjects` (folder names) | Selects push kinds, whether to push while active and whether to observe desktop quiet hours. Before relay delivery the desktop checks sharing, kinds, muted projects and quiet hours again. On reconnect, the desktop retries still-pending approvals selected for push, checks user activity again unless `whenActive` is on, and skips devices whose push it already handed to the relay. A push carries the time of its notice and is dropped after 15 minutes, except an approval that still waits. An open phone page lists every notice of the sessions it may see. |
 | `externalNotify.kind`, `externalNotify.url` | `off`, `ntfy` or `webhook`, and a destination URL | forwards selected notices when configured. Not checked on save: a URL that is not `https` (or `http` to `localhost` / `127.0.0.1`) is stored but never sent to |
 | `sessions.extraClaudeRoots` / `extraCodexRoots` | ≤ 16 absolute paths (or `~/…`) | scanned in addition to `~/.claude/projects` / `~/.codex/sessions`; the folder itself or its parent is accepted |
 | `sessions.promptSuggestions` | Boolean (default true) | Ask Claude for a likely next message after each turn (`suggestion` in the live view). |
@@ -712,8 +712,16 @@ the pairing QR and use their per-device key for RPC and events.
 
 A paired phone can read transcript events, subagents and diffs for Claude, Codex
 and Antigravity. To follow a live reply, the phone requests a watch over RPC and
-receives snapshots on the encrypted event stream. The phone can start a session
-in a folder already used by a session on the board.
+receives snapshots on the encrypted event stream. The desktop applies the current
+`privacy.redactSecrets` and `privacy.mask` (email masking) to notice and live snapshot
+text at delivery, including notice history and relay pushes.
+
+Outside Local session mode the phone can start a session in a folder already used
+by a session on the board. In Local session mode, `/api/sessions/new` and sends
+that fork, set `resume_at` or specify a different `resume_id` return
+`403 local_session_creation`. Sends must resume the same shared session.
+Handoff and rewind routes are unavailable over phone RPC in either mode.
+
 The relay has its own transport endpoints. [Phone protocol and transport details](REMOTE-PROTOCOL.md)
 
 ## Data directory and logs

@@ -830,6 +830,7 @@
     "replaceOk": "새로 연결",
     "installApp": "Android 앱으로 쓰면 더 편합니다. 설치하면 이 연결 그대로 열립니다.",
     "installAction": "앱 설치 (APK)",
+    "noCreation": "로컬 세션 모드에서는 폰에서 대화를 새로 시작하거나 분기할 수 없습니다.",
     "notShared": "이 세션은 이 휴대폰에 공유되지 않았습니다. 컴퓨터에서 해당 세션에 /phone을 입력해 공유하세요.",
     "localOnly": "로컬 세션 모드: /phone으로 공유한 세션만 여기에 표시됩니다."
   },

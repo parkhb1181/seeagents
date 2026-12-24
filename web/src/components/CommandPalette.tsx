@@ -1,9 +1,10 @@
 import { EmptyState } from './common';
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { BellRing, Command, Search, Settings, PanelLeft, GitCompare, TerminalSquare, Users, ChartColumn, SunMoon, Keyboard } from 'lucide-react';
+import { BellRing, Command, Search, Settings, PanelLeft, GitCompare, GitPullRequest, TerminalSquare, Users, ChartColumn, SunMoon, Keyboard } from 'lucide-react';
 import { useT, type TKey, type TParams } from '../i18n';
 import { api } from '../api';
 import { maskEmails } from '../lib/format';
+import { openWebLink, recentPrs } from '../lib/recentPrs';
 import type { BoardProvider, BoardSession, HistoryItem, PaneRef, ThemeSetting } from '../types';
 import { Dialog, ProviderMark } from './ui';
 import { folderOf, sessionKey } from '../lib/status';
@@ -53,7 +54,7 @@ export interface Props {
   onHelp: () => void;
 }
 
-export function buildPaletteItems(props: Props, t: (key: TKey, params?: TParams) => string, history: HistoryItem[] = []) {
+export function buildPaletteItems(props: Props, t: (key: TKey, params?: TParams) => string, history: HistoryItem[] = [], prs = recentPrs()) {
   const items: PaletteItem[] = [];
   const add = (id: string, label: string, icon: ReactNode, run: () => void, terms?: string) =>
     items.push({ id, label, icon, run, terms });
@@ -75,6 +76,14 @@ export function buildPaletteItems(props: Props, t: (key: TKey, params?: TParams)
     add('theme-' + theme, t('set.theme') + ': ' + t(label), icon(SunMoon), () => props.onTheme(theme), 'theme ' + theme);
   }
   add('help', t('keys.title'), icon(Keyboard), props.onHelp, 'shortcuts help');
+  for (const pr of prs) {
+    items.push({
+      id: 'pr-' + pr.url, icon: icon(GitPullRequest),
+      label: t('palette.pr', { n: pr.number, pr: maskEmails(pr.title || pr.repo, props.mask) }),
+      detail: pr.title ? maskEmails(pr.repo, props.mask) : undefined,
+      run: () => openWebLink(pr.url).catch(() => {}),
+    });
+  }
   for (const s of props.sessions) {
     items.push({
       id: 'session-' + sessionKey(s), label: maskEmails(s.title || t('sidebar.untitled'), props.mask),
@@ -100,6 +109,7 @@ export function CommandPalette(props: Props) {
   const { t } = useT();
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
+  const [prs] = useState(recentPrs);
   const listId = useId();
   const list = useRef<HTMLUListElement>(null);
   const [history, setHistory] = useState<{ query: string; items: HistoryItem[] }>({ query: '', items: [] });
@@ -112,7 +122,7 @@ export function CommandPalette(props: Props) {
     }, 250);
     return () => { live = false; clearTimeout(timer); };
   }, [query]);
-  const items = buildPaletteItems(props, t, history.query === query.trim() ? history.items : []);
+  const items = buildPaletteItems(props, t, history.query === query.trim() ? history.items : [], prs);
   const visible = filterCommands(items, query);
   const index = Math.min(active, Math.max(0, visible.length - 1));
   useEffect(() => { list.current?.children[index]?.scrollIntoView?.({ block: 'nearest' }); }, [index, query]);

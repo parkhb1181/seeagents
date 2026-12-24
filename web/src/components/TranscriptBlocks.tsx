@@ -9,7 +9,7 @@ import { AuthHelpContext, AuthNotice } from './AuthNotice';
 import { isAuthFailure } from '../lib/authFailure';
 import { Bookmark, Check, GitFork, ChevronDown, ChevronRight, ExternalLink, Globe, LoaderCircle, Monitor, Pencil, RotateCcw, TriangleAlert } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
-import { api } from '../api';
+import { openWebLink } from '../lib/recentPrs';
 import { useT } from '../i18n';
 import { firstLine, sameBlock, type Block, type CommandItem, type WebItem } from '../lib/blocks';
 import { findLinks } from '../lib/links';
@@ -294,7 +294,7 @@ export function LinkButtons({ text }: { text: string }) {
       window.open(url, '_blank', 'noopener,noreferrer');
       return;
     }
-    api.openUrl(url).catch(() => {
+    openWebLink(url).catch(() => {
       // Plain browsers can still open it themselves.
       if (!window.open(url, '_blank', 'noopener,noreferrer')) setFailed(url);
     });

@@ -304,7 +304,7 @@ Multi-session hosts such as Codex Desktop alone cannot identify a thread.
 | `GET /api/artifacts` | Optional `days` (default 14, range 1–90), `limit` (default 300, range 1–1000) | Array of `{ path, name, action, exists, provider, session_id, session_title, cwd, at }` for files agents created, edited or deleted. |
 | `GET /api/extensions` | — | Array of installed skills and plugins with `{ agent, kind, name, description, path, enabled, ours }`. |
 | `POST /api/files/open` | `{ path, reveal? }` | Opens an existing path listed by artifacts or extensions, or shows it in the file manager when `reveal: true`. Returns `{ ok: true }` or `400`. |
-| `POST /api/open-url` | `{ url }` | Opens an HTTP(S) address with a host in the default browser. Returns `{ ok: true }` or `400`. |
+| `POST /api/open-url` | `{ url }` | Opens an HTTP(S) address with a host (up to 2,048 bytes) in the default browser. Returns `{ ok: true }` or `400`. The desktop UI keeps up to 10 recently opened HTTPS pull request links in local storage only. |
 | `POST /api/attachments` | `{ data }` with base64 image data or a base64 data URL | Saves a PNG, JPEG, GIF or WebP image (up to 10 MiB decoded) and returns its local `{ path }`. |
 | `POST /api/attachments/file?name=<filename>` | Binary file body, up to 10 MiB | Saves a local attachment and returns its absolute `{ path }` on the desktop. |
 | `GET /api/attachments/{name}/preview` | Server-issued image basename | Returns a JPEG thumbnail as a `{ data }` data URL, or 404 for unavailable attachments. |

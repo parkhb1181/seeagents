@@ -67,6 +67,7 @@
     "placeholder": "Find a command or session",
     "newSession": "New session: {provider}",
     "diff": "Review Git changes",
+    "pr": "PR #{n} {pr}",
     "terminal": "Toggle terminal",
     "empty": "No matches. Try another command or session name.",
     "filters": "Filters: provider:codex · project:billing · date:today (or YYYY-MM-DD)",

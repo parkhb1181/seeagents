@@ -136,7 +136,7 @@ function PaneView({
   useEffect(() => {
     // Collapsing detaches from the CLI. Only an explicit command requests a launch.
     if (!terminal || !session) setLaunchNative(false);
-    if (!session) setNative(null);
+    if (!session || (!terminal && native?.sent)) setNative(null);
   }, [terminal, Boolean(session)]);
   useEffect(() => native?.closed, [native]);
   const setTerminal = useCallback((open: boolean) => { setTerminalState(open); setDrawerOpen(sessionKey(paneRef), open); }, [paneRef]);

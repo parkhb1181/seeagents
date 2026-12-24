@@ -92,29 +92,29 @@ it('appends a direct command to the draft if the CLI ended while collapsed', asy
   expect(send).not.toHaveBeenCalled();
 });
 
-it('gives a queued command back when its CLI ended while the drawer was closed', async () => {
+it('gives a queued command back as soon as the drawer collapses', async () => {
   const send = await open();
   const failed = vi.fn();
   await act(async () => {
     view.root.findByType(SessionComposer).props.onNative(command, true).catch(failed);
   });
-  vi.mocked(api.terminalTicket).mockResolvedValue({ ticket: 'fixture', term: 'sess-fixture' });
   expect(failed).not.toHaveBeenCalled();
-  await reopen();
-  expect(failed).toHaveBeenCalledOnce();
+  await act(async () => view.root.findByType(TerminalDrawer).props.onCollapse());
+  expect(failed).toHaveBeenCalledExactlyOnceWith(new Error(translate('en', 'terminal.closed')));
+  await act(async () => view.root.findByType(PaneHeader).props.onToggleTerminal());
+  expect(view.root.findByType(TerminalPanel).props.nativeCommand).toBeFalsy();
   expect(send).not.toHaveBeenCalled();
-  expect(api.nativeTerminal).toHaveBeenCalledOnce();
 });
 
-it.each([false, true])('offers a native command after collapse without launching or typing it (queued: %s)', async queued => {
+it.each([false, true])('waits for a click to send a queued command or a reopened direct command (queued: %s)', async queued => {
   const send = await open();
   const acknowledged = vi.fn();
   await act(async () => {
     view.root.findByType(SessionComposer).props.onNative(command, queued)?.then(acknowledged);
   });
-  await reopen();
+  if (!queued) await reopen();
   expect(api.nativeTerminal).toHaveBeenCalledOnce();
-  expect(api.terminalTicket).toHaveBeenCalledOnce();
+  expect(api.terminalTicket).toHaveBeenCalledTimes(queued ? 0 : 1);
   expect(send).not.toHaveBeenCalled();
   expect(acknowledged).not.toHaveBeenCalled();
   expect(view.root.findByType(TerminalPanel).props.nativeCommand).toBe(command);

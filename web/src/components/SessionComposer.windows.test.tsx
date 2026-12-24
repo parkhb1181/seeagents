@@ -10,7 +10,10 @@ import { prepareRecovery, savedValue, savedValueKey, saveValue } from '../lib/re
 import { enqueue, queueEntries, savedQueueMode, saveQueueMode } from '../lib/sessionQueue';
 import { NewSessionPane } from './NewSessionDialog';
 import { DEFAULT_SETTINGS } from '../state/defaults';
-import { SessionComposer } from './SessionComposer';
+import { SessionComposer, type Outbox } from './SessionComposer';
+import { createPendingOutbox } from '../lib/live';
+import * as menu from './Menu';
+import { translate } from '../i18n';
 import * as phone from '../lib/phone';
 import { PhoneWorkspace } from '../screens/PhoneWorkspace';
 import { readDraft, saveDraft } from '../lib/composerDraft';
@@ -27,8 +30,20 @@ let box: { value: string };
 const onSwitch = vi.fn();
 const message = (text: string) => ({ kind: 'message' as const, text, payload: { provider: 'claude' as const, session_id: session.id, cwd: '/w', prompt: text } });
 const makeOutbox = () => ({ add: vi.fn(() => 1), sent: vi.fn(), failed: vi.fn(), discard: vi.fn() });
-const mount = (outbox = makeOutbox()) => act(async () => {
-  view = create(<SessionComposer session={session} activeRun={false} title="Fixture"
+function phoneOutbox() {
+  const rows = createPendingOutbox(true);
+  return {
+    ...rows,
+    interrupt: () => rows.interrupt(key),
+    add: (text: string, record: string, receipt?: string) => rows.add(key, text, record, [], receipt),
+    receipt: (id: number) => {
+      const row = rows.get().find(p => p.id === id)!;
+      return { id: row.receipt!, at: row.at };
+    },
+  };
+}
+const mount = (outbox: Outbox = makeOutbox(), source = session) => act(async () => {
+  view = create(<SessionComposer session={source} activeRun={false} title="Fixture"
     outbox={outbox} onSwitch={onSwitch}
     getHistory={() => []} feed={createLiveStore()} refreshBoard={vi.fn()} />, {
     createNodeMock: element => element.type === 'textarea' ? box : { focus: () => {}, style: {}, querySelector: () => null, scrollIntoView: () => {} },
@@ -449,16 +464,30 @@ it('still clears an ordinary desktop send immediately and queues the next messag
   expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => [p.prompt, p.fork])).toEqual([['first', undefined], ['second', undefined]]);
 });
 
-it('restores an immediately refused phone message before discarding its row', async () => {
+it.each([false, true])('keeps a refused phone message in the outbox (Commands open: %s)', async commands => {
   vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
-  vi.mocked(api.sendPrompt).mockRejectedValueOnce(new ApiError(403, 'session_not_shared'));
-  const outbox = makeOutbox();
+  const outbox = phoneOutbox();
+  let refuse!: () => void;
+  vi.mocked(api.sendPrompt).mockReturnValueOnce(new Promise((_, reject) => {
+    refuse = () => reject(new ApiError(403, 'session_not_shared'));
+  }));
   await mount(outbox);
   await typeMessage('first');
-  await act(async () => sendButton().onClick());
-  expect(view.root.findByType('textarea').props.value).toBe('first');
-  expect(readDraft(key)?.text).toBe('first');
-  expect(outbox.discard).toHaveBeenCalledWith(1);
+  await act(async () => { sendButton().onClick(); });
+  if (commands) {
+    vi.spyOn(menu, 'Menu').mockReturnValue(<></>);
+    vi.spyOn(api, 'getCommands').mockResolvedValue([]);
+    vi.stubGlobal('requestAnimationFrame', vi.fn());
+    document.getElementById = () => null;
+    await act(async () => view.root.findByProps({ label: translate('en', 'composer.plus') }).props.onClick());
+    await act(async () => view.root.findByType(menu.Menu).props.items.find((i: menu.MenuItem) => i.key === 'slash').onSelect());
+  }
+  await act(async () => refuse());
+  expect(outbox.get()[0]).toMatchObject({ state: 'failed', error: translate('en', 'phoneApp.notShared') });
+  expect(view.root.findByType('textarea').props.value).toBe(commands ? '/' : '');
+  expect(readDraft(key)).toBeUndefined();
+  await act(async () => outbox.retry(outbox.get()[0].id, []));
+  expect(vi.mocked(api.sendPrompt).mock.calls[1][0]).toEqual(vi.mocked(api.sendPrompt).mock.calls[0][0]);
 });
 
 it('keeps a refused phone message and its attachment separate from the next draft', async () => {
@@ -479,49 +508,67 @@ it('keeps a refused phone message and its attachment separate from the next draf
   expect(readDraft(key)).toEqual({ text: 'second', images: [] });
 });
 
-async function pendingPhoneFork() {
-  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
-  saveValue('draft-mode:' + key, 'fork');
+function delaySend(session_id?: string, auto_sent = true) {
   let finish!: () => void;
   vi.mocked(api.sendPrompt).mockReturnValueOnce(new Promise(resolve => {
-    finish = () => resolve({ ok: true, auto_sent: true, session_id: 'branch', mode: 'owned' } as never);
+    finish = () => resolve({ ok: true, auto_sent, session_id, mode: 'owned' } as never);
   }));
-  await mount();
-  await typeMessage('branch message');
-  await act(async () => { sendButton().onClick(); });
   return () => act(async () => finish());
 }
 
-it('blocks Send and Enter while a phone fork is pending and keeps edits', async () => {
-  const finish = await pendingPhoneFork();
-  const field = () => view.root.findByType('textarea').props;
-  expect(field().value).toBe('branch message');
-  expect(sendButton().disabled).toBe(true);
-  const nativeEvent = { key: 'Enter' };
-  await act(async () => {
-    field().onKeyDown({ ...nativeEvent, nativeEvent, currentTarget: box, preventDefault: vi.fn() });
-    sendButton().onClick();
-  });
-  expect(queueEntries(key)).toEqual([]);
-  await typeMessage('follow-up');
-  await finish();
+it.each(['draft', 'queue'])('consumes a phone fork from the %s before reopening the source', async mode => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  if (mode === 'draft') saveValue('draft-mode:' + key, 'fork');
+  else saveQueueMode(key, 'fork');
+  const finish = delaySend('branch');
+  await mount();
+  await typeMessage('branch message');
+  await act(async () => { sendButton().onClick(); });
+  expect(vi.mocked(api.sendPrompt).mock.calls[0][0].fork).toBe(true);
+  await act(async () => view.unmount());
+  await mount();
+  expect(view.root.findByType('textarea').props.value).toBe('');
+  expect(savedValue('draft-mode:' + key)).toBeUndefined();
+  expect(savedQueueMode(key)).toBeNull();
+  await act(async () => { sendButton().onClick(); });
   expect(api.sendPrompt).toHaveBeenCalledOnce();
-  expect(field().value).toBe('follow-up');
-  expect(sendButton().disabled).toBeFalsy();
-});
-
-it('clears the saved phone fork before switching away from the source', async () => {
-  const finish = await pendingPhoneFork();
-  onSwitch.mockImplementationOnce(() => view.unmount());
   await finish();
   expect(onSwitch).toHaveBeenCalledWith({ provider: 'claude', id: 'branch' });
-  await mount();
   await typeMessage('ordinary');
   await act(async () => sendButton().onClick());
   expect(vi.mocked(api.sendPrompt).mock.calls[1][0].fork).toBeUndefined();
 });
 
-it.each([true, false])('keeps a phone fork as a draft when Local session mode changes (poll arrived: %s)', async polled => {
+it('consumes a fork even when the response immediately unmounts the source', async () => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  saveValue('draft-mode:' + key, 'fork');
+  vi.mocked(api.sendPrompt).mockResolvedValueOnce({ ok: true, auto_sent: true, session_id: 'branch', mode: 'owned' } as never);
+  onSwitch.mockImplementationOnce(() => view.unmount());
+  await mount();
+  await typeMessage('branch');
+  await act(async () => sendButton().onClick());
+  expect(savedValue('draft-mode:' + key)).toBeUndefined();
+});
+
+it('applies a refused queued /fork only to its first message and its retry', async () => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  vi.mocked(api.sendPrompt).mockRejectedValueOnce(new ApiError(403, 'local_session_creation'));
+  const outbox = phoneOutbox();
+  enqueue(key, { kind: 'command', text: '/fork', command: { name: 'fork', kind: 'app', scope: 'app', description: '', insert: '' }, args: '' });
+  enqueue(key, message('branch'));
+  enqueue(key, message('ordinary'));
+  await mount(outbox);
+  await wait(); await wait();
+  expect(outbox.get()[0]).toMatchObject({ state: 'failed', error: translate('en', 'phoneApp.noCreation') });
+  await act(async () => outbox.retry(outbox.get()[0].id, []));
+  expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => [p.prompt, p.fork])).toEqual([
+    ['branch', true], ['ordinary', undefined], ['branch', true],
+  ]);
+  expect(savedQueueMode(key)).toBeNull();
+  expect(queueEntries(key)).toEqual([]);
+});
+
+it('keeps a phone fork as a draft when Local session mode is already known', async () => {
   vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
   const settings = app.useSettings;
   let localSessionsOnly = false;
@@ -532,17 +579,79 @@ it.each([true, false])('keeps a phone fork as a draft when Local session mode ch
   saveValue('draft-mode:' + key, 'fork');
   await mount();
   expect(badge()).toHaveLength(1);
-  localSessionsOnly = polled;
-  if (!polled) vi.mocked(api.sendPrompt).mockRejectedValueOnce(new ApiError(403, 'local_session_creation'));
+  localSessionsOnly = true;
   box.value = 'for the branch';
   await act(async () => view.root.findByType('textarea').props.onChange({ target: box }));
   await act(async () => sendButton().onClick());
-  expect(api.sendPrompt).toHaveBeenCalledTimes(polled ? 0 : 1);
+  expect(api.sendPrompt).not.toHaveBeenCalled();
   expect(view.root.findByType('textarea').props.value).toBe(box.value);
   expect(readDraft(key)?.text).toBe(box.value);
   expect(savedValue('draft-mode:' + key)).toBe('fork');
   expect(JSON.stringify(view.toJSON())).toContain('Local session mode');
   expect(onSwitch).not.toHaveBeenCalled();
+});
+
+it('leaves a refused phone fork in the outbox for retry without consuming the next draft', async () => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  saveValue('draft-mode:' + key, 'fork');
+  vi.mocked(api.sendPrompt).mockRejectedValueOnce(new ApiError(403, 'local_session_creation'));
+  const outbox = phoneOutbox();
+  await mount(outbox);
+  await typeMessage('branch');
+  await act(async () => sendButton().onClick());
+  expect(outbox.get()[0]).toMatchObject({ state: 'failed', error: translate('en', 'phoneApp.noCreation') });
+  expect(readDraft(key)).toBeUndefined();
+  expect(badge()).toHaveLength(0);
+  await typeMessage('next');
+  await act(async () => outbox.retry(outbox.get()[0].id, []));
+  expect(vi.mocked(api.sendPrompt).mock.calls[1][0]).toMatchObject({ prompt: 'branch', fork: true });
+  expect(readDraft(key)?.text).toBe('next');
+});
+
+it.each([false, true])('blocks an unchanged Antigravity draft across remounts but queues edits (phone: %s)', async onPhone => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(onPhone);
+  const source = { ...session, provider: 'antigravity' as const };
+  const agy = 'antigravity:' + source.id;
+  const finish = delaySend();
+  await mount(undefined, source);
+  await typeMessage('first');
+  await act(async () => { sendButton().onClick(); });
+  for (const reopen of [false, true]) {
+    if (reopen) {
+      await act(async () => view.unmount());
+      await mount(undefined, source);
+    }
+    const field = view.root.findByType('textarea').props;
+    expect(field.value).toBe('first');
+    expect(sendButton().disabled).toBe(true);
+    const nativeEvent = { key: 'Enter' };
+    await act(async () => {
+      field.onKeyDown({ ...nativeEvent, nativeEvent, currentTarget: box, preventDefault: vi.fn() });
+      sendButton().onClick();
+    });
+    expect(queueEntries(agy)).toEqual([]);
+    expect(api.sendPrompt).toHaveBeenCalledOnce();
+  }
+  await typeMessage('edited');
+  expect(sendButton().disabled).toBeFalsy();
+  await act(async () => { sendButton().onClick(); });
+  expect(queueEntries(agy)).toMatchObject([{ text: 'edited' }]);
+  await finish();
+  await wait();
+  expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => p.prompt)).toEqual(['first', 'edited']);
+});
+
+it.each([true, false])('settles the reopened Antigravity draft (delivered: %s)', async delivered => {
+  const source = { ...session, provider: 'antigravity' as const };
+  const finish = delaySend(undefined, delivered);
+  await mount(undefined, source);
+  await typeMessage('first');
+  await act(async () => { sendButton().onClick(); });
+  await act(async () => view.unmount());
+  await mount(undefined, source);
+  await finish();
+  expect(view.root.findByType('textarea').props.value).toBe(delivered ? '' : 'first');
+  expect(sendButton().disabled).toBe(delivered);
 });
 
 // What another window stores shows up here at once, but its event may come later or not at all.

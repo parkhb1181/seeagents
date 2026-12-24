@@ -33,7 +33,7 @@ import { hasRecoveryRow, isUnsaved, onRecoveryKey, prepareRecovery, savedValue, 
 import type { DraftPicks } from '../lib/perm';
 import { useUnsaved } from '../lib/useUnsaved';
 import { startSession } from '../lib/startSession';
-import { freshInsert, readDraft, saveDraft, type DraftImage, joinMoved, watchDraft } from '../lib/composerDraft';
+import { freshInsert, readDraft, sameDraft, saveDraft, type ComposerDraft, type DraftImage, joinMoved, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
 import { errorText } from '../lib/apiError';
@@ -135,6 +135,9 @@ const QUEUE_SHOW_AFTER = 700;
 /** Tallest the message box grows before it scrolls. */
 const COMPOSER_MAX = 132;
 
+// A retained draft can be reopened before the delivery that owns it finishes.
+const delivering = new Map<string, ComposerDraft & { done: Promise<void> }>();
+
 export const SessionComposer = memo(function SessionComposer({
   session,
   fileDrop, queueReady = true, activeRun, onPanel, onNative, events, handoff, handoffBlocked,
@@ -184,8 +187,8 @@ export const SessionComposer = memo(function SessionComposer({
   // The unsent draft survives showing another session in this pane (see `saveDraft`).
   const [restored] = useState(() => readDraft(sessionKey(session)));
   const [text, setText] = useState(restored?.text ?? '');
-  const [busy, setBusy] = useState(false);
-  const sendLock = useRef<boolean | 'phoneFork'>(false);
+  const [busy, setBusy] = useState(() => delivering.has(sessionKey(session)));
+  const sendLock = useRef(false);
   const stopLock = useRef(false);
   const compactLock = useRef(false);
   const [stopping, setStopping] = useState(false);
@@ -238,6 +241,17 @@ export const SessionComposer = memo(function SessionComposer({
   const [slashAt, setSlashAt] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const key = sessionKey(session);
+  useLayoutEffect(() => {
+    const pending = delivering.get(key);
+    if (!pending) return;
+    void pending.done.then(() => {
+      setBusy(false);
+      if (!readDraft(key)) {
+        setText(current => current === pending.text ? '' : current);
+        setImages(current => current.filter(image => !pending.images.includes(image)));
+      }
+    });
+  }, [key]);
   const [queue, setQueue] = useState(() => queueEntries(key));
   useEffect(() => {
     const refresh = () => setQueue(queueEntries(key));
@@ -473,13 +487,17 @@ export const SessionComposer = memo(function SessionComposer({
     && !compacting && !requestCompact && !stopping && !forkNext && !newNext;
   const autoFollowUp = acceptsTurnInput && !text.trimStart().startsWith('/') && !bash;
   const queueAction = queue.length > 0 || (!autoFollowUp && (waitingForTurn || busy));
-  const shouldQueue = () => waitingForTurn || busy || Boolean(sendLock.current) || queueEntries(key).length > 0;
+  const shouldQueue = () => waitingForTurn || busy || sendLock.current || queueEntries(key).length > 0;
+  const alreadySending = () => {
+    const pending = delivering.get(key);
+    return pending && sameDraft(pending, { text, images });
+  };
   const send = (override?: string, queued?: Extract<QueueEntry, { kind: 'message' }>, mode: 'auto' | 'now' = 'auto') => {
-    if (override === undefined && sendLock.current === 'phoneFork') return;
+    if (override === undefined && alreadySending()) return;
     const immediate = mode === 'now';
     // A queued message follows a `/fork` or `/new` queued before it, never a mode the
     // draft has switched on since (that would send it to another session).
-    const queuedMode = queued && !immediate ? queuedMessageMode({ fork: forkNext, fresh: newNext, fromQueue: modeFromQueue }) : null;
+    const queuedMode = override === undefined || (queued && !immediate) ? queueMode : null;
     const raw = (override ?? text).trim();
     if ((!raw && (override !== undefined || images.length === 0)) || locked || (override === undefined && attaching > 0)) return;
     if (override === undefined && bash) {
@@ -500,22 +518,21 @@ export const SessionComposer = memo(function SessionComposer({
         if (!commands) return;
       }
     }
-    const starting = newNext && (queued ? queuedMode === 'new' : override === undefined);
-    const branching = queued ? queued.payload.fork || queuedMode === 'fork' : (override === undefined && forkNext) || takeOver;
-    if (!canNew && (starting || branching)) {
-      const error = new ApiError(403, 'local_session_creation');
-      if (queued) throw error;
-      return fail(error);
-    }
-    if (starting) return startNew(queued);
     const payload: Parameters<typeof api.sendPrompt>[0] = queued ? { ...queued.payload, ...(queuedMode === 'fork' ? { fork: true, route: undefined } : {}) } : {
       provider: session.provider,
       session_id: session.id,
       cwd: session.cwd,
       prompt: override === undefined ? withContext(raw) : raw,
       ...choice,
-      ...(branching ? { fork: true } : live ? { route: 'live' as const } : {}),
+      ...((override === undefined && forkNext) || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
     };
+    const starting = newNext && (queued ? queuedMode === 'new' : override === undefined);
+    if (!canNew && (starting || payload.fork)) {
+      const error = new ApiError(403, 'local_session_creation');
+      if (queued) throw error;
+      return fail(error);
+    }
+    if (starting) return startNew(queued);
     // A follow-up to a running Codex / Claude turn the queue would only join at once:
     // send it straight away instead of flashing it through the queue.
     const joinDirectly = !immediate && !queued && autoFollowUp && running && queueReady && !handoffBlocked
@@ -540,9 +557,7 @@ export const SessionComposer = memo(function SessionComposer({
     // until the server confirms delivery, including any attached images.
     const receipt = outbox.receipt?.(pendingId);
     const localCopyMissing = Boolean(receipt && !hasRecoveryRow(key, receipt.id));
-    // The desktop may enter Local session mode before the next phone settings poll.
-    const phoneFork = onPhone && payload.fork;
-    const holdDraft = phoneFork || session.provider === 'antigravity' || localCopyMissing;
+    const holdDraft = session.provider === 'antigravity' || localCopyMissing;
     const submittedMenu = menuDraft.current;
     const clearSubmitted = () => {
       if (override !== undefined) return;
@@ -560,11 +575,9 @@ export const SessionComposer = memo(function SessionComposer({
       setImages((current) => (current.length ? current : images));
     };
     if (!holdDraft) clearSubmitted();
-    const clearFork = () => {
-      if (override === undefined || queuedMode === 'fork') setForkNext(false);
-      if (queuedMode === 'fork') { setModeFromQueue(false); shareQueueMode(null); }
-    };
-    if (!phoneFork) clearFork();
+    if (override === undefined && draftMode === 'fork') saveDraftMode(key, null);
+    if (override === undefined || queuedMode === 'fork') setForkNext(false);
+    if (queuedMode === 'fork') { setModeFromQueue(false); shareQueueMode(null); }
     setNotice(null);
     let manualPaste = false;
     const deliver = () => {
@@ -572,7 +585,7 @@ export const SessionComposer = memo(function SessionComposer({
         outbox.failed(pendingId, t('composer.resendDraft'), deliver);
         return;
       }
-      sendLock.current = phoneFork && override === undefined ? 'phoneFork' : true;
+      sendLock.current = true;
       setBusy(true);
       return api
         .sendPrompt({ ...payload, ...(!onPhone && receipt ? { receipt } : {}) })
@@ -588,10 +601,6 @@ export const SessionComposer = memo(function SessionComposer({
             return;
           }
           if (holdDraft) clearSubmitted();
-          if (phoneFork) {
-            if (override === undefined && draftMode === 'fork') saveDraftMode(key, null);
-            clearFork();
-          }
           // Transfer the pending message before switching: the source pane
           // can unmount and the target must show it from its very first render.
           outbox.sent(pendingId, sessionKey(target));
@@ -612,19 +621,6 @@ export const SessionComposer = memo(function SessionComposer({
           if (done) setNotice({ tone: 'ok', text: done });
         })
         .catch((e: unknown) => {
-          if (onPhone && e instanceof ApiError && e.status === 403 && (e.message === 'local_session_creation' || isNotShared(e))) {
-            // Never mix a refused message's attachments into the next draft.
-            const intact = holdDraft && input.current?.value === text && imageSlots.current === images;
-            const empty = !holdDraft && !imageSlots.current.length && !readDraft(key);
-            if (override === undefined && input.current && (intact || empty)) {
-              if (empty) {
-                saveDraft(key, text, images);
-                restoreSubmitted();
-              }
-              outbox.discard(pendingId);
-            } else outbox.failed(pendingId, errorText(t, e), deliver);
-            return fail(e);
-          }
           if (e instanceof ApiError && e.status === 413) {
             if (override === undefined) restoreSubmitted();
             outbox.failed(pendingId, t('composer.tooLong'), deliver);
@@ -635,12 +631,17 @@ export const SessionComposer = memo(function SessionComposer({
           fail(e);
           // The failed message (with Retry) holds it now, as for the other agents.
           if (holdDraft && !localCopyMissing) clearSubmitted();
-          if (receipt && outbox.uncertain) outbox.uncertain(pendingId);
+          if (onPhone && e instanceof ApiError && e.status === 403 && (e.message === 'local_session_creation' || isNotShared(e))) {
+            outbox.failed(pendingId, errorText(t, e), deliver);
+          } else if (receipt && outbox.uncertain) outbox.uncertain(pendingId);
           else outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
         })
         .finally(() => { sendLock.current = false; setBusy(false); });
     };
-    return Promise.resolve(deliver()).then(() => {
+    const done = Promise.resolve(deliver());
+    if (holdDraft && override === undefined) delivering.set(key, { text, images, done });
+    return done.then(() => {
+      if (delivering.get(key)?.done === done) delivering.delete(key);
       if (manualPaste) throw new Error(t('composer.manualPaste'));
     });
   };
@@ -1247,7 +1248,7 @@ export const SessionComposer = memo(function SessionComposer({
           <IconButton
             className="icon-act btn-send"
             label={queueAction && !locked ? t('composer.queueSend') : t('composer.send')}
-            disabled={locked || sendLock.current === 'phoneFork' || (busy && (newNext || bash)) || (newNext && !draftPermission.ready) || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
+            disabled={locked || alreadySending() || (busy && (newNext || bash)) || (newNext && !draftPermission.ready) || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
             onClick={() => send()}
           >
             <CornerDownLeft size={18} aria-hidden="true" />

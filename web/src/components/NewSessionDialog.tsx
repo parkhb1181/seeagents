@@ -330,6 +330,7 @@ const WT_ERR: Record<string, TKey> = {
   not_a_repo: 'library.err.notRepo',
   start_unconfirmed: 'library.err.startUnconfirmed',
   start_pending: 'library.err.startPending',
+  local_session_creation: 'phoneApp.noCreation',
 };
 
 /** `fix the login page` → `seeagents/fix-the-login-page` (empty when nothing usable). */

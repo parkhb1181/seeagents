@@ -830,6 +830,7 @@
     "replaceOk": "Connect",
     "installApp": "The Android app is handier. Once installed it opens with this connection.",
     "installAction": "Install app (APK)",
+    "noCreation": "Local session mode is on. You can’t start or fork a conversation from your phone.",
     "notShared": "This session is not shared with this phone. On the computer, type /phone in it to share it.",
     "localOnly": "Local session mode: only sessions shared with /phone appear here."
   },

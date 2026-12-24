@@ -459,9 +459,19 @@ pub fn redact(text: &str) -> String {
     }
 }
 
-/// Exports also honour the UI's independent email masking setting.
-pub(super) fn mask_emails(text: &str) -> String {
+/// Exports and phone messages also honour independent email masking.
+pub(crate) fn mask_emails(text: &str) -> String {
     sub(&EMAIL, text, false, |_, _| Some(MASK.to_owned()))
+}
+
+/// Apply the delivery settings to a copy, even if it was recorded under other settings.
+pub(crate) fn phone_text(text: &mut String, privacy: crate::settings::PrivacySettings) {
+    if privacy.redact_secrets {
+        *text = redact_always(text);
+    }
+    if privacy.mask && text.contains('@') {
+        *text = mask_emails(text);
+    }
 }
 
 /// Mask regardless of the user setting. Used for anything written to the log file.

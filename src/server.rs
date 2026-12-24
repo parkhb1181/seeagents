@@ -4870,13 +4870,7 @@ pub(crate) fn redact_live_text(snap: &mut owned::live::Snapshot) {
     if !snap.message_complete
         && ((snap.running && !snap.done) || snap.end_reason == Some("interrupted"))
     {
-        let end = snap
-            .text
-            .char_indices()
-            .rev()
-            .find(|(_, c)| c.is_whitespace())
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        snap.text.truncate(end);
+        hold_partial_word(&mut snap.text);
     }
     snap.text = board::redact::redact_always(&snap.text);
     if let Some(next) = &mut snap.suggestion {
@@ -4888,6 +4882,15 @@ pub(crate) fn redact_live_text(snap: &mut owned::live::Snapshot) {
             *message = board::redact::redact_always(message);
         }
     }
+}
+
+pub(crate) fn hold_partial_word(text: &mut String) {
+    let end = text
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    text.truncate(end);
 }
 
 fn events_etag(etag: &str, redacting: bool) -> String {

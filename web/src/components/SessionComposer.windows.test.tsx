@@ -286,6 +286,31 @@ it('keeps Enter for editing and sends the typed text with Shift+Enter even with 
   expect(api.sendPrompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: '/ren' }));
 });
 
+it.each([true, false])('keeps a phone fork as a draft when Local session mode changes (poll arrived: %s)', async polled => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  const settings = app.useSettings;
+  let localSessionsOnly = false;
+  vi.spyOn(app, 'useSettings').mockImplementation(() => {
+    const ctx = settings();
+    return { ...ctx, settings: { ...ctx.settings, privacy: { ...ctx.settings.privacy, localSessionsOnly } } };
+  });
+  saveValue('draft-mode:' + key, 'fork');
+  await mount();
+  expect(badge()).toHaveLength(1);
+  localSessionsOnly = polled;
+  if (!polled) vi.mocked(api.sendPrompt).mockRejectedValueOnce(new ApiError(403, 'local_session_creation'));
+  box.value = 'for the branch';
+  await act(async () => view.root.findByType('textarea').props.onChange({ target: box }));
+  const send = () => act(async () => view.root.findByProps({ className: 'icon-act btn-send' }).props.onClick());
+  await send();
+  expect(api.sendPrompt).toHaveBeenCalledTimes(polled ? 0 : 1);
+  expect(view.root.findByType('textarea').props.value).toBe(box.value);
+  expect(readDraft(key)?.text).toBe(box.value);
+  expect(savedValue('draft-mode:' + key)).toBe('fork');
+  expect(JSON.stringify(view.toJSON())).toContain('Local session mode');
+  expect(onSwitch).not.toHaveBeenCalled();
+});
+
 // What another window stores shows up here at once, but its event may come later or not at all.
 it('sends a waiting message as the branch another window switched to', async () => {
   await mount();

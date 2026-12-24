@@ -58,7 +58,7 @@ pub struct Approval {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Question {
     pub question: String,
     pub header: String,
@@ -69,7 +69,7 @@ pub struct Question {
     pub other: bool,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QuestionOption {
     pub label: String,
     pub description: String,
@@ -93,7 +93,10 @@ fn display_questions(originals: &[Question]) -> Vec<Question> {
 }
 
 /// The questions as shown, with `redact` applied to their text.
-fn display_questions_with(originals: &[Question], redact: fn(&str) -> String) -> Vec<Question> {
+pub(crate) fn display_questions_with(
+    originals: &[Question],
+    redact: impl Fn(&str) -> String,
+) -> Vec<Question> {
     let mut shown = originals.to_vec();
     for (raw, q) in originals.iter().zip(&mut shown) {
         q.question = redact(&raw.question);
@@ -314,9 +317,11 @@ fn original_answers(
     }
     // As shown now; then as shown before `privacy.redactSecrets` was switched while
     // the card was open (on, then off).
-    let masks: [fn(&str) -> String; 3] = [
+    let masks: [fn(&str) -> String; 5] = [
         crate::board::redact::redact,
         crate::board::redact::redact_always,
+        crate::board::redact::mask_emails,
+        |s| crate::board::redact::mask_emails(&crate::board::redact::redact_always(s)),
         str::to_owned,
     ];
     masks
@@ -546,6 +551,11 @@ impl Drop for Listed {
             t.remove(&self.0);
         }
     }
+}
+
+/// Check a retained push without copying or rendering every approval card.
+pub(crate) fn is_pending(id: &str) -> bool {
+    table().lock().is_ok_and(|t| t.contains_key(id))
 }
 
 /// Requests waiting for an answer, oldest first.

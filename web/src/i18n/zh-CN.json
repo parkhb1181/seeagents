@@ -830,6 +830,7 @@
     "replaceOk": "连接",
     "installApp": "使用 Android 应用更方便。安装后会以当前连接打开。",
     "installAction": "安装应用 (APK)",
+    "noCreation": "本地会话模式下，无法在手机上新建会话或创建分支。",
     "notShared": "此会话未与这部手机共享。请在电脑上于该会话中输入 /phone 进行共享。",
     "localOnly": "本地会话模式：此处仅显示通过 /phone 共享的会话。"
   },

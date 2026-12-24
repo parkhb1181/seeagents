@@ -680,3 +680,23 @@ it('keeps the interrupted turn visible after restart, including after its answer
     expect(html.indexOf('Reply interrupted.')).toBeLessThan(html.indexOf('Later question'));
   }
 });
+
+it('previews only completed agent messages on desktop, even when a record arrives early', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const feed = createLiveStore('codex:fixture');
+  const text = 'saved to out/chart.png';
+  const events = ['user', 'tool', 'assistant'].map((kind, offset) => ({
+    kind, offset, index: 0, text, file: '', failed: false, timestamp: '',
+  }));
+  const render = (recorded: boolean) => renderToStaticMarkup(
+    <Transcript state={{ ...state, events: recorded ? events : events.slice(0, 2) }} feed={feed} live changesOnly={false} />);
+  const snap = { version: 1, segment: 1, running: true, done: false, user: null, text };
+  feed.set(snap);
+  expect(render(false)).not.toContain('tx-preview');
+  expect(render(true)).not.toContain('tx-preview');
+  feed.set({ ...snap, version: 2, running: false, done: true });
+  expect(render(false).match(/tx-preview/g)).toHaveLength(1);
+  expect(render(true).match(/tx-preview/g)).toHaveLength(1);
+  const phone = vi.spyOn(await import('../lib/phone'), 'phoneMode').mockReturnValue(true);
+  try { expect(render(true)).not.toContain('tx-preview'); } finally { phone.mockRestore(); }
+});

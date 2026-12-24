@@ -335,7 +335,7 @@ export const BlockView = memo(function BlockView({ block, readMore, actions, rew
       }
       return (
         <div className="tx-msg" tabIndex={-1} data-message-key={block.key} data-block-key={block.key}>
-          <MaskedContent><Markdown text={block.text} /></MaskedContent>
+          <MaskedContent><Markdown text={block.text} blockKey={block.key} /></MaskedContent>
           {block.truncated && block.body_hash && readMore && <button type="button" className="link-btn small" onClick={() => readMore(block.key)}>{t('tx.readMore')}</button>}
           <LinkButtons text={block.text} />
           <MsgActions text={block.text} at={block.at}>

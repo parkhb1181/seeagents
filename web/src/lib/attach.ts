@@ -81,3 +81,17 @@ export function messageAttachments(text: string) {
   }
   return { text: names.length ? body.join('\n').trimEnd() : text, names };
 }
+
+/** Local paths in prose, inline code and Markdown destinations, in mention order. */
+export function messageImagePaths(text: string): string[] {
+  const paths = new Set<string>();
+  const tokens = /(?:^|[\s([<*，。、「])(?:`([^`\r\n]+)`|"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s<>"'`()\[\]*，。、」]+))/gu;
+  for (const [, code, double, single, bare] of text.matchAll(tokens)) {
+    const path = code ?? double ?? single ?? bare.replace(/[.,;:!?…]+$/, '');
+    if (!/[^/\\]\.(?:png|jpe?g|gif|webp)$/i.test(path)) continue;
+    if (!/^[a-z]:[/\\]/i.test(path) && /^(?:[a-z][\w+.-]*:|[/\\]{2})/i.test(path)) continue;
+    paths.add(path);
+    if (paths.size === 4) break;
+  }
+  return [...paths];
+}

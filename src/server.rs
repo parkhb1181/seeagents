@@ -999,6 +999,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         )
         .route("/sessions/{provider}/{id}/events", get(get_session_events))
         .route("/sessions/{provider}/{id}/export", get(get_session_export))
+        .route("/sessions/{provider}/{id}/image", get(get_session_image))
         .route(
             "/sessions/{provider}/{id}/open-folder",
             post(post_open_session_folder),
@@ -2832,15 +2833,40 @@ async fn get_attachment_preview(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> axum::response::Response {
-    static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let dir = state.data_dir.join("attachments");
+    image_response(move || crate::attachments::preview(&dir, &name)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageQuery {
+    path: PathBuf,
+}
+
+async fn get_session_image(
+    session: std::result::Result<Path<(String, String)>, axum::extract::rejection::PathRejection>,
+    query: std::result::Result<Query<ImageQuery>, axum::extract::rejection::QueryRejection>,
+) -> axum::response::Response {
+    let (Ok(Path((provider, id))), Ok(Query(query))) = (session, query) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(cwd) = remote::board_cwd(&provider.to_ascii_lowercase(), &id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    image_response(move || crate::attachments::session_preview(cwd.as_ref(), &query.path)).await
+}
+
+async fn image_response(
+    decode: impl FnOnce() -> Option<String> + Send + 'static,
+) -> axum::response::Response {
+    static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let permit = DECODERS
         .acquire()
         .await
         .expect("preview semaphore stays open");
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        crate::attachments::preview(&dir, &name)
+        decode()
     })
     .await
     {
@@ -2849,8 +2875,7 @@ async fn get_attachment_preview(
             Json(serde_json::json!({ "data": data })),
         )
             .into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -5822,6 +5847,28 @@ mod tests {
         assert!(!body.contains("/fixture/private"));
         assert!(!body.contains("actual_cwd"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_image_hides_unknown_sessions_and_invalid_queries() {
+        use tower::ServiceExt;
+        let route = Router::new().route("/sessions/{provider}/{id}/image", get(get_session_image));
+        for query in ["?path=out%2Fchart.png", "", "?path=chart.png&cwd=/"] {
+            let req = axum::http::Request::builder()
+                .uri(format!(
+                    "/sessions/codex/missing-image-fixture/image{query}"
+                ))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = route.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(
+                axum::body::to_bytes(response.into_body(), 0)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[tokio::test]

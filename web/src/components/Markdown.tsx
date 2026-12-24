@@ -7,6 +7,7 @@ import { phoneMode } from '../lib/phone';
 import { REDACTION } from '../lib/blocks';
 import { codeLanguage } from '../lib/actions';
 import { CopyButton } from './ui';
+import { AgentImages } from './MessageImages';
 
 // Redaction markers travel through the Markdown parser as an inline-code sentinel,
 // then come out as a localized "hidden" chip.
@@ -14,7 +15,7 @@ const SENTINEL = '⁣hidden⁣';
 const SENTINEL_CODE = `\`${SENTINEL}\``;
 
 /** Assistant text: GitHub-flavoured Markdown. Remote images are never loaded (local-first). */
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
+export const Markdown = memo(function Markdown({ text, blockKey }: { text: string; blockKey?: string }) {
   const { t } = useT();
   const hidden = t('tx.hidden');
   return (
@@ -74,6 +75,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
       >
         {text.replace(REDACTION, SENTINEL_CODE)}
       </ReactMarkdown>
+      {blockKey && <AgentImages text={text} blockKey={blockKey} />}
     </div>
   );
 });

@@ -210,6 +210,7 @@
     "webSearch": "搜索",
     "webPage": "网页",
     "activityCount": "操作记录（{n} 项）",
+    "imagePreview": "{path} 的预览",
     "imageUnavailable": "无法显示附件预览",
     "ranCommands": "执行命令 {n} 条",
     "ranCommands_one": "执行命令 1 条",

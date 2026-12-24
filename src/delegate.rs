@@ -244,33 +244,6 @@ fn binary(target: Target, settings: &Settings) -> Option<PathBuf> {
         .or_else(|| platform::find_cli_binary(target.bin()))
 }
 
-/// Read only the account identifier. If the native credential store is used,
-/// no matching identity is available here and routing reports unknown quota.
-fn codex_identity() -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Login {
-        auth_mode: Option<String>,
-        tokens: Option<Account>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Account {
-        account_id: Option<String>,
-    }
-    let dir = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| Some(dirs::home_dir()?.join(".codex")))?;
-    let file = std::fs::File::open(dir.join("auth.json")).ok()?;
-    let login: Login = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
-    if login
-        .auth_mode
-        .as_deref()
-        .is_some_and(|mode| mode != "chatgpt")
-    {
-        return None;
-    }
-    login.tokens?.account_id.filter(|id| !id.is_empty())
-}
-
 /// Ask this CLI which login its effective settings select. A saved profile entry
 /// alone can outlive a logout or be superseded by a project-level key helper.
 async fn claude_identity(bin: &Path, cwd: &Path) -> Option<String> {
@@ -326,12 +299,7 @@ fn account_quota(accounts: &[AccountRecord], target: Target, identity: &str) -> 
                 .email
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case(identity)),
-            Target::Codex => {
-                a.credentials
-                    .as_ref()
-                    .and_then(|c| c.external_account_id.as_deref())
-                    == Some(identity)
-            }
+            Target::Codex => a.id == identity,
             Target::Agy => false,
         })
         .max_by_key(|a| a.last_synced_at)?;
@@ -539,10 +507,7 @@ async fn choose_target(
         let identity = match target {
             Target::Codex if has_quota => {
                 // An unreadable selection only loses the quota hint, not the delegation.
-                crate::gpt_accounts::selected_workspace()
-                    .ok()
-                    .flatten()
-                    .or_else(codex_identity)
+                crate::gpt_accounts::delegation_account_id(&saved.accounts)
             }
             Target::Claude if has_quota => claude_identity(&bin, cwd).await,
             _ => None,
@@ -1849,9 +1814,18 @@ mod tests {
                 "email":login, "enabled":true, "windows":[{"id":"five_hour", "label":"session", "window_seconds":18000, "remaining_percent":quota}]
             })).unwrap()
         };
-        let accounts = [account("local", 0.0), account("other", 98.0)];
+        let mut accounts = [account("local", 0.0), account("other", 98.0)];
         assert_eq!(account_quota(&accounts, Target::Claude, "LOCAL"), Some(0.0));
         assert_eq!(account_quota(&accounts, Target::Claude, "unmeasured"), None);
+
+        for a in &mut accounts {
+            a.provider = ProviderKind::Codex;
+            a.credentials =
+                serde_json::from_value(serde_json::json!({"external_account_id":"team"})).unwrap();
+        }
+        accounts[1].last_synced_at = Some(chrono::Utc::now());
+        assert_eq!(account_quota(&accounts, Target::Codex, "local"), Some(0.0));
+        assert_eq!(account_quota(&accounts, Target::Codex, "team"), None);
     }
 
     #[test]

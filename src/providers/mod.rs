@@ -146,6 +146,7 @@ pub async fn discover_local_accounts(
     if settings.provider_enabled(ProviderKind::Codex)
         && let Some(mut acc) = codex::discover_local()
     {
+        codex::resolve_account_id(&mut acc, known);
         if sync_new(&acc) {
             sync_account(client, &mut acc).await;
         }

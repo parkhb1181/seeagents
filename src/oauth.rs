@@ -708,7 +708,9 @@ impl OAuthManager {
         // Serialize first-time inserts from concurrent sign-ins. Existing accounts are
         // merged under the store's write lock, including edits made during exchange.
         let _saving = self.save_lock.lock().await;
-        if account.provider == ProviderKind::Antigravity {
+        if account.provider == ProviderKind::Codex {
+            providers::codex::resolve_account_id(&mut account, &store.snapshot().await.accounts);
+        } else if account.provider == ProviderKind::Antigravity {
             let snapshot = store.snapshot().await;
             let google_id = account
                 .credentials
@@ -1119,6 +1121,80 @@ mod tests {
             .expires = Instant::now();
         assert!(mgr.get("attempt").await.is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_reconnect_keeps_workspace_members_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load_from(dir.path());
+        let mgr = OAuthManager::new();
+        let http = Client::new();
+        let alice: AccountRecord = serde_json::from_value(json!({
+            "id":"codex-oauth-team", "provider":"codex", "source":"o_auth", "enabled":true,
+            "label":"Alice", "email":"alice@example.org", "billing":{"monthly_cost":10.0},
+            "last_synced_at":"2026-12-09T10:00:00Z",
+            "windows":[{"id":"w","label":"Weekly","remaining_percent":40.0}],
+            "credentials":{"external_account_id":"team","refresh_token":"alice"}
+        }))
+        .unwrap();
+        store.upsert_account(alice.clone()).await.unwrap();
+        let mut bob: AccountRecord = serde_json::from_value(json!({
+            "id":"codex-oauth-team", "provider":"codex", "source":"o_auth", "enabled":true,
+            "label":"Bob", "email":"bob@example.org", "last_error":"HTTP 500",
+            "credentials":{"external_account_id":"team","access_token":"bob"}
+        }))
+        .unwrap();
+        let saved = mgr
+            .save_account(&store, bob.clone(), false, &http)
+            .await
+            .unwrap();
+        assert_ne!(saved.id, alice.id);
+        assert!(!saved.id.contains('@'));
+        assert_eq!(saved.label, "Bob");
+        assert!(saved.billing.monthly_cost.is_none());
+        assert!(saved.windows.is_empty() && saved.last_synced_at.is_none());
+        assert!(saved.credentials.unwrap().refresh_token.is_none());
+        bob.email = Some("BOB@example.org".into());
+        let again = mgr.save_account(&store, bob, false, &http).await.unwrap();
+        assert_eq!(again.id, saved.id);
+        let accounts = store.snapshot().await.accounts;
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(json!(accounts[0]), json!(alice));
+    }
+
+    #[tokio::test]
+    async fn codex_reconnect_prefers_user_id_and_preserves_legacy_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load_from(dir.path());
+        let mgr = OAuthManager::new();
+        let http = Client::new();
+        let login = |id: &str, email: Option<&str>| -> AccountRecord {
+            let claims = json!({"email":email, "https://api.openai.com/auth":{
+                "chatgpt_account_id":"team", "chatgpt_user_id":id
+            }});
+            let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+            serde_json::from_value(json!({
+                "id":"codex-oauth-team", "provider":"codex", "source":"o_auth", "enabled":true,
+                "label":"member", "email":email,
+                "credentials":{"external_account_id":"team","id_token":format!("a.{payload}.b")}
+            }))
+            .unwrap()
+        };
+        let save = async |account| {
+            mgr.save_account(&store, account, false, &http)
+                .await
+                .unwrap()
+                .id
+        };
+        let shared = Some("shared@example.org");
+        let alice = save(login("a", shared)).await;
+        let bob = save(login("b", shared)).await;
+        assert_ne!(alice, bob);
+        assert_eq!(save(login("b", Some("renamed@example.org"))).await, bob);
+        assert_eq!(save(login("a", None)).await, alice);
+        assert_eq!(save(login("", None)).await, alice);
+        assert_eq!(save(login("b", Some("renamed@example.org"))).await, bob);
+        assert_eq!(store.snapshot().await.accounts.len(), 2);
     }
 
     #[tokio::test]

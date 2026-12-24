@@ -200,16 +200,7 @@ impl Target {
         let now = chrono::Utc::now().timestamp();
         if account.source == AccountSource::LocalAuto
             && let Some(fresh) = codex::discover_local()
-            && fresh
-                .credentials
-                .as_ref()
-                .and_then(|c| c.external_account_id.as_deref())
-                == Some(self.workspace.as_str())
-            && fresh
-                .email
-                .as_deref()
-                .zip(account.email.as_deref())
-                .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))
+            && crate::models::same_login(&account, &fresh)
         {
             account.credentials = fresh.credentials;
         }

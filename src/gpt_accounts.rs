@@ -2,6 +2,7 @@
 //! belongs to Codex itself. Its rollout directories are shared so switching the
 //! login does not fork a thread or copy its conversation.
 pub mod quota;
+use crate::models::{AccountRecord, ProviderKind};
 use crate::store::{create_private_dir, read_optional, write_private};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,8 +34,11 @@ struct Login {
     workspace: String,
     email: String,
 }
+fn read_auth(dir: &Path) -> Option<Value> {
+    serde_json::from_slice(&fs::read(dir.join("auth.json")).ok()?).ok()
+}
 fn login(dir: &Path) -> Option<Login> {
-    let auth: Value = serde_json::from_slice(&fs::read(dir.join("auth.json")).ok()?).ok()?;
+    let auth = read_auth(dir)?;
     let tokens = auth.get("tokens")?;
     tokens
         .get("access_token")?
@@ -76,11 +80,40 @@ fn cli_root() -> PathBuf {
         .unwrap_or_else(|| crate::store::default_data_dir().join("gpt-accounts"))
 }
 
-pub(crate) fn selected_workspace() -> Result<Option<String>, String> {
-    Ok(selection_in(&cli_root())?.map(|s| match s {
-        Saved::Quota(q) => q.workspace,
-        Saved::Profile(p) => p.login.workspace,
-    }))
+/// Resolve the login that configure_cli will use, including standalone CLI selections.
+pub(crate) fn delegation_account_id(accounts: &[AccountRecord]) -> Option<String> {
+    delegation_account_id_in(&cli_root(), accounts)
+}
+
+fn delegation_account_id_in(root: &Path, accounts: &[AccountRecord]) -> Option<String> {
+    let saved = selection_in(root).ok()?;
+    let dir = match &saved {
+        Some(Saved::Quota(q)) => {
+            return accounts.iter().find(|a| q.matches(a)).map(|a| a.id.clone());
+        }
+        Some(Saved::Profile(p)) => root.join(p.id.to_string()),
+        None => primary().ok()?,
+    };
+    let auth = read_auth(&dir)?;
+    if auth["auth_mode"]
+        .as_str()
+        .is_some_and(|mode| mode != "chatgpt")
+    {
+        return None;
+    }
+    let login = crate::providers::codex::local_account(&auth)?;
+    if let Some(Saved::Profile(p)) = saved
+        && (login.email.as_ref() != Some(&p.login.email)
+            || auth["tokens"]["account_id"] != p.login.workspace)
+    {
+        return None;
+    }
+    accounts
+        .iter()
+        .filter(|a| a.provider == ProviderKind::Codex && a.enabled && a.last_error.is_none())
+        .filter(|a| crate::providers::codex::matching_local_login(a, &login))
+        .max_by_key(|a| a.last_synced_at)
+        .map(|a| a.id.clone())
 }
 
 fn selection_in(root: &Path) -> Result<Option<Saved>, String> {
@@ -454,5 +487,40 @@ mod link_tests {
         let _ = fs::remove_file(profile.join("sessions"));
         assert!(home.join("sessions").join("a.jsonl").is_file());
         fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn delegation_follows_the_selected_workspace_member() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let selected = root.join("selected.json");
+    let auth = |email: &str| {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let payload = URL_SAFE_NO_PAD.encode(json!({"email":email}).to_string());
+        json!({"tokens":{"access_token":"fixture","account_id":"team","id_token":format!("a.{payload}.b")}})
+    };
+    let alice = auth("alice@example.org");
+    let mut a = crate::providers::codex::local_account(&alice).unwrap();
+    let mut b = crate::providers::codex::local_account(&auth("bob@example.org")).unwrap();
+    a.id = "codex-oauth-team".into();
+    b.id = "codex-oauth-team-extra".into();
+    b.last_synced_at = Some(chrono::Utc::now());
+    let accounts = [a, b];
+    let id = Uuid::new_v4();
+    let profile = root.join(id.to_string());
+    fs::create_dir(&profile).unwrap();
+    fs::write(profile.join("auth.json"), alice.to_string()).unwrap();
+    let pick = |value: Value| {
+        fs::write(&selected, value.to_string()).unwrap();
+        delegation_account_id_in(root, &accounts).unwrap()
+    };
+    assert_eq!(
+        pick(json!({"id":id,"login":login(&profile)})),
+        accounts[0].id
+    );
+    for a in &accounts {
+        assert_eq!(pick(json!({"account_id":a.id,"workspace":"team"})), a.id);
     }
 }

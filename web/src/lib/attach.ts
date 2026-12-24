@@ -1,3 +1,6 @@
+import { fromMarkdown } from 'mdast-util-from-markdown';
+import { SKIP, visit } from 'unist-util-visit';
+
 /** Images attached to a message: shrunk in the browser, then saved on the computer. */
 
 // Both the data URL and the sealed RPC are base64-encoded. Reserve 1 KiB of the
@@ -85,13 +88,34 @@ export function messageAttachments(text: string) {
 /** Local paths in prose, inline code and Markdown destinations, in mention order. */
 export function messageImagePaths(text: string): string[] {
   const paths = new Set<string>();
-  const tokens = /(?:^|[\s([<*，。、「])(?:`([^`\r\n]+)`|"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s<>"'`()\[\]*，。、」]+))/gu;
-  for (const [, code, double, single, bare] of text.matchAll(tokens)) {
-    const path = code ?? double ?? single ?? bare.replace(/[.,;:!?…]+$/, '');
-    if (!/[^/\\]\.(?:png|jpe?g|gif|webp)$/i.test(path)) continue;
-    if (!/^[a-z]:[/\\]/i.test(path) && /^(?:[a-z][\w+.-]*:|[/\\]{2})/i.test(path)) continue;
+  const tokens = /(?:^|[\s([<*，。、「])(?:`([^`\r\n]+)`|"([^"\r\n]+)"|'([^'\r\n]+)'|((?:[a-z][\w+.-]*:)?\/\/[^\s<>]+|[^\s<>"'`()\[\]*，。、」]+))/giu;
+  function add(path: string) {
+    if (paths.size === 4 || !/[^/\\]\.(?:png|jpe?g|gif|webp)$/i.test(path)) return;
+    if (!/^[a-z]:[/\\]/i.test(path) && /^(?:[a-z][\w+.-]*:|[/\\]{2})/i.test(path)) return;
     paths.add(path);
-    if (paths.size === 4) break;
   }
+  function prose(value: string) {
+    for (const [, code, double, single, bare] of value.matchAll(tokens)) {
+      add(code ?? double ?? single ?? bare.replace(/[.,;:!?…]+$/, ''));
+      if (paths.size === 4) break;
+    }
+  }
+  // Keep labels, titles and remote URLs out of the prose matcher. Resolve
+  // references at the mention, even when their definitions come later.
+  let offset = 0;
+  if (text.includes(']') && /\.(?:png|jpe?g|gif|webp)/i.test(text)) {
+    const tree = fromMarkdown(text);
+    const refs = new Map<string, string>();
+    visit(tree, 'definition', node => { if (!refs.has(node.identifier)) refs.set(node.identifier, node.url); });
+    visit(tree, node => {
+      if (node.type !== 'link' && node.type !== 'image' && node.type !== 'definition'
+        && node.type !== 'linkReference' && node.type !== 'imageReference') return;
+      prose(text.slice(offset, node.position!.start.offset));
+      if (node.type !== 'definition') add('url' in node ? node.url : refs.get(node.identifier) ?? '');
+      offset = node.position!.end.offset!;
+      return SKIP;
+    });
+  }
+  prose(text.slice(offset));
   return [...paths];
 }

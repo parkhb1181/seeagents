@@ -192,7 +192,7 @@ fn new_uuid() -> String {
 /// What one stdout line tells us.
 #[derive(Debug, Default, PartialEq)]
 struct Seen {
-    /// The conversation id it names (Antigravity `init` / `result`).
+    /// The conversation id it names (Antigravity init, step update or result).
     id: Option<String>,
     /// A turn ended: `Some(None)` fine, `Some(Some(msg))` failed.
     end: Option<Option<String>>,
@@ -277,6 +277,7 @@ fn parse_line(cli: Cli, line: &str) -> Seen {
             let result = v.get("result");
             let id = v
                 .get("conversation_id")
+                .or_else(|| (event == "step_update").then(|| &v["step_update"]["conversation_id"]))
                 .or_else(|| result.and_then(|r| r.get("conversation_id")))
                 .and_then(Value::as_str)
                 .filter(|s| crate::sessions::is_session_id(s))
@@ -1528,16 +1529,14 @@ async fn spawn(
             // (it would leave the turn running and every later approval unread).
             let mut buf = Vec::new();
             let mut drain_until: Option<tokio::time::Instant> = None;
-            // A slow start goes on, but a process that never says which conversation it
-            // holds must not keep the computer awake for as long as it stays open.
-            let naming_deadline = tokio::time::Instant::now() + NAMING_WAIT;
             loop {
                 let next = tokio::select! {
                     () = shutdown.notified(), if status.is_none() => {
                         terminate(pid).await;
                         break;
                     }
-                    () = tokio::time::sleep_until(naming_deadline), if reader.unnamed_turn.is_some() => {
+                    // Each output frame restarts the idle wait, independently of start().
+                    () = tokio::time::sleep(NAMING_WAIT), if reader.unnamed_turn.is_some() => {
                         reader.unnamed_turn = None;
                         continue;
                     }
@@ -2698,6 +2697,11 @@ mod tests {
             Some("4c1eb175-98eb-4c9e-8be6-772032667d98")
         );
         assert_eq!(init.end, None);
+        let step = parse_line(
+            Cli::Agy,
+            r#"{"event":"step_update","step_update":{"conversation_id":"abc-1","step_index":30,"step_type":"agent_response","text_delta":"hello"}}"#,
+        );
+        assert_eq!(step.id.as_deref(), Some("abc-1"));
         let done = parse_line(
             Cli::Agy,
             r#"{"event":"result","result":{"conversation_id":"abc-1","status":"SUCCESS","response":"X"}}"#,

@@ -23,10 +23,12 @@ it.each(LANGS)('explains external Codex delivery and warns only about a second m
   const queue = t('composer.codexQueueNote', { app: t('composer.appTerminal') });
   expect(composer({}, lang)).toContain(`<p class="takeover-note">${queue}</p>`);
   for (const provider of ['claude', 'codex'] as const) {
-    const html = composer({ provider, managed: true, writer_app: 'desktop' }, lang);
-    expect(html).toContain(t('composer.sharedWriterNote', { app: t('composer.appDesktop') }));
-    expect(html.match(/takeover-note/g)).toHaveLength(1);
-    expect(html).not.toContain(queue);
+    for (const writer of ['alive', 'unknown', 'absent'] as const) {
+      const html = composer({ provider, managed: true, writer, writer_app: 'desktop' }, lang);
+      expect(html).toContain(t('composer.sharedWriterNote', { app: t('composer.appDesktop') }));
+      expect(html.match(/takeover-note/g)).toHaveLength(1);
+      expect(html).not.toContain(queue);
+    }
   }
 });
 

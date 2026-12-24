@@ -146,6 +146,13 @@ describe('recent pull requests', () => {
     expect(recentPrs().slice(0, 2).map(p => p.repo)).toEqual(['team/other', 'team/editor']);
   });
 
+  it('keeps the latest PR URL and known title across changes in repository casing', async () => {
+    await openWebLink(url(42), 'Fix scrolling');
+    const latest = 'https://github.com/Team/Editor/pull/42/checks';
+    await openWebLink(latest);
+    expect(recentPrs()).toEqual([{ url: latest, repo: 'Team/Editor', number: 42, title: 'Fix scrolling' }]);
+  });
+
   it('ignores corrupt storage, duplicates, invalid destinations and failed opens', async () => {
     localStorage.setItem(savedValueKey('recent-prs')!, 'broken');
     expect(entries()).toEqual([]);

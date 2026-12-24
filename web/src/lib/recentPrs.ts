@@ -28,7 +28,7 @@ export function pullRequest(url: unknown, title?: unknown): RecentPr | undefined
 
 /** A link to a comment or the checks of a PR is still that PR. */
 function samePr(a: RecentPr, b: RecentPr) {
-  return a.number === b.number && a.repo === b.repo && new URL(a.url).host === new URL(b.url).host;
+  return a.number === b.number && a.repo.toLowerCase() === b.repo.toLowerCase() && new URL(a.url).host === new URL(b.url).host;
 }
 
 export function recentPrs(): RecentPr[] {

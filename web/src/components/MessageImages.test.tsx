@@ -19,6 +19,16 @@ it('finds distinct local raster paths in order and stops at four', () => {
     .toEqual(['a.jpg']);
 });
 
+it('counts Markdown destinations without previewing labels or parts of remote URLs', () => {
+  expect(messageImagePaths('![a.png](out/a.png) [b.jpg](out/b.jpg) ![c.gif](out/c.gif) last.png'))
+    .toEqual(['out/a.png', 'out/b.jpg', 'out/c.gif', 'last.png']);
+  expect(messageImagePaths('![chart.png](https://example.org/chart.png) [see plot.jpg](//host/(plot.jpg)) local.png'))
+    .toEqual(['local.png']);
+  expect(messageImagePaths('[**see [x.png]**](<out/a b.jpg> "title.png") ![y.gif][ref] z.png\n\n[ref]: out/plot.gif'))
+    .toEqual(['out/a b.jpg', 'out/plot.gif', 'z.png']);
+  expect(messageImagePaths('https://host/(remote.png) local.jpg')).toEqual(['local.jpg']);
+});
+
 it('loads on intersection and leaves no layout for fetch or image failures', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const visible: (() => void)[] = [];

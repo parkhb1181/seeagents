@@ -7,7 +7,7 @@
 //! Signals, strongest first:
 //! 1. Claude Code's own registry `~/.claude/sessions/<pid>.json`
 //!    (`pid`, `sessionId`, `cwd`, `procStart`, `status`) checked against the live process table.
-//! 2. An explicit Codex resume by thread ID.
+//! 2. A single-turn Codex exec resume by thread ID.
 //! 3. A live `claude` / `codex` CLI process whose working directory equals the session's cwd.
 //!
 //! When the probe cannot prove absence the snapshot is marked unreliable and
@@ -54,8 +54,10 @@ pub struct ProcessSnapshot {
     pub processes: Vec<AgentProcess>,
     /// Session id -> registry entry (only for sessions with a registry file).
     pub claude_sessions: HashMap<String, ClaudeSessionPid>,
-    /// Explicit thread ID -> CLI pids (including wrappers), processes of others first.
+    /// Codex exec resume thread ID -> CLI pids (including wrappers), processes of others first.
     pub codex_resumes: HashMap<String, Vec<u32>>,
+    /// An interactive resume can switch threads. Only a hint for a managed session.
+    pub interactive_resumes: HashMap<String, u32>,
     /// Agent processes below SeeAgents: sessions it runs, and what the user runs in its terminals.
     pub descendants: HashSet<u32>,
     /// Claude Code's pid registry directory exists, so a missing entry means "no owner".
@@ -110,6 +112,25 @@ impl ProcessSnapshot {
     pub(super) fn foreign_writer(&self, kind: LogKind, id: &str) -> Option<(u32, &'static str)> {
         self.identified_writer(kind, id)
             .filter(|(pid, _)| !self.descendants.contains(pid))
+            .or_else(|| match kind {
+                LogKind::Codex => self
+                    .interactive_resumes
+                    .get(id)
+                    .map(|&pid| (pid, "terminal")),
+                _ => None,
+            })
+    }
+
+    fn record_resume(&mut self, cmd: &[String], pid: u32, ours: bool) {
+        let Some((id, exec)) = codex_resume_id(cmd) else {
+            return;
+        };
+        if exec {
+            let pids = self.codex_resumes.entry(id).or_default();
+            pids.insert(if ours { pids.len() } else { 0 }, pid);
+        } else if !ours {
+            self.interactive_resumes.insert(id, pid);
+        }
     }
 
     pub(super) fn identified_pids(&self) -> Vec<u32> {
@@ -181,7 +202,7 @@ pub fn is_multi_session_host(cmd: &[String], exe_path: &str) -> bool {
 
 /// Only the thread argument of a resume command. A UUID in a prompt, a fork
 /// or a queue request does not mean the process owns that conversation.
-fn codex_resume_id(cmd: &[String]) -> Option<String> {
+fn codex_resume_id(cmd: &[String]) -> Option<(String, bool)> {
     let exe = file_name_lower(cmd.first()?);
     let skip = if matches!(strip_exe(&exe), "node" | "bun") {
         2
@@ -189,9 +210,9 @@ fn codex_resume_id(cmd: &[String]) -> Option<String> {
         1
     };
     let args = cmd.get(skip..)?;
-    let args = match args {
-        [exec, rest @ ..] if exec == "exec" => rest,
-        _ => args,
+    let (args, exec) = match args {
+        [exec, rest @ ..] if exec == "exec" => (rest, true),
+        _ => (args, false),
     };
     let [resume, id, rest @ ..] = args else {
         return None;
@@ -201,7 +222,7 @@ fn codex_resume_id(cmd: &[String]) -> Option<String> {
         && !rest
             .iter()
             .any(|arg| matches!(arg.as_str(), "--last" | "--ephemeral")))
-    .then(|| id.clone())
+    .then(|| (id.clone(), exec))
 }
 
 /// Compare paths the way the OS does: separators unified, trailing separator dropped,
@@ -473,12 +494,8 @@ fn probe() -> ProcessSnapshot {
         if host && ours {
             continue;
         }
-        if kind == LogKind::Codex
-            && !host
-            && let Some(id) = codex_resume_id(&cmd)
-        {
-            let pids = snapshot.codex_resumes.entry(id).or_default();
-            pids.insert(if ours { pids.len() } else { 0 }, pid.as_u32());
+        if kind == LogKind::Codex && !host {
+            snapshot.record_resume(&cmd, pid.as_u32(), ours);
         }
         let cwd = process.cwd().map(Path::to_path_buf);
         if cwd.is_none() && !host {
@@ -720,14 +737,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_resume_identifies_one_thread_without_reusing_its_directory() {
+    fn only_exec_resume_identifies_one_thread_without_reusing_its_directory() {
         let id = "019fcc07-ad86-7b30-bed8-2012d9471d60";
-        for cmd in [
-            args(&["codex", "resume", id]),
-            args(&["node", "codex.js", "exec", "resume", id, "hello"]),
-        ] {
-            assert_eq!(codex_resume_id(&cmd).as_deref(), Some(id));
-        }
         for cmd in [
             args(&["codex", "exec", id]),
             args(&["codex", "fork", id]),
@@ -742,12 +753,27 @@ mod tests {
         snapshot
             .processes
             .push(process(7, LogKind::Codex, Some("/work")));
-        snapshot.codex_resumes.insert(id.into(), vec![7]);
         let sessions = [id, "other"].map(|session_id| SessionProbe {
             kind: LogKind::Codex,
             session_id,
             cwd: "/work",
         });
+        let interactive = args(&["codex", "resume", id]);
+        snapshot.record_resume(&interactive, 7, false);
+        assert_eq!(
+            snapshot.foreign_writer(LogKind::Codex, id),
+            Some((7, "terminal"))
+        );
+        assert_eq!(
+            attribute_writers(&sessions, &snapshot),
+            [Writer::Unknown; 2]
+        );
+        assert_eq!(snapshot.identified_writer(LogKind::Codex, id), None);
+        snapshot.record_resume(
+            &args(&["node", "codex.js", "exec", "resume", id, "hello"]),
+            7,
+            false,
+        );
         assert_eq!(
             attribute_writers(&sessions, &snapshot),
             [Writer::Alive, Writer::Absent]

@@ -1045,7 +1045,8 @@ export const SessionComposer = memo(function SessionComposer({
         {session.managed && session.writer === 'alive' && session.writer_app && (
           <p className="takeover-note">{t('composer.sharedWriterNote', { app })}</p>
         )}
-        {external && session.provider === 'codex' && !needs && !newNext && !forkNext && !bash && (
+        {external && session.provider === 'codex' && !localSessionsOnly && !session.queue_unavailable
+          && queueReady && !locked && !needs && !newNext && !forkNext && !bash && (
           <p className="takeover-note">{t('composer.codexQueueNote', { app })}</p>
         )}
         {external && session.provider === 'claude' && !needs && (

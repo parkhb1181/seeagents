@@ -174,7 +174,7 @@ settings that did not take effect; sending them again tries again.
 |---|---|---|
 | `language` | `system` `ko` `en` `ja` `zh-CN` | default `lang` of advisor text |
 | `theme`, `defaultView`, `trayIcon`, `clock`, `sessions.restoreLayout`, `updates.channel` | see defaults | stored for the UI / shell |
-| `sendKey` | `enter` (default) `shiftEnter` `modEnter` | message shortcut in the UI. `modEnter` uses Cmd+Enter on macOS and Ctrl+Enter elsewhere. Alt+Enter always inserts a newline. |
+| `sendKey` | `enter` (default) `shiftEnter` `modEnter` | Desktop windows follow saved changes unless a local edit is pending. The shortcut also sends a nonempty first message from any field of the new-session dialog. IME composition never submits. `modEnter` uses Cmd+Enter on macOS and Ctrl+Enter elsewhere. Alt+Enter always inserts a newline. |
 | `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 16 session `{provider,id}` or terminal `{provider:"terminal",id,cwd}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
 | `layout.rows`, `sizes`, `heights` | arrays of positive integers, omitted when empty | `rows` gives the number of panes per column and sums to the pane count (default one per column). `sizes` has one width per column and `heights` one height per pane. Weights are 1–10000 and default to equal. |
 | `launchAtLogin` | bool | under the desktop app, the app sets the OS login item (macOS and Windows); a standalone server applies it on macOS only (LaunchAgent) |
@@ -185,7 +185,7 @@ settings that did not take effect; sending them again tries again.
 | `externalNotify.kind`, `externalNotify.url` | `off`, `ntfy` or `webhook`, and a destination URL | forwards selected notices when configured. Not checked on save: a URL that is not `https` (or `http` to `localhost` / `127.0.0.1`) is stored but never sent to |
 | `sessions.extraClaudeRoots` / `extraCodexRoots` | ≤ 16 absolute paths (or `~/…`) | scanned in addition to `~/.claude/projects` / `~/.codex/sessions`; the folder itself or its parent is accepted |
 | `sessions.promptSuggestions` | Boolean (default true) | Ask Claude for a likely next message after each turn (`suggestion` in the live view). |
-| `sessions.keepAwake` | Boolean (default false) | On macOS and Windows, prevent idle system sleep while this server runs a turn, including scheduled and delegated work. Idle sessions and turns waiting for input do not count. The display can sleep. No effect on Linux. |
+| `sessions.keepAwake` | Boolean (default false) | On macOS and Windows, prevent idle system sleep during active turns, including schedules and temporary chats. Standalone CLI and MCP delegations use the saved setting for the duration of each run. Idle sessions and turns blocked on input do not count. Nonblocking questions leave the hold active. The display can sleep. No effect on Linux. |
 | `sessions.autoContinueOtherAccount` | Boolean (default false) | Automatically continue managed Claude sessions stopped at a usage limit on another ready account. |
 | `sessions.claudePath` / `codexPath` | absolute path or `null` | CLI used for send / new session; a path that no longer exists falls back to auto-discovery |
 | `sessions.staleMinutes` | 1–1440 | quiet longer than this with no owning process = `stopped` |
@@ -260,6 +260,7 @@ BoardSession {
   subagents: [SubagentSummary], subagent_counts, orphan_subagent,
   managed,                                  // SeeAgents runs this session
   writer_app?: "terminal" | "desktop",      // detected external writer
+  queue_unavailable?: true,                // external Codex queue blocked for this session
   limit?: { reset_at: string | null }       // session hit a usage limit
 }
 SubagentSummary {
@@ -289,6 +290,8 @@ On a managed session, `writer_app` appears only when another live process identi
 the same session in Claude's PID registry or through an explicit `codex resume <uuid>`
 or `codex exec resume <uuid>`. SeeAgents excludes its own descendants. A unique
 working-directory match can identify a terminal only for an unmanaged session.
+An interactive resume can switch threads, so its launch ID only informs the managed
+session warning. Only `codex exec resume <uuid>` identifies a Codex writer by launch ID.
 Multi-session hosts such as Codex Desktop alone cannot identify a thread.
 
 ### History, search and workspace tools
@@ -446,6 +449,7 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `GET /api/sessions?limit=40` | `limit` 1–100 | `[SessionSummary]` across Codex, Claude, Antigravity (enabled providers only), newest first |
 | `GET /api/sessions/{provider}/{id}` | | `SessionDetail { summary, messages: [{ role, text, timestamp, model }], active_run, last_run_error }`; `400` invalid provider, `404` not found |
 | `POST /api/sessions/open` | `{ provider, prompt?, app_override?, resume_id?, cwd?, auto_paste?, auto_send? }` | `{ ok, app_opened, deep_linked, copied_prompt, auto_pasted, auto_sent, paste_hint }` |
+| `GET /api/chat-recovery/session/{provider}/{id}` | — | Pending message receipts. For a confirmed fork, either session returns the destination `key`, `resolved: true` and a null `cursor`. A provisional row without `resolved` cannot override a known destination. |
 | `POST /api/sessions/send` | `{ provider, session_id, prompt, resume_id?, cwd?, model?, effort?, fast?, route?, fork?, auto_send? }` | `{ ok, mode, target, auto_sent, hint, session_id? }` |
 | `POST /api/sessions/stop` | `{ provider, session_id }` | `{ ok, stopped }` |
 | `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission?, account?, receipt? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. `receipt` (a UUID; version 7, whose time also tells requests from before a damaged receipt file was replaced) makes a repeated request return the session it already started; `409 start_pending` while that is still starting (repeat the same request), `409 start_unconfirmed` when nobody can say whether it started. |
@@ -473,7 +477,9 @@ For `open`, `auto_paste` and `auto_send` default to true. Set `auto_send: false`
 Return during automatic paste. **`send` ignores `auto_send`** and can immediately submit the
 prompt. Use `resume_id` for a Claude or Codex native CLI continuation. With `route: "live"`
 and `fork: false`, SeeAgents can queue to the live Codex thread or paste and submit to the
-matching Claude window on macOS. `fork: true` requests a separate session on supported paths.
+matching Claude window on macOS. Local session mode blocks live delivery. The board flags
+the external Codex queue as unavailable in that mode, with a custom execution login or
+while the session is open in SeeAgents’ native terminal. `fork: true` requests a separate session on supported paths.
 `model`, `effort` and `fast` are optional strings for supported provider choices.
 
 The `send` result's `mode` is one of `owned`, `native_cli`, `native_cli_queued`, `native_app`,

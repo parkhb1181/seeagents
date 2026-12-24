@@ -413,6 +413,7 @@ impl Journal {
                 }
             };
             if item["key"] != target {
+                item["resolved"] = Value::Bool(true);
                 item["cursor"] = Value::Null;
                 item["key"] = target.into();
             }
@@ -759,12 +760,14 @@ mod tests {
             open().claim(&receipt, origin, &req).unwrap(),
             Claim::Unconfirmed
         ));
+        assert_ne!(open().pending(origin).unwrap()[0]["resolved"], true);
         let response = json!({"ok":true,"session_id":"branch"});
         open().finish(receipt.id, target, 200, &response).unwrap();
         for session in [origin, target] {
             let rows = open().pending(session).unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["key"], target);
+            assert_eq!(rows[0]["resolved"], true);
             assert_eq!(rows[0]["text"], "private prompt body");
         }
         assert!(

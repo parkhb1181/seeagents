@@ -294,6 +294,8 @@ pub struct BoardSession {
     /// On a managed session, only an independently identified second writer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writer_app: Option<&'static str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub queue_unavailable: bool,
     /// Status Claude Code reports about itself in `~/.claude/sessions/<pid>.json` (unverified pass-through).
     pub reported_status: Option<String>,
     /// Present when `status` is `needs`: what the session is waiting for and how we know.
@@ -1277,6 +1279,7 @@ fn registered_card(
         actively_running: status == Status::Running,
         writer: Writer::Alive,
         writer_app: None,
+        queue_unavailable: false,
         reported_status,
         needs: (status == Status::Needs)
             .then(|| needs_info(NeedsSource::Registry, &TailState::default())),
@@ -1539,6 +1542,7 @@ fn build_board_recording(
             root_status,
             writer,
             writer_app: None,
+            queue_unavailable: false,
             reported_status,
             needs,
             doing: doing_line(&lines),
@@ -1693,6 +1697,10 @@ fn build_board_recording(
                 .iter()
                 .any(|s| s.state.live() && s.pid == Some(pid))
         };
+        let queue_blocked = std::cell::LazyCell::new(|| {
+            crate::settings::current().privacy.local_sessions_only
+                || crate::gpt_accounts::customized().unwrap_or(true)
+        });
         for session in all.iter_mut().filter(|s| s.writer == Writer::Alive) {
             let kind = match session.provider {
                 "claude" => LogKind::Claude,
@@ -1705,6 +1713,9 @@ fn build_board_recording(
                     .filter(|(pid, _)| !owned_pid(*pid))
                     .map(|(_, app)| app)
             } else {
+                session.queue_unavailable = kind == LogKind::Codex
+                    && (*queue_blocked
+                        || crate::terminal::native_open(session.provider, &session.id));
                 // Only single-session CLIs can be attributed by directory.
                 Some(
                     snapshot
@@ -3677,6 +3688,7 @@ mod tests {
             (true, Some(77), true)
         );
         assert_eq!(owner.cwd.as_deref(), Some("/synthetic/claude-project"));
+        snapshot.interactive_resumes.insert("codex-old".into(), 201);
         // Two indistinguishable processes must not focus an arbitrary window.
         assert_eq!(
             session_owner_from(&roots, "codex", "codex-new", now, &snapshot).pid,

@@ -25,6 +25,7 @@ import { NOT_APPLIED, legacyPhonePreferences, observedThemeUpdate, recordUnconfi
 const LOCAL_KEY = 'seeagents.settings';
 const PHONE_OVERRIDES_KEY = 'seeagents.phone.settings-overrides';
 const REDACTION_NOTICE = 'seeagents.settings.redaction';
+const SEND_KEY_NOTICE = 'seeagents.settings.sendKey';
 const THEME_NOTICE = 'seeagents.settings.theme';
 const SAVE_DEBOUNCE_MS = 400;
 
@@ -222,12 +223,12 @@ export function AppProviders({ children }: { children: ReactNode }) {
     return () => { active = false; };
   }, [canRead, phone, route, meta]);
 
-  // Other desktop windows also need to follow a saved theme change; otherwise
-  // their native title bars and their web content could use different themes.
+  // Desktop windows follow saved preferences while keeping their own unsaved edits.
   const { data: observedPreferences, set: confirmPreferences, refresh: refreshPreferences } = usePoll(
     async signal => {
       const saved = await api.getSettings(signal);
       return {
+        sendKey: saved.sendKey ?? DEFAULT_SETTINGS.sendKey,
         theme: saved.theme ?? DEFAULT_SETTINGS.theme,
         redactSecrets: saved.privacy?.redactSecrets ?? DEFAULT_SETTINGS.privacy.redactSecrets,
       };
@@ -237,12 +238,16 @@ export function AppProviders({ children }: { children: ReactNode }) {
   );
   useEffect(() => {
     if (!observedPreferences) return;
-    const { redactSecrets: observedRedaction, theme } = observedPreferences;
+    const { redactSecrets: observedRedaction, theme, sendKey } = observedPreferences;
     setRedactApplied(observedRedaction);
     if (store.current === 'remote' && pending.current?.privacy?.redactSecrets === undefined &&
         saving.current?.privacy?.redactSecrets === undefined) {
       setSettings(s => s.privacy.redactSecrets === observedRedaction ? s :
         deepMerge(s, { privacy: { redactSecrets: observedRedaction } }));
+    }
+    if (store.current === 'remote' && pending.current?.sendKey === undefined && saving.current?.sendKey === undefined) {
+      confirmed.current = { ...confirmed.current, sendKey };
+      setSettings(s => s.sendKey === sendKey ? s : { ...s, sendKey });
     }
     const sharedTheme = store.current === 'remote' ? observedThemeUpdate(theme, pending.current, saving.current) : undefined;
     if (sharedTheme !== undefined) {
@@ -256,9 +261,9 @@ export function AppProviders({ children }: { children: ReactNode }) {
       if (event.key === REDACTION_NOTICE) {
         const applied = event.newValue?.split('@')[0];
         if (applied === 'true' || applied === 'false') {
-          confirmPreferences({ theme: confirmed.current.theme, redactSecrets: applied === 'true' });
+          confirmPreferences({ theme: confirmed.current.theme, sendKey: confirmed.current.sendKey, redactSecrets: applied === 'true' });
         }
-      } else if (event.key !== THEME_NOTICE) return;
+      } else if (event.key !== THEME_NOTICE && event.key !== SEND_KEY_NOTICE) return;
       refreshPreferences();
     };
     window.addEventListener('storage', notice);
@@ -308,9 +313,13 @@ export function AppProviders({ children }: { children: ReactNode }) {
         failures.current = 0;
         confirmed.current = deepMerge(DEFAULT_SETTINGS, saved);
         setSettings(deepMerge(confirmed.current, pending.current ?? undefined));
-        confirmPreferences({ theme: confirmed.current.theme, redactSecrets: confirmed.current.privacy.redactSecrets });
+        confirmPreferences({ theme: confirmed.current.theme, sendKey: confirmed.current.sendKey, redactSecrets: confirmed.current.privacy.redactSecrets });
         if (body.privacy?.redactSecrets !== undefined) {
           try { localStorage.setItem(REDACTION_NOTICE, `${confirmed.current.privacy.redactSecrets}@${Date.now()}`); }
+          catch { /* Other clients still poll the server. */ }
+        }
+        if (body.sendKey !== undefined) {
+          try { localStorage.setItem(SEND_KEY_NOTICE, `${confirmed.current.sendKey}@${Date.now()}`); }
           catch { /* Other clients still poll the server. */ }
         }
         if (body.theme !== undefined) {

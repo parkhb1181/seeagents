@@ -434,6 +434,11 @@ IFS= read -r finish
         rx.borrow().user.is_some()
     })
     .await;
+    // The naming deadline must leave an already registered turn alone.
+    tokio::time::pause();
+    tokio::time::advance(NAMING_WAIT + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    assert!(is_busy(p, &id));
     assert_eq!(rx.borrow().user.as_ref().unwrap().text, "hello");
     assert!(rx.borrow().running);
     assert_eq!(perm::get(p, &id), picks);
@@ -462,6 +467,51 @@ IFS= read -r finish
             .contains_key(&key(p, &id))
     })
     .await;
+}
+
+#[tokio::test]
+async fn an_unnamed_agy_ends_with_its_result_but_a_slow_start_goes_on() {
+    if crate::keep_awake::run_isolated() {
+        return;
+    }
+    let working = crate::sessions::working_turns;
+    let listed = |fake: &FakeClaude| {
+        registry::list()
+            .iter()
+            .any(|r| r.cwd.as_deref() == fake.dir.to_str())
+    };
+    let error = r#"echo '{"event":"result","result":{"status":"ERROR","error":"quota"}}'"#;
+    let fake = FakeClaude::new(&format!("read -r first; {error}; read -r more"));
+    let bin = fake.dir.join("claude");
+    let run = start(Cli::Agy, &bin, &fake.dir, "hi", vec![], perm::Picks::new());
+    let result = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+    assert_eq!(result, Err("quota".into()));
+    wait_for("the unnamed process to end", || {
+        !listed(&fake) && working() == 0
+    })
+    .await;
+
+    // Silent past the deadline: the start is let be, only the sleep hold ends.
+    let fake = FakeClaude::new("read -r first; read -r more");
+    let bin = fake.dir.join("claude");
+    let run = start(Cli::Agy, &bin, &fake.dir, "hi", vec![], perm::Picks::new());
+    tokio::pin!(run);
+    tokio::select! {
+        _ = fake.wait_started() => (),
+        result = &mut run => panic!("early result: {result:?}"),
+    }
+    assert_eq!(working(), 1);
+    tokio::time::pause();
+    tokio::time::advance(NAMING_WAIT + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    let result = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+    assert_eq!(result, Ok(()));
+    wait_for("the sleep hold to end", || working() == 0).await;
+    assert!(listed(&fake), "a slow start is not ended");
 }
 
 #[tokio::test]

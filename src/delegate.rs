@@ -1041,6 +1041,7 @@ async fn execute(
     target: Target,
     input: String,
     timeout: Duration,
+    keep_awake: bool,
     on_id: impl FnMut(&str),
 ) -> Result<Reply, String> {
     cmd.stdin(Stdio::piped())
@@ -1065,7 +1066,10 @@ async fn execute(
         child.stderr.take().ok_or("missing sub-agent stderr")?,
     ));
     let mut answered = None;
-    let turn = crate::sessions::UnnamedTurn::start();
+    let turn = (
+        crate::sessions::UnnamedTurn::start(),
+        crate::keep_awake::delegation(keep_awake),
+    );
     let wait = async {
         let (sent, reply) = tokio::join!(
             async move { stdin.write_all(input.as_bytes()).await },
@@ -1238,9 +1242,16 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
         let _ = remember(&memory, &cwd, target, &id);
     }
     let started = Instant::now();
-    let outcome = execute(cmd, target, input, req.timeout, |id| {
-        let _ = remember(&memory, &cwd, target, id);
-    })
+    let outcome = execute(
+        cmd,
+        target,
+        input,
+        req.timeout,
+        settings.sessions.keep_awake,
+        |id| {
+            let _ = remember(&memory, &cwd, target, id);
+        },
+    )
     .await;
     let Reply {
         text, id, usage, ..
@@ -1325,6 +1336,44 @@ pub fn format_result(r: &DelegateResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn standalone_delegate_scopes_sleep_hold_to_the_run() {
+        use crate::keep_awake::LAST_HOLD;
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        drop(crate::keep_awake::delegation(false));
+        assert!(LAST_HOLD.get().is_none());
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exec /bin/sleep 20"]);
+        let mut run = Box::pin(crate::cli::interruptible(execute(
+            cmd,
+            Target::Codex,
+            String::new(),
+            Duration::from_secs(10),
+            true,
+            |_| {},
+        )));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut run)
+                .await
+                .is_err()
+        );
+        let pid = LAST_HOLD.get().expect("no sleep hold") as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        // Only this isolated test process receives Ctrl+C.
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        assert!(run.await.is_none());
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::sessions::owned::registry::init(dir.path());
+        LAST_HOLD.set(None);
+        drop(crate::keep_awake::delegation(true));
+        assert!(LAST_HOLD.get().is_none());
+    }
 
     #[test]
     fn agent_capacity_is_session_scoped_and_released_when_a_run_ends() {
@@ -1611,6 +1660,7 @@ mod tests {
                 Target::Codex,
                 String::new(),
                 Duration::from_secs(5),
+                false,
                 |_| {}
             )
             .await
@@ -1633,6 +1683,7 @@ mod tests {
                     Target::Agy,
                     String::new(),
                     Duration::from_secs(5),
+                    false,
                     |_| {}
                 )
                 .await
@@ -1668,6 +1719,7 @@ mod tests {
             Target::Claude,
             String::new(),
             Duration::from_secs(40),
+            false,
             |id| ids.push(id.to_owned()),
         )
         .await

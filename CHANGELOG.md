@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- Desktop chat previews up to four images from the session folder when an agent mentions their paths in a reply.
 - Reopen the last 10 pull requests you opened on desktop from the command palette. Search by number, repository or title.
 - Chat shows the latest progress message for running Codex MCP tools and elapsed time for Claude tools that report it.
 - Markdown exports include earlier agents’ turns after a handoff, show attachment names, and group answers, shell commands and web searches as in chat.

@@ -6,6 +6,7 @@ import { agentNames, isSeedMessage, type Conversation } from '../lib/conversatio
 import { sessionKey } from '../lib/status';
 import type { ChatEvent, PaneRef } from '../types';
 import { ActivityGroup, BlockView, TranscriptProviderContext, transcriptRows } from './TranscriptBlocks';
+import { ImageSessionContext } from './MessageImages';
 import { ProviderMark } from './ui';
 
 function PastSegment({ segment, seed, changesOnly }: { segment: PaneRef; seed?: string; changesOnly: boolean }) {
@@ -53,7 +54,9 @@ function PastSegment({ segment, seed, changesOnly }: { segment: PaneRef; seed?: 
     {error && <button className="link-btn" type="button" onClick={() => setRequest({ ...request })}>{t('tx.earlierError')} · {t('common.retry')}</button>}
     {!error && !loading && before !== undefined && <button className="link-btn" type="button" onClick={() => setRequest({ before })}>{t('tx.loadEarlier')}</button>}
     <TranscriptProviderContext.Provider value={segment.provider}>
-      {rows.map(b => Array.isArray(b) ? <ActivityGroup key={b[0].key} blocks={b} active={false} /> : <BlockView key={b.key} block={b} readMore={readMore} />)}
+      <ImageSessionContext.Provider value={{ session: segment }}>
+        {rows.map(b => Array.isArray(b) ? <ActivityGroup key={b[0].key} blocks={b} active={false} /> : <BlockView key={b.key} block={b} readMore={readMore} />)}
+      </ImageSessionContext.Provider>
     </TranscriptProviderContext.Provider>
   </section>;
 }

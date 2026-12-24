@@ -2867,6 +2867,7 @@ mod tests {
             ("GET", "/api/sessions/claude/../x/events"),
             ("GET", "/api/sessions/claude/a b/events"),
             ("GET", "/api/sessions/gemini/x/diff"),
+            ("GET", "/api/sessions/codex/x/image?path=out.png"),
             ("GET", "/m/api/board"),
             ("GET", "api/board"),
             ("POST", "/api/approvals/request"),

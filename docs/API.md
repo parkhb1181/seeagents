@@ -351,6 +351,17 @@ until it is null. `limit` defaults to 400 (range 1–400). A page can include ex
 keep one source record together. For repeated reads of the same page, send its `ETag` in
 `If-None-Match` to receive `304` when unchanged. Missing sessions return `404 session_not_found`.
 
+### `GET /api/sessions/{provider}/{id}/image?path=…`
+
+Desktop only. Pass a URL-encoded relative or absolute path. The server resolves it inside
+the session’s recorded folder and returns `{ data }` with a JPEG thumbnail data URL
+(up to 384 × 288). Only regular files up to 10 MiB that decode as PNG, JPEG, GIF or
+WebP are eligible. The original file is never returned.
+
+All refusals return an empty `404`, including unknown sessions, missing folders, the
+home directory or filesystem root as the session folder, final symlinks, paths that
+resolve outside the folder and invalid images.
+
 ### `GET /api/sessions/{provider}/{id}/export`
 
 Downloads the recorded conversation oldest first. For the current end of a handoff chain,

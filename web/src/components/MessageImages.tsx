@@ -1,21 +1,37 @@
-import { useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { FileText } from 'lucide-react';
-import { attachedFilename, messageAttachments } from '../lib/attach';
+import { phoneMode } from '../lib/phone';
+import { sessionKey } from '../lib/status';
+import type { PaneRef } from '../types';
+import { attachedFilename, messageAttachments, messageImagePaths } from '../lib/attach';
 import { RichText } from './ui';
 
-export function Thumbnail({ name, index }: { name: string; index: number }) {
+export const ImageSessionContext = createContext<{ session: PaneRef | null; streaming?: string }>({ session: null });
+
+export function AgentImages({ text, blockKey }: { text: string; blockKey?: string }) {
+  const { session, streaming } = useContext(ImageSessionContext);
+  if (!session || phoneMode() || (blockKey && streaming === blockKey)) return null;
+  return messageImagePaths(text).map((name, index) =>
+    <Thumbnail key={sessionKey(session) + ':' + name} name={name} index={index} session={session} />);
+}
+
+export function Thumbnail({ name, index, session }: { name: string; index: number; session?: PaneRef }) {
   const { t } = useT();
   const element = useRef<HTMLSpanElement>(null);
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
-    const load = () => api.attachmentPreview(name, controller.signal).then(
-      r => { if (!controller.signal.aborted) setSrc(r.data); },
-      () => { if (!controller.signal.aborted) setFailed(true); },
-    );
+    const load = () => {
+      const request = session ? api.sessionImage(session.provider, session.id, name, controller.signal)
+        : api.attachmentPreview(name, controller.signal);
+      return request.then(
+        r => { if (!controller.signal.aborted) setSrc(r.data); },
+        () => { if (!controller.signal.aborted) setFailed(true); },
+      );
+    };
     const observer = typeof IntersectionObserver === 'undefined' ? null :
       new IntersectionObserver(entries => {
         if (entries.some(e => e.isIntersecting)) { observer?.disconnect(); void load(); }
@@ -23,9 +39,11 @@ export function Thumbnail({ name, index }: { name: string; index: number }) {
     if (observer && element.current) observer.observe(element.current);
     else void load();
     return () => { observer?.disconnect(); controller.abort(); };
-  }, [name]);
-  const label = t('composer.imageAlt') + ' ' + (index + 1);
-  return <span ref={element} className="tx-thumbnail" aria-busy={!src && !failed}>
+  }, [name, session]);
+  if (session && failed) return null;
+  if (session && !src) return <span ref={element} className="tx-preview" />;
+  const label = session ? t('tx.imagePreview', { path: name }) : t('composer.imageAlt') + ' ' + (index + 1);
+  return <span ref={element} className={session ? 'tx-thumbnail tx-preview' : 'tx-thumbnail'} aria-busy={!src && !failed}>
     {failed ? <small>{label} · {t('tx.imageUnavailable')}</small> :
       src ? <img src={src} alt={label} onError={() => setFailed(true)} /> : <small>{label}</small>}
   </span>;

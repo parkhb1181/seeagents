@@ -210,6 +210,7 @@
     "webSearch": "検索",
     "webPage": "ページ",
     "activityCount": "作業履歴 {n} 件",
+    "imagePreview": "{path} のプレビュー",
     "imageUnavailable": "添付画像を表示できません",
     "ranCommands": "実行コマンド {n} 件",
     "ranCommands_one": "実行コマンド 1 件",

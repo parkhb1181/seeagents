@@ -330,6 +330,8 @@ export const api = {
     skipped: { oversized: number; unparsable: number; unreadable_files: number };
   }>(`/api/usage?days=${days}&details=true`, { signal }),
   getPorts: (signal = AbortSignal.timeout(30_000)) => request<Listening[]>('/api/ports', { signal }),
+  sessionImage: (provider: string, id: string, path: string, signal?: AbortSignal) =>
+    request<{ data: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/image?path=${enc(path)}`, { signal }),
   attachmentPreview: (name: string, signal?: AbortSignal) => request<{ data: string }>(`/api/attachments/${enc(name)}/preview`, { signal }),
   attachFile: (file: File) => request<{ path: string }>(`/api/attachments/file?name=${enc(file.name)}`, { method: 'POST', body: file }),
   attachImage: (data: string) => post<{ path: string }>('/api/attachments', { data }),

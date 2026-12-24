@@ -213,7 +213,7 @@ fn thumbnail(dir: &Path, path: &Path, expected: Option<&str>) -> Option<String> 
     ))
 }
 
-fn document_name(name: &str) -> bool {
+pub(crate) fn document_name(name: &str) -> bool {
     name.split_once("--").is_some_and(|(id, label)| {
         !label.is_empty()
             && uuid::Uuid::parse_str(id)

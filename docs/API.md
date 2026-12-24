@@ -185,7 +185,7 @@ settings that did not take effect; sending them again tries again.
 | `externalNotify.kind`, `externalNotify.url` | `off`, `ntfy` or `webhook`, and a destination URL | forwards selected notices when configured. Not checked on save: a URL that is not `https` (or `http` to `localhost` / `127.0.0.1`) is stored but never sent to |
 | `sessions.extraClaudeRoots` / `extraCodexRoots` | ≤ 16 absolute paths (or `~/…`) | scanned in addition to `~/.claude/projects` / `~/.codex/sessions`; the folder itself or its parent is accepted |
 | `sessions.promptSuggestions` | Boolean (default true) | Ask Claude for a likely next message after each turn (`suggestion` in the live view). |
-| `sessions.keepAwake` | Boolean (default false) | On macOS and Windows, prevent idle system sleep during active turns, including schedules and temporary chats. Standalone CLI and MCP delegations use the saved setting for the duration of each run. Idle sessions and turns blocked on input do not count. Nonblocking questions leave the hold active. The display can sleep. No effect on Linux. |
+| `sessions.keepAwake` | Boolean (default false) | On macOS and Windows, prevent idle system sleep during active turns, including schedules and temporary chats. Standalone CLI and MCP delegations use the saved setting for the duration of each run. Idle sessions and turns blocked on input do not count. Nonblocking questions leave the hold active. An unnamed Antigravity stream releases the hold after 15 seconds without output. The display can sleep. No effect on Linux. |
 | `sessions.autoContinueOtherAccount` | Boolean (default false) | Automatically continue managed Claude sessions stopped at a usage limit on another ready account. |
 | `sessions.claudePath` / `codexPath` | absolute path or `null` | CLI used for send / new session; a path that no longer exists falls back to auto-discovery |
 | `sessions.staleMinutes` | 1–1440 | quiet longer than this with no owning process = `stopped` |
@@ -291,7 +291,8 @@ the same session in Claude's PID registry or through an explicit `codex resume <
 or `codex exec resume <uuid>`. SeeAgents excludes its own descendants. A unique
 working-directory match can identify a terminal only for an unmanaged session.
 An interactive resume can switch threads, so its launch ID only informs the managed
-session warning. Only `codex exec resume <uuid>` identifies a Codex writer by launch ID.
+session warning, even when `writer` is `unknown` or `absent`. Only `codex exec resume <uuid>`
+identifies a Codex writer by launch ID.
 Multi-session hosts such as Codex Desktop alone cannot identify a thread.
 
 ### History, search and workspace tools
@@ -372,9 +373,11 @@ The authenticated local response uses `text/markdown; charset=utf-8`, an attachm
 of the form `seeagents-<provider>-<id>.md` and `Cache-Control: no-store`. It includes session
 metadata, messages, tool calls and results (which may be clipped). Question answers and
 composer shell runs appear under the user. Web updates merge by call ID and action.
-Attachments use filenames without storage paths or generated IDs. Image uploads without
-an original name use `image.<ext>`. Unreadable portions are flagged in the file. The same secret
-redaction as `/events` applies, with additional email masking when `privacy.mask` is on.
+If the same call also ran a command, tool or edit, the export keeps its result.
+Only SeeAgents attachment paths and composer attachment lines lose generated IDs.
+Image uploads without an original name use `image.<ext>`. Unreadable portions are flagged
+in the file. The same secret redaction as `/events` applies, with additional email masking
+when `privacy.mask` is on.
 Missing sessions return `404 session_not_found`. Unavailable over phone RPC.
 
 ### `GET /api/sessions/{provider}/{id}/subagents/{agent_id}`

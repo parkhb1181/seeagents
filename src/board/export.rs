@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     fs::File,
     io::{self, SeekFrom, Write},
@@ -36,23 +36,39 @@ fn filename(provider: &str, id: &str) -> String {
     format!("seeagents-{}-{}.md", safe(provider), safe(id))
 }
 
-/// Only SeeAgents upload names have this UUID prefix. Images are stored
-/// without the original name, so retain just the type and extension.
+/// A UUID alone is also a valid project filename. Require the upload directory
+/// or a composer marker before stripping a server-issued name.
 pub(super) fn attachment_names(text: &str) -> Cow<'_, str> {
     static UPLOAD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r#"(?:(?:(?:[A-Za-z]:|~)?[/\\]+(?:[^/\\\r\n"<>\[\]]*[^/\\\s"<>\[\]][/\\]+)*?)?attachments[/\\]+)?"#,
-            r"[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}",
-            r"(?:--|(\.(?:png|jpg|gif|webp))\b)",
+            r"(?m)(?:(^\[Attached (?:file|image): )(?:[^\r\n\]]*[/\\])?|",
+            r#"(^|[\s"'`(<=\[])"#,
+            // Absolute paths can include spaces, e.g. macOS Application Support.
+            r#"(?:(?:[A-Za-z]:|~)?[/\\]+(?:[^/\\:\r\n"<>\[\]]*[^/\\:\s"<>\[\]][/\\]+)*?"#,
+            r#"|(?:[^\s/\\:"<>\[\]]+[/\\]+)*)attachments[/\\]+)"#,
+            r"([a-f0-9-]{36}(?:--(?<label>[^\s/\\\]]+)|(?<ext>\.[\w.-]+)))",
         ))
         .unwrap()
     });
-    if !text.contains('-') {
+    if !text.contains("attachments") && !text.contains("[Attached ") {
         return Cow::Borrowed(text);
     }
     UPLOAD.replace_all(text, |c: &regex::Captures| {
-        c.get(1)
-            .map_or_else(String::new, |ext| format!("image{}", ext.as_str()))
+        let rest = &text[c.get(0).unwrap().end()..];
+        if rest.starts_with(['/', '\\'])
+            || c.get(1).is_some() && !rest.lines().next().is_some_and(|line| line.ends_with(']'))
+        {
+            return c[0].to_owned();
+        }
+        let prefix = c.get(1).or_else(|| c.get(2)).unwrap().as_str();
+        let name = &c[3];
+        if crate::attachments::document_name(name) {
+            format!("{prefix}{}", &c["label"])
+        } else if crate::attachments::attachment_name(Path::new(name.trim_end_matches('.'))) {
+            format!("{prefix}image{}", &c["ext"])
+        } else {
+            c[0].to_owned()
+        }
     })
 }
 
@@ -225,6 +241,7 @@ impl Spool {
     ) -> io::Result<Option<String>> {
         let mut prompt = None;
         let mut web_ids: HashMap<String, HashMap<Option<usize>, usize>> = HashMap::new();
+        let mut non_web_ids = HashSet::new();
         let mut pending: Vec<(usize, Option<u64>)> = Vec::new();
         let mut last_role = None;
         let mut buffer = String::new();
@@ -237,9 +254,16 @@ impl Spool {
             if prompt.is_none() && event.kind == "user" {
                 prompt = Some(prompt_title(&super::plain_request(&event.text)));
             }
-            // As in buildBlocks, later snapshots update the original web
-            // action, even after intervening messages or other tool calls.
             let new_turn = matches!(event.kind, "user" | "interrupted");
+            // A wrapper can complete both web and non-web actions with one result.
+            if new_turn {
+                non_web_ids.clear();
+            } else if event.web.is_none()
+                && !event.tool_use_id.is_empty()
+                && matches!(event.kind, "command" | "tool" | "diff")
+            {
+                non_web_ids.insert(event.tool_use_id.clone());
+            }
             if new_turn || (event.step_index.is_some() && event.kind != "result") {
                 pending.retain(|&(index, step)| {
                     let page = &mut self.pages[index];
@@ -255,6 +279,8 @@ impl Spool {
                     page.status == "running"
                 });
             }
+            let non_web_result = event.kind == "result" && non_web_ids.remove(&event.tool_use_id);
+            // As in buildBlocks, later snapshots update the original web action.
             if let Some(parts) = web_ids.get(&event.tool_use_id) {
                 if let Some(web) = &event.web
                     && let Some(&index) = parts.get(&web.part)
@@ -275,7 +301,9 @@ impl Spool {
                     for &index in parts.values() {
                         self.pages[index].status = if event.failed { "failed" } else { "done" };
                     }
-                    return Ok(());
+                    if !non_web_result {
+                        return Ok(());
+                    }
                 }
             }
             if event.kind == "result" && event.text.is_empty() && !event.failed {
@@ -471,6 +499,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_upload_paths_and_composer_markers_lose_generated_names() {
+        let (dir, roots) = fixture();
+        let id = "002cbfcd-39dd-4f9e-85a9-92cb68069c80";
+        let prose = format!(
+            "![shot](screens/{id}.png) {id}--draft.txt {id}.jpg /work/myattachments/{id}.gif attachments/{id}.png.bak attachments/{}.png",
+            id.replace("-4f9e-", "-7f9e-")
+        );
+        let image = dir.path().join(format!("attachments/{id}.png"));
+        std::fs::write(dir.path().join("demo.jsonl"), jsonl(&[
+            json!({"type":"user","message":{"content":format!("{prose}\n[Attached file: {id}--draft.txt]\n[Attached image: {id}.gif]")}}),
+            json!({"type":"assistant","message":{"content":format!("See {} and attachments/{id}--notes.txt", image.display())}}),
+        ])).unwrap();
+        let md = markdown(&roots, "claude").await;
+        assert!(md.contains(&prose), "{md}");
+        assert!(md.contains("[Attachment: draft.txt]\n[Attachment: image.gif]"));
+        assert!(md.contains("See image.png and notes.txt"));
+    }
+
+    #[tokio::test]
     async fn attachment_names_in_title_tools_results_and_diffs() {
         let (dir, roots) = fixture();
         let id = "002cbfcd-39dd-4f9e-85a9-92cb68069c80";
@@ -608,6 +655,32 @@ mod tests {
             "{md}"
         );
         assert!(!md.contains("## Claude"));
+    }
+
+    #[tokio::test]
+    async fn mixed_web_calls_keep_their_non_web_result_once() {
+        let (dir, roots) = fixture();
+        let mut rows = codex_rows("demo");
+        let code = r#"text(await tools.web__run({search_query:[{q:"Rust docs"}]})); text(await tools.exec_command({cmd:"pwd"}));"#;
+        rows.extend([
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"functions.exec","call_id":"batch","input":code}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"web.run","call_id":"web","arguments":{"search_query":[{"q":"other query"}]}}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"web","output":"web only"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"batch","output":"finished"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"functions.exec","call_id":"patch","input":r#"text(await tools.apply_patch("change")); text(await tools.web__run({search_query:[{q:"check"}]}));"#}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"patch","output":{"exit_code":1,"output":"patch failed"}}}),
+        ]);
+        std::fs::write(dir.path().join("rollout-demo.jsonl"), jsonl(&rows)).unwrap();
+        let md = markdown(&roots, "codex").await;
+        assert!(
+            md.contains("Rust docs") && md.contains("pwd") && !md.contains("web only"),
+            "{md}"
+        );
+        assert_eq!(md.matches("finished").count(), 1, "{md}");
+        assert!(
+            md.contains("functions.exec (failed)\ncheck") && md.contains("patch failed"),
+            "{md}"
+        );
     }
 
     #[tokio::test]

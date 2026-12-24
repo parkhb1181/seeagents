@@ -1701,7 +1701,10 @@ fn build_board_recording(
             crate::settings::current().privacy.local_sessions_only
                 || crate::gpt_accounts::customized().unwrap_or(true)
         });
-        for session in all.iter_mut().filter(|s| s.writer == Writer::Alive) {
+        for session in all
+            .iter_mut()
+            .filter(|s| s.managed || s.writer == Writer::Alive)
+        {
             let kind = match session.provider {
                 "claude" => LogKind::Claude,
                 "codex" => LogKind::Codex,
@@ -2972,6 +2975,21 @@ mod tests {
         assert_eq!(apps(&snapshot, &records), [Some("desktop"), None]);
         snapshot.codex_resumes.insert(id.into(), vec![22]);
         assert_eq!(apps(&snapshot, &records), both);
+        snapshot.codex_resumes.clear();
+        snapshot.interactive_resumes.insert(id.into(), 22);
+        write(&codex.join("rollout-other.jsonl"), &codex_rows("other"), 1);
+        for owned in [&records[..], &[]] {
+            let board = build_board_recording(&roots, now, &snapshot, false, owned, |_, _| {});
+            let session = all(&board)
+                .into_iter()
+                .find(|s| s.provider == "codex" && s.id == id)
+                .unwrap();
+            assert_eq!(session.writer, Writer::Unknown);
+            assert_eq!(
+                session.writer_app,
+                (!owned.is_empty()).then_some("terminal")
+            );
+        }
         std::fs::remove_dir_all(base).unwrap();
     }
 

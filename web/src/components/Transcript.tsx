@@ -62,7 +62,7 @@ function WorkingLabel({ feed, events, children }: {
     </span>;
   });
   return progress?.length ? <MaskedContent><span className="tx-progress">{progress}</span></MaskedContent>
-    : <span>{children}</span>;
+    : children ? <span>{children}</span> : null;
 }
 
 function ConnectionStatus({ feed, state, reconnect, waiting }: {
@@ -154,7 +154,11 @@ export const Transcript = memo(function Transcript({
 }) {
   const { t, lang } = useT();
   const health = useLiveSelect(feed, snap => snap?.turn_health);
-  const hasQuestion = useLiveSelect(feed, snap => snap?.approvals?.some(a => a.questions?.length) ?? false);
+  const question = useLiveSelect(feed, snap => {
+    const asks = snap?.approvals?.filter(a => a.questions?.length);
+    if (!asks?.length) return null;
+    return asks.some(a => a.tool !== 'request_user_input_async') ? 'blocking' : 'async';
+  });
   const box = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -424,8 +428,9 @@ export const Transcript = memo(function Transcript({
                 <span />
                 <span />
               </span>
-              <WorkingLabel feed={state.notShared || hasQuestion || health ? null : feed} events={state.events}>
-                {hasQuestion ? t('approvals.asks') : health ? t(health.provider_active ? 'tx.quietActive' : 'tx.quietUnverified', {
+              {question && <span>{t('approvals.asks')}</span>}
+              <WorkingLabel feed={state.notShared || question === 'blocking' || health ? null : feed} events={state.events}>
+                {question ? '' : health ? t(health.provider_active ? 'tx.quietActive' : 'tx.quietUnverified', {
                   time: new Date(health.last_progress_at).toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit' }),
                 }) : t(pending.some(p => p.state === 'sending' || p.state === 'sent') ? 'tx.activity.thinking'
                   : activityLabel(blocks.at(-1), state.events.at(-1), showing && !waiting))}

@@ -95,6 +95,22 @@ it('shows the matching call and latest progress even when parallel tools are fol
   expect(render()).not.toContain('tx-tool-progress');
 });
 
+it('keeps progress beside an async question until a blocking question arrives', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const feed = createLiveStore('codex:questions');
+  const ask = { id: 'a', provider: 'codex', session_id: 'questions', tool: 'request_user_input_async',
+    detail: '', project: null, created_at: '', questions: [{ question: 'Color?', header: '', options: [], multiSelect: false }] };
+  const snap = { version: 1, segment: 1, running: true, done: false, user: null, text: '',
+    running_tools: [{ item_id: 'b', name: 'lookup', message: 'Page 3' }] };
+  const render = () => renderToStaticMarkup(<Transcript state={state} live changesOnly={false} feed={feed} />);
+  feed.set({ ...snap, approvals: [ask] });
+  expect(render()).toContain('An agent is asking you');
+  expect(render()).toContain('Page 3');
+  feed.set({ ...snap, version: 2, approvals: [ask, { ...ask, id: 'c', tool: 'request_user_input' }] });
+  expect(render()).toContain('An agent is asking you');
+  expect(render()).not.toContain('Page 3');
+});
+
 it('shows Claude elapsed time once before the tool reaches the transcript', async () => {
   const { createLiveStore } = await import('../lib/useLive');
   const feed = createLiveStore('claude:progress');

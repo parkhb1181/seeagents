@@ -493,8 +493,16 @@ async fn an_unnamed_agy_ends_with_its_result_but_a_slow_start_goes_on() {
     })
     .await;
 
-    // Silent past the deadline: the start is let be, only the sleep hold ends.
-    let fake = FakeClaude::new("read -r first; read -r more");
+    // Output extends the sleep hold, but not the start call.
+    let fake = FakeClaude::new(
+        r#"
+read -r first
+while [ ! -f go ]; do sleep 0.01; done
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"hello"}}'
+touch sent
+read -r more
+"#,
+    );
     let bin = fake.dir.join("claude");
     let run = start(Cli::Agy, &bin, &fake.dir, "hi", vec![], perm::Picks::new());
     tokio::pin!(run);
@@ -504,12 +512,22 @@ async fn an_unnamed_agy_ends_with_its_result_but_a_slow_start_goes_on() {
     }
     assert_eq!(working(), 1);
     tokio::time::pause();
-    tokio::time::advance(NAMING_WAIT + Duration::from_secs(1)).await;
+    tokio::time::advance(NAMING_WAIT / 2).await;
+    tokio::time::resume();
+    fs::write(fake.dir.join("go"), "").unwrap();
+    wait_for("answer delta", || fake.dir.join("sent").exists()).await;
+    tokio::time::pause();
+    tokio::time::advance(NAMING_WAIT / 2 + Duration::from_secs(1)).await;
     tokio::time::resume();
     let result = tokio::time::timeout(Duration::from_secs(5), run)
         .await
         .unwrap();
     assert_eq!(result, Ok(()));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(working(), 1, "the unnamed turn recently produced output");
+    tokio::time::pause();
+    tokio::time::advance(NAMING_WAIT / 2).await;
+    tokio::time::resume();
     wait_for("the sleep hold to end", || working() == 0).await;
     assert!(listed(&fake), "a slow start is not ended");
 }

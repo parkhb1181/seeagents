@@ -109,6 +109,8 @@ const FILE_NAME: &str = "remote.json";
 const RELAY_SILENCE: Duration = Duration::from_secs(75);
 /// How often the LAN address is looked at again (network change, boot offline).
 const LAN_CHECK: Duration = Duration::from_secs(30);
+/// The same while there is no address to listen on.
+const LAN_RETRY: Duration = Duration::from_secs(5);
 /// Phone RPCs from the relay running at once.
 const MAX_RELAY_RPCS: usize = 16;
 
@@ -1202,6 +1204,8 @@ impl Remote {
 
     /// Start (if needed) and make a new pairing QR. Any earlier, unused QR stops working.
     pub async fn start_pairing(self: &Arc<Self>) -> Result<PairingOffer, RemoteError> {
+        // The network may have changed since the last check.
+        self.refresh_lan(lan_address()).await;
         self.enable().await?;
         self.make_offer()
     }
@@ -2177,6 +2181,10 @@ impl Remote {
                         let Some(me) = weak.upgrade() else { return };
                         let ip = tokio::task::spawn_blocking(lan_address).await.ok().flatten();
                         me.refresh_lan(ip).await;
+                        if me.awaits_lan() {
+                            // Wi-Fi is often back within seconds (waking up, say).
+                            lan_check.reset_after(LAN_RETRY);
+                        }
                         continue;
                     }
                 };
@@ -2250,39 +2258,48 @@ impl Remote {
         )));
     }
 
-    /// Follow this computer's LAN address: listen on `ip` when there is no listener
-    /// yet (started offline) or the address changed (new network, DHCP). Without an
-    /// address the current listener stays (the same address usually comes back).
+    /// Follow this computer's LAN address. The listener stays while its address is one
+    /// of this computer's, also when `ip` (the default route's) is another one: a phone
+    /// keeps its key under the old address and could not follow. Once the address is
+    /// gone (new network, DHCP) it closes, and `ip`, if any, is listened on instead.
     async fn refresh_lan(self: &Arc<Self>, ip: Option<IpAddr>) {
-        let Some(ip) = ip else { return };
-        let revision = {
-            let inner = self.lock();
+        let (revision, moved) = {
+            let mut inner = self.lock();
             if inner.closed || !inner.saved.enabled || !inner.saved.lan_http() {
                 return;
             }
-            if inner.lan.as_ref().is_some_and(|lan| lan.addr.ip() == ip) {
+            if inner.lan.as_ref().is_some_and(|l| has_address(l.addr.ip())) {
                 return;
             }
-            inner.lan_revision
+            let moved = inner.lan.take().is_some();
+            if moved && inner.offer.as_ref().is_some_and(|o| o.via == Via::Lan) {
+                inner.offer = None;
+            }
+            (inner.lan_revision, moved)
         };
+        let Some(ip) = ip else { return };
         let Ok(lan) = self.listen(ip).await else {
             return;
         };
-        let old = {
+        {
             let mut inner = self.lock();
             if inner.closed
                 || revision != inner.lan_revision
                 || !inner.saved.enabled
                 || !inner.saved.lan_http()
+                || inner.lan.is_some()
             {
                 return;
             }
-            inner.lan.replace(lan)
-        };
-        tracing::info!(
-            moved = old.is_some(),
-            "phone listener follows the LAN address"
-        );
+            inner.lan = Some(lan);
+        }
+        tracing::info!(moved, "phone listener follows the LAN address");
+    }
+
+    /// Phone access on the local network is on, but there is no address to listen on.
+    fn awaits_lan(&self) -> bool {
+        let inner = self.lock();
+        inner.saved.enabled && inner.saved.lan_http() && inner.lan.is_none()
     }
 
     fn set_relay_connected(&self, up: bool) {
@@ -2755,6 +2772,13 @@ pub fn lan_address() -> Option<IpAddr> {
         .find(|ip| peer_allowed(*ip) && !ip.is_loopback() && !ip.is_unspecified())
 }
 
+/// Whether `ip` is still an address of this computer. Any other failure to bind (no
+/// free port or file left) does not say that it is gone.
+fn has_address(ip: IpAddr) -> bool {
+    !matches!(std::net::UdpSocket::bind((ip, 0)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable)
+}
+
 /// Why the phone listener refused a request (testable without sockets).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LanRejection {
@@ -3211,6 +3235,7 @@ mod tests {
             ("POST", "/api/worktrees/prune"),
             ("POST", "/api/worktrees/setup"),
             ("GET", "/api/worktrees/setup/abc"),
+            ("GET", "/api/worktrees/pending/abc"),
             ("POST", "/api/sessions/claude/abc/live"),
             ("GET", "/api/sessions/gemini/abc/live"),
             ("GET", "/api/sessions/claude/a b/live"),
@@ -4539,13 +4564,47 @@ mod tests {
         remote.refresh_lan(Some(loopback)).await;
         remote.refresh_lan(None).await;
         assert_eq!(remote.lock().lan.as_ref().map(|lan| lan.addr), first);
-        // A different address: the listener moves.
+        // The default route moved (a dock, a VPN), but the address is still this
+        // computer's: the phones on it stay connected.
         let other = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        remote.refresh_lan(Some(other)).await;
+        assert_eq!(remote.lock().lan.as_ref().map(|lan| lan.addr), first);
+        // The address is gone (another network, DHCP): the listener moves, and a QR
+        // that names the old address stops counting.
+        let leave = || {
+            let mut inner = remote.lock();
+            // TEST-NET-1: never an address of this computer.
+            inner.lan.as_mut().unwrap().addr = "192.0.2.1:4748".parse().unwrap();
+        };
+        remote.make_offer().unwrap();
+        leave();
         remote.refresh_lan(Some(other)).await;
         assert_eq!(
             remote.lock().lan.as_ref().map(|lan| lan.addr.ip()),
             Some(other)
         );
+        assert!(remote.lock().offer.is_none());
+        // Gone with no other to use: nothing stays open on it.
+        leave();
+        remote.refresh_lan(None).await;
+        assert!(remote.lock().lan.is_none());
+        remote.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_pairing_offer_never_names_an_address_that_is_gone() {
+        let remote = Remote::in_memory();
+        remote
+            .start_pairing_on(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .unwrap();
+        let gone: SocketAddr = "192.0.2.1:4748".parse().unwrap();
+        remote.lock().lan.as_mut().unwrap().addr = gone;
+        // With or without a network on the computer that runs this test.
+        match remote.start_pairing().await {
+            Ok(offer) => assert_ne!(offer.address, gone.to_string()),
+            Err(e) => assert_eq!(e, RemoteError::NoLanAddress),
+        }
         remote.shutdown();
     }
 

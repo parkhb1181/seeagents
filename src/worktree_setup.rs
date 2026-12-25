@@ -48,7 +48,8 @@ pub struct Plan {
 pub struct Skipped {
     pub path: String,
     /// `unsafe_path` | `pattern` | `missing` | `symlink` | `not_ignored` | `exists` |
-    /// `outside` | `budget` | `failed`
+    /// `outside` | `budget` | `failed`, or `lfs_pointer`: `path` is one of the Git LFS
+    /// files whose content was not downloaded.
     pub reason: &'static str,
 }
 

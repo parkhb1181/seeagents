@@ -39,6 +39,55 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 pub(crate) async fn git_raw(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = command(dir, args).await?;
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| "git_timeout")?
+        .map_err(|e| format!("git: {e}"))?;
+    checked(&out)?;
+    String::from_utf8(out.stdout).map_err(|_| "invalid_git_output".into())
+}
+
+/// For `worktree add` and `worktree remove`, which write or delete a whole checkout.
+pub(crate) const CHECKOUT_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// [`git`] with a limit of its own. When that is over, the programs Git started end
+/// too: `worktree add` leaves the checkout to another one, which would go on writing.
+pub(crate) async fn git_long(dir: &Path, args: &[&str], limit: Duration) -> Result<(), String> {
+    let mut cmd = command(dir, args).await?;
+    crate::sessions::prepare_process_tree(&mut cmd);
+    let child = cmd
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    let pid = child.id();
+    let mut out = std::pin::pin!(child.wait_with_output());
+    match tokio::time::timeout(limit, &mut out).await {
+        Ok(out) => checked(&out.map_err(|e| format!("git: {e}"))?),
+        Err(_) => {
+            if let Some(pid) = pid {
+                crate::sessions::kill_process_tree(pid).await;
+            }
+            // Its error output closes when the last of them is gone.
+            let _ = tokio::time::timeout(Duration::from_secs(5), out).await;
+            Err("git_timeout".into())
+        }
+    }
+}
+
+fn checked(out: &std::process::Output) -> Result<(), String> {
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&out.stderr)
+        .trim()
+        .chars()
+        .take(300)
+        .collect())
+}
+
+async fn command(dir: &Path, args: &[&str]) -> Result<tokio::process::Command, String> {
     let off = crate::review::filters_off_async(dir).await?;
     let mut cmd = tokio::process::Command::new("git");
     crate::platform::Hidden::hidden(&mut cmd)
@@ -55,18 +104,76 @@ pub(crate) async fn git_raw(dir: &Path, args: &[&str]) -> Result<String, String>
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
-        .await
-        .map_err(|_| "git_timeout")?
-        .map_err(|e| format!("git: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr)
-            .trim()
-            .chars()
-            .take(300)
-            .collect());
+    Ok(cmd)
+}
+
+/// Make the branch `name` at the commit `start` and check it out in the new folder
+/// `dir`. On failure what this call made is taken away again, and nothing else.
+async fn add(
+    root: PathBuf,
+    dir: PathBuf,
+    name: String,
+    start: String,
+    limit: Duration,
+) -> Result<(), String> {
+    // Both fail when the name is taken: what they made is known to be this call's.
+    std::fs::create_dir(&dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => "worktree_exists".to_owned(),
+        _ => e.to_string(),
+    })?;
+    if let Err(e) = git(&root, &["branch", "--no-track", &name, &start]).await {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(e);
     }
-    String::from_utf8(out.stdout).map_err(|_| "invalid_git_output".into())
+    let path = dir.display().to_string();
+    // An earlier worktree whose folder is away may hold the path: Git then refuses.
+    let earlier = crate::worktree_manage::registered(&root, &dir).await;
+    let Err(e) = git_long(&root, &["worktree", "add", &path, &name], limit).await else {
+        return Ok(());
+    };
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
+    if !earlier {
+        // The registration, if Git left one: forced twice, as an unfinished one is locked.
+        let unregister = ["worktree", "remove", "--force", "--force", &path];
+        let _ = git_long(&root, &unregister, limit).await;
+    }
+    // Only while it is where this call put it.
+    let branch = format!("refs/heads/{name}");
+    if let Err(e) = git(&root, &["update-ref", "-d", &branch, &start]).await {
+        tracing::warn!(error = %e, "the branch of a failed worktree stays");
+    }
+    Err(e)
+}
+
+/// A Git LFS file in the new checkout `dir` that is still its pointer: the filters are
+/// off, so none is downloaded. Goes by the attributes and looks at a bounded number of
+/// file starts, whatever the size of the repository.
+async fn lfs_pointer(dir: &Path) -> Option<String> {
+    const LOOK_AT: usize = 1000;
+    let args = ["ls-files", "-z", "--", ":(attr:filter=lfs)"];
+    let (list, _) = crate::review::git_capped(dir, &args, 256 * 1024)
+        .await
+        .ok()?;
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        list.split(|b| *b == 0)
+            .filter_map(|rel| std::str::from_utf8(rel).ok())
+            .filter(|rel| !rel.is_empty())
+            .take(LOOK_AT)
+            .find(|rel| is_lfs_pointer(&dir.join(rel)))
+            .map(str::to_owned)
+    })
+    .await
+    .ok()?
+}
+
+fn is_lfs_pointer(file: &Path) -> bool {
+    use std::io::Read;
+    const START: &[u8] = b"version https://git-lfs.github.com/spec/";
+    let mut start = [0; START.len()];
+    std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && m.len() < 1024)
+        && std::fs::File::open(file).is_ok_and(|mut f| f.read_exact(&mut start).is_ok())
+        && start == START
 }
 
 /// A worktree just made, with what the setup hook copied into it.
@@ -97,10 +204,8 @@ pub async fn create(cwd: &Path, name: &str, base: Option<&str>) -> Result<PathBu
                         // Left behind, the new folder and branch would refuse a retry
                         // under the same name (`worktree_exists`).
                         let path = c.path.display().to_string();
-                        if git(&c.root, &["worktree", "remove", "--force", &path])
-                            .await
-                            .is_ok()
-                        {
+                        let remove = ["worktree", "remove", "--force", &path];
+                        if git_long(&c.root, &remove, CHECKOUT_LIMIT).await.is_ok() {
                             let _ = git(&c.root, &["branch", "-D", "--", &c.branch]).await;
                         }
                         return Err(format!("setup_failed: {path}"));
@@ -117,6 +222,15 @@ pub async fn create(cwd: &Path, name: &str, base: Option<&str>) -> Result<PathBu
 }
 
 pub async fn create_with(cwd: &Path, name: &str, base: Option<&str>) -> Result<Created, String> {
+    create_within(cwd, name, base, CHECKOUT_LIMIT).await
+}
+
+async fn create_within(
+    cwd: &Path,
+    name: &str,
+    base: Option<&str>,
+    limit: Duration,
+) -> Result<Created, String> {
     if !valid_name(name) {
         return Err("bad_worktree_name".into());
     }
@@ -182,23 +296,42 @@ pub async fn create_with(cwd: &Path, name: &str, base: Option<&str>) -> Result<C
         .map_err(|_| "bad_base")?,
         None => git(cwd, &["rev-parse", "--verify", "HEAD"]).await?,
     };
-    match std::fs::create_dir(&parent_dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+    let new_parent = match std::fs::create_dir(&parent_dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(e.to_string()),
-    }
+    };
     check_parent()?;
-    let dir_s = dir.display().to_string();
-    git(&root, &["worktree", "add", "-b", name, &dir_s, &start]).await?;
+    // On its own: a client that goes away must not leave half a checkout.
+    let added = tokio::spawn(add(
+        root.clone(),
+        dir.clone(),
+        name.to_owned(),
+        start,
+        limit,
+    ));
+    if let Err(e) = added.await.map_err(|e| e.to_string())? {
+        if new_parent {
+            // Only when nothing else was put into it.
+            let _ = std::fs::remove_dir(&parent_dir);
+        }
+        return Err(e);
+    }
     check_parent()?;
     if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         return Err("unsafe_worktree_parent".into());
     }
     let (from, to) = (root.clone(), dir.clone());
-    let (copied, skipped) =
+    let (copied, mut skipped) =
         tokio::task::spawn_blocking(move || crate::worktree_setup::copy_includes(&from, &to))
             .await
             .unwrap_or_default();
+    if let Some(path) = lfs_pointer(&dir).await {
+        skipped.push(crate::worktree_setup::Skipped {
+            path,
+            reason: "lfs_pointer",
+        });
+    }
     Ok(Created {
         path: dir,
         root,
@@ -208,9 +341,185 @@ pub async fn create_with(cwd: &Path, name: &str, base: Option<&str>) -> Result<C
     })
 }
 
+/// Tests that start Git run in a process of their own, where it reads a configuration
+/// made for them instead of this user's.
+#[cfg(test)]
+pub(crate) mod own_git {
+    use super::*;
+
+    const MARK: &str = "SEEAGENTS_TEST_OWN_GIT";
+    const CONFIG: &str = "[user]\n\tname = t\n\temail = t@t\n[init]\n\tdefaultBranch = main\n\
+        [commit]\n\tgpgSign = false\n[protocol \"file\"]\n\tallow = always\n";
+
+    /// False in the process Git may be started in. Otherwise the calling test was run
+    /// there (its failure is this one's) and has nothing left to do.
+    pub fn ran_apart() -> bool {
+        if std::env::var_os(MARK).is_some() {
+            return false;
+        }
+        let config = std::env::temp_dir().join(format!("seeagents-git-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&config, CONFIG).unwrap();
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(MARK, "1")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status();
+        std::fs::remove_file(&config).unwrap();
+        assert!(ran.unwrap().success());
+        true
+    }
+
+    pub fn sh(dir: &Path, args: &[&str]) -> String {
+        assert!(std::env::var_os(MARK).is_some());
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {said}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// A repository `<temp>/app` with `files` in its first commit.
+    pub fn repo(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().canonicalize().unwrap().join("app");
+        std::fs::create_dir(&repo).unwrap();
+        sh(&repo, &["init", "-q"]);
+        for (file, text) in files {
+            std::fs::write(repo.join(file), text).unwrap();
+        }
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-q", "-m", "init"]);
+        (temp, repo)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lfs_files_left_as_pointers_are_told() {
+        if own_git::ran_apart() {
+            return;
+        }
+        let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 9\n";
+        let (_temp, repo) = own_git::repo(&[
+            (".gitattributes", "*.bin filter=lfs diff=lfs -text\n"),
+            ("a.bin", "committed as it is"),
+            ("b.bin", pointer),
+            ("notes.txt", pointer),
+        ]);
+        let made = create_with(&repo, "one", None).await.unwrap();
+        let told: Vec<_> = made.skipped.iter().map(|s| (&*s.path, s.reason)).collect();
+        assert_eq!(told, [("b.bin", "lfs_pointer")]);
+
+        // The attribute alone, or text that looks like a pointer, is nothing to tell.
+        own_git::sh(&repo, &["rm", "-q", "b.bin"]);
+        own_git::sh(&repo, &["commit", "-q", "-m", "none left"]);
+        let made = create_with(&repo, "two", None).await.unwrap();
+        assert_eq!(made.skipped, []);
+    }
+
+    #[tokio::test]
+    async fn a_failed_creation_takes_back_only_what_it_made() {
+        if own_git::ran_apart() {
+            return;
+        }
+        let (temp, repo) = own_git::repo(&[("a.txt", "a"), ("b.txt", "b")]);
+        let blob = own_git::sh(&repo, &["rev-parse", "HEAD:b.txt"]);
+        let blob = repo.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        let aside = temp.path().join("blob");
+        own_git::sh(&repo, &["branch", "mine"]);
+        let branches = own_git::sh(&repo, &["branch", "--format=%(refname) %(objectname)"]);
+        let trees = own_git::sh(&repo, &["worktree", "list", "--porcelain"]);
+        let parent = temp.path().join("app.worktrees");
+
+        // The checkout stops halfway: a file's content cannot be read.
+        std::fs::rename(&blob, &aside).unwrap();
+        create_with(&repo, "feat/x", None).await.unwrap_err();
+        // A branch that was there before stays, and no folder is left for it.
+        create_with(&repo, "mine", None).await.unwrap_err();
+        assert!(!parent.exists());
+        // So do a folder and what is in it.
+        std::fs::create_dir_all(parent.join("theirs")).unwrap();
+        std::fs::write(parent.join("theirs/file"), "kept").unwrap();
+        assert_eq!(
+            create_with(&repo, "theirs", None).await.unwrap_err(),
+            "worktree_exists"
+        );
+        assert!(parent.join("theirs/file").is_file());
+        assert_eq!(
+            own_git::sh(&repo, &["branch", "--format=%(refname) %(objectname)"]),
+            branches
+        );
+        assert_eq!(
+            own_git::sh(&repo, &["worktree", "list", "--porcelain"]),
+            trees
+        );
+
+        // The same name works once the cause is gone.
+        std::fs::rename(&aside, &blob).unwrap();
+        create_with(&repo, "feat/x", None).await.unwrap();
+
+        // An earlier worktree whose folder is away keeps its registration.
+        let away = parent.join("away");
+        own_git::sh(
+            &repo,
+            &["worktree", "add", "-q", "--detach", away.to_str().unwrap()],
+        );
+        std::fs::remove_dir_all(&away).unwrap();
+        let trees = own_git::sh(&repo, &["worktree", "list", "--porcelain"]);
+        create_with(&repo, "away", None).await.unwrap_err();
+        assert!(!away.exists());
+        assert_eq!(
+            own_git::sh(&repo, &["worktree", "list", "--porcelain"]),
+            trees
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_creation_cut_off_halfway_leaves_nothing_behind() {
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        if own_git::ran_apart() {
+            return;
+        }
+        let (temp, repo) = own_git::repo(&[("a.txt", "a")]);
+        // The checkout waits for the attributes, which nobody writes.
+        let attributes = repo.join(".git/info/attributes");
+        let fifo = std::ffi::CString::new(attributes.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid C string; the result is checked.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let parent = temp.path().join("app.worktrees");
+        let limit = Duration::from_millis(2500);
+        let mut halfway = false;
+        let made = tokio::select! {
+            made = create_within(&repo, "slow", None, limit) => made,
+            _ = async {
+                loop {
+                    halfway |= parent.join("slow/.git").exists();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => unreachable!(),
+        };
+        assert_eq!(made.unwrap_err(), "git_timeout");
+        assert!(halfway, "cut off in the middle of the checkout");
+        // Nothing reads the pipe any more: the checkout ended too.
+        let open = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&attributes);
+        assert_eq!(open.unwrap_err().raw_os_error(), Some(libc::ENXIO));
+        std::fs::remove_file(&attributes).unwrap();
+        assert!(!parent.exists());
+        assert!(!repo.join(".git/worktrees/slow").exists());
+        assert_eq!(own_git::sh(&repo, &["branch", "--list", "slow"]), "");
+        create_with(&repo, "slow", None).await.unwrap();
+    }
 
     #[test]
     fn names_are_checked() {

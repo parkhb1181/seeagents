@@ -1090,6 +1090,10 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             "/worktrees/remove",
             post(crate::worktree_manage::post_remove),
         )
+        .route(
+            "/worktrees/pending/{id}",
+            get(crate::worktree_manage::get_pending),
+        )
         .route("/worktrees/prune", post(crate::worktree_manage::post_prune))
         .route("/worktrees/setup", post(crate::worktree_manage::post_setup))
         .route(

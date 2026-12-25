@@ -509,9 +509,9 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
     push_output(job, &format!("$ {cmd}\n"));
     let mut c = shell(cmd);
     c.current_dir(dir)
-        // As `!command` and the agents: a login shell does not read `.zshrc`, where the
-        // installer of `bun`, for one, adds its folder.
-        .env("PATH", crate::platform::enriched_path())
+        // A login shell does not read `.zshrc`, where the installer of `bun`, for one,
+        // adds its folder.
+        .env("PATH", crate::platform::inherited_path_first())
         .env("SEEAGENTS_WORKTREE_PATH", dir)
         .env("SEEAGENTS_ROOT_PATH", root)
         .env("CI", "1")
@@ -822,8 +822,25 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn setup_and_shell_commands_get_the_same_path() {
+    async fn setup_searches_the_inherited_path_first() {
+        use std::os::unix::fs::PermissionsExt;
+        const INHERITED: &str = "/fixture/nvm/bin:/usr/bin:/bin";
         let dir = std::env::temp_dir();
+        if std::env::var("PATH").as_deref() != Ok(INHERITED) {
+            // Again in a process with this PATH, and with a shell that reads no login
+            // files, as those may set another.
+            let sh = dir.join(format!("seeagents-sh-{}", uuid::Uuid::new_v4()));
+            std::fs::write(&sh, "#!/bin/sh\nexec /bin/sh -c \"$2\"\n").unwrap();
+            std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("PATH", INHERITED)
+                .env("SHELL", &sh)
+                .status();
+            std::fs::remove_file(&sh).unwrap();
+            assert!(ran.unwrap().success());
+            return;
+        }
         let job = Arc::new(Mutex::new(JobView {
             id: String::new(),
             path: String::new(),
@@ -835,13 +852,11 @@ mod tests {
         }));
         let command = "/usr/bin/printenv PATH";
         assert!(run_one(&job, command, &dir, &dir).await);
-        let typed = crate::sessions::run_shell(crate::sessions::ShellReq {
-            cwd: Some(dir.display().to_string()),
-            command: command.into(),
-        });
-        let typed = typed.await.unwrap().stdout;
         let output = job.lock().unwrap().output.clone();
-        assert_eq!(output, format!("$ {command}\n{typed}"));
+        let path = output.strip_prefix(&format!("$ {command}\n")).unwrap();
+        let behind = path.trim().strip_prefix(INHERITED).expect(path);
+        let bun = dirs::home_dir().unwrap().join(".bun/bin");
+        assert!(std::env::split_paths(behind).any(|p| p == bun), "{path}");
     }
 
     #[test]

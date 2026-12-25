@@ -115,6 +115,8 @@ export interface Pending {
   /** Last event observed before this send. */
   cursor?: EventCursor;
   error?: string;
+  /** Failed, and the same again would fail too: offered for the composer instead of Retry. */
+  copy?: boolean;
 }
 
 /** Timestamp tolerance for associating a reply with its send, not an outbox expiry. */
@@ -415,10 +417,11 @@ export function createPendingOutbox(durable = false) {
         // A fork has its own transcript positions, not the source's cursor.
         cursor: p.key === key ? p.cursor : undefined }));
     },
-    failed(id: number, error: string, retry: () => void) {
+    failed(id: number, error: string, retry?: () => void) {
       if (!list.some(p => p.id === id)) return;
-      retries.set(id, retry);
-      update(id, p => ({ ...p, state: 'failed', error }));
+      if (retry) retries.set(id, retry);
+      else retries.delete(id);
+      update(id, p => ({ ...p, state: 'failed', error, copy: !retry }));
     },
     retry(id: number, displayed: ChatEvent[]) {
       const again = retries.get(id);

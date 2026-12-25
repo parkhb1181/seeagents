@@ -832,6 +832,35 @@ it.each(['', 'existing'])('copies an offline phone fork back into a "%s" draft',
   ]);
 });
 
+it.each([['phone', false], ['phone', true], ['desktop', false]] as const)('copies a message refused for a missing attachment back (%s, queued: %s)', async (where, queued) => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(where === 'phone');
+  let refuse!: () => void;
+  vi.mocked(api.sendPrompt).mockReturnValueOnce(new Promise((_, reject) => { refuse = () => reject(attachmentGone()); }));
+  const prompt = `look\n\n[Attached file: ${gone.path}]`;
+  if (queued) enqueue(key, { ...message('look'), payload: { ...message('look').payload, prompt } });
+  await act(async () => {
+    view = create(<Pane paneRef={session} session={session} index={0} count={1} focused={false} boardReady showClose
+      getSessions={() => [session]} onFocus={vi.fn()} onClose={vi.fn()} onSwitch={onSwitch} onOpenBranch={vi.fn()} refreshBoard={vi.fn()} />,
+      { createNodeMock: el => el.type === 'textarea' ? box : null });
+  });
+  if (queued) await wait();
+  else {
+    await typeMessage(prompt);
+    await act(async () => { sendButton().onClick(); });
+  }
+  await typeMessage('second');
+  await act(async () => refuse());
+  const { pending, onRetry, onDiscard } = view.root.findByType(Transcript).props;
+  const row = pending.at(-1);
+  // Refused for certain, with the reason; sending the same again could only be refused again.
+  expect(row).toMatchObject({ state: 'failed', error: goneText, copy: true });
+  await act(async () => onRetry(row.id));
+  expect(api.sendPrompt).toHaveBeenCalledOnce();
+  expect(view.root.findByType('textarea').props.value).toBe(`second\n\n${prompt}`);
+  await act(async () => onDiscard(row.id));
+  await typeMessage('');
+});
+
 it('applies a refused queued /fork only to its first message and its retry', async () => {
   vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
   vi.mocked(api.sendPrompt).mockRejectedValueOnce(new ApiError(403, 'local_session_creation'));

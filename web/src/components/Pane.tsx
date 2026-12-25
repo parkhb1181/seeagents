@@ -275,7 +275,7 @@ function PaneView({
     setChangesOnly(false);
     setSendRevision(n => n + 1);
     const p = pendingOutbox.get().find(p => p.id === id);
-    if (p?.state === 'unconfirmed') toComposer(p.recordText || p.text, 'append', p.fork && !p.resolved);
+    if (p?.state === 'unconfirmed' || p?.copy) toComposer(p.recordText || p.text, 'append', p.fork && !p.resolved);
     else pendingOutbox.retry(id, eventsRef.current);
   }, [toComposer]);
   // The running turn's clock: the last user message, or when this client saw the turn start.

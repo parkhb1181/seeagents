@@ -578,8 +578,8 @@ fn automatic_targets(caller: Option<Target>, settings: &Settings) -> Vec<Target>
 
 // ── remembered sub-sessions ──
 
-fn memory_path() -> PathBuf {
-    crate::store::default_data_dir().join("delegate-sessions.json")
+fn memory_path(dir: &Path) -> PathBuf {
+    dir.join("delegate-sessions.json")
 }
 
 fn memory_key(cwd: &Path, target: Target) -> String {
@@ -599,9 +599,9 @@ fn load_memory(path: &Path) -> io::Result<HashMap<String, (String, i64)>> {
     }
 }
 
-fn remembered(cwd: &Path, target: Target) -> Option<String> {
+fn remembered(path: &Path, cwd: &Path, target: Target) -> Option<String> {
     let now = chrono::Utc::now().timestamp();
-    load_memory(&memory_path())
+    load_memory(path)
         .ok()?
         .remove(&memory_key(cwd, target))
         .filter(|(_, at)| now.saturating_sub(*at) < RESUME_WINDOW_SECS)
@@ -609,15 +609,44 @@ fn remembered(cwd: &Path, target: Target) -> Option<String> {
 }
 
 fn remember(path: &Path, cwd: &Path, target: Target, id: &str) -> io::Result<()> {
-    update_memory(path, cwd, target, Some(id))
+    update_memory(path, cwd, target, Ok(id))
 }
 
-/// Drop the remembered session, so the next run does not resume into the same failure.
-fn forget(path: &Path, cwd: &Path, target: Target) -> io::Result<()> {
-    update_memory(path, cwd, target, None)
+/// Drop the remembered session `id`, so the next run does not resume into the same
+/// failure. Another session remembered meanwhile stays.
+fn forget(path: &Path, cwd: &Path, target: Target, id: &str) -> io::Result<()> {
+    update_memory(path, cwd, target, Err(id))
 }
 
-fn update_memory(path: &Path, cwd: &Path, target: Target, id: Option<&str>) -> io::Result<()> {
+/// The right to use the session remembered for a folder and target, held while a run
+/// lasts. `None`: another live run holds it. The system frees the lock of a process
+/// that died.
+fn claim_memory(dir: &Path, cwd: &Path, target: Target) -> io::Result<Option<AgentSlot>> {
+    use sha2::{Digest, Sha256};
+    use std::fs::TryLockError;
+    let dir = dir.join("delegate-runs");
+    crate::store::create_private_dir(&dir)?;
+    let name = format!("{:x}.lock", Sha256::digest(memory_key(cwd, target)));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(name))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(AgentSlot(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// `Ok(id)` remembers a session, `Err(id)` drops it if it is the remembered one.
+fn update_memory(
+    path: &Path,
+    cwd: &Path,
+    target: Target,
+    change: Result<&str, &str>,
+) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     crate::store::create_private_dir(dir)?;
     // Lock a stable sibling because the JSON file's inode changes on replacement.
@@ -643,14 +672,15 @@ fn update_memory(path: &Path, cwd: &Path, target: Target, id: Option<&str>) -> i
     let now = chrono::Utc::now().timestamp();
     all.retain(|_, (_, at)| now.saturating_sub(*at) < 7 * 24 * 3600);
     let key = memory_key(cwd, target);
-    match id {
-        Some(id) => {
+    match change {
+        Ok(id) => {
             all.insert(key, (id.to_owned(), now));
         }
-        None => {
-            if all.remove(&key).is_none() {
+        Err(id) => {
+            if all.get(&key).is_none_or(|(kept, _)| kept != id) {
                 return Ok(());
             }
+            all.remove(&key);
         }
     }
     crate::store::write_private(path, &serde_json::to_vec_pretty(&all)?)
@@ -1128,6 +1158,82 @@ async fn execute(
     Ok(reply)
 }
 
+/// Run the prepared CLI on the task, continuing the session remembered in `dir` for this
+/// folder. Returns the reply, its session id and whether that session was resumed.
+async fn run_agent(
+    dir: &Path,
+    mut cmd: tokio::process::Command,
+    target: Target,
+    cwd: &Path,
+    req: &DelegateReq,
+    preference: Option<DelegateModel<'_>>,
+    keep_awake: bool,
+) -> Result<(Reply, Option<String>, bool), String> {
+    let memory = memory_path(dir);
+    // Beside another live run for this folder: a session of its own, and the memory
+    // stays that run's. A lock that cannot be taken at all changes nothing.
+    let lease = claim_memory(dir, cwd, target);
+    let beside = matches!(lease, Ok(None));
+    let keep = |id: &str| {
+        if !beside {
+            let _ = remember(&memory, cwd, target, id);
+        }
+    };
+    let resume = if req.fresh || beside {
+        None
+    } else {
+        remembered(&memory, cwd, target)
+    };
+    let input = delegate_input(
+        &mut cmd,
+        target,
+        resume.as_deref(),
+        req.write,
+        brief(&req.task, req.write, req.max_chars),
+        preference,
+    );
+    // Remember the session as soon as it has an id, not only after success: a caller
+    // whose tool timed out and killed this run can then resume it instead of paying
+    // for the whole context again. Claude only names its session at the end, so a new
+    // one gets its id up front.
+    let mut own = resume.clone();
+    if target == Target::Claude && resume.is_none() {
+        let id = uuid::Uuid::new_v4().to_string();
+        cmd.arg(format!("--session-id={id}"));
+        keep(&id);
+        own = Some(id);
+    }
+    let started = Instant::now();
+    let outcome = execute(cmd, target, input, req.timeout, keep_awake, |id| {
+        keep(id);
+        own = Some(id.to_owned());
+    })
+    .await;
+    let reply = match outcome {
+        Ok(reply) => reply,
+        Err(error) => {
+            // A run that failed (rather than ran out of time) leaves nothing worth
+            // resuming; a resume that keeps failing would otherwise fail for 12 hours.
+            if started.elapsed() < req.timeout
+                && let Some(id) = &own
+            {
+                let _ = forget(&memory, cwd, target, id);
+            }
+            return Err(error);
+        }
+    };
+    let session_id = if target == Target::Codex {
+        reply.id.clone().or_else(|| resume.clone())
+    } else {
+        reply.id.clone()
+    };
+    if let Some(id) = &session_id {
+        keep(id);
+    }
+    let resumed = resume.is_some() && session_id == resume;
+    Ok((reply, session_id, resumed))
+}
+
 fn canonical_cwd(cwd: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(cwd)
         .ok()
@@ -1174,11 +1280,6 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
     }
     let bin =
         binary(target, &settings).ok_or_else(|| format!("`{}` is not installed", target.bin()))?;
-    let resume = if req.fresh {
-        None
-    } else {
-        remembered(&cwd, target)
-    };
     let mut cmd = platform::cli_command(&bin);
     cmd.current_dir(&cwd)
         .env("PATH", platform::enriched_path())
@@ -1203,57 +1304,17 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
     if target == Target::Codex {
         crate::gpt_accounts::configure_cli(&mut cmd, &saved.accounts)?;
     }
-    let input = delegate_input(
-        &mut cmd,
-        target,
-        resume.as_deref(),
-        req.write,
-        brief(&req.task, req.write, req.max_chars),
-        preference,
-    );
-    // Remember the session as soon as it has an id, not only after success: a caller
-    // whose tool timed out and killed this run can then resume it instead of paying
-    // for the whole context again. Claude only names its session at the end, so a new
-    // one gets its id up front.
-    let memory = memory_path();
-    if target == Target::Claude && resume.is_none() {
-        let id = uuid::Uuid::new_v4().to_string();
-        cmd.arg(format!("--session-id={id}"));
-        let _ = remember(&memory, &cwd, target, &id);
-    }
     let started = Instant::now();
-    let outcome = execute(
+    let (Reply { text, usage, .. }, session_id, resumed) = run_agent(
+        &crate::store::default_data_dir(),
         cmd,
         target,
-        input,
-        req.timeout,
+        &cwd,
+        &req,
+        preference,
         settings.sessions.keep_awake,
-        |id| {
-            let _ = remember(&memory, &cwd, target, id);
-        },
     )
-    .await;
-    let Reply {
-        text, id, usage, ..
-    } = match outcome {
-        Ok(reply) => reply,
-        Err(error) => {
-            // A run that failed (rather than ran out of time) leaves nothing worth
-            // resuming; a resume that keeps failing would otherwise fail for 12 hours.
-            if started.elapsed() < req.timeout {
-                let _ = forget(&memory, &cwd, target);
-            }
-            return Err(error);
-        }
-    };
-    let session_id = if target == Target::Codex {
-        id.or_else(|| resume.clone())
-    } else {
-        id
-    };
-    if let Some(id) = &session_id {
-        let _ = remember(&memory_path(), &cwd, target, id);
-    }
+    .await?;
     let (reply, truncated) = cap(text.trim(), req.max_chars);
     let full_path = if truncated {
         save_full(
@@ -1267,7 +1328,7 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
     Ok(DelegateResult {
         target,
         reason,
-        resumed: resume.is_some() && session_id == resume,
+        resumed,
         session_id,
         reply,
         truncated,
@@ -1345,7 +1406,7 @@ mod tests {
         assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
         // Only this isolated test process receives Ctrl+C.
         assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
-        assert!(run.await.is_none());
+        assert!(run.await.is_err_and(|code| code == 130));
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
 
         let dir = tempfile::tempdir().unwrap();
@@ -1353,6 +1414,115 @@ mod tests {
         LAST_HOLD.set(None);
         drop(crate::keep_awake::delegation(true));
         assert!(LAST_HOLD.get().is_none());
+    }
+
+    /// Only the isolated test process receives these signals.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_told_to_end_takes_its_agent_along() {
+        use crate::cli::interruptible;
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        let soon = Duration::from_millis(50);
+        // Started with `nohup`: closing the terminal does not end the run.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        let mut run = Box::pin(interruptible(std::future::pending::<()>()));
+        assert!(tokio::time::timeout(soon, &mut run).await.is_err());
+        unsafe { libc::raise(libc::SIGHUP) };
+        assert!(tokio::time::timeout(soon, &mut run).await.is_err());
+        drop(run);
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+
+        let dir = tempfile::tempdir().unwrap();
+        for (signal, exit) in [(libc::SIGTERM, 143), (libc::SIGHUP, 129)] {
+            let file = dir.path().join(signal.to_string());
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", "/bin/sleep 60 & echo $! > \"$1\"; wait", "sh"])
+                .arg(&file);
+            let mut run = Box::pin(interruptible(execute(
+                cmd,
+                Target::Codex,
+                String::new(),
+                Duration::from_secs(30),
+                false,
+                |_| {},
+            )));
+            let child: libc::pid_t = loop {
+                assert!(tokio::time::timeout(soon, &mut run).await.is_err());
+                if let Ok(text) = std::fs::read_to_string(&file)
+                    && let Ok(pid) = text.trim().parse()
+                {
+                    break pid;
+                }
+            };
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            assert!(run.await.is_err_and(|code| code == exit));
+            let gone = async {
+                while unsafe { libc::kill(child, 0) } == 0 {
+                    tokio::time::sleep(soon).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), gone)
+                .await
+                .expect("the agent's own child still runs");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_beside_another_leaves_its_session_alone() {
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, gate) = (tmp.path(), tmp.path().join("gate"));
+        let memory = memory_path(dir);
+        // A fake `claude`: answers as the session it was given, once `$1` exists.
+        let script = r#"
+            cat >/dev/null
+            gate=$1 result=$2; shift 2
+            for a in "$@"; do case $a in --session-id=*|--resume=*) id=${a#*=};; esac; done
+            while [ ! -e "$gate" ]; do sleep 0.05; done
+            [ "$result" = ok ] || exit 1
+            printf '{"type":"result","is_error":false,"result":"done","session_id":"%s"}\n' "$id"
+        "#;
+        let req = DelegateReq {
+            to: None,
+            task: "fixture".into(),
+            cwd: dir.into(),
+            write: false,
+            fresh: false,
+            max_chars: 1000,
+            timeout: Duration::from_secs(60),
+        };
+        let agent = |gate: &Path, result: &str| {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", script, "claude"]).arg(gate).arg(result);
+            Box::pin(run_agent(dir, cmd, Target::Claude, dir, &req, None, false))
+        };
+        let kept = || remembered(&memory, dir, Target::Claude);
+
+        let mut first = agent(&gate, "ok");
+        let soon = Duration::from_millis(100);
+        assert!(tokio::time::timeout(soon, &mut first).await.is_err());
+        let id = kept();
+        assert!(id.is_some());
+        let (_, other, resumed) = agent(dir, "ok").await.unwrap();
+        assert!(!resumed && other.is_some() && other != id);
+        assert_eq!(kept(), id);
+        assert!(agent(dir, "fail").await.is_err());
+        assert_eq!(kept(), id);
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(first.await.unwrap().1, id);
+
+        // Nobody uses it any more: the next run continues it, also after a run that
+        // was cut off, and drops it when it fails.
+        let mut cut_off = agent(&dir.join("never"), "ok");
+        assert!(tokio::time::timeout(soon, &mut cut_off).await.is_err());
+        drop(cut_off);
+        let (_, next, resumed) = agent(dir, "ok").await.unwrap();
+        assert!(resumed && next == id);
+        assert!(agent(dir, "fail").await.is_err());
+        assert_eq!(kept(), None);
     }
 
     #[test]
@@ -1744,11 +1914,13 @@ mod tests {
         let path = dir.join("sessions.json");
         remember(&path, &dir, Target::Codex, "s-1").unwrap();
         remember(&path, &dir, Target::Claude, "s-2").unwrap();
-        forget(&path, &dir, Target::Codex).unwrap();
+        forget(&path, &dir, Target::Codex, "s-1").unwrap();
+        // Not one that another run remembered meanwhile.
+        forget(&path, &dir, Target::Claude, "s-1").unwrap();
         let memory = load_memory(&path).unwrap();
         assert!(!memory.contains_key(&memory_key(&dir, Target::Codex)));
         assert_eq!(memory[&memory_key(&dir, Target::Claude)].0, "s-2");
-        forget(&path, &dir, Target::Codex).unwrap();
+        forget(&path, &dir, Target::Codex, "s-1").unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

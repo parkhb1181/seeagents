@@ -968,7 +968,9 @@
     "browse": "Browse…",
     "folderManual": "Enter the folder path directly.",
     "artifactsError": "Couldn’t load recent file changes. {msg}",
-    "artifactsNoMatch": "No files match “{q}”. Clear the filter or enter another filename."
+    "artifactsNoMatch": "No files match “{q}”. Clear the filter or enter another filename.",
+    "artifactsCut": "Showing the {n} most recent of {total} files. Type a file or session name to find the others.",
+    "artifactsPartial": "Too many sessions to read them all: files changed only in the oldest ones may be missing."
   },
   "notices": {
     "title": "While you were away",

@@ -329,6 +329,7 @@ function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (d
         placeholder={t('review.notePlaceholder')}
         onChange={(e) => { setDraft(e.target.value); if (typing) typing.current = e.target.value; }}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) onSave(draft);
           if (e.key === 'Escape') onCancel();
         }}

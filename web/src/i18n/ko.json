@@ -968,7 +968,9 @@
     "browse": "찾아보기",
     "folderManual": "폴더 경로를 직접 입력하세요.",
     "artifactsError": "최근 변경 파일을 불러오지 못했습니다. {msg}",
-    "artifactsNoMatch": "“{q}”에 맞는 파일이 없습니다. 필터를 지우거나 다른 파일 이름을 입력하세요."
+    "artifactsNoMatch": "“{q}”에 맞는 파일이 없습니다. 필터를 지우거나 다른 파일 이름을 입력하세요.",
+    "artifactsCut": "{total}개 중 최근 {n}개만 표시합니다. 나머지는 파일이나 세션 이름을 입력해 찾으세요.",
+    "artifactsPartial": "기록이 많아 다 읽지 못했습니다. 오래된 세션에서만 바뀐 파일은 빠져 있을 수 있습니다."
   },
   "notices": {
     "title": "자리 비운 사이",

@@ -597,7 +597,7 @@ fn read_first_record_with_len(path: &Path, cap: u64) -> Option<(Value, u64)> {
 
 type CodexIdCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(u64, u64)>, String)>;
 
-fn codex_filename_id(path: &Path) -> String {
+pub(crate) fn codex_filename_id(path: &Path) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     if stem.starts_with("rollout-")
         && let Some((prefix, id)) = stem

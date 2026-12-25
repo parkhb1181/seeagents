@@ -4,10 +4,43 @@
 use crate::{board, delegate, mcp, platform, server, updater};
 use std::process::ExitCode;
 
-pub(crate) async fn interruptible<T>(run: impl Future<Output = T>) -> Option<T> {
+/// Run to the end, or drop the run (and the agents it started) when this process is told
+/// to end: Ctrl+C, and on Unix also SIGTERM (a tool's time limit, an MCP host closing)
+/// and SIGHUP (a closed terminal). `Err` is the exit code, 128 plus the signal.
+pub(crate) async fn interruptible<T>(run: impl Future<Output = T>) -> Result<T, u8> {
+    #[cfg(unix)]
+    let (terminate, hang_up) = (signalled(libc::SIGTERM), signalled(libc::SIGHUP));
+    #[cfg(not(unix))]
+    let (terminate, hang_up) = (std::future::pending(), std::future::pending());
     tokio::select! {
-        result = run => Some(result),
-        Ok(()) = tokio::signal::ctrl_c() => None,
+        result = run => Ok(result),
+        Ok(()) = tokio::signal::ctrl_c() => Err(130),
+        () = terminate => Err(143),
+        () = hang_up => Err(129),
+    }
+}
+
+/// Completes when this process gets `signal`, which is listened for from this call on.
+/// One the caller had ignored (`nohup`) stays ignored.
+#[cfg(unix)]
+fn signalled(signal: libc::c_int) -> impl Future<Output = ()> {
+    use tokio::signal::unix::{SignalKind, signal as listen};
+    // SAFETY: only reads the current action into a zeroed struct of its type.
+    let ignored = unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut now) == 0
+            && now.sa_sigaction == libc::SIG_IGN
+    };
+    let listener = (!ignored)
+        .then(|| listen(SignalKind::from_raw(signal)).ok())
+        .flatten();
+    async move {
+        match listener {
+            Some(mut listener) => {
+                listener.recv().await;
+            }
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -38,64 +71,139 @@ pub enum Command<'a> {
     Mcp,
     Version,
     Help,
+    /// A usage error, with the command and the argument it is about.
+    Invalid(String),
+}
+
+/// `--name=value` as name and value, for the options in `names` that take one.
+/// Everything else stays whole.
+fn split_value<'a>(arg: &'a str, names: &[&str]) -> (&'a str, Option<&'a str>) {
+    match arg.split_once('=') {
+        Some((name, value)) if names.contains(&name) => (name, Some(value)),
+        _ => (arg, None),
+    }
+}
+
+/// The value of an option: the part after `=`, else the next argument. Another option
+/// in its place means that the value was left out.
+fn value_of<'a>(
+    name: &str,
+    joined: Option<&'a str>,
+    options: &mut impl Iterator<Item = &'a str>,
+) -> Result<&'a str, String> {
+    joined
+        .or_else(|| options.next())
+        .filter(|value| !value.starts_with('-'))
+        .ok_or_else(|| format!("{name} requires a value"))
+}
+
+fn unknown(arg: &str) -> String {
+    if arg.starts_with('-') {
+        format!("unknown option `{arg}`")
+    } else {
+        format!("unexpected argument `{arg}`")
+    }
+}
+
+/// Arguments that are not blank (an unset shell variable in quotes).
+fn given(args: &[String]) -> impl Iterator<Item = &str> {
+    args.iter()
+        .map(String::as_str)
+        .filter(|a| !a.trim().is_empty())
+}
+
+/// Was one of `names` given to a command that takes nothing else?
+fn flag(args: &[String], names: &[&str]) -> Result<bool, String> {
+    let mut found = false;
+    for arg in given(args) {
+        if !names.contains(&arg) {
+            return Err(unknown(arg));
+        }
+        found = true;
+    }
+    Ok(found)
 }
 
 impl<'a> Command<'a> {
     /// Parse arguments after argv[0]. Each executable owns its default startup path.
     pub fn parse(args: &'a [String]) -> Option<Self> {
         let (name, args) = args.split_first()?;
-        Some(match name.as_str() {
-            "cook" | "status" | "refresh" => {
-                let mut task = None;
-                let mut json = false;
-                let mut lang = None;
-                let mut refresh = name == "refresh";
-                let mut options = args.iter().map(String::as_str).peekable();
-                while let Some(arg) = options.next() {
-                    match arg {
-                        "--task" | "-t" if options.peek().is_some() => task = options.next(),
-                        "--lang" | "-l" if options.peek().is_some() => lang = options.next(),
-                        "--json" => json = true,
-                        "--ko" => lang = Some("ko"),
-                        "--refresh" | "-r" => refresh = true,
-                        _ => {}
-                    }
-                }
-                Self::Cook {
-                    full: name == "status",
-                    json,
-                    refresh,
-                    task,
-                    lang,
-                }
+        let help = args.iter().any(|a| a == "--help" || a == "-h");
+        let command = match name.as_str() {
+            "delegate" => Ok(Self::Delegate(args)),
+            // Lenient: Claude Code takes exit code 2 of a permission hook as a refusal.
+            "approve-hook" => Ok(Self::ApproveHook),
+            "--help" | "-h" | "help" => Ok(Self::Help),
+            "cook" | "status" | "refresh" | "usage" | "open" | "board" | "update" | "skill"
+            | "--mcp" | "mcp" | "--version" | "-V" | "version" | "serve"
+                if help =>
+            {
+                Ok(Self::Help)
             }
-            "usage" => Self::Usage {
-                days: args
-                    .windows(2)
-                    .find(|a| a[0] == "--days")
-                    .and_then(|a| a[1].parse().ok())
-                    .unwrap_or(30),
-                json: args.iter().any(|a| a == "--json"),
-            },
-            "delegate" => Self::Delegate(args),
-            "approve-hook" => Self::ApproveHook,
-            "open" => Self::Open,
-            "board" => Self::Board {
-                all: args.iter().any(|a| a == "--all"),
-            },
-            "update" => Self::Update {
-                check: args.iter().any(|a| a == "--check" || a == "-c"),
-            },
-            "skill" => Self::Skill,
-            "--mcp" | "mcp" => Self::Mcp,
-            "--version" | "-V" | "version" => Self::Version,
-            "--help" | "-h" | "help" => Self::Help,
+            "cook" | "status" | "refresh" => Self::parse_cook(name, args),
+            "usage" => Self::parse_usage(args),
+            "open" => flag(args, &[]).map(|_| Self::Open),
+            "board" => flag(args, &["--all"]).map(|all| Self::Board { all }),
+            "update" => flag(args, &["--check", "-c"]).map(|check| Self::Update { check }),
+            "skill" => flag(args, &[]).map(|_| Self::Skill),
+            "--mcp" | "mcp" => flag(args, &[]).map(|_| Self::Mcp),
+            "--version" | "-V" | "version" => flag(args, &[]).map(|_| Self::Version),
             _ => return None,
+        };
+        Some(command.unwrap_or_else(|problem| Self::Invalid(format!("{name}: {problem}"))))
+    }
+
+    fn parse_cook(name: &str, args: &'a [String]) -> Result<Self, String> {
+        let (mut task, mut lang, mut json) = (None, None, false);
+        let mut refresh = name == "refresh";
+        let mut options = args.iter().map(String::as_str);
+        while let Some(arg) = options.next() {
+            let (option, joined) = split_value(arg, &["--task", "--lang"]);
+            match option {
+                "--task" | "-t" => task = Some(value_of(option, joined, &mut options)?),
+                "--lang" | "-l" => lang = Some(value_of(option, joined, &mut options)?),
+                "--json" => json = true,
+                "--ko" => lang = Some("ko"),
+                "--refresh" | "-r" => refresh = true,
+                _ if arg.trim().is_empty() => {}
+                _ => return Err(unknown(arg)),
+            }
+        }
+        Ok(Self::Cook {
+            full: name == "status",
+            json,
+            refresh,
+            task,
+            lang,
         })
+    }
+
+    fn parse_usage(args: &[String]) -> Result<Self, String> {
+        let (mut days, mut json) = (30, false);
+        let mut options = given(args);
+        while let Some(arg) = options.next() {
+            match split_value(arg, &["--days"]) {
+                ("--days", joined) => {
+                    let value = joined
+                        .or_else(|| options.next())
+                        .ok_or("--days requires a value")?;
+                    days = value
+                        .parse()
+                        .map_err(|_| format!("invalid --days value `{value}`"))?;
+                }
+                ("--json", _) => json = true,
+                _ => return Err(unknown(arg)),
+            }
+        }
+        Ok(Self::Usage { days, json })
     }
 
     pub async fn run(self) -> ExitCode {
         match self {
+            Self::Invalid(problem) => {
+                eprintln!("seeagents {problem}");
+                return ExitCode::from(2);
+            }
             Self::Cook {
                 full,
                 json,
@@ -147,10 +255,10 @@ impl<'a> Command<'a> {
             Self::Skill => skill_guide(),
             Self::Mcp => {
                 load_saved_settings().await;
-                if interruptible(mcp_stdio()).await.is_none() {
+                if let Err(code) = interruptible(mcp_stdio()).await {
                     // Pending runs have dropped. Tokio's blocking stdin read can otherwise
                     // keep the standalone runtime alive until the client closes its pipe.
-                    std::process::exit(130);
+                    std::process::exit(code.into());
                 }
             }
             Self::Version => println!("{}", version_line()),
@@ -164,6 +272,44 @@ impl<'a> Command<'a> {
         }
         ExitCode::SUCCESS
     }
+}
+
+/// Options of `seeagents [serve]`, for both executables. Words are ignored: whatever is
+/// no command has always started the server.
+pub fn server_options(args: &[String]) -> Result<crate::ServerOptions, String> {
+    let env = |name: &str| std::env::var(name).ok();
+    let mut opts = crate::ServerOptions::default();
+    let mut port = None;
+    let mut options = args.iter().map(String::as_str);
+    while let Some(arg) = options.next() {
+        let (option, joined) = split_value(arg, &["--port", "--static-dir", "--data-dir"]);
+        match option {
+            "--port" | "-p" => port = Some(value_of(option, joined, &mut options)?.to_owned()),
+            "--static-dir" => {
+                opts.static_dir = Some(value_of(option, joined, &mut options)?.into());
+            }
+            "--data-dir" => opts.data_dir = Some(value_of(option, joined, &mut options)?.into()),
+            "--no-port-fallback" => opts.port_fallback = false,
+            // Routes only: no account discovery, quota refresh, news or update checks.
+            "--no-background" => opts.background_tasks = false,
+            // The desktop app's login item passes it; the server has no window to hide.
+            "--background" => {}
+            _ if arg.starts_with('-') => return Err(unknown(arg)),
+            _ => {}
+        }
+    }
+    if let Some(raw) = port.or_else(|| env("SEEAGENTS_PORT")) {
+        opts.port = raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid port: {raw}"))?;
+    }
+    if opts.data_dir.is_none() {
+        opts.data_dir = env("SEEAGENTS_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(Into::into);
+    }
+    Ok(opts)
 }
 
 /// The settings saved by the app (custom agent CLI paths, enabled providers) for the
@@ -287,12 +433,13 @@ fn parse_delegate(args: &[String]) -> Result<Option<(delegate::DelegateReq, bool
     while let Some(arg) = options.next() {
         let before_task =
             words.is_empty() || matches!(words.as_slice(), [word] if word.trim() == "-");
+        let (option, joined) = split_value(arg, &["--to", "--cd", "--max-chars", "--timeout"]);
         let mut value = || {
-            options
-                .next()
-                .ok_or_else(|| format!("{arg} requires a value"))
+            joined
+                .or_else(|| options.next())
+                .ok_or_else(|| format!("{option} requires a value"))
         };
-        match arg {
+        match option {
             "--help" | "-h" if before_task => return Ok(None),
             "help" if args.len() == 1 => return Ok(None),
             "--to" | "-t" => {
@@ -354,8 +501,9 @@ pub async fn delegate(args: &[String]) -> ExitCode {
         req.task.clear();
         let _ = std::io::stdin().read_to_string(&mut req.task);
     }
-    let Some(result) = interruptible(delegate::run(req)).await else {
-        return ExitCode::from(130);
+    let result = match interruptible(delegate::run(req)).await {
+        Ok(result) => result,
+        Err(code) => return ExitCode::from(code),
     };
     match result {
         Ok(result) => {
@@ -543,6 +691,94 @@ mod tests {
                 json: true
             })
         );
+    }
+
+    #[test]
+    fn option_values_can_follow_an_equals_sign() {
+        let parse = |line: &'static str| {
+            let args: Vec<String> = delegate_args(line);
+            format!("{:?}", Command::parse(&args))
+        };
+        for (joined, spaced) in [
+            ("usage --days=7", "usage --days 7"),
+            ("cook --task=coding", "cook --task coding"),
+            ("status --lang=ja --json", "status --lang ja --json"),
+        ] {
+            assert_eq!(parse(joined), parse(spaced));
+        }
+        let input = "--to=codex --cd=a=b --max-chars=900 read --timeout=60 this";
+        let (req, _) = parse_delegate(&delegate_args(input)).unwrap().unwrap();
+        assert_eq!(req.to, Some(delegate::Target::Codex));
+        assert_eq!(req.cwd, std::path::Path::new("a=b"));
+        assert_eq!((req.max_chars, req.timeout.as_secs()), (900, 60));
+        assert_eq!(req.task, "read this");
+    }
+
+    #[test]
+    fn unknown_options_and_unreadable_values_are_named() {
+        for (line, named) in [
+            ("usage --days 7d", "`7d`"),
+            ("usage --days=-1", "`-1`"),
+            ("usage --days", "--days"),
+            ("usage --day 7", "`--day`"),
+            ("usage 7", "`7`"),
+            ("cook --taks coding", "`--taks`"),
+            ("cook --task --json", "--task"),
+            ("cook --json=1", "`--json=1`"),
+            ("status --lang", "--lang"),
+            ("board --everything", "`--everything`"),
+            ("update --chek", "`--chek`"),
+            ("open --now", "`--now`"),
+            ("skill -x", "`-x`"),
+            ("version --json", "`--json`"),
+            ("--mcp --port", "`--port`"),
+        ] {
+            let args = delegate_args(line);
+            let Some(Command::Invalid(problem)) = Command::parse(&args) else {
+                panic!("{line} was accepted");
+            };
+            let command = line.split(' ').next().unwrap();
+            assert!(problem.starts_with(&format!("{command}: ")), "{problem}");
+            assert!(problem.contains(named), "{problem}");
+        }
+        for line in ["cook --help", "update -h", "serve --help", "help cook"] {
+            assert_eq!(Command::parse(&delegate_args(line)), Some(Command::Help));
+        }
+        for (line, command) in [
+            ("board --all", Command::Board { all: true }),
+            ("update -c", Command::Update { check: true }),
+            ("approve-hook --any", Command::ApproveHook),
+        ] {
+            assert_eq!(Command::parse(&delegate_args(line)), Some(command));
+        }
+        // An empty variable in quotes is no argument.
+        let blank = ["board".to_owned(), String::new()];
+        assert_eq!(Command::parse(&blank), Some(Command::Board { all: false }));
+    }
+
+    #[test]
+    fn server_options_name_what_they_cannot_read() {
+        for line in [
+            "serve --data-dir",
+            "--data-dir --port 5000",
+            "--static-dir",
+            "serve -p",
+            "--port 80a",
+            "--prot 5000",
+            "serve --no-fallback",
+        ] {
+            assert!(server_options(&delegate_args(line)).is_err(), "{line}");
+        }
+        for line in [
+            "serve --data-dir /tmp/x --port 5000 --no-background",
+            "--data-dir=/tmp/x --port=5000 --no-background --background",
+        ] {
+            let opts = server_options(&delegate_args(line)).unwrap();
+            assert_eq!(opts.data_dir, Some("/tmp/x".into()));
+            assert_eq!((opts.port, opts.background_tasks), (5000, false));
+            assert!(opts.port_fallback);
+        }
+        assert!(server_options(&delegate_args("whatever")).is_ok());
     }
 
     #[test]

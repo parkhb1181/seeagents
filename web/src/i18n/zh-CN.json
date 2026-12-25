@@ -968,7 +968,9 @@
     "browse": "浏览…",
     "folderManual": "请直接输入文件夹路径。",
     "artifactsError": "未能加载最近更改的文件。{msg}",
-    "artifactsNoMatch": "没有与“{q}”匹配的文件。请清空筛选条件或输入其他文件名。"
+    "artifactsNoMatch": "没有与“{q}”匹配的文件。请清空筛选条件或输入其他文件名。",
+    "artifactsCut": "共 {total} 个文件，仅显示最近的 {n} 个。输入文件名或会话名可查找其余文件。",
+    "artifactsPartial": "记录过多，未能全部读取。仅在较早会话中更改的文件可能未列出。"
   },
   "notices": {
     "title": "离开期间",

@@ -52,6 +52,8 @@ pub(crate) struct Light {
     pub(crate) title: String,
     /// Codex subagent rollouts are not sessions of their own.
     pub(crate) subagent: bool,
+    /// Codex: the session that started this subagent.
+    pub(crate) parent: String,
     non_interactive: bool,
 }
 
@@ -132,6 +134,7 @@ fn read_light(kind: LogKind, path: &Path) -> Option<Light> {
         cwd: parsed.cwd,
         title,
         subagent: parsed.codex_subagent,
+        parent: parsed.codex_parent,
         non_interactive: parsed.non_interactive,
     })
 }

@@ -361,7 +361,7 @@ export const Transcript = memo(function Transcript({
         {chapterOpen && <ul className="chapter-list">
           {chapterEntries.map(([key, name]) => <li key={key}>
             {editingChapter === key ? <form onSubmit={e => { e.preventDefault(); if (chapterDraft.trim()) onChapter?.(key, chapterDraft.trim()); setEditingChapter(null); }}>
-              <input aria-label={t('chapter.rename')} value={chapterDraft} onChange={e => setChapterDraft(e.target.value)} autoFocus onKeyDown={e => { if (e.key === 'Escape') setEditingChapter(null); }} />
+              <input aria-label={t('chapter.rename')} value={chapterDraft} onChange={e => setChapterDraft(e.target.value)} autoFocus onKeyDown={e => { if (e.key === 'Escape' && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) setEditingChapter(null); }} />
               <Button type="submit" small disabled={!chapterDraft.trim()}>{t('common.save')}</Button>
             </form> : <>
               <button type="button" className="chapter-link" title={name} onClick={() => { setChapterOpen(false); setJumpFailed(false); setJump(key); }}>{name}</button>

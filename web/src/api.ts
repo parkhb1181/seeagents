@@ -14,7 +14,7 @@ import type {
   PrComment, PushTarget,
   Listening,
   NoticesPage,
-  Artifact,
+  ArtifactPage,
   Extension,
   Schedule,
   ScheduleInput,
@@ -294,7 +294,7 @@ export const api = {
       request<HistoryPage>(`/api/history?q=${enc(q)}&limit=${limit}${past ? '&past=true' : ''}${hideAgentRuns ? '&hide_agent_runs=true' : ''}${folder ? '&folder=' + enc(folder) : ''}`),
   // ── library: search, artifacts, skills and plugins, schedules ──
   search: (q: string, limit = 40, refresh = true) => request<SearchPage>(`/api/search?q=${enc(q)}&limit=${limit}&refresh=${refresh}`),
-  getArtifacts: (days = 14) => request<Artifact[]>(`/api/artifacts?days=${days}`),
+  getArtifacts: (days = 14, q = '') => request<ArtifactPage>(`/api/artifacts?days=${days}&page=true&q=${enc(q)}`),
   getExtensions: () => request<Extension[]>('/api/extensions'),
   nativeTerminal: (provider: string, id: string) =>
     post<{ ticket: string; term: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/native-terminal`),

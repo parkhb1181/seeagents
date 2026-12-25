@@ -527,6 +527,14 @@ export interface Artifact {
   cwd: string;
   at: string;
 }
+/** `GET /api/artifacts?page=true` */
+export interface ArtifactPage {
+  items: Artifact[];
+  /** Matching files before the limit. */
+  total: number;
+  /** Older session records were left out. */
+  partial: boolean;
+}
 
 /** `GET /api/extensions`: a skill or plugin installed for an agent. */
 export interface Extension {

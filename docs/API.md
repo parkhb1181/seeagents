@@ -266,7 +266,7 @@ BoardSession {
   doing, researching,                       // last card line, whether a lookup is in progress
   events: [ { text, kind, file } ],          // newest 6 card lines
   started_at, updated_at,
-  turn_at?: string,                         // when the newest turn started, once it finished or failed
+  turn_at?: string,                         // when the person sent the newest message, once its turn finished or failed; a Codex `!` command is not a message
   age_seconds, elapsed_seconds, tool_calls,
   tokens, own_tokens,                       // TokenUsage; tokens includes subagents, de-duplicated
   context: null | { used, window },         // context tokens in the latest request

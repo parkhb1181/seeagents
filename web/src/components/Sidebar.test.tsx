@@ -1,5 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { FolderHeading } from './FolderHeading';
 import { Sidebar } from './Sidebar';
 import { buildBoard } from '../mock/fixtures';
 import { allSessions, sessionKey } from '../lib/status';
@@ -38,6 +40,61 @@ describe('sidebar archive section', () => {
       expect(html).not.toContain('data-session-key="codex:old"');
     }
     mock.meta = {};
+  });
+});
+
+describe('folded projects', () => {
+  const store = new Map<string, string>();
+  const KEY = 'seeagents.sidebar.closed';
+  let view: ReactTestRenderer | undefined;
+  const sessions = allSessions(buildBoard()).slice(0, 1);
+  const open = () => act(async () => {
+    view = create(<Sidebar open narrow={false} onToggle={vi.fn()} sessions={sessions} loading={false}
+      paneNumbers={new Map()} focusedKey={null} focusNo={1} canSplit hiddenDone={0}
+      searchRef={{ current: null }} onOpen={vi.fn()} onOpenNew={vi.fn()} onOpenWindow={vi.fn()}
+      onDragStart={vi.fn()} libraryView={null} onNewSession={vi.fn()} onPalette={vi.fn()} onLibrary={vi.fn()} />);
+  });
+  const close = () => act(async () => { view?.unmount(); view = undefined; });
+  const heading = () => view!.root.findByType(FolderHeading);
+  beforeEach(() => {
+    store.clear();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { setInterval, clearInterval, setTimeout, clearTimeout }));
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { activeElement: null }));
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => { store.set(key, value); },
+      removeItem: (key: string) => { store.delete(key); },
+    });
+  });
+  afterEach(async () => { await close(); vi.unstubAllGlobals(); });
+
+  it('stay folded when the sidebar comes back, until they are unfolded', async () => {
+    await open();
+    expect(heading().props.open).toBe(true);
+    await act(async () => heading().props.onToggle());
+    expect(heading().props.open).toBe(false);
+    await close();
+    await open();
+    expect(heading().props.open).toBe(false);
+    await act(async () => heading().props.onToggle());
+    await close();
+    await open();
+    expect(heading().props.open).toBe(true);
+  });
+
+  it('do not pile up for folders that are gone, and a damaged list folds nothing', async () => {
+    store.set(KEY, JSON.stringify(Array.from({ length: 500 }, (_, i) => `project:/gone/${i}`)));
+    await open();
+    await act(async () => heading().props.onToggle());
+    const saved = JSON.parse(store.get(KEY)!) as string[];
+    expect(saved).toHaveLength(200);
+    expect(saved.at(-1)).toBe(heading().props.folderKey);
+    await close();
+    store.set(KEY, '{broken');
+    await open();
+    expect(heading().props.open).toBe(true);
   });
 });
 

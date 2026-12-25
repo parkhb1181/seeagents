@@ -1390,6 +1390,7 @@
 .tx-inner > .tx-error,
 .tx-inner > .tx-note,
 .tx-inner > .tx-cmds,
+.tx-inner > .tx-activity-one,
 .tx-inner > .tx-files {
   content-visibility: auto;
   contain-intrinsic-block-size: auto 120px;
@@ -1559,7 +1560,7 @@
 .tx-web {
   min-width: 0;
 }
-.tx-inner > .tx-web {
+.tx-inner > .tx-activity-one {
   contain-intrinsic-block-size: auto 28px;
 }
 .tx-web-toggle {

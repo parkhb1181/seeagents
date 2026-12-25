@@ -1126,6 +1126,7 @@
     "perDay": "Tokens per day",
     "byModel": "Model",
     "byProject": "Project",
+    "others": "Other ({n})",
     "empty": "No usage yet",
     "emptyBody": "Sessions in this range will show up here."
   },

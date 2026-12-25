@@ -103,16 +103,30 @@ function CurrentQuotaSection() {
   );
 }
 
+const TABLE_ROWS = 12;
+
+/** The largest groups, and all the others as one sum so that a table adds up to the total. */
+function topGroups(rows: UsageRow[], key: (r: UsageRow) => string) {
+  const all = group(rows, key);
+  const list = all.slice(0, TABLE_ROWS);
+  const top = new Set(list.map(([name]) => name));
+  return { list, hidden: all.length - list.length, others: group(rows.filter(r => !top.has(key(r))), () => '')[0]?.[1] };
+}
+
 export function UsageTables({ rows, money, mask }: { rows: UsageRow[]; money: Intl.NumberFormat; mask: boolean }) {
   const { t, lang } = useT();
-  const models = useMemo(() => group(rows, r => r.model), [rows]);
-  const projects = useMemo(() => group(rows, r => r.project), [rows]);
+  const models = useMemo(() => topGroups(rows, r => r.model), [rows]);
+  const projects = useMemo(() => topGroups(rows, r => r.project), [rows]);
+  const numbers = (e: ReturnType<typeof group>[number][1]) => <>
+    <td>{compact(e.tokens, lang)}</td>
+    <td title={e.estimated ? t("quota.estimated") : e.custom ? t("quota.custom") : undefined}>{e.estimated ? "≈ " : ""}{e.priced ? money.format(e.cost) : e.cost > 0 ? `${money.format(e.cost)}+` : '—'}</td>
+  </>;
   return (
     <div className="usage-tables">
       {[
-        { title: t('usage.byModel'), list: models, project: false },
-        { title: t('usage.byProject'), list: projects, project: true },
-      ].map(({ title, list, project }) => (
+        { title: t('usage.byModel'), ...models, project: false },
+        { title: t('usage.byProject'), ...projects, project: true },
+      ].map(({ title, list, hidden, others, project }) => (
         <div key={title} className="usage-table-card">
           <table className="usage-table">
             <caption>{title}</caption>
@@ -124,13 +138,13 @@ export function UsageTables({ rows, money, mask }: { rows: UsageRow[]; money: In
               </tr>
             </thead>
             <tbody>
-              {list.slice(0, 12).map(([name, e]) => (
+              {list.map(([name, e]) => (
                 <tr key={name}>
                   <td title={project ? maskEmails(name, mask) : undefined}>{project ? maskEmails(projectFolderName(name), mask) : name}</td>
-                  <td>{compact(e.tokens, lang)}</td>
-                  <td title={e.estimated ? t("quota.estimated") : e.custom ? t("quota.custom") : undefined}>{e.estimated ? "≈ " : ""}{e.priced ? money.format(e.cost) : e.cost > 0 ? `${money.format(e.cost)}+` : '—'}</td>
+                  {numbers(e)}
                 </tr>
               ))}
+              {others && <tr><td>{t('usage.others', { n: hidden })}</td>{numbers(others)}</tr>}
             </tbody>
           </table>
         </div>

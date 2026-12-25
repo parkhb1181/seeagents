@@ -29,7 +29,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Handing a conversation to another agent shows the folder, branch and number of uncommitted files first.
 - After a Claude turn, a likely next message is offered above the message box (Tab puts it in the box).
 - `Ctrl`/`Cmd`+`Shift`+`J` also opens the next session waiting for an answer; the command palette lists it too.
-- List prices and context windows for Claude Opus 5.6, Claude Sonnet 5.6 and GPT-6.3 Astra.
+- List prices and context windows for Claude Opus 5.6, Claude Sonnet 5.6 and GPT-6.3 Astra. Claude cache writes kept for an hour count at their own, higher price.
 
 ### Changed
 - The app comes with the licence texts of the software it is built with (`THIRD-PARTY-NOTICES.txt`).

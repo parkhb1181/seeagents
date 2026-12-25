@@ -14,7 +14,7 @@ import type { ChatEvent, ProviderKind } from '../types';
 import { RichText, Skeleton } from './ui';
 import { MaskedContent } from './MaskedContent';
 import type { RecapTarget } from '../lib/returnSummary';
-import { RecapTargetContext, ActivityGroup, transcriptRows, BlockView, TranscriptProviderContext, type PromptActions } from './TranscriptBlocks';
+import { RecapTargetContext, OpenActivities, OpenActivitiesContext, ActivityGroup, transcriptRows, BlockView, TranscriptProviderContext, type PromptActions } from './TranscriptBlocks';
 import type { SessionEventsState } from './sessionEvents';
 import { LiveTail } from './LiveTail';
 import { followsScroll, nearBottom, readScrollGeometry, scrollLayoutChanged, scrollToEnd } from '../lib/transcriptScroll';
@@ -186,6 +186,7 @@ export const Transcript = memo(function Transcript({
   );
 
   const rows = useMemo(() => changesOnly ? blocks : transcriptRows(blocks), [blocks, changesOnly]);
+  const [openActivities] = useState(() => new OpenActivities());
 
   const pin = useCallback(() => {
     const el = box.current;
@@ -334,7 +335,7 @@ export const Transcript = memo(function Transcript({
 
   useLayoutEffect(() => {
     if (!reveal || changesOnly) return;
-    const group = ownElement(inner.current, `[data-block-key="${CSS.escape(reveal.block)}"]:not(.tx-activity)`);
+    const group = ownElement(inner.current, `[data-block-key="${CSS.escape(reveal.block)}"]:not(.tx-activity, .tx-activity-one)`);
     if (!group) return;
     const target = (reveal.item ? group.querySelector<HTMLElement>(`[data-recap-item="${CSS.escape(reveal.item)}"]`) :
       reveal.file ? group.querySelector<HTMLElement>(`[data-recap-file="${CSS.escape(reveal.file)}"]`) : null) ?? group;
@@ -372,7 +373,7 @@ export const Transcript = memo(function Transcript({
       </div>}
       {jump && !changesOnly && <LoadingMessage className="small muted chapter-status" />}
       {jumpFailed && !changesOnly && <p className="small inline-error chapter-status" role="alert">{t('chapter.missing')}</p>}
-      <EarlierScrollAnchor box={box} inner={inner} stick={stick} revision={state.earlierRevision} onRestored={recordScroll}>
+      <EarlierScrollAnchor box={box} inner={inner} stick={stick} revision={state.earlierRevision} rows={rows} onRestored={recordScroll}>
       <div ref={box} className="tx" data-following={following} onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
         <div ref={inner} className="tx-inner">
           {history}
@@ -398,7 +399,7 @@ export const Transcript = memo(function Transcript({
           )}
           {empty && !history && !state.error && (changesOnly || !state.hasOlder) && <p className="muted">{changesOnly ? t(state.hasOlder ? 'tx.noLoadedChanges' : 'tx.noChanges') : t(onChapter ? 'tx.emptyBookmark' : 'tx.empty')}</p>}
           {/* No longer shared with this phone: a reply it was following goes too. */}
-          {!state.notShared && <RecapTargetContext.Provider value={reveal}>
+          {!state.notShared && <RecapTargetContext.Provider value={reveal}><OpenActivitiesContext.Provider value={openActivities}>
             <LiveTail
               feed={feed}
               blocks={allBlocks}
@@ -415,10 +416,10 @@ export const Transcript = memo(function Transcript({
               {rows.map(b => Array.isArray(b) ? (
                 <ActivityGroup key={b[0].key} blocks={b} active={live || state.activeRun} />
               ) : (
-                <BlockView key={b.key} block={b} readMore={state.readMore} actions={b === blocks[lastUser] ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} webActive={b.kind === 'web' && (live || state.activeRun)} />
+                <BlockView key={b.key} block={b} readMore={state.readMore} actions={b === blocks[lastUser] ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} />
               ))}
             </LiveTail>
-          </RecapTargetContext.Provider>}
+          </OpenActivitiesContext.Provider></RecapTargetContext.Provider>}
           {/* Always laid out (hidden when idle), so a turn starting or stopping does not
               move the conversation. */}
           {!changesOnly && (working ? (

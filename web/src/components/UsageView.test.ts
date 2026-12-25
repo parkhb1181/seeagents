@@ -219,6 +219,25 @@ it('shortens project labels for both path separators without merging same-named 
   expect(html).not.toContain('>/Users/demo/work/repo<');
 });
 
+it('sums the rows after the twelfth in a last row, in every language', () => {
+  const rows = Array.from({ length: 15 }, (_, i) => ({ ...row, project: `/work/p${i}`, input: 10_000 - i * 100,
+    cost: i === 14 ? null : 1, price_source: i === 13 ? 'estimate' : 'list' })) as UsageRow[];
+  const table = (list: UsageRow[], lang: typeof LANGS[number] = 'en') => {
+    const t: TFn = (key, params) => translate(lang, key, params);
+    const html = renderToStaticMarkup(createElement(I18nContext.Provider, { value: { lang, t } }, createElement(UsageTables, {
+      rows: list, money: new Intl.NumberFormat('en', { style: 'currency', currency: 'USD' }), mask: false,
+    })));
+    return html.slice(html.lastIndexOf('<tbody>')).match(/<tr>.*?<\/tr>/g)!;
+  };
+  expect(table(rows.slice(0, 12))).toHaveLength(12);
+  const shown = table(rows);
+  expect(shown).toHaveLength(13);
+  // Three projects of 8,890, 8,790 and 8,690 tokens; one has an estimated price, one has none.
+  expect(shown[12]).toMatch(/<td>Other \(3\)<\/td><td>26\.4K<\/td><td[^>]*>≈ \$2\.00\+<\/td>/);
+  for (const lang of LANGS) expect(table(rows, lang)[12]).toContain(translate(lang, 'usage.others', { n: 3 }));
+  expect(new Set(LANGS.map(lang => translate(lang, 'usage.others', { n: 3 }))).size).toBe(LANGS.length);
+});
+
 it.each([false, true])('rolls unchanged usage past local midnight (hidden: %s)', async hidden => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date(2026, 11, 25, 23, 59, 50));

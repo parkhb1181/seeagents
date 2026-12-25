@@ -1126,6 +1126,7 @@
     "perDay": "每日词元用量",
     "byModel": "模型",
     "byProject": "项目",
+    "others": "其他 {n} 项",
     "empty": "还没有用量",
     "emptyBody": "这个时间范围内的会话会显示在这里。"
   },

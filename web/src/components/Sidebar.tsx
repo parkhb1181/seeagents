@@ -29,12 +29,24 @@ import { errorText } from '../lib/apiError';
 
 const SUBS_OPEN_KEY = 'seeagents.sidebar.subsOpen';
 
-function readSubsOpen(): Set<string> {
+const CLOSED_KEY = 'seeagents.sidebar.closed';
+/** Folded projects remembered, the latest ones: folders that are gone drop out in time. */
+const CLOSED_MAX = 200;
+
+function readKeys(name: string): Set<string> {
   try {
-    const raw = JSON.parse(localStorage.getItem(SUBS_OPEN_KEY) ?? '[]') as unknown;
+    const raw = JSON.parse(localStorage.getItem(name) ?? '[]') as unknown;
     return new Set(Array.isArray(raw) ? raw.filter((k): k is string => typeof k === 'string') : []);
   } catch {
     return new Set();
+  }
+}
+
+function saveKeys(name: string, keys: Set<string>) {
+  try {
+    localStorage.setItem(name, JSON.stringify([...keys]));
+  } catch {
+    /* Storage may be unavailable; the choice still holds for this page. */
   }
 }
 
@@ -128,18 +140,20 @@ export const Sidebar = memo(function Sidebar({
   const searching = deferredQuery.trim() !== '';
   const runLimit = (key: string) => limits[key] ?? (searching ? ROW_PAGE : 0);
 
-  const [closed, setClosed] = useState<Set<string>>(() => new Set());
+  const [closed, setClosed] = useState<Set<string>>(() => readKeys(CLOSED_KEY));
   const [showArchived, setShowArchived] = useState(false);
   const archiveToggleRef = useRef<HTMLButtonElement>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [trashing, setTrashing] = useState<BoardSession | null>(null);
   const [trashError, setTrashError] = useState<string | null>(null);
-  const [subsOpen, setSubsOpen] = useState<Set<string>>(readSubsOpen);
+  const [subsOpen, setSubsOpen] = useState<Set<string>>(() => readKeys(SUBS_OPEN_KEY));
   const toggleGroup = (key: string) =>
     setClosed((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      const keys = new Set(prev);
+      if (keys.has(key)) keys.delete(key);
+      else keys.add(key);
+      const next = new Set([...keys].slice(-CLOSED_MAX));
+      saveKeys(CLOSED_KEY, next);
       return next;
     });
   // One request at a time; its outcome only shows in the dialog it was asked from.
@@ -307,11 +321,7 @@ export const Sidebar = memo(function Sidebar({
           const next = new Set(prev);
           if (next.has(key)) next.delete(key);
           else next.add(key);
-          try {
-            localStorage.setItem(SUBS_OPEN_KEY, JSON.stringify([...next]));
-          } catch {
-            /* Storage may be unavailable; the choice still holds for this page. */
-          }
+          saveKeys(SUBS_OPEN_KEY, next);
           return next;
         }),
     }),

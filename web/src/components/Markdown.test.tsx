@@ -26,6 +26,8 @@ describe('markdown links', () => {
     for (const [text, url, rest] of cases) for (const part of [...link(url), rest]) expect(html(text), text).toContain(part);
     expect(html('www.host.dev에서')).toContain('href="http://www.host.dev"');
     expect(html('https://host.dev/wiki/한국어 참고')).toContain('>https://host.dev/wiki/한국어</a>');
+    expect(html('https://host.dev/wiki/C언어 참고')).toContain('>https://host.dev/wiki/C언어</a>');
+    for (const rest of ['', '.', '에서', ' 참고']) expect(html(`폴더 https://host.dev/src/__tests__${rest}`), rest).toContain('>https://host.dev/src/__tests__</a>' + rest);
     // Written as a link, or as code: left as it is.
     expect(html('[https://host.dev/a를](https://host.dev/a를)')).toContain('>https://host.dev/a를</a>');
     expect(html('<https://host.dev/a를>')).toContain('>https://host.dev/a를</a>');

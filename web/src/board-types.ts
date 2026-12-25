@@ -105,6 +105,8 @@ export interface BoardSession {
   subagents: SubagentSummary[];
   subagent_counts: StatusCounts;
   orphan_subagent: boolean;
+  /** Set for a phone: the work screen of the desktop does not list it. */
+  unlisted?: boolean;
   non_interactive?: boolean;
   /** Stopped on a usage limit (`reset_at` when the error said). */
   limit?: { reset_at: string | null };
@@ -500,6 +502,13 @@ export interface NoticesPage {
   last: number;
 }
 
+/** One message of a session, by its key (`offset:index`) in the transcript. */
+export interface MessageTarget {
+  /** `provider:id` */
+  session: string;
+  message: string;
+}
+
 /** `GET /api/search`: sessions whose messages contain every word of the query. */
 export interface SearchHit {
   provider: BoardProvider;
@@ -510,10 +519,14 @@ export interface SearchHit {
   role: 'user' | 'assistant';
   snippet: string;
   matches: number;
+  /** The first of them by its key (`offset:index`) in the transcript, when it is known. */
+  message?: string;
 }
 export interface SearchPage {
   hits: SearchHit[];
   partial: boolean;
+  /** More sessions match than were asked for. */
+  more?: boolean;
   indexing?: boolean;
 }
 

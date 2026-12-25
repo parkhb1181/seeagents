@@ -18,43 +18,56 @@ const SKIP_HOSTS = /(^|\.)(example\.(com|org|net)|example)$/i;
 /** Letters of languages that write on right behind an address, and full-width punctuation. */
 const LETTER = '[\\p{Script=Hangul}\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}ー]';
 const WIDE = '[\\u3001-\\u3003\\u3008-\\u3011\\u3014-\\u301b\\uff01-\\uff0f\\uff1a-\\uff20\\uff3b-\\uff3d\\uff5b-\\uff65·…“”‘’]';
+/** Full-width brackets and quotes, each opening one before its closing one. */
+const PAIRS = '（）「」『』【】《》〈〉“”‘’';
 /** Where a sentence may go on: bold or struck text closes, or such a letter or mark follows. */
-const JOINT_RE = new RegExp(`(?:\\*+|__|~~)(?=${LETTER}|${WIDE})|(?<=[A-Za-z0-9)])(?=${LETTER})|(?<=[A-Za-z0-9/)])(?=${WIDE})`, 'gu');
+const JOINT_RE = new RegExp(`[*_~]+(?=${LETTER}|${WIDE})|(?<=[A-Za-z0-9)]|__)(?=${LETTER})|(?<=[A-Za-z0-9/)]|__)(?=${WIDE})|(?<=${LETTER}|[）」』】》〉”’])(?=[、。，；）」』】》〉”’])`, 'gu');
 const LETTER_RE = new RegExp(LETTER, 'u');
-/** The letters are a part of the path: `/2024년/보고서`, `/12장.pdf`. */
-const PATH_GOES_ON_RE = new RegExp(`^${LETTER}+(?:[/?#&=%_-]|\\.[a-z0-9])`, 'iu');
-/** Behind a query or `#…` only a particle ends it: `?q=react한글` is what is looked for. */
-const PARTICLE_RE = /^(?:에서|에|으로|로|을|를|은|는|이|가|와|과|의|도|입니다|を|で|に|は|が|へ|から)[^\p{L}\p{N}]*$/u;
+/** In a path, a query or behind `#…` only a particle ends it: `/wiki/C언어` and `?q=react한글` are what is looked for. */
+const PARTICLE_RE = new RegExp(`^(?:에서(?:는|도)?|에(?:는|도)?|으?로(?:는|도)?|까지|부터|을|를|은|는|이|가|와|과|의|도|입니다|이고|이며|を|で|では|です|に|には|は|が|へ|の|と|も|から|まで)(?:[^\\p{L}\\p{N}]*$|${WIDE})`, 'u');
 /** `test한국.kr` is a host name of its own. */
 const HOST_GOES_ON_RE = new RegExp(`^${LETTER}+[^/?#:]*\\.[\\p{L}]`, 'u');
 
 const count = (text: string, mark: string) => text.split(mark).length - 1;
 
 /** The address at the start of `raw` (no spaces), without what belongs to the sentence:
- * punctuation, closing emphasis, and letters such as the Korean `에서` right behind it. */
-export function trimAddress(raw: string): string {
+ * punctuation, closing emphasis, and letters such as the Korean `에서` right behind it.
+ * `before` is the text in front of it: closing marks go only when the same ones stand there. */
+export function trimAddress(raw: string, before = ''): string {
   let u = raw;
   const host = /^https?:\/\//i.exec(raw)?.[0].length ?? 0;
+  const inPath = (head: string) => /[/?#]/.test(head.slice(host));
+  let closing = [.../[*_~]*$/.exec(before)![0]].reverse().join('');
   for (const m of raw.matchAll(JOINT_RE)) {
-    const head = raw.slice(0, m.index);
+    let head = raw.slice(0, m.index);
     const rest = raw.slice(m.index);
-    // Emphasis and punctuation end it anywhere; letters only where they do not read as its own.
-    if (LETTER_RE.test(rest[0])) {
-      const place = head.slice(host);
+    if (m[0]) {
+      // No mark is a part of a host or a port; in a path it is, unless it closes one before the address.
+      if (inPath(head)) {
+        if (!closing || !m[0].endsWith(closing)) continue;
+        head += m[0].slice(0, -closing.length);
+        closing = '';
+      } else if (/^_(?!_)/.test(m[0]) && m[0] !== closing) continue;
+    } else if (LETTER_RE.test(rest[0])) {
       if (count(head, '(') > count(head, ')')) continue;
-      if (/[?#]/.test(place)) { if (!PARTICLE_RE.test(rest)) continue; }
-      else if (place.includes('/')) { if (LETTER_RE.test(place.slice(place.lastIndexOf('/'))) || PATH_GOES_ON_RE.test(rest)) continue; }
-      else if (!/:\d+$/.test(place) && HOST_GOES_ON_RE.test(rest)) continue;
+      if (inPath(head) ? !PARTICLE_RE.test(rest) : !/:\d+$/.test(head) && HOST_GOES_ON_RE.test(rest)) continue;
+    } else {
+      const pair = PAIRS.indexOf(rest[0]);
+      if (pair % 2 === 1 && count(head, PAIRS[pair - 1]) > count(head, rest[0])) continue;
     }
     u = head;
     break;
   }
   for (;;) {
-    const before = u;
-    u = u.replace(/[.,;:!?…*_~。、，．！？：；」』】》〉”’]+$/u, '');
+    const last = u;
+    u = u.replace(inPath(u) ? /[.,;:!?…。、，．！？：；」』】》〉”’]+$/u : /[.,;:!?…*_~。、，．！？：；」』】》〉”’]+$/u, '');
+    if (closing && u.endsWith(closing)) {
+      u = u.slice(0, -closing.length);
+      closing = '';
+    }
     // Unbalanced closing parenthesis from "(see https://x.y/z)".
     for (const [open, close] of ['()', '（）']) if (u.endsWith(close) && count(u, open) < count(u, close)) u = u.slice(0, -1);
-    if (u === before) break;
+    if (u === last) break;
   }
   // "put http://를 in front": only a word follows the scheme.
   const name = u.slice(host).split(/[/?#:]/)[0];
@@ -65,8 +78,11 @@ export function trimAddress(raw: string): string {
 export function findLinks(text: string, max = 4): FoundLink[] {
   const out: FoundLink[] = [];
   const seen = new Set<string>();
-  const add = (raw: string) => {
-    const candidate = trimAddress(raw);
+  const add = (raw: string, at: number, end: number) => {
+    const before = text.slice(Math.max(0, at - 8), at);
+    // `[text](address)` and `<address>` say where it ends.
+    const written = /\]\($/.test(before) ? /[)\s]/.test(text[end] ?? '') : before.endsWith('<') && text[end] === '>';
+    const candidate = written ? raw : trimAddress(raw, before);
     let parsed: URL;
     try {
       parsed = new URL(candidate);
@@ -88,13 +104,13 @@ export function findLinks(text: string, max = 4): FoundLink[] {
     out.push({ url, label: label.length > 48 ? `${label.slice(0, 47)}…` : label, local });
   };
   // Skip fenced code blocks' contents? No: dev servers print their address inside them.
-  const hits: { at: number; raw: string }[] = [];
-  for (const m of text.matchAll(URL_RE)) hits.push({ at: m.index ?? 0, raw: m[0] });
-  for (const m of text.matchAll(BARE_LOCAL_RE)) hits.push({ at: m.index ?? 0, raw: `http://${m[0]}` });
+  const hits: { at: number; end: number; raw: string }[] = [];
+  for (const m of text.matchAll(URL_RE)) hits.push({ at: m.index, end: m.index + m[0].length, raw: m[0] });
+  for (const m of text.matchAll(BARE_LOCAL_RE)) hits.push({ at: m.index, end: m.index + m[0].length, raw: `http://${m[0]}` });
   hits.sort((a, b) => a.at - b.at);
   for (const h of hits) {
     if (out.length >= max) break;
-    add(h.raw);
+    add(h.raw, h.at, h.end);
   }
   return out;
 }

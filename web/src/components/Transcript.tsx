@@ -1,6 +1,6 @@
 import { InlineError, LoadingMessage, Button, IconButton } from './common';
 import type { RewindTarget } from '../lib/checkpoints';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { createContext, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ArrowDown, Bookmark, X, ChevronDown, Pencil } from 'lucide-react';
 import { useT, type TKey } from '../i18n';
 import { commandKind } from '../lib/commandSummary';
@@ -20,6 +20,9 @@ import { LiveTail } from './LiveTail';
 import { followsScroll, nearBottom, readScrollGeometry, scrollLayoutChanged, scrollToEnd } from '../lib/transcriptScroll';
 import { EarlierScrollAnchor, shouldLoadEarlier } from './transcriptScroll';
 import './provider-transcript.css';
+
+/** Scrolls to a message on the page: for the earlier parts shown above a session. */
+export const ShowMessageContext = createContext<(message: HTMLElement) => void>(() => {});
 
 const noop = () => {};
 const NO_PENDING: Pending[] = [];
@@ -115,6 +118,8 @@ export const Transcript = memo(function Transcript({
   live,
   changesOnly,
   reveal = null, history,
+  jumpTo = null,
+  onJumped = noop,
   pending: outbox = NO_PENDING,
   sendRevision = 0,
   feed = null,
@@ -134,6 +139,9 @@ export const Transcript = memo(function Transcript({
   changesOnly: boolean;
   reveal?: RecapTarget | null;
   history?: React.ReactNode;
+  /** The message to open at (its key), found by a search. One that is gone leaves the view as it is. */
+  jumpTo?: string | null;
+  onJumped?: () => void;
   /** This session's sent messages the transcript does not show yet. */
   pending?: Pending[];
   /** A local send or retry explicitly returns the reader to the latest message. */
@@ -288,20 +296,29 @@ export const Transcript = memo(function Transcript({
   const [chapterDraft, setChapterDraft] = useState('');
   const [jump, setJump] = useState<string | null>(null);
   const [jumpFailed, setJumpFailed] = useState(false);
+  const wanted = jump ?? jumpTo;
+  const showMessage = useCallback((message: HTMLElement) => {
+    stick.current = false;
+    setFollowing(false);
+    message.focus({ preventScroll: true });
+    message.scrollIntoView({ block: 'start' });
+    // A library page may still cover this: its place is restored when that closes.
+    recordScroll();
+  }, [recordScroll]);
   // Check on scroll, resize, and each committed cursor (including empty pages
   // and a short transcript that doesn't have a scrollbar). On phones, pace
   // automatic scans through sparse history to leave room for relay polling.
   const autoTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const checkEarlier = useCallback(() => {
     const el = box.current;
-    if (!el || working && stick.current && blocks.length > 0 || !shouldLoadEarlier(el, state, Boolean(jump && !changesOnly))) return;
+    if (!el || working && stick.current && blocks.length > 0 || !shouldLoadEarlier(el, state, Boolean(wanted && !changesOnly))) return;
     if (autoTimer.current !== undefined) return;
     const delay = phoneMode() ? Math.max(0, 2000 - (Date.now() - lastEarlier.current)) : 0;
     autoTimer.current = setTimeout(() => {
       autoTimer.current = undefined;
-      if (box.current && !(working && stick.current && blocks.length > 0) && shouldLoadEarlier(box.current, state, Boolean(jump && !changesOnly))) loadEarlier();
+      if (box.current && !(working && stick.current && blocks.length > 0) && shouldLoadEarlier(box.current, state, Boolean(wanted && !changesOnly))) loadEarlier();
     }, delay);
-  }, [state, jump, changesOnly, loadEarlier, working, blocks.length]);
+  }, [state, wanted, changesOnly, loadEarlier, working, blocks.length]);
   const checkEarlierRef = useRef(checkEarlier);
   checkEarlierRef.current = checkEarlier;
   useEffect(() => {
@@ -314,15 +331,16 @@ export const Transcript = memo(function Transcript({
   const chapterEntries = Object.entries(chapters ?? {}).filter((entry): entry is [string, string] => Boolean(entry[1]))
     .sort(([a], [b]) => Number(a.split(':')[0]) - Number(b.split(':')[0]) || Number(a.split(':')[1]) - Number(b.split(':')[1]));
   useLayoutEffect(() => {
-    if (!jump || changesOnly || !state.synced || state.loading) return;
-    const el = box.current;
-    const target = ownElement(inner.current, `[data-message-key="${CSS.escape(jump)}"]`);
-    if (target && el) {
-      stick.current = false;
-      setFollowing(false);
-      target.focus({ preventScroll: true });
-      target.scrollIntoView({ block: 'start' });
-      setJump(null);
+    if (!wanted || changesOnly || !state.synced || state.loading) return;
+    const target = ownElement(inner.current, `[data-message-key="${CSS.escape(wanted)}"]`);
+    if (target && box.current) {
+      showMessage(target);
+      if (jump) setJump(null);
+      else onJumped();
+    } else if (!jump) {
+      // The log may have changed since the search read it: once the place it was at is loaded, it is gone.
+      if (state.older === 'error' || !state.hasOlder || (state.nextBefore ?? Infinity) <= Number(wanted.split(':')[0])) onJumped();
+      else if (state.older === 'idle') state.loadEarlier();
     } else if (state.older === 'error' || !state.hasOlder) {
       chapterToggle.current?.focus();
       setJumpFailed(true);
@@ -331,7 +349,7 @@ export const Transcript = memo(function Transcript({
       stick.current = false;
       state.loadEarlier();
     }
-  }, [jump, blocks, changesOnly, state.older, state.hasOlder, state.loadEarlier, state.synced, state.loading]);
+  }, [jump, wanted, showMessage, onJumped, blocks, changesOnly, state.older, state.hasOlder, state.nextBefore, state.loadEarlier, state.synced, state.loading]);
 
   useLayoutEffect(() => {
     if (!reveal || changesOnly) return;
@@ -371,12 +389,12 @@ export const Transcript = memo(function Transcript({
           </li>)}
         </ul>}
       </div>}
-      {jump && !changesOnly && <LoadingMessage className="small muted chapter-status" />}
+      {wanted && !changesOnly && <LoadingMessage className="small muted chapter-status" />}
       {jumpFailed && !changesOnly && <p className="small inline-error chapter-status" role="alert">{t('chapter.missing')}</p>}
       <EarlierScrollAnchor box={box} inner={inner} stick={stick} revision={state.earlierRevision} rows={rows} onRestored={recordScroll}>
       <div ref={box} className="tx" data-following={following} onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
         <div ref={inner} className="tx-inner">
-          {history}
+          <ShowMessageContext.Provider value={showMessage}>{history}</ShowMessageContext.Provider>
           {state.hasOlder && (
             <Button type="button" small className="tx-earlier" disabled={state.older === 'loading'} aria-busy={state.older === 'loading'} aria-live="polite" onClick={loadEarlier}>
               {state.older === 'loading' ? t('common.loading') : t('tx.loadEarlier')}

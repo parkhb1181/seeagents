@@ -495,6 +495,16 @@ fn handoff_history(
     events
 }
 
+/// The title a conversation goes by on the board, which knows the user's own names and the
+/// kept title; the kept one alone while the board has only the name of the agent.
+fn title_now(provider: &str, shown: &str, incoming: Option<&Link>) -> String {
+    let nameless = shown.trim().is_empty() || shown == crate::board::agent_name(provider);
+    match incoming.and_then(title_in).filter(|_| nameless) {
+        Some(kept) => kept,
+        None => capped(shown, 180),
+    }
+}
+
 fn context(
     req: &SwitchReq,
     canonical: &str,
@@ -532,11 +542,8 @@ fn context(
     let events = handoff_history(source, links, |segment, before| {
         crate::board::session_events(slug(segment.provider), &segment.id, before, 120)
     });
-    let title = links
-        .iter()
-        .find(|l| l.to == *source)
-        .map(|l| l.title.clone())
-        .unwrap_or_else(|| capped(&row.title, 180));
+    let incoming = links.iter().find(|l| l.to == *source);
+    let title = title_now(row.provider, &row.title, incoming);
     let prompt = brief(&events, &cwd.to_string_lossy(), marker)?;
     Ok((title, cwd, prompt))
 }
@@ -747,6 +754,153 @@ mod tests {
         let links = load(dir.path()).unwrap();
         assert_eq!(links.len(), 1);
         assert!(links[0].pending);
+    }
+
+    /// Switched again, it keeps the name it goes by now: the user's own, or the kept title,
+    /// never one an agent made up.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_switch_takes_the_title_of_that_moment() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        use serde_json::json;
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let data = crate::store::default_data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        let _ = sessions::owned::registry::init(&data);
+        let work = home.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let log = |path: PathBuf, rows: &[serde_json::Value]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
+            std::fs::write(path, text).unwrap();
+        };
+        let said = |id: &str| match id {
+            // What such a log starts with does not lead to the link.
+            "unread" | "agy" | "agy-renamed" => "Something else".to_owned(),
+            _ => format!("[SeeAgents handoff m-{id}]\nold"),
+        };
+        for id in ["kept", "renamed", "unread"] {
+            let event =
+                |payload| json!({"type": "event_msg", "timestamp": now, "payload": payload});
+            log(
+                home.join(format!(
+                    ".codex/sessions/2026/12/25/rollout-2026-12-25T10-00-00-{id}.jsonl"
+                )),
+                &[
+                    json!({"type": "session_meta", "timestamp": now,
+                        "payload": {"id": id, "cwd": work}}),
+                    event(json!({"type": "user_message", "message": said(id)})),
+                    event(json!({"type": "user_message", "message": "Go on"})),
+                    event(json!({"type": "agent_message", "message": "Done"})),
+                    event(json!({"type": "task_complete"})),
+                ],
+            );
+        }
+        log(
+            home.join(".codex/session_index.jsonl"),
+            &["kept", "renamed", "unread"].map(|id| json!({"id": id, "thread_name": "Made up"})),
+        );
+        let user = |text: String| {
+            json!({"type": "user", "cwd": work, "sessionId": "cli", "timestamp": now,
+                "message": {"role": "user", "content": text}})
+        };
+        log(
+            home.join(".claude/projects/p/cli.jsonl"),
+            &[
+                user(said("cli")),
+                user("Go on".into()),
+                json!({"type": "assistant", "timestamp": now, "message": {"role": "assistant",
+                    "stop_reason": "end_turn", "content": [{"type": "text", "text": "Done"}]}}),
+                json!({"type": "ai-title", "aiTitle": "Made up"}),
+                json!({"type": "custom-title", "customTitle": "CLI name"}),
+            ],
+        );
+        for id in ["agy", "agy-renamed"] {
+            log(
+                home.join(format!(
+                    ".gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl"
+                )),
+                &[
+                    json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0,
+                        "created_at": now, "content": said(id)}),
+                    json!({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                        "step_index": 1, "created_at": now, "content": "Done"}),
+                ],
+            );
+        }
+        let db = home.join(".gemini/antigravity-cli/conversation_summaries.db");
+        let db = rusqlite::Connection::open(db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id text, title text, status text,
+                 not_fully_idle numeric, killed numeric, workspace_uris text,
+                 parent_conversation_id text, last_modified_time datetime);",
+        )
+        .unwrap();
+        for id in ["agy", "agy-renamed"] {
+            let folder = json!([format!("file://{}", work.display())]).to_string();
+            db.execute(
+                "INSERT INTO conversation_summaries
+                     VALUES (?1, 'Made up', '', 0, 0, ?2, '', '2026-12-25 10:00:00+00:00')",
+                [id, &folder],
+            )
+            .unwrap();
+        }
+        drop(db);
+        crate::settings::set_current(
+            serde_json::from_value(json!({"sessionMeta": {
+                "codex:renamed": {"title": "New name"},
+                "antigravity:agy-renamed": {"title": "New name"},
+            }}))
+            .unwrap(),
+        );
+        let expected = [
+            (Codex, "kept", "Old title"),
+            (Codex, "renamed", "New name"),
+            (Codex, "unread", "Old title"),
+            (Claude, "cli", "CLI name"),
+            (Antigravity, "agy", "Old title"),
+            (Antigravity, "agy-renamed", "New name"),
+        ];
+        let links: Vec<_> = expected
+            .iter()
+            .map(|(provider, id, _)| Link {
+                from: Segment {
+                    provider: *provider,
+                    id: format!("{id}-before"),
+                },
+                to: Segment {
+                    provider: *provider,
+                    id: (*id).into(),
+                },
+                title: "Old title".into(),
+                marker: format!("m-{id}"),
+                started_at: 0,
+                pending: false,
+                source_id: format!("{id}-before"),
+                branch: false,
+            })
+            .collect();
+        write(&data, LINKS, &links).unwrap();
+        let titles = expected.map(|(provider, id, _)| {
+            let req = SwitchReq {
+                source: Segment {
+                    provider,
+                    id: id.into(),
+                },
+                target: Claude,
+            };
+            let title = context(&req, id, &links, "next").map(|(title, ..)| title);
+            (provider, id, title.unwrap_or_else(|e| e))
+        });
+        let titles = titles.each_ref().map(|(p, id, t)| (*p, *id, t.as_str()));
+        assert_eq!(titles, expected);
+        // Nothing but the name of the agent is known: no title either.
+        assert_eq!(title_now("codex", "Codex", Some(&links[0])), "Old title");
+        assert_eq!(title_now("codex", "Codex", None), "Codex");
     }
 
     /// A rewind or branch of B, to which A was switched, is a second way on from A.

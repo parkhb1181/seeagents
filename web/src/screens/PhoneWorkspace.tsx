@@ -1,4 +1,5 @@
-import { refreshErrorStatus } from '../lib/poll';
+import { conversationMap, headsOnly } from '../lib/conversations';
+import { refreshErrorStatus, usePoll } from '../lib/poll';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import { Sidebar } from '../components/Sidebar';
@@ -10,7 +11,7 @@ import { useT } from '../i18n';
 import { allSessions, sessionKey } from '../lib/status';
 import { openHash, parseOpenKey } from '../lib/route';
 import { phoneMode } from '../lib/phone';
-import { ApiError } from '../api';
+import { api, ApiError } from '../api';
 import { useData, usePhoneApprovals, useSessionMeta, useSettings } from '../state/app';
 import type { PaneRef } from '../types';
 
@@ -46,6 +47,10 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
     const title = meta[sessionKey(s)]?.title?.trim();
     return title ? { ...s, title } : s;
   }), [board.data, meta, revoked]);
+  // A desktop marks for its phones what its own work screen does not list; they get no links.
+  const links = usePoll(api.conversationLinks, 15_000, { enabled: !phoneMode(), pauseWhenHidden: true });
+  const chats = useMemo(() => conversationMap(links.data ?? []), [links.data]);
+  const listed = useMemo(() => headsOnly(sessions, chats).filter(s => !s.unlisted), [sessions, chats]);
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const getSessions = useCallback(() => sessionsRef.current, []);
@@ -108,7 +113,7 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
     {phoneMode() && !revoked && !conversation && settings.privacy.localSessionsOnly && <p className="banner muted small" role="note">{t('phoneApp.localOnly')}</p>}
     <div className="workspace phone-stack-body">
       <Sidebar open narrow stack active={!conversation} canCreate={canCreate} onToggle={noop}
-        sessions={sessions} loading={board.loading} paneNumbers={NO_NUMBERS} focusedKey={selectedKey}
+        sessions={listed} loading={board.loading} paneNumbers={NO_NUMBERS} focusedKey={selectedKey}
         focusNo={1} canSplit={false} hiddenDone={revoked ? 0 : board.data?.hidden_done ?? 0}
         searchRef={searchRef} onOpen={openFromList} onOpenNew={openFromList} onOpenWindow={noop} onDragStart={noop}
         libraryView={null} onNewSession={() => openFromList(phoneDraftPane(newSessionDefaults(settings).provider))} onPalette={noop} onLibrary={noop} />

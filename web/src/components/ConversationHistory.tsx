@@ -1,15 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { buildBlocks, earlierCursor, mergeEvents } from '../lib/blocks';
 import { agentNames, withoutHandoff, type Conversation } from '../lib/conversations';
 import { sessionKey } from '../lib/status';
-import type { ChatEvent, PaneRef } from '../types';
+import type { ChatEvent, PaneRef, MessageTarget } from '../types';
+import { ShowMessageContext } from './Transcript';
 import { ActivityGroup, BlockView, OpenActivities, OpenActivitiesContext, TranscriptProviderContext, transcriptRows } from './TranscriptBlocks';
 import { ImageSessionContext } from './MessageImages';
 import { ProviderMark } from './ui';
 
-function PastSegment({ segment, seed, changesOnly }: { segment: PaneRef; seed?: string; changesOnly: boolean }) {
+function PastSegment({ segment, seed, changesOnly, jumpTo, onJumped }: {
+  segment: PaneRef; seed?: string; changesOnly: boolean; jumpTo?: string; onJumped?: () => void;
+}) {
   const { t } = useT();
   const [events, setEvents] = useState<ChatEvent[]>([]);
   const [before, setBefore] = useState<number>();
@@ -36,6 +39,18 @@ function PastSegment({ segment, seed, changesOnly }: { segment: PaneRef; seed?: 
     });
     return () => ctl.abort();
   }, [segment.provider, segment.id, request]);
+  const section = useRef<HTMLElement>(null);
+  const showMessage = useContext(ShowMessageContext);
+  useEffect(() => {
+    if (!jumpTo || loading) return;
+    const message = section.current?.querySelectorAll<HTMLElement>(`[data-message-key="${CSS.escape(jumpTo)}"]`)[0];
+    if (message) showMessage(message);
+    else if (!error && before !== undefined && before > Number(jumpTo.split(':')[0])) {
+      setRequest({ before });
+      return;
+    }
+    onJumped?.();
+  }, [jumpTo, onJumped, showMessage, loading, error, before]);
   const readMore = (key: string) => {
     const event = events.find(e => key === e.offset + ':' + e.index);
     if (!event?.body_hash) return;
@@ -49,7 +64,7 @@ function PastSegment({ segment, seed, changesOnly }: { segment: PaneRef; seed?: 
     const blocks = buildBlocks(withoutHandoff(events, seed));
     return changesOnly ? blocks.filter(b => b.kind === 'files') : transcriptRows(blocks);
   }, [events, seed, changesOnly]);
-  return <section className="tx-past-segment" aria-label={agentNames[segment.provider]}>
+  return <section ref={section} className="tx-past-segment" aria-label={agentNames[segment.provider]}>
     <span className="tx-provider-boundary"><ProviderMark provider={segment.provider} size={14} /> {agentNames[segment.provider]}</span>
     {loading && <small className="muted">{t('common.loading')}</small>}
     {error && <button className="link-btn" type="button" onClick={() => setRequest({ ...request })}>{t('tx.earlierError')} · {t('common.retry')}</button>}
@@ -66,14 +81,21 @@ function PastSegment({ segment, seed, changesOnly }: { segment: PaneRef; seed?: 
 
 /** Historical segments use their own read cursors; active send/rewind/live cursors
  * always address exactly one provider record. */
-export function ConversationHistory({ chat, changesOnly, redact }: { chat: Conversation; changesOnly: boolean; redact: boolean }) {
+export function ConversationHistory({ chat, changesOnly, redact, jumpTo, onJumped }: {
+  chat: Conversation; changesOnly: boolean; redact: boolean;
+  /** A message a search found in one of these parts. */
+  jumpTo?: MessageTarget | null; onJumped?: () => void;
+}) {
   const { t } = useT();
   const [visible, setVisible] = useState(1);
+  const part = jumpTo ? chat.links.findIndex(link => sessionKey(link.from) === jumpTo.session) : -1;
+  useEffect(() => { if (part >= 0) setVisible(n => Math.max(n, chat.links.length - part)); }, [part, chat.links.length]);
   const first = Math.max(0, chat.links.length - visible);
   return <>
     {first > 0 && <button type="button" className="link-btn" onClick={() => setVisible(n => n + 1)}>{t('tx.loadEarlier')}</button>}
     {chat.links.slice(first).map((link, i) => <PastSegment key={sessionKey(link.from) + redact} segment={link.from}
-      seed={chat.links[first + i - 1]?.marker} changesOnly={changesOnly} />)}
+      seed={chat.links[first + i - 1]?.marker} changesOnly={changesOnly}
+      jumpTo={first + i === part ? jumpTo?.message : undefined} onJumped={onJumped} />)}
     <span className="tx-provider-boundary"><ProviderMark provider={chat.head.provider} size={14} />
       {t('handover.continues', { name: agentNames[chat.head.provider] })}</span>
   </>;

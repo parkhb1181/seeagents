@@ -1,5 +1,5 @@
 import type { BurnRecommendation, PublicAccount, QuotaWindow } from '../types';
-import { accountHeadline, currentWindows, isScopedWindow, poolKey } from './quota';
+import { accountHeadline, currentWindows, isExhausted, isScopedWindow, poolKey } from './quota';
 
 export type Lang = 'ko' | 'en' | 'ja' | 'zh-CN';
 
@@ -191,15 +191,15 @@ export function rankedAccounts(accounts: PublicAccount[], recs: BurnRecommendati
     .sort((a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999));
 }
 
-/** The window shown where one number stands for an account: the 5-hour one, or
- *  the weekly one when the plan has no 5-hour limit (Codex above $100). */
+/** The window shown where one number stands for an account: the 5-hour one, or the weekly
+ *  one when that is used up (nothing runs then) or the plan has no 5-hour limit (Codex above $100). */
 export function headlineWindow(windows: QuotaWindow[]): { win: QuotaWindow | null; weekly: boolean } {
   const { five, week } = pickWindows(windows);
-  if (five) return { win: five, weekly: false };
+  if (five && !(week && isExhausted(week))) return { win: five, weekly: false };
   return { win: week, weekly: week !== null };
 }
 
-/** Mean headline remaining (5h, or weekly where there is no 5h) across eligible accounts. */
+/** Mean headline remaining (see headlineWindow) across eligible accounts. */
 export function overallQuota(accounts: PublicAccount[]): number | null {
   const values = accounts
     .filter(quotaEligible)

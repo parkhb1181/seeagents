@@ -2028,6 +2028,11 @@ impl Remote {
         };
         let value = serde_json::from_slice::<Value>(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        if route == "/api/board" && status == 200 {
+            let mut value = value;
+            crate::desktop::mark_unlisted(&mut value, self.scope().as_deref());
+            return (status, value);
+        }
         if route == "/api/settings" && status == 200 {
             // Unknown desktop settings can contain credentials. The phone fills its
             // defaults for fields that do not apply to its UI.

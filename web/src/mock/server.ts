@@ -276,9 +276,11 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       if (words.length && !matches.length) return [];
       return [{ provider: s.provider, id: s.id, title: s.title, cwd: s.cwd ?? '', updated_at: s.updated_at,
         role: matches[0]?.kind === 'assistant' ? 'assistant' : 'user', snippet: words.length ? matches[0]?.text.slice(0, 160) ?? '' : '',
-        matches: words.length ? matches.length : 0 }];
+        matches: words.length ? matches.length : 0,
+        message: words.length && matches[0] ? `${matches[0].offset}:${matches[0].index}` : undefined }];
     });
-    return { hits: hits.slice(0, Number(q.get('limit') ?? 40)), partial: false, indexing: false };
+    const limit = Number(q.get('limit') ?? 40);
+    return { hits: hits.slice(0, limit), partial: false, more: hits.length > limit, indexing: false };
   }
   if (seg[0] === 'pick-folder') return { path: '/demo/project' };
   if (seg[0] === 'terminal' && seg[1] === 'ticket' && method === 'POST') {

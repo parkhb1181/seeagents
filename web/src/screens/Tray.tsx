@@ -1,13 +1,15 @@
 import { syncErrorText, syncTimeText } from '../components/QuotaDetails';
 import { SessionLabel } from '../components/SessionLabel';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ExternalLink, Power, RefreshCw, Settings as Gear } from 'lucide-react';
 import { api } from '../api';
 import { Mark, QuotaBar, Skeleton, StatusDot, Wordmark } from '../components/ui';
 import { useT } from '../i18n';
 import { fmtDate, maskEmails, modelName, fmtPercent, fmtRelative, overallQuota, pickWindows, displayAccounts, allQuotaFailed, topRecommendation } from '../lib/format';
+import { conversationMap, headsOnly } from '../lib/conversations';
+import { usePoll } from '../lib/poll';
 import { currentWindows } from '../lib/quota';
-import { allSessions, byUrgency, countStatuses, folderOf, sessionKey } from '../lib/status';
+import { allSessions, byUrgency, countStatuses, folderOf, isListed, sessionKey } from '../lib/status';
 import { useData, useSettings } from '../state/app';
 
 /** The tray lives in its own small window; links target the named main window. */
@@ -55,7 +57,10 @@ export function Tray() {
   const [error, setError] = useState<string | null>(null);
   const data = dashboard.data;
   const initialLoading = (!data && dashboard.loading) || (!board.data && board.loading);
-  const sessions = allSessions(board.data);
+  const links = usePoll(api.conversationLinks, 15_000, { pauseWhenHidden: true });
+  const chats = useMemo(() => conversationMap(links.data ?? []), [links.data]);
+  // The same sessions as on the work screen.
+  const sessions = headsOnly(allSessions(board.data), chats).filter(s => isListed(s, settings));
   const counts = countStatuses(sessions);
   const attention = byUrgency(sessions.filter((s) => s.status !== 'done')).slice(0, 5);
   const accounts = data ? displayAccounts(data.accounts, data.recommendations) : [];

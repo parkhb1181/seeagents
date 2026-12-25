@@ -129,6 +129,9 @@ pub struct SessionBrief {
     pub title: Option<String>,
     /// When its newest turn started, once that is over and when the record says.
     pub turn_at: Option<DateTime<Utc>>,
+    /// The key of its folder in the `sidebarFolders` setting.
+    pub folder: String,
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 impl SessionBrief {
@@ -139,6 +142,25 @@ impl SessionBrief {
             && before
                 .zip(self.turn_at)
                 .is_some_and(|(before, turn)| turn > before)
+    }
+
+    /// Archived by its entry in `sessionMeta`, and quiet since: a window takes one at work
+    /// again off the archive (`archiveActivity` in the web UI).
+    fn archived(&self, meta: &serde_json::Value) -> bool {
+        let text = |key: &str| meta.get(key).and_then(serde_json::Value::as_str);
+        let state = match self.state {
+            SessionState::Needs => Some("needs"),
+            SessionState::Running => Some("running"),
+            _ => None,
+        };
+        let woken = text("archiveUpdatedAt")
+            .and_then(|at| at.parse::<DateTime<Utc>>().ok())
+            .zip(self.updated_at)
+            .is_some_and(|(before, at)| {
+                let then = text("archiveStatus").filter(|status| !status.is_empty());
+                at > before || at == before && state.is_some() && then.is_some() && then != state
+            });
+        meta["archived"] == true && !woken
     }
 
     /// `provider:id`, the key the web UI uses in `#/?open=<key>` and in the saved layout.
@@ -157,6 +179,38 @@ impl BoardBrief {
     pub fn count(&self, state: SessionState) -> usize {
         self.sessions.iter().filter(|s| s.state == state).count()
     }
+
+    /// The sessions the work screen lists (`isListed` and `headsOnly` in the web UI): not archived
+    /// ones, unless they are at work again, nor those of a hidden or archived folder, nor
+    /// the earlier parts of a conversation that was switched to another agent.
+    pub(crate) fn listed(
+        &self,
+        settings: &settings::Settings,
+        links: &[crate::conversations::Link],
+    ) -> BoardBrief {
+        let choice = |name: &str, key: &str| settings.extra.get(name)?.get(key).cloned();
+        let hidden = |s: &&SessionBrief| {
+            let key = s.key();
+            let continued = links.iter().any(|l| {
+                !l.pending
+                    && !l.branch
+                    && l.from.id == s.id
+                    && crate::conversations::slug(l.from.provider) == s.provider
+            });
+            continued
+                || choice("sidebarFolders", &s.folder).is_some_and(|mode| mode.is_string())
+                || choice("sessionMeta", &key).is_some_and(|meta| s.archived(&meta))
+        };
+        BoardBrief {
+            generated_at: self.generated_at,
+            sessions: self
+                .sessions
+                .iter()
+                .filter(|s| !hidden(s))
+                .cloned()
+                .collect(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -171,6 +225,8 @@ struct RawSession {
     title: Option<String>,
     #[serde(default)]
     turn_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    updated_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -210,6 +266,18 @@ fn folder_name(raw: &RawSession) -> Option<String> {
     })
 }
 
+/// `projectKey` of the web UI.
+fn folder_key(raw: &RawSession) -> String {
+    match raw.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
+        Some(cwd) => format!("project:{cwd}"),
+        None => {
+            let project = raw.project.as_deref().map(str::trim);
+            let name = project.filter(|p| !p.is_empty()).unwrap_or(&raw.provider);
+            format!("unknown:{name}")
+        }
+    }
+}
+
 /// Reduce a serialized `/api/board` body to what the shell needs.
 pub fn brief_from_board_json(body: &[u8]) -> Option<BoardBrief> {
     let raw: RawBoard = serde_json::from_slice(body).ok()?;
@@ -226,6 +294,8 @@ pub fn brief_from_board_json(body: &[u8]) -> Option<BoardBrief> {
         .flat_map(|(state, list)| {
             list.into_iter().map(move |raw| SessionBrief {
                 project: folder_name(&raw),
+                folder: folder_key(&raw),
+                updated_at: raw.updated_at,
                 title: raw
                     .title
                     .as_deref()
@@ -297,6 +367,52 @@ pub async fn board() -> Option<BoardBrief> {
     brief_of(&body)
 }
 
+fn conversation_links() -> Vec<crate::conversations::Link> {
+    crate::sessions::owned::registry::data_dir()
+        .and_then(|dir| crate::conversations::load(&dir).ok())
+        .unwrap_or_default()
+}
+
+/// What the tray counts: the sessions the work screen lists (see [`BoardBrief::listed`]).
+pub fn listed(board: &BoardBrief) -> BoardBrief {
+    board.listed(&settings::current(), &conversation_links())
+}
+
+/// A phone gets neither the choices nor the links the work screen lists its sessions by:
+/// mark the rows of its board that are not listed there. They stay on the board, as a
+/// notice may still open them. `scope`: the only sessions it may see, if limited.
+pub(crate) fn mark_unlisted(
+    board: &mut serde_json::Value,
+    scope: Option<&std::collections::HashSet<String>>,
+) {
+    mark_unlisted_by(board, scope, &settings::current(), conversation_links());
+}
+
+fn mark_unlisted_by(
+    board: &mut serde_json::Value,
+    scope: Option<&std::collections::HashSet<String>>,
+    settings: &settings::Settings,
+    mut links: Vec<crate::conversations::Link>,
+) {
+    // An earlier part is all such a phone has when the later one is not shared with it.
+    links.retain(|l| {
+        let to = format!("{}:{}", crate::conversations::slug(l.to.provider), l.to.id);
+        scope.is_none_or(|scope| scope.contains(&to))
+    });
+    let Some(all) = brief_from_board_json(board.to_string().as_bytes()) else {
+        return;
+    };
+    let listed = all.listed(settings, &links);
+    let listed: std::collections::HashSet<_> = listed.sessions.iter().map(|s| s.key()).collect();
+    let groups = board["groups"].as_object_mut().into_iter().flatten();
+    for row in groups.filter_map(|(_, rows)| rows.as_array_mut()).flatten() {
+        let text = |name: &str| row[name].as_str().unwrap_or_default();
+        if !listed.contains(&format!("{}:{}", text("provider"), text("id"))) {
+            row["unlisted"] = true.into();
+        }
+    }
+}
+
 /// UI language: the `language` setting, or the OS language when it is `system`.
 pub fn language() -> Lang {
     let settings = settings::current();
@@ -316,8 +432,9 @@ pub fn notice_text(text: &str, mask: bool) -> String {
     }
 }
 
-/// A credential-free summary for the menu bar. Select the most depleted headline
-/// window among enabled, unique accounts; a weekly-only plan stays weekly-only.
+/// A credential-free summary for the menu bar: the headline limit with the least left among
+/// enabled, unique accounts. The headline of an account is its 5-hour limit, or the weekly
+/// one when that is used up (nothing runs then) or the plan has no other.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrayQuota {
     pub provider: String,
@@ -370,10 +487,12 @@ fn select_tray_quota(
                 .copied()
                 .filter(valid)
                 .find(|w| w.window_seconds.is_some_and(|s| s >= 518400));
-            let w = five.or(week)?;
+            // As `isExhausted` in the web UI: it reads 0%.
+            let used_up = week.filter(|w| w.remaining_percent.is_some_and(|left| left < 0.5));
+            let w = used_up.or(five).or(week)?;
             Some(TrayQuota {
                 provider: a.provider.display_name().to_owned(),
-                weekly: five.is_none(),
+                weekly: used_up.is_some() || five.is_none(),
                 valid_until: crate::advisor::last_reading_until(a),
                 remaining: w.remaining_percent?.clamp(0.0, 100.0).round() as u8,
                 resets_at: w.resets_at,
@@ -420,6 +539,94 @@ mod tests {
         assert_eq!(shown.valid_until, Some(now + chrono::Duration::hours(3)));
         assert!(select(&account, now + chrono::Duration::minutes(175)).is_some());
         assert!(select(&account, now + chrono::Duration::hours(3)).is_none());
+    }
+
+    #[test]
+    fn tray_shows_the_weekly_limit_once_it_is_used_up() {
+        let now = chrono::Utc::now();
+        let reset = now + chrono::Duration::days(2);
+        let select = |week: f64| {
+            let account: crate::models::AccountRecord = serde_json::from_value(serde_json::json!({
+                "id":"test","provider":"claude","source":"manual","label":"Claude","enabled":true,
+                "windows":[
+                    {"id":"five_hour","label":"Session (5h)","remaining_percent":95,"window_seconds":18000,"resets_at":now+chrono::Duration::hours(2)},
+                    {"id":"seven_day","label":"Weekly (7d)","remaining_percent":week,"window_seconds":604800,"resets_at":reset}
+                ]
+            }))
+            .unwrap();
+            select_tray_quota(&[account], now, &crate::Settings::default()).unwrap()
+        };
+        for used_up in [0.0, 0.4] {
+            let quota = select(used_up);
+            assert_eq!((quota.weekly, quota.remaining), (true, 0));
+            assert_eq!(quota.resets_at, Some(reset));
+        }
+        for left in [0.5, 12.0] {
+            let quota = select(left);
+            assert_eq!((quota.weekly, quota.remaining), (false, 95));
+        }
+    }
+
+    /// What the work screen leaves out of its list, by the same settings and links.
+    #[test]
+    fn the_tray_counts_only_what_the_work_screen_lists() {
+        let row = |id: &str, cwd: Option<&str>, at: &str| serde_json::json!({"id": id, "provider": "claude", "cwd": cwd, "project": "p", "updated_at": at});
+        let (then, later) = ("2026-12-25T10:00:00Z", "2026-12-25T10:00:01Z");
+        let body = serde_json::json!({"groups": {
+            "failed": [
+                row("plain", Some("/w/app"), then), row("archived", Some("/w/app"), then),
+                row("old-archive", Some("/w/app"), then), row("again", Some("/w/app"), later),
+                row("hidden", Some("/w/hidden"), then), row("stored", Some("/w/stored"), then),
+                row("nowhere", None, then), row("restored", Some("/w/app"), then),
+                row("a", Some("/w/app"), then), row("b", Some("/w/app"), then),
+                row("waiting", Some("/w/app"), then),
+            ],
+            "running": [row("woken", Some("/w/app"), then)],
+        }});
+        let brief = brief_from_board_json(body.to_string().as_bytes()).unwrap();
+        let archived = serde_json::json!({"archived": true, "archiveUpdatedAt": then, "archiveStatus": "failed"});
+        let settings: crate::Settings = serde_json::from_value(serde_json::json!({
+            "sessionMeta": {
+                "claude:archived": archived, "claude:again": archived, "claude:woken": archived,
+                "claude:old-archive": {"archived": true}, "claude:restored": {"archived": false},
+            },
+            "sidebarFolders": {"project:/w/hidden": "hidden", "project:/w/stored": "archived",
+                "unknown:p": "hidden", "project:/w/app": null},
+        }))
+        .unwrap();
+        let link =
+            |from: &str, to: &str, pending: bool, branch: bool| -> crate::conversations::Link {
+                serde_json::from_value(serde_json::json!({
+                "from": {"provider": "claude", "id": from}, "to": {"provider": "claude", "id": to},
+                "source_id": from, "title": "", "marker": to, "started_at": 0,
+                "pending": pending, "branch": branch}))
+                .unwrap()
+            };
+        let links = [
+            link("a", "b", false, false),
+            link("b", "branch", false, true),
+            link("waiting", "next", true, false),
+        ];
+        let listed = brief.listed(&settings, &links);
+        let ids: Vec<_> = listed.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["plain", "again", "restored", "b", "waiting", "woken"]);
+        assert_eq!(listed.count(SessionState::Failed), 5);
+
+        // A phone has the same list, but keeps the others at hand.
+        let on_phone = |scope: Option<&[&str]>| {
+            let mut board = body.clone();
+            let scope = scope.map(|ids| ids.iter().map(|id| format!("claude:{id}")).collect());
+            mark_unlisted_by(&mut board, scope.as_ref(), &settings, links.to_vec());
+            let rows =
+                ["failed", "running"].map(|g| board["groups"][g].as_array().unwrap().clone());
+            assert_eq!(rows.concat().len(), 12);
+            let listed = rows.concat().into_iter().filter(|r| r["unlisted"] != true);
+            let ids = listed.map(|r| r["id"].as_str().unwrap().to_owned());
+            ids.collect::<Vec<_>>()
+        };
+        assert_eq!(on_phone(None), ids);
+        assert!(!on_phone(Some(&["a", "b"])).contains(&"a".to_owned()));
+        assert!(on_phone(Some(&["a"])).contains(&"a".to_owned()));
     }
 
     #[test]

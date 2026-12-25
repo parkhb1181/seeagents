@@ -42,7 +42,17 @@ function endAddresses() {
       // `[address](address)` and `<address>` take more room than the address.
       const { start, end } = node.position ?? {};
       if (start?.offset !== undefined && end?.offset !== undefined && end.offset - start.offset !== label.value.length) return;
-      const address = trimAddress(node.url).slice(scheme.length);
+      const before = parent.children[index - 1];
+      const next = parent.children[index + 1];
+      // The parser leaves marks at the end out (`/__tests__`); the same rule as for the buttons decides.
+      const marks = next?.type === 'text' ? /^[*_~]+(?![^\s.,;:!?)])/.exec(next.value)?.[0] ?? '' : '';
+      const address = trimAddress(node.url + marks, before?.type === 'text' ? before.value : '').slice(scheme.length);
+      if (next?.type === 'text' && address.length > label.value.length) {
+        next.value = next.value.slice(address.length - label.value.length);
+        label.value = address;
+        node.url = scheme + address;
+        return;
+      }
       let rest = label.value.slice(address.length);
       if (!rest) return;
       if (/^(?:https?:\/*)?$/i.test(address)) {
@@ -52,7 +62,6 @@ function endAddresses() {
       label.value = address;
       node.url = scheme + address;
       // The closing `**` was taken for a part of the address, so the text was not bold.
-      const before = parent.children[index - 1];
       const bold = rest.startsWith('**') && before?.type === 'text' && before.value.endsWith('**');
       if (bold) {
         before.value = before.value.slice(0, -2);

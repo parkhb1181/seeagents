@@ -142,6 +142,8 @@ mod tests {
             project: Some("demo".into()),
             title: None,
             turn_at: None,
+            folder: String::new(),
+            updated_at: None,
         }
     }
 

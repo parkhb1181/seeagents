@@ -189,6 +189,7 @@ async fn follow(app: AppHandle) {
             );
         }
 
+        let board = desktop::listed(&board);
         let mut text = strings::tooltip(
             lang,
             board.count(desktop::SessionState::Running),

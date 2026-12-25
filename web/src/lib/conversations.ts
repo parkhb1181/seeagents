@@ -59,6 +59,14 @@ export function conversationMap(links: readonly ConversationLink[]): Map<string,
   return result;
 }
 
+/** The sessions without the earlier parts of a conversation: only the one it goes on in is listed. */
+export function headsOnly<T extends PaneRef>(sessions: T[], chats: Map<string, Conversation>): T[] {
+  return sessions.filter(s => {
+    const chat = chats.get(sessionKey(s));
+    return !chat || sessionKey(chat.head) === sessionKey(s);
+  });
+}
+
 const MARKER = /^\s*\[SeeAgents handoff ([\w-]+)\]\s*/;
 
 /** The events without the summary the known handoff `marker` started the session with.

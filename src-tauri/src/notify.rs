@@ -138,6 +138,8 @@ mod tests {
                 project: project.map(str::to_owned),
                 title: None,
                 turn_at: None,
+                folder: String::new(),
+                updated_at: None,
             },
         };
         assert_eq!(

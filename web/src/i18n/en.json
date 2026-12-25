@@ -891,6 +891,7 @@
     "searchHint": "Searches the messages of every past session on this computer (two letters or more).",
     "noResults": "No conversations match “{q}”. Try another word or a shorter phrase.",
     "partial": "Stopped early to stay fast: older sessions were not all searched.",
+    "moreSessions": "Only the {n} most recent sessions are shown. To find older ones, add a word or narrow it with project: or date:.",
     "you": "You",
     "agent": "Agent",
     "more": "+{n} more in this session",

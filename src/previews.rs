@@ -156,6 +156,8 @@ pub enum PreviewError {
     NoPhone,
     /// SeeAgents or an agent listens there.
     PortRefused,
+    /// Who listens there cannot be told.
+    PortsUnknown,
     TooMany,
     /// The port is not allowed (any more).
     NotAllowed,
@@ -168,6 +170,7 @@ impl PreviewError {
             Self::PhoneOff => "preview_phone_off",
             Self::NoPhone => "preview_no_phone",
             Self::PortRefused => "preview_port_refused",
+            Self::PortsUnknown => "preview_ports_unknown",
             Self::TooMany => "too_many_previews",
             Self::NotAllowed => "preview_not_allowed",
         }
@@ -179,6 +182,9 @@ impl PreviewError {
             Self::PhoneOff => "Phone access is off.",
             Self::NoPhone => "No phone is paired.",
             Self::PortRefused => "SeeAgents or an agent uses this port.",
+            Self::PortsUnknown => {
+                "Cannot tell which program uses this port. On Linux, install lsof."
+            }
             Self::TooMany => "Too many dev servers are open to phones. End one first.",
             Self::NotAllowed => "This port is not open to phones.",
         }
@@ -513,17 +519,17 @@ impl Previews {
         inner.next_id
     }
 
-    async fn agent_listens(&self, port: u16) -> bool {
+    async fn agent_listens(&self, port: u16) -> Option<bool> {
         #[cfg(test)]
         {
-            self.agents.lock().unwrap().contains(&port)
+            Some(self.agents.lock().unwrap().contains(&port))
         }
         #[cfg(not(test))]
         {
-            // Not known is refused.
             tokio::task::spawn_blocking(move || crate::ports::is_agent_port(port))
                 .await
-                .unwrap_or(true)
+                .ok()
+                .flatten()
         }
     }
 
@@ -598,8 +604,8 @@ async fn allow_for(remote: &Arc<Remote>, port: u16, time: Duration) -> Result<()
     if basis.phones == 0 {
         return Err(PreviewError::NoPhone);
     }
-    if refused(remote, port).await {
-        return Err(PreviewError::PortRefused);
+    if let Some(why) = refusal(remote, port).await {
+        return Err(why);
     }
     let me = &remote.previews;
     let id = me.next_id();
@@ -663,17 +669,24 @@ async fn run_out(remote: Weak<Remote>, port: u16, id: u64) {
     }
 }
 
-/// SeeAgents' own ports and those of an agent or another SeeAgents are never opened.
-async fn refused(remote: &Remote, port: u16) -> bool {
-    PORTS.contains(&port)
-        || remote.own_ports().contains(&port)
-        || remote.previews.agent_listens(port).await
+/// SeeAgents' own ports and those of an agent or another SeeAgents are never opened, nor
+/// one of which that is not known.
+async fn refusal(remote: &Remote, port: u16) -> Option<PreviewError> {
+    if PORTS.contains(&port) || remote.own_ports().contains(&port) {
+        return Some(PreviewError::PortRefused);
+    }
+    match remote.previews.agent_listens(port).await {
+        Some(false) => None,
+        Some(true) => Some(PreviewError::PortRefused),
+        None => Some(PreviewError::PortsUnknown),
+    }
 }
 
 /// Where to listen for `port`: the same place each time, so that what a page keeps in the
-/// browser is there again, and seldom that of another dev server.
+/// browser is there again, and seldom that of another dev server (3000, 5000 and 8000
+/// differ by hundreds, so not `port % 100`).
 fn candidates(port: u16) -> impl Iterator<Item = u16> {
-    (0..100).map(move |i| PORTS.start() + (port % 100 + i) % 100)
+    (0..100).map(move |i| PORTS.start() + (port % 99 + i) % 100)
 }
 
 /// Listen on the addresses there are now, and no longer on those that are gone.
@@ -935,7 +948,7 @@ impl Connection {
             return page(Page::OpenAgain, gate.port);
         }
         // A port can become ours or an agent's after it was allowed.
-        if refused(&remote, gate.port).await {
+        if refusal(&remote, gate.port).await.is_some() {
             return page(Page::Refused, gate.port);
         }
         drop(remote);
@@ -1031,17 +1044,28 @@ impl hyper::body::Body for Streamed {
 
 /// The dev server on this computer: where to is decided by the allowed port alone.
 async fn connect(port: u16) -> Option<TcpStream> {
-    for ip in [
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-    ] {
+    let dial = |ip: IpAddr| async move {
         let connecting = TcpStream::connect((ip, port));
-        if let Ok(Ok(stream)) = tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-            let _ = stream.set_nodelay(true);
-            return Some(stream);
-        }
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+            .await
+            .ok()?
+            .ok()?;
+        let _ = stream.set_nodelay(true);
+        Some(stream)
+    };
+    let mut v4 = std::pin::pin!(dial(Ipv4Addr::LOCALHOST.into()));
+    let mut v6 = std::pin::pin!(dial(Ipv6Addr::LOCALHOST.into()));
+    // Windows takes two seconds to refuse a closed port, for every file of a page.
+    match tokio::time::timeout(Duration::from_millis(100), &mut v4).await {
+        Ok(Some(stream)) => return Some(stream),
+        Ok(None) => return v6.await,
+        Err(_) => {}
     }
-    None
+    tokio::select! {
+        Some(stream) = &mut v4 => Some(stream),
+        Some(stream) = &mut v6 => Some(stream),
+        else => None,
+    }
 }
 
 /// `GET /__seeagents_open?ticket=…&to=/path`: the ticket for a cookie.

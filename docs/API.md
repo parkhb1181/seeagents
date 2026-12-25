@@ -908,7 +908,7 @@ default, and a restart closes everything.
 | Route | Request and result |
 | --- | --- |
 | `GET /api/previews` | `{phone_access, phones, kinds, lan_blocked, max, previews: [{port, ends_at, addresses: [{kind, address}]}]}`. `kind` is `tailnet` or `lan`, `address` the `ip:port` a phone opens. `kinds` lists how phones could reach this computer now. `lan_blocked`: a phone paired by an earlier version may keep its key at the LAN address, so no page is served there. A preview without addresses stays allowed and opens when there is one. |
-| `POST /api/previews` | `{port, hours}` with `hours` 1 (default), 8 or 24. For a port already allowed the time starts again. Returns the same object as GET, or `400 bad_request`, `409 preview_phone_off`, `409 preview_no_phone`, `409 preview_port_refused` (SeeAgents or an agent listens there) or `409 too_many_previews` (more than 10). |
+| `POST /api/previews` | `{port, hours}` with `hours` 1 (default), 8 or 24. For a port already allowed the time starts again. Returns the same object as GET, or `400 bad_request`, `409 preview_phone_off`, `409 preview_no_phone`, `409 preview_port_refused` (SeeAgents or an agent listens there), `409 preview_ports_unknown` (that cannot be told, e.g. on Linux without `lsof`) or `409 too_many_previews` (more than 10). |
 | `DELETE /api/previews/{port}` | Ends it and cuts its open connections. Returns the same object. |
 
 A phone cannot call these. Over RPC it can read `GET /api/phone/previews`

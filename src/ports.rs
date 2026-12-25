@@ -112,7 +112,8 @@ fn probe() -> Probe {
         use crate::platform::Hidden;
         let out = std::process::Command::new("netstat")
             .hidden()
-            .args(["-ano", "-p", "TCP"])
+            // `-p TCP` would leave out IPv6, where Vite listens by default.
+            .arg("-ano")
             .output();
         if let Ok(o) = out {
             rows = parse_netstat(&String::from_utf8_lossy(&o.stdout))
@@ -186,10 +187,16 @@ pub fn listening() -> Vec<Listening> {
     cached_probe().listed
 }
 
-/// Whether SeeAgents or an agent listens on `port`, cached for a few seconds.
+/// Whether SeeAgents or an agent listens on `port`, cached for a few seconds. `None` when
+/// that cannot be told, e.g. on Linux without `lsof`.
 #[cfg_attr(test, allow(dead_code))]
-pub fn is_agent_port(port: u16) -> bool {
-    cached_probe().agents.contains(&port)
+pub fn is_agent_port(port: u16) -> Option<bool> {
+    agent_port(&cached_probe(), port)
+}
+
+/// The server that asks listens itself: a look that did not find it saw nothing.
+fn agent_port(probe: &Probe, port: u16) -> Option<bool> {
+    (!probe.agents.is_empty()).then(|| probe.agents.contains(&port))
 }
 
 fn cached_listening<T: Clone>(cache: &Cached<T>, probe: impl FnOnce() -> T) -> T {
@@ -207,6 +214,17 @@ fn cached_listening<T: Clone>(cache: &Cached<T>, probe: impl FnOnce() -> T) -> T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_port_is_not_taken_for_free_when_nothing_could_be_seen() {
+        assert_eq!(agent_port(&Probe::default(), 4801), None);
+        let seen = Probe {
+            agents: HashSet::from([4747]),
+            ..Probe::default()
+        };
+        assert_eq!(agent_port(&seen, 4747), Some(true));
+        assert_eq!(agent_port(&seen, 4801), Some(false));
+    }
 
     #[test]
     fn concurrent_requests_share_one_probe() {

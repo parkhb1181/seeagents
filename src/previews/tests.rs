@@ -821,7 +821,14 @@ async fn the_app_and_the_previews_never_share_an_origin() {
         let all: std::collections::HashSet<u16> = candidates(port).collect();
         assert!(all.len() == 100 && all.iter().all(|at| PORTS.contains(at)));
     }
-    assert_eq!(candidates(4801).next(), Some(48101));
+    assert_eq!(candidates(4801).next(), Some(48149));
+    // The usual ports of dev servers do not follow one another at one address.
+    let usual = [
+        3000, 3001, 4000, 4200, 4321, 5000, 5173, 6006, 8000, 8080, 8888, 9000,
+    ];
+    let first: std::collections::HashSet<u16> =
+        usual.iter().filter_map(|p| candidates(*p).next()).collect();
+    assert_eq!(first.len(), usual.len());
 
     // An address a phone remembers is left out, whatever port it has.
     let remote = remote().await;
@@ -856,6 +863,15 @@ async fn the_app_and_the_previews_never_share_an_origin() {
     }];
     assert!(!unknown_port(&known, wifi));
     assert!(known[0].covers(wifi, 48101) && !known[0].covers(wifi, 48102));
+}
+
+#[tokio::test]
+async fn a_dev_server_on_ipv6_alone_is_found() {
+    let Ok(listener) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
+        return; // no IPv6 on this machine
+    };
+    let port = listener.local_addr().unwrap().port();
+    assert!(connect(port).await.unwrap().peer_addr().unwrap().is_ipv6());
 }
 
 #[tokio::test]

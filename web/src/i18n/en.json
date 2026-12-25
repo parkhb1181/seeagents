@@ -868,6 +868,7 @@
     "phoneNoAddress": "The computer has no address this phone can reach. On the computer, turn on Tailscale or allow the same Wi-Fi in Settings › Phone.",
     "phoneOld": "SeeAgents on the computer is an earlier version without this feature. Update it there.",
     "errPort": "SeeAgents or an agent uses this port, so it cannot be opened to phones.",
+    "errUnknown": "SeeAgents cannot tell which program uses this port, so it was not opened to phones. On Linux, install lsof and try again.",
     "errMany": "Too many dev servers are open to phones. End one, then try again."
   },
   "phoneApp": {

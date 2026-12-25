@@ -7,7 +7,7 @@ import type { ReviewArea } from '../types';
 import { deepMerge } from '../lib/poll';
 import type { LiveSnapshot } from '../lib/live';
 import type { ConversationLink } from '../lib/conversations';
-import type { AccountProfile, ChatEvent, DeepPartial, OAuthSessionView, PairingOffer, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
+import type { AccountProfile, ChatEvent, DeepPartial, OAuthSessionView, PairingOffer, Preview, PreviewOverview, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
 import {
   DEFAULT_SETTINGS,
   META,
@@ -63,6 +63,16 @@ function mockRemote(method: string, seg: string[], body?: unknown): unknown {
   if (seg[1] === 'relay' && method === 'PUT') remote = { ...remote, relay_url: ((body as { url?: string } | undefined)?.url ?? null) || null };
   if (seg[1] === 'devices' && method === 'DELETE') remote = { ...remote, devices: remote.devices.filter((d) => d.id !== seg[2]) };
   return remote;
+}
+
+let previews: Preview[] = [];
+function mockPreviews(method: string, seg: string[], body?: unknown): PreviewOverview {
+  const { port = 0, hours = 1 } = (body ?? {}) as { port?: number; hours?: number };
+  const gone = method === 'DELETE' ? Number(seg[1]) : port;
+  previews = previews.filter(p => p.port !== gone && Date.parse(p.ends_at) > Date.now());
+  if (method === 'POST') previews.push({ port, ends_at: new Date(Date.now() + hours * 3_600_000).toISOString(),
+    addresses: [{ kind: 'tailnet', address: `100.64.0.10:${48100 + port % 100}` }] });
+  return { phone_access: remote.enabled, phones: remote.devices.length, kinds: ['tailnet'], lan_blocked: false, max: 10, previews: [...previews] };
 }
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -327,6 +337,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     };
   }
   if (seg[0] === 'remote') return mockRemote(method, seg, data);
+  if (seg[0] === 'previews') return mockPreviews(method, seg, data);
   if (seg[0] === 'settings') {
     if (method === 'PATCH') {
       if (data.phoneSessions && !Array.isArray(data.phoneSessions)) {

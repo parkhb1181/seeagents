@@ -15,7 +15,10 @@
 //! The pairing secret travels only in the QR; device keys live in `remote.json`
 //! (mode 0600) next to the rest of SeeAgents' data.
 
-use crate::phone_crypto::{self as pc, Envelope, Key};
+use crate::{
+    phone_crypto::{self as pc, Envelope, Key},
+    previews::{self, Previews},
+};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -158,6 +161,9 @@ struct SavedDevice {
     /// under that origin. Text, so that a bad value never makes the file unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lan_ip: Option<String>,
+    /// The port of that address. Missing: noted by an earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan_port: Option<u16>,
 }
 
 /// Which path a phone request came in on.
@@ -422,6 +428,8 @@ pub struct Remote {
     board_fixture: Arc<crate::server::BoardAccess>,
     /// Open LAN event streams, counted and per phone.
     lan_streams: Arc<Mutex<LanStreams>>,
+    /// Dev servers opened to paired phones. In memory only.
+    pub(crate) previews: Previews,
 }
 
 /// One open LAN event stream of a phone: its id, the signal that ends it and the
@@ -715,6 +723,10 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
         ("POST", ["api", "history"]) => true,
         // A fixed read-only snapshot; no caller-supplied subroutes.
         ("GET", ["api", "phone", "board"]) => query.is_none(),
+        // Dev servers the computer opened to phones, and a ticket for one. A phone never
+        // opens a port itself (`/api/previews`).
+        ("GET", ["api", "phone", "previews"]) => query.is_none(),
+        ("POST", ["api", "phone", "previews", "ticket"]) => true,
         // The worktree list of a board folder (checked in `dispatch`); no changes.
         ("GET", ["api", "worktrees"]) => true,
         // The reply as it is written, on the phone's event channel (`phone_live`).
@@ -987,8 +999,44 @@ impl Remote {
     }
 
     #[cfg(test)]
-    fn in_memory() -> Arc<Self> {
+    pub(crate) fn in_memory() -> Arc<Self> {
         Self::build(Saved::fresh(), None, false)
+    }
+
+    /// Pair a phone without the QR (tests of other modules).
+    #[cfg(test)]
+    pub(crate) fn add_phone(&self, id: &str, lan: Option<SocketAddr>) {
+        self.lock().saved.devices.push(SavedDevice {
+            id: id.to_owned(),
+            name: "phone".into(),
+            key: pc::b64(&pc::random_bytes::<32>()),
+            paired_at: Utc::now(),
+            last_seen: None,
+            via: lan.map_or(Via::Relay, |_| Via::Lan).as_str().to_owned(),
+            lan_ip: lan.map(|addr| addr.ip().to_string()),
+            lan_port: lan.map(|addr| addr.port()),
+        });
+    }
+
+    /// The API's address, without what [`attach`](Self::attach) starts.
+    #[cfg(test)]
+    pub(crate) fn set_api(&self, addr: SocketAddr) {
+        self.lock().dispatch = Some((Router::new(), addr));
+    }
+
+    /// A phone request after decryption (tests of other modules).
+    #[cfg(test)]
+    pub(crate) async fn phone_call(
+        &self,
+        device: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (u16, Value) {
+        if !phone_may_call(method, path) {
+            return (403, json!({ "error": "not_allowed" }));
+        }
+        self.dispatch_phone(device, method, path, body, "r1").await
     }
 
     fn build(saved: Saved, file: Option<PathBuf>, storage_failed: bool) -> Arc<Self> {
@@ -1017,6 +1065,7 @@ impl Remote {
             #[cfg(test)]
             board_fixture: Arc::default(),
             lan_streams: Arc::default(),
+            previews: Previews::new(),
         })
     }
 
@@ -1324,11 +1373,13 @@ impl Remote {
             inner.lan_revision += 1;
             if !on {
                 inner.close_lan();
+                self.previews.close_lan();
             }
             (inner.saved.enabled, inner.lan_revision)
         };
         if on && enabled {
             self.enable_at(revision).await?;
+            previews::refresh(self).await;
         }
         Ok(())
     }
@@ -1339,13 +1390,52 @@ impl Remote {
         inner.closed = true;
         inner.dispatch.take();
         inner.stop_transports();
+        self.previews.close_all();
     }
 
     pub fn disable(&self) -> Result<(), RemoteError> {
         let mut inner = self.lock();
         self.update_saved(&mut inner, |s| s.enabled = false)?;
         inner.stop_transports();
+        self.previews.close_all();
         Ok(())
+    }
+
+    /// Phone access is on, so previews may be served.
+    pub(crate) fn previews_on(&self) -> bool {
+        let inner = self.lock();
+        !inner.closed && inner.saved.enabled
+    }
+
+    pub(crate) fn preview_basis(&self) -> previews::Basis {
+        let inner = self.lock();
+        previews::Basis {
+            enabled: !inner.closed && inner.saved.enabled,
+            phones: inner.saved.devices.len(),
+            lan: inner
+                .lan
+                .as_ref()
+                .filter(|_| inner.active(Via::Lan))
+                .map(|lan| lan.addr.ip()),
+            kept: kept_addresses(&inner.saved.devices, cfg!(target_os = "linux")),
+        }
+    }
+
+    /// Whether a browser of this phone may still be served over `kind`.
+    pub(crate) fn preview_device(&self, device: &str, kind: previews::Kind) -> bool {
+        let inner = self.lock();
+        !inner.closed
+            && inner.saved.enabled
+            && (kind != previews::Kind::Lan || inner.saved.lan_http())
+            && inner.saved.devices.iter().any(|d| d.id == device)
+    }
+
+    /// The ports SeeAgents listens on itself: the API, and the phone listener.
+    pub(crate) fn own_ports(&self) -> Vec<u16> {
+        let inner = self.lock();
+        let api = inner.dispatch.as_ref().map(|(_, addr)| addr.port());
+        let phone = inner.lan.as_ref().map(|lan| lan.addr.port());
+        [Some(LAN_PORT), api, phone].into_iter().flatten().collect()
     }
 
     /// Success is reported only after the key is removed from disk.
@@ -1361,6 +1451,7 @@ impl Remote {
         inner.seen.remove(id);
         inner.ordinary_pushes.remove(id);
         inner.next_push.remove(id);
+        self.previews.drop_device(id);
         crate::phone_live::stop(id);
         self.notify(PhoneEvent {
             kind: "board",
@@ -1412,11 +1503,11 @@ impl Remote {
             let key: Key = pc::random_bytes();
             let id = hex_id("p_");
             // A LAN offer ends with its listener, so this is the address in the QR.
-            let lan_ip = inner
+            let lan = inner
                 .lan
                 .as_ref()
                 .filter(|_| via == Via::Lan)
-                .map(|lan| lan.addr.ip().to_string());
+                .map(|lan| lan.addr);
             self.update_saved(&mut inner, |s| {
                 s.devices.push(SavedDevice {
                     id: id.clone(),
@@ -1425,7 +1516,8 @@ impl Remote {
                     paired_at: Utc::now(),
                     last_seen: None,
                     via: via.as_str().to_owned(),
-                    lan_ip,
+                    lan_ip: lan.map(|addr| addr.ip().to_string()),
+                    lan_port: lan.map(|addr| addr.port()),
                 })
             })?;
             inner.offer = None;
@@ -1484,20 +1576,22 @@ impl Remote {
             .collect()
     }
 
-    /// Note an accepted request, and on the LAN the address it came in on (`lan_ip`).
+    /// Note an accepted request, and on the LAN the address it came in on (`lan`).
     /// Saved once a minute, or when that address changed.
-    fn touch(&self, device: &str, lan_ip: Option<IpAddr>) {
-        let lan_ip = lan_ip.map(|ip| ip.to_string());
+    fn touch(&self, device: &str, lan: Option<SocketAddr>) {
+        let lan = lan.map(|addr| (addr.ip().to_string(), addr.port()));
         let mut inner = self.lock();
         if let Some(d) = inner.saved.devices.iter_mut().find(|d| d.id == device) {
             let stale = d
                 .last_seen
                 .is_none_or(|t| (Utc::now() - t).num_seconds() > 60);
-            let moved = lan_ip.is_some() && d.lan_ip != lan_ip;
+            let moved = lan.as_ref().is_some_and(|(ip, port)| {
+                d.lan_ip.as_ref() != Some(ip) || d.lan_port != Some(*port)
+            });
             if stale || moved {
                 d.last_seen = Some(Utc::now());
-                if moved {
-                    d.lan_ip = lan_ip;
+                if let Some((ip, port)) = lan {
+                    (d.lan_ip, d.lan_port) = (Some(ip), Some(port));
                 }
                 if let Some(file) = &self.file {
                     let _ = Self::write_file(file, &inner.saved);
@@ -1664,13 +1758,13 @@ impl Remote {
     }
 
     /// [`handle_rpc`](Self::handle_rpc) for a request that came in on the LAN address
-    /// `lan_ip`.
+    /// `lan`.
     async fn handle_rpc_at(
         self: &Arc<Self>,
         device: &str,
         env: &Envelope,
         via: Via,
-        lan_ip: Option<IpAddr>,
+        lan: Option<SocketAddr>,
     ) -> Result<Envelope, StatusCode> {
         let remote = Arc::clone(self);
         let device_id = device.to_owned();
@@ -1697,7 +1791,7 @@ impl Remote {
                 &req.rid,
                 (allowed && req.method != "GET").then_some(req.ts),
             )?;
-            remote.touch(&device_id, lan_ip);
+            remote.touch(&device_id, lan);
             Ok((key, req, Some(allowed)))
         })
         .await
@@ -1762,8 +1856,8 @@ impl Remote {
         (status, value)
     }
 
-    /// Routes answered here rather than by the API router: the live feed watch and
-    /// lock-screen answers. Everything else goes to [`Self::dispatch`].
+    /// Routes answered here rather than by the API router: the live feed watch, previews
+    /// and lock-screen answers. Everything else goes to [`Self::dispatch`].
     async fn dispatch_phone_all(
         &self,
         device: &str,
@@ -1787,6 +1881,22 @@ impl Remote {
                     "approvals": if approval_status == 200 { approvals } else { Value::Null }
                 }),
             );
+        }
+        if method == "GET" && route == "/api/phone/previews" {
+            return (200, json!({ "previews": self.previews.views() }));
+        }
+        if method == "POST" && route == "/api/phone/previews/ticket" {
+            let Some(port) = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+                return (400, json!({ "error": "bad_request" }));
+            };
+            return match self.previews.ticket(device, port) {
+                Ok((ticket, preview)) => {
+                    let mut out = json!(preview);
+                    out["ticket"] = json!(ticket);
+                    (200, out)
+                }
+                Err(e) => (e.status().as_u16(), json!({ "error": e.code() })),
+            };
         }
         if method == "GET"
             && let ["", "api", "sessions", provider, id, "live"] = parts.as_slice()
@@ -2221,7 +2331,8 @@ impl Remote {
                         let Some(me) = weak.upgrade() else { return };
                         let ip = tokio::task::spawn_blocking(lan_address).await.ok().flatten();
                         me.refresh_lan(ip).await;
-                        if me.awaits_lan() {
+                        previews::refresh(&me).await;
+                        if me.awaits_lan() || me.previews.awaits_address() {
                             // Wi-Fi is often back within seconds (waking up, say).
                             lan_check.reset_after(LAN_RETRY);
                         }
@@ -2357,12 +2468,9 @@ impl Remote {
     }
 
     async fn listen(self: &Arc<Self>, ip: IpAddr) -> Result<Lan, RemoteError> {
-        let listener = match TcpListener::bind((ip, LAN_PORT)).await {
-            Ok(l) => l,
-            Err(_) => TcpListener::bind((ip, 0))
-                .await
-                .map_err(|_| RemoteError::Bind)?,
-        };
+        let listener = bind_app(|port| TcpListener::bind((ip, port)))
+            .await
+            .map_err(|_| RemoteError::Bind)?;
         let addr = listener.local_addr().map_err(|_| RemoteError::Bind)?;
         let web = self.web_dist.get().cloned().flatten();
         let (lifetime, closed) = tokio::sync::watch::channel(());
@@ -2410,6 +2518,41 @@ impl Drop for Remote {
             }
         }
     }
+}
+
+/// The phone listener: [`LAN_PORT`], or a free port. Never one of the previews: the phone
+/// keeps its key for this address, and a page of a dev server could be served there later.
+async fn bind_app<F>(mut bind: impl FnMut(u16) -> F) -> std::io::Result<TcpListener>
+where
+    F: Future<Output = std::io::Result<TcpListener>>,
+{
+    if let Ok(listener) = bind(LAN_PORT).await {
+        return Ok(listener);
+    }
+    // Held meanwhile, so that the system does not offer the same port again.
+    let mut held = Vec::new();
+    for _ in previews::PORTS {
+        let listener = bind(0).await?;
+        if !previews::PORTS.contains(&listener.local_addr()?.port()) {
+            return Ok(listener);
+        }
+        held.push(listener);
+    }
+    Err(std::io::ErrorKind::AddrInUse.into())
+}
+
+/// Where paired phones keep their key: no preview listens there. An earlier version did
+/// not note the port. It was [`LAN_PORT`] or one the system gave out, which only
+/// where that range is `wide` (Linux) can be a port of the previews.
+fn kept_addresses(devices: &[SavedDevice], wide: bool) -> Vec<previews::Kept> {
+    devices
+        .iter()
+        .filter(|d| d.via == Via::Lan.as_str() && (d.lan_port.is_some() || wide))
+        .map(|d| previews::Kept {
+            ip: d.lan_ip.as_deref().and_then(|ip| ip.parse().ok()),
+            port: d.lan_port,
+        })
+        .collect()
 }
 
 fn urlencode(s: &str) -> String {
@@ -3037,9 +3180,8 @@ async fn lan_rpc(State(state): State<LanState>, body: Bytes) -> Response {
         )
             .into_response();
     };
-    let lan_ip = Some(state.advertised.ip());
     match remote
-        .handle_rpc_at(&req.device, &req.env, Via::Lan, lan_ip)
+        .handle_rpc_at(&req.device, &req.env, Via::Lan, Some(state.advertised))
         .await
     {
         Ok(env) => Json(json!({ "env": env })).into_response(),
@@ -3245,6 +3387,8 @@ mod tests {
         for (m, p) in [
             ("GET", "/api/board"),
             ("GET", "/api/phone/board"),
+            ("GET", "/api/phone/previews"),
+            ("POST", "/api/phone/previews/ticket"),
             ("GET", "/api/dashboard"),
             ("GET", "/api/sessions/claude/abc-1/events"),
             ("GET", "/api/sessions/codex/abc/subagents/a_1"),
@@ -3279,6 +3423,15 @@ mod tests {
         }
         for (m, p) in [
             ("POST", "/api/phone/board"),
+            // A phone never opens, ends or prolongs a dev server.
+            ("GET", "/api/previews"),
+            ("POST", "/api/previews"),
+            ("DELETE", "/api/previews/4801"),
+            ("POST", "/api/phone/previews"),
+            ("DELETE", "/api/phone/previews/4801"),
+            ("GET", "/api/phone/previews?port=4801"),
+            ("GET", "/api/phone/previews/ticket"),
+            ("POST", "/api/phone/previews/ticket?port=4801"),
             ("GET", "/api/phone/board?path=/api/settings"),
             ("POST", "/api/sessions/shell"),
             ("POST", "/api/sessions/trash"),
@@ -4119,6 +4272,7 @@ mod tests {
             last_seen: None,
             via: "lan".into(),
             lan_ip: None,
+            lan_port: None,
         });
         std::fs::write(dir.join(FILE_NAME), serde_json::to_vec(&old).unwrap()).unwrap();
         assert!(Remote::new(&dir).status().lan_http);
@@ -4694,6 +4848,7 @@ mod tests {
             last_seen: Some(Utc::now() - chrono::Duration::minutes(minutes)),
             via: "lan".into(),
             lan_ip: ip.map(str::to_owned),
+            lan_port: None,
         }
     }
 
@@ -4711,6 +4866,62 @@ mod tests {
 
     fn listening_on(remote: &Remote) -> Option<IpAddr> {
         remote.lock().lan.as_ref().map(|lan| lan.addr.ip())
+    }
+
+    #[tokio::test]
+    async fn the_phone_listener_never_takes_a_port_of_the_previews() {
+        // LAN_PORT is taken, and the system offers ports of the previews first.
+        let mut offered = previews::PORTS.rev();
+        let mut asked = Vec::new();
+        let listener = bind_app(|port| {
+            asked.push(port);
+            let mut next = Vec::new();
+            if port == 0 && asked.len() < 5 {
+                next.extend(offered.by_ref().take(20));
+            }
+            async move {
+                if port != 0 {
+                    return Err(std::io::ErrorKind::AddrInUse.into());
+                }
+                for at in next {
+                    if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, at)).await {
+                        return Ok(listener);
+                    }
+                }
+                loop {
+                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+                    if !previews::PORTS.contains(&listener.local_addr()?.port()) {
+                        return Ok(listener);
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(!previews::PORTS.contains(&port), "{port}");
+        assert_eq!(asked, [LAN_PORT, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn addresses_of_paired_phones_are_kept_from_previews() {
+        let mut noted = lan_phone(Some("192.168.0.10"), 1);
+        noted.lan_port = Some(50001);
+        let mut relay = lan_phone(None, 1);
+        relay.via = "relay".into();
+        let phones = [noted, relay, lan_phone(Some("10.0.0.5"), 1)];
+        let ip = |s: &str| s.parse::<IpAddr>().ok();
+        let known = previews::Kept {
+            ip: ip("192.168.0.10"),
+            port: Some(50001),
+        };
+        assert_eq!(kept_addresses(&phones, false), [known]);
+        // Where the system gives out ports of the previews, an unnoted one could be any.
+        let unknown = previews::Kept {
+            ip: ip("10.0.0.5"),
+            port: None,
+        };
+        assert_eq!(kept_addresses(&phones, true), [known, unknown]);
     }
 
     #[test]
@@ -4781,7 +4992,7 @@ mod tests {
 
         let remote = Remote::new(&dir);
         let saved = || Remote::new(&dir).lock().saved.devices[0].lan_ip.clone();
-        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let ip = |s: &str| Some(SocketAddr::new(s.parse().unwrap(), LAN_PORT));
         remote.touch(&id, ip("192.168.0.10"));
         assert_eq!(saved().as_deref(), Some("192.168.0.10"));
         std::fs::write(&file, b"untouched").unwrap();
@@ -4790,6 +5001,11 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"untouched");
         remote.touch(&id, ip("10.0.0.5"));
         assert_eq!(saved().as_deref(), Some("10.0.0.5"));
+        remote.touch(&id, Some("10.0.0.5:50001".parse().unwrap()));
+        assert_eq!(
+            Remote::new(&dir).lock().saved.devices[0].lan_port,
+            Some(50001)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

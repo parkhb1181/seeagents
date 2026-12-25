@@ -152,17 +152,19 @@ last-seen time (registrations not seen for 90 days are forgotten), and one push 
 `/api/sessions/{provider}/{id}/permission-mode`, `/api/sessions/{provider}/{id}/live`.
 `GET /api/phone/board` bundles `/api/board` and `/api/approvals` into one read-only RPC
 (with independent board status and approvals results). It accepts no query or arbitrary subroutes.
+`GET /api/phone/previews` lists the dev servers opened to phones ([below](#dev-servers-on-a-phone-previews)).
 Older desktops fall back to the two individual reads. Session transcript, subagent and diff reads accept `claude`, `codex` and `antigravity`.
 
 `POST`: `/api/sessions/send` (no `cwd` from the phone: the desktop uses the board's),
 `/api/sessions/stop`, `/api/approvals/{id}`, `/api/sessions/{provider}/{id}/permission-mode`
 (a session on the board only), `/api/sessions/{provider}/{id}/compact` and
 `/api/sessions/codex/{id}/goal` (a session on the board only), `/api/phone/approve` (single-use ticket only),
+`/api/phone/previews/ticket` (only for a port already allowed on the computer),
 `/api/sessions/new` (only an existing board folder, no shell prompts or worktrees),
 and `/api/attachments` (message images only, server-chosen names). A paired phone can read a thumbnail at `GET /api/attachments/{name}/preview`.
 
 Never: shell commands, Trash, settings changes, account changes, OAuth, updates, quit,
-windows, phone management.
+windows, phone management, allowing a dev server.
 
 Local session mode keeps phone access on but scopes it to the sessions shared with
 `/phone` (`phoneSessions`). A route about another session answers
@@ -170,6 +172,58 @@ Local session mode keeps phone access on but scopes it to the sessions shared wi
 board, approvals, notices and the settings layout are cut to the shared sessions;
 pushes and notice events carry only notices about them. Unsharing a session (or turning
 the mode on) ends a live watch of it at once.
+
+## Dev servers on a phone (previews)
+
+A phone can open a dev server of the computer (`http://localhost:4801`) once the user allowed
+its port on the computer, for 1, 8 or 24 hours. The relay carries no page: for each allowed
+port the desktop opens an HTTP listener of its own at an address the phone reaches directly,
+however the phone is paired.
+
+| `kind` | Address | Peers |
+| --- | --- | --- |
+| `tailnet` | one in 100.64.0.0/10 or fd7a:115c:a1e0::/48 on Tailscale's interface | the same ranges |
+| `lan` | that of the phone listener, only while `lan_http` is on | as for the phone listener |
+
+Never loopback or all interfaces. The addresses are looked at again as for the phone listener.
+
+1. The phone sends `POST /api/phone/previews/ticket` `{port}` over its sealed RPC. The ticket is
+   32 random bytes, for this phone and port, once, for 60 seconds. Only its hash is kept.
+2. It opens `http://<address>/__seeagents_open?ticket=…&to=<path>` in a new tab. The desktop spends
+   the ticket, sets the cookie `seeagents_preview_<preview port>` (`HttpOnly; SameSite=Lax; Path=/`)
+   and redirects to `to`, a path of this same origin. `Strict` would drop the cookie on that first
+   navigation, which starts on another site.
+3. Every request, WebSocket upgrades included, is checked: peer range, exact `Host`, no foreign
+   `Origin`, cookie, phone still paired, phone access on, time not over, and that the port is not
+   (or no longer) one of SeeAgents or an agent. Without a valid cookie there is only a static page.
+
+The desktop connects to `127.0.0.1:<port>`, then `[::1]:<port>`, over plain HTTP; nothing in the
+request changes that. `CONNECT`, `TRACE` and service worker scripts are refused, no redirect is
+followed. The dev server sees `Host: localhost:<port>` and that origin in `Origin` and `Referer`, and
+no cookie, header or ticket of SeeAgents. A `Location` to the same local port becomes a path.
+Ending a preview, its time running out, removing the phone (its own connections) or turning phone
+access off cuts open streams and WebSockets.
+
+**Origins.** The web app keeps the device key in the browser's storage for its origin, so an origin
+must never serve both the app and a page. Previews have the ports 48100–48199 to themselves. The
+phone listener never takes one of them, and a preview never takes an address a paired phone
+remembers. An earlier version did not note the port of a LAN phone. Where the system could have
+given out one of these ports (Linux), no preview opens at that address until the phone connects
+again or is removed.
+
+**What this does not protect against**
+
+- The page decides what it allows. A dev server that runs commands or shows secrets does so on the
+  phone too.
+- On the LAN the page, the ticket and the cookie travel unencrypted. Someone on that network can
+  read and change them, and with the cookie open the page until the preview ends. Tailscale encrypts.
+- Cookies belong to an address, not to a port. Another server at the same address that the phone's
+  browser opens receives the preview's cookie and those of the page. Pages of two previews at one
+  address are the same site to the browser and can read each other's cookies that are not `HttpOnly`.
+- A link on another page can lead the phone's browser to a GET address of the preview.
+- What the browser already loaded stays there after the preview has ended.
+- A dev server that only speaks HTTPS, or that writes `http://localhost:<port>` into its pages, does
+  not work fully. A firewall on the computer can block the ports.
 
 ## Phone live replies, notification rules and multiple computers
 

@@ -14,6 +14,9 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
+# Dev servers on a paired phone (src/previews.rs); axum and reqwest already bring both
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["fs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

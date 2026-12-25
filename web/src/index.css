@@ -4518,6 +4518,48 @@ body.is-tray {
   background: var(--surface-2);
 }
 
+/* Dev servers opened to paired phones. */
+.preview-panel,
+.preview-panel .preview-list li > div {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.preview-panel p { margin: 0; }
+.preview-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+}
+.preview-form input.input { width: 9rem; }
+.preview-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--border);
+}
+.preview-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  padding: var(--space-4) 0;
+  border-bottom: 1px solid var(--border);
+}
+.preview-panel .preview-list li > div { gap: var(--space-1); }
+.preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  margin-top: var(--space-5);
+  padding: var(--space-6);
+}
+.preview-card > h2,
+.preview-card > p { margin: 0; }
+.preview-card > h2 { font-size: var(--font-size-label); }
+
 /* Review changes: the session's diff with line notes. */
 .review {
   flex: 1 1 auto;

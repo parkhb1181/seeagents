@@ -2,14 +2,15 @@
 //! the listening process runs in, so a session can show `localhost:5173` for its project.
 //!
 //! macOS / Linux ask `lsof`, Windows `netstat -ano`; the process folder comes from
-//! `sysinfo`. Loopback only (not on the phone allow-list: a phone cannot reach them).
+//! `sysinfo`. Loopback only (not on the phone allow-list: a phone opens only the ports
+//! allowed on this computer, `crate::previews`).
 
 use serde::Serialize;
 /// The cached listing and when it was taken.
-type Cached = Mutex<Option<(Instant, Vec<Listening>)>>;
+type Cached<T> = Mutex<Option<(Instant, T)>>;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -87,7 +88,15 @@ fn loopback(addr: &str) -> bool {
     a.starts_with("127.") || a == "::1" || a == "localhost"
 }
 
-fn probe() -> Vec<Listening> {
+/// One look at the listening ports.
+#[derive(Clone, Default)]
+struct Probe {
+    listed: Vec<Listening>,
+    /// Ports of SeeAgents (this one or another) and of the agents.
+    agents: HashSet<u16>,
+}
+
+fn probe() -> Probe {
     let mut rows: Vec<(u32, String, String, u16)> = Vec::new();
     #[cfg(not(windows))]
     {
@@ -121,10 +130,12 @@ fn probe() -> Vec<Listening> {
         sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always),
     );
     let mut by_port: HashMap<(u32, u16), Listening> = HashMap::new();
+    let mut agents = HashSet::new();
     for (pid, cmd, addr, port) in rows {
         // Not dev servers: our own sockets, the agents' own (IDE bridges, MCP), and
         // ephemeral ports the system hands out.
-        if pid == me || port >= 49152 {
+        if pid == me {
+            agents.insert(port);
             continue;
         }
         let proc_ = sys.process(sysinfo::Pid::from_u32(pid));
@@ -140,6 +151,10 @@ fn probe() -> Vec<Listening> {
             cmd
         };
         if is_agent(&command) {
+            agents.insert(port);
+            continue;
+        }
+        if port >= 49152 {
             continue;
         }
         let e = by_port.entry((pid, port)).or_insert(Listening {
@@ -154,17 +169,30 @@ fn probe() -> Vec<Listening> {
     }
     let mut list: Vec<Listening> = by_port.into_values().collect();
     list.sort_by_key(|l| (l.port, l.pid));
-    list
+    Probe {
+        listed: list,
+        agents,
+    }
 }
 
-/// Listening ports, cached for a few seconds.
-pub fn listening() -> Vec<Listening> {
-    static CACHE: OnceLock<Cached> = OnceLock::new();
+fn cached_probe() -> Probe {
+    static CACHE: OnceLock<Cached<Probe>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     cached_listening(lock, probe)
 }
 
-fn cached_listening(cache: &Cached, probe: impl FnOnce() -> Vec<Listening>) -> Vec<Listening> {
+/// Listening ports, cached for a few seconds.
+pub fn listening() -> Vec<Listening> {
+    cached_probe().listed
+}
+
+/// Whether SeeAgents or an agent listens on `port`, cached for a few seconds.
+#[cfg_attr(test, allow(dead_code))]
+pub fn is_agent_port(port: u16) -> bool {
+    cached_probe().agents.contains(&port)
+}
+
+fn cached_listening<T: Clone>(cache: &Cached<T>, probe: impl FnOnce() -> T) -> T {
     let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
     if let Some((at, list)) = guard.as_ref()
         && at.elapsed() < Duration::from_secs(4)
@@ -182,7 +210,7 @@ mod tests {
 
     #[test]
     fn concurrent_requests_share_one_probe() {
-        let cache = Cached::default();
+        let cache = Cached::<Vec<Listening>>::default();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let start = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
@@ -252,8 +280,15 @@ mod tests {
             let _ = child.kill();
             return; // no working python3 on this machine
         };
-        let found = probe();
+        let Probe {
+            listed: found,
+            agents,
+        } = probe();
         let _ = child.kill();
+        assert!(
+            found.is_empty() || agents.contains(&port) && !agents.contains(&child_port),
+            "a preview never opens our own ports"
+        );
         assert!(
             found.iter().all(|l| l.port != port),
             "own ports are not listed"

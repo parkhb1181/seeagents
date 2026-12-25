@@ -40,6 +40,8 @@ import type {
   ClaudeLoginState,
   PairingOffer,
   ProviderKind,
+  PreviewOverview,
+  PreviewTicket,
   RemoteStatus,
   Approval,
   SendSessionPromptResp,
@@ -601,6 +603,12 @@ export const api = {
   removePhone: (id: string) => request<RemoteStatus>(`/api/remote/devices/${enc(id)}`, { method: 'DELETE' }),
   setRelay: (url: string | null) => request<RemoteStatus>('/api/remote/relay', { method: 'PUT', body: { url } }),
   setLanHttp: (allow: boolean) => request<RemoteStatus>('/api/remote/lan', { method: 'PUT', body: { allow } }),
+  /** Dev servers opened to paired phones (src/previews.rs). */
+  getPreviews: (signal?: AbortSignal) => request<PreviewOverview>('/api/previews', { signal }),
+  allowPreview: (port: number, hours: number) => post<PreviewOverview>('/api/previews', { port, hours }),
+  endPreview: (port: number) => request<PreviewOverview>(`/api/previews/${port}`, { method: 'DELETE' }),
+  /** On a phone only. */
+  previewTicket: (port: number) => post<PreviewTicket>('/api/phone/previews/ticket', { port }),
   // ── permission requests answered from SeeAgents (docs/MOBILE.md stage 4) ──
   getApprovals: () => request<Approval[]>('/api/approvals'),
   /** `answers` (question text → chosen label, several joined by ", ") answers a question. */

@@ -964,6 +964,8 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/notices", get(get_notices))
         .route("/usage", get(get_usage))
         .route("/ports", get(get_ports))
+        .route("/previews", get(get_previews).post(post_preview))
+        .route("/previews/{port}", delete(delete_preview))
         .route("/owned", get(get_owned))
         // Images up to 10 MB arrive base64-encoded: above axum's 2 MB default.
         .route(
@@ -1846,6 +1848,41 @@ async fn delete_remote_device(
         ),
         Err(e) => e.into_response(),
     }
+}
+
+/// Dev servers opened to paired phones (src/previews.rs), and whether one could be.
+async fn get_previews(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(crate::previews::overview(&state.remote).await)
+}
+
+#[derive(Deserialize)]
+struct PreviewReq {
+    port: u16,
+    #[serde(default = "one_hour")]
+    hours: u64,
+}
+
+fn one_hour() -> u64 {
+    1
+}
+
+async fn post_preview(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PreviewReq>,
+) -> axum::response::Response {
+    match crate::previews::allow(&state.remote, req.port, req.hours).await {
+        Ok(()) => Json(crate::previews::overview(&state.remote).await).into_response(),
+        Err(e) => error_json(e.status(), e.code(), e.message()),
+    }
+}
+
+async fn delete_preview(
+    State(state): State<Arc<AppState>>,
+    Path(port): Path<u16>,
+) -> impl IntoResponse {
+    // Ended already (its time ran out) is as good.
+    state.remote.previews.end(port);
+    Json(crate::previews::overview(&state.remote).await)
 }
 
 /// `POST /api/auth/ticket` (token required): a single-use ticket for a browser URL.

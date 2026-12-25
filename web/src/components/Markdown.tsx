@@ -1,5 +1,5 @@
 import type { fromMarkdown } from 'mdast-util-from-markdown';
-import { memo } from 'react';
+import { memo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { visit } from 'unist-util-visit';
@@ -8,9 +8,11 @@ import { useT } from '../i18n';
 import { phoneMode } from '../lib/phone';
 import { REDACTION } from '../lib/blocks';
 import { trimAddress } from '../lib/links';
+import { previewTarget } from '../lib/previews';
 import { codeLanguage } from '../lib/actions';
 import { CopyButton } from './ui';
 import { ImageText, WithPreviews } from './MessageImages';
+import { PhonePreviewDialog } from './Previews';
 
 // Redaction markers travel through the Markdown parser as an inline-code sentinel,
 // then come out as a localized "hidden" chip.
@@ -90,6 +92,7 @@ function imageName(target: string): string {
 export const Markdown = memo(function Markdown({ text, blockKey }: { text: string; blockKey?: string }) {
   const { t } = useT();
   const hidden = t('tx.hidden');
+  const [preview, setPreview] = useState<string | null>(null);
   const body = (
       <ReactMarkdown
         remarkPlugins={[remarkGfm, endAddresses, imageTargets]}
@@ -112,7 +115,12 @@ export const Markdown = memo(function Markdown({ text, blockKey }: { text: strin
               onClick={(e) => {
                 // The desktop app's window does not open new tabs: hand web links to the
                 // default browser through the local server (a phone opens them itself).
-                if (!href || !/^https?:\/\//i.test(href) || phoneMode()) return;
+                if (!/^https?:\/\//i.test(href)) return;
+                if (phoneMode()) {
+                  // The computer's localhost is not the phone's.
+                  if (previewTarget(href)) { e.preventDefault(); setPreview(href); }
+                  return;
+                }
                 e.preventDefault();
                 openWebLink(href).catch(() => window.open(href, '_blank', 'noopener,noreferrer'));
               }}
@@ -152,5 +160,8 @@ export const Markdown = memo(function Markdown({ text, blockKey }: { text: strin
       </ReactMarkdown>
   );
   // Without a key the previews, if any, belong to what this is a part of.
-  return <div className="md">{blockKey ? <WithPreviews text={text} blockKey={blockKey}>{body}</WithPreviews> : body}</div>;
+  return <div className="md">
+    {blockKey ? <WithPreviews text={text} blockKey={blockKey}>{body}</WithPreviews> : body}
+    {preview && <PhonePreviewDialog url={preview} onClose={() => setPreview(null)} />}
+  </div>;
 });

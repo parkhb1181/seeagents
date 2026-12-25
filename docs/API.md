@@ -334,7 +334,7 @@ Multi-session hosts such as Codex Desktop alone cannot identify a thread.
 | `GET /api/attachments/{name}/preview` | Server-issued image basename | Returns a JPEG thumbnail as a `{ data }` data URL, or 404 for unavailable attachments. |
 | `GET /api/notices` | Optional `since`, default 0 | `{ notices: [{ seq, at, kind, key, project, title }], last }`. Use `last` as the next cursor. Sequence numbers are per server run. |
 | `GET /api/usage` | Optional `days` (default 30, range 1–120) | Array of `{ day, provider, model, project, input, output, cache_write, cache_read, cost, price_source }` from local logs. `day` is a local date. `input` leaves out what `cache_read` and `cache_write` count, for Codex too. `cache_write` counts every cache write. `cost` is API-equivalent USD or null: Claude cache writes kept for an hour count at twice the input price and the others at 1.25 times, unless `prices` has the model, whose cache-write rate then covers all of them. `price_source` is `list`, `estimate`, `custom` or null. |
-| `GET /api/ports` | — | Array of listening TCP ports with `{ port, pid, command, cwd, local_only }`. |
+| `GET /api/ports` | — | Array of listening TCP ports with `{ port, pid, command, cwd, local_only }`. Ports can be opened to paired phones with [`/api/previews`](#dev-servers-on-a-phone). |
 | `GET /api/owned` | — | Array of SeeAgents-managed sessions and processes with `{ provider, session_id, role, state, pid, cwd, started_at, last_used, last_error }`. `started_at` is Unix seconds or null. `last_used` is Unix milliseconds. |
 | `GET /api/models` | — | `{ claude, codex, antigravity }` (Antigravity from `agy models`, cached 10 minutes; a slug ending in a level such as `gemini-4-neon-high` is listed as model `gemini-4-neon` with that effort, and joined again when sent). Each entry has `models`, `efforts`, `fast`, `default_model` and `default_effort`. Each model supplies its `id`, `label`, `efforts` and `fast` tiers. |
 | `GET /api/commands` | Optional `provider` (`claude`, `codex`, `antigravity`), project `cwd`, and `session_id` for runtime commands | Array of composer slash commands with `{ name, description, kind, scope, insert }`. |
@@ -895,6 +895,26 @@ original request, including its fork choice, without restoring it to the compose
 Handoff and rewind routes are unavailable over phone RPC in either mode.
 
 The relay has its own transport endpoints. [Phone protocol and transport details](REMOTE-PROTOCOL.md)
+
+### Dev servers on a phone
+
+A dev server of this computer (`http://localhost:4801`) can be opened on paired phones for a
+limited time. SeeAgents then listens on a port of 48100–48199 at this computer's Tailscale
+address and, while `lan_http` is on, at its private LAN address, and passes requests on to
+`127.0.0.1:<port>` or `[::1]:<port>`. The relay carries none of it. Nothing is open by
+default, and a restart closes everything.
+[How it is protected, and what it does not protect against](REMOTE-PROTOCOL.md#dev-servers-on-a-phone-previews)
+
+| Route | Request and result |
+| --- | --- |
+| `GET /api/previews` | `{phone_access, phones, kinds, lan_blocked, max, previews: [{port, ends_at, addresses: [{kind, address}]}]}`. `kind` is `tailnet` or `lan`, `address` the `ip:port` a phone opens. `kinds` lists how phones could reach this computer now. `lan_blocked`: a phone paired by an earlier version may keep its key at the LAN address, so no page is served there. A preview without addresses stays allowed and opens when there is one. |
+| `POST /api/previews` | `{port, hours}` with `hours` 1 (default), 8 or 24. For a port already allowed the time starts again. Returns the same object as GET, or `400 bad_request`, `409 preview_phone_off`, `409 preview_no_phone`, `409 preview_port_refused` (SeeAgents or an agent listens there) or `409 too_many_previews` (more than 10). |
+| `DELETE /api/previews/{port}` | Ends it and cuts its open connections. Returns the same object. |
+
+A phone cannot call these. Over RPC it can read `GET /api/phone/previews`
+(`{previews: [{port, ends_at, addresses}]}`) and get a single-use link ticket with
+`POST /api/phone/previews/ticket` and `{port}`: `{ticket, port, ends_at, addresses}`, or
+`404 preview_not_allowed`. A desktop without this feature answers `403 not_allowed`.
 
 ## Data directory and logs
 

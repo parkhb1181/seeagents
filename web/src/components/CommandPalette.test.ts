@@ -123,7 +123,7 @@ describe('recent pull requests', () => {
     vi.spyOn(api, 'getGit').mockResolvedValue({ branch: 'feature', gh: true, ahead: 0, behind: 0, pr });
     let view!: ReactTestRenderer;
     await act(async () => {
-      view = create(createElement(GitBar, { pane: { provider: 'codex', id: 'test' }, title: 'Session', dirty: false, revision: { branch: 'feature', commit: '', repo: true, cwd: '', diff: '', truncated: false }, onInsert: vi.fn(), onChanged: vi.fn() }));
+      view = create(createElement(GitBar, { pane: { provider: 'codex', id: 'test' }, title: 'Session', dirty: false, revision: { branch: 'feature', commit: '', repo: true, cwd: '', diff: '', truncated: false }, onInsert: vi.fn() }));
     });
     expect(entries()).toEqual([]);
     await act(async () => view.root.findByProps({ className: 'git-pr' }).props.onClick({ preventDefault: vi.fn() }));

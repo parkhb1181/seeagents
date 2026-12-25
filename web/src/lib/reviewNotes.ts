@@ -1,5 +1,6 @@
 /** Line notes of the review pane: kept until sent, across restarts and handoffs. */
 import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react';
+import type { PushTarget } from '../types';
 import type { DiffFile, DiffLine, LineNote } from './diff';
 import { isUnsaved, newReceiptId, onRecoveryKey, savedValue, savedValueKey, saveValue } from './recoveryStorage';
 
@@ -107,7 +108,7 @@ export function useReviewNotes(session: string): [ReviewNotes, Dispatch<SetState
  */
 export interface Typing { text?: string; left?: { focused: boolean; start: number; end: number } }
 
-/** What is being written in a review and was not saved or sent yet. */
+/** What is being written in a review and was not saved or sent yet, and what its git bar does. */
 export interface ReviewDraft {
   commitMsg: string;
   prTitle: string;
@@ -117,6 +118,14 @@ export interface ReviewDraft {
   asked: { kind: 'commit' | 'pr'; tag: string } | null;
   /** The note being written: its line, and the key it is stored under ('' for a new one). */
   editing: { from: string; note: LineNote; typing: Typing } | null;
+  /** An operation of the git bar runs. */
+  busy: boolean;
+  /** How the last one ended. */
+  msg: { ok: boolean; text: string } | null;
+  /** What is asked about is what is sent: the server refuses when it changed meanwhile. */
+  confirm: { kind: 'push' | 'pr'; to: PushTarget } | null;
+  /** How many operations that can change the repository have ended. */
+  done: number;
 }
 
 /**
@@ -124,7 +133,10 @@ export interface ReviewDraft {
  * reads a changed value renders again: typing must not draw the pane or the diff.
  */
 export function reviewDraft() {
-  let draft: ReviewDraft = { commitMsg: '', prTitle: '', prBody: '', prForm: false, asked: null, editing: null };
+  let draft: ReviewDraft = {
+    commitMsg: '', prTitle: '', prBody: '', prForm: false, asked: null, editing: null,
+    busy: false, msg: null, confirm: null, done: 0,
+  };
   const watching = new Set<() => void>();
   return {
     get: () => draft,

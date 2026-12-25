@@ -2030,6 +2030,36 @@ fn skipped_logins(skipped: &[(ProviderKind, providers::SkipReason)]) -> Vec<serd
         .collect()
 }
 
+/// Emails of the Claude accounts whose sign-in folder a search says nothing about: those
+/// removed from the list, whose folder stays, and those whose card asks for a new sign-in.
+fn settled_claude_logins(
+    accounts: &[AccountRecord],
+    removed: &[crate::models::RemovedLogin],
+) -> Vec<String> {
+    let claude = || {
+        accounts
+            .iter()
+            .filter(|a| a.provider == ProviderKind::Claude)
+    };
+    let listed = |email: &str| {
+        claude().any(|a| {
+            a.email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(email))
+        })
+    };
+    let gone = removed
+        .iter()
+        .filter(|r| r.provider == ProviderKind::Claude)
+        .filter_map(|r| r.email.clone())
+        .filter(|email| !listed(email));
+    claude()
+        .filter(|a| a.needs_reconnect)
+        .filter_map(|a| a.email.clone())
+        .chain(gone)
+        .collect()
+}
+
 /// Logins are only searched for in the background once the user connected an account or
 /// asked for a search that found one: a first start reads none by itself.
 async fn may_search(state: &AppState) -> bool {
@@ -2051,14 +2081,21 @@ async fn discover_enabled(
     let current = settings::current();
     let include_keychain = keychain && current.credential_vault;
     // A search the user asks for brings back accounts removed earlier; one on its own does not.
+    let saved = state.store.snapshot().await;
+    let settled = settled_claude_logins(&saved.accounts, &saved.removed_logins);
     let (known, removed) = if skip_known {
-        let saved = state.store.snapshot().await;
         (saved.accounts, saved.removed_logins)
     } else {
         Default::default()
     };
-    let (mut found, skipped) =
-        providers::discover_local_accounts(&state.http, include_keychain, &known, &removed).await;
+    let (mut found, skipped) = providers::discover_local_accounts(
+        &state.http,
+        include_keychain,
+        &known,
+        &removed,
+        &settled,
+    )
+    .await;
     found.retain(|acc| !removed.iter().any(|r| r.matches(acc)));
     (found, skipped)
 }
@@ -2580,7 +2617,7 @@ async fn get_claude_login(
     };
     let keychain = settings::current().credential_vault;
     let mut found = Vec::new();
-    let (logins, _) = providers::claude::discover_local_all(keychain, &[]).await;
+    let (logins, _) = providers::claude::discover_local_all(keychain, &[], &[]).await;
     for mut acc in logins {
         providers::sync_account(&state.http, &mut acc).await;
         found.push(acc);
@@ -4637,6 +4674,9 @@ struct GitFilesReq {
     /// refused when it is no longer the same.
     shown: Option<String>,
     area: Option<String>,
+    /// `stamp` of files as `/diff` listed them, by path: refused when one was saved since.
+    #[serde(default)]
+    stamps: crate::git_ops::Stamps,
 }
 
 /// Stage, unstage or discard (a copy to the Trash first) whole files.
@@ -4647,7 +4687,13 @@ async fn post_git_files(
     let area = crate::review::Area::parse(req.area.as_deref());
     let shown = req.shown.as_deref().map(|shown| (area, shown));
     let provider = provider.to_ascii_lowercase();
-    git_result(crate::git_ops::files(&provider, &id, &req.action, &req.paths, shown).await)
+    let GitFilesReq {
+        action,
+        paths,
+        stamps,
+        ..
+    } = &req;
+    git_result(crate::git_ops::files(&provider, &id, action, paths, shown, stamps).await)
 }
 
 #[derive(Deserialize)]
@@ -5941,6 +5987,33 @@ mod tests {
                 { "provider": "claude", "reason": "expired", "count": 2 },
                 { "provider": "claude", "reason": "credential_store", "count": 1 },
             ])
+        );
+    }
+
+    #[test]
+    fn a_removed_or_refused_claude_account_is_settled() {
+        let account = |provider: &str, email: &str, needs_reconnect: bool| -> AccountRecord {
+            serde_json::from_value(json!({
+                "id": email, "provider": provider, "source": "local_auto", "label": email,
+                "enabled": true, "email": email, "needs_reconnect": needs_reconnect,
+            }))
+            .unwrap()
+        };
+        let removed: Vec<crate::models::RemovedLogin> = serde_json::from_value(json!([
+            {"id": "1", "provider": "claude", "email": "gone@example.org"},
+            {"id": "2", "provider": "claude", "email": "Works@example.org"},
+            {"id": "3", "provider": "codex", "email": "codex@example.org"},
+            {"id": "4", "provider": "claude"},
+        ]))
+        .unwrap();
+        let accounts = [
+            account("claude", "works@example.org", false),
+            account("claude", "refused@example.org", true),
+            account("codex", "other@example.org", true),
+        ];
+        assert_eq!(
+            settled_claude_logins(&accounts, &removed),
+            ["refused@example.org", "gone@example.org"]
         );
     }
 

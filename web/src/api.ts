@@ -268,7 +268,7 @@ export interface DiscoverResult {
   /** Logins of accounts the list has in another way. */
   known: number;
   /** Found but not readable, by provider and reason. */
-  skipped: { provider: ProviderKind; reason: 'expired' | 'credential_store' | 'unreachable' | 'other'; count: number }[];
+  skipped: { provider: ProviderKind; reason: 'expired' | 'sign_in_again' | 'credential_store' | 'unreachable' | 'other'; count: number }[];
   dashboard: DashboardResponse;
 }
 
@@ -344,7 +344,7 @@ export const api = {
   gitCommit: (provider: string, id: string, message: string, stagedOnly: boolean, { branch, commit }: ReviewResp) =>
     post<{ commit: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/commit`, { message, staged_only: stagedOnly, branch, commit }),
   /** `seen`: their part of the diff on screen; refused when it is no longer the same. */
-  gitFiles: (provider: string, id: string, action: GitAction, paths: string[], seen?: { area: ReviewArea; shown?: string }) =>
+  gitFiles: (provider: string, id: string, action: GitAction, paths: string[], seen?: { area?: ReviewArea; shown?: string; stamps?: Record<string, string> }) =>
     post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/files`, { action, paths, ...seen }),
   gitHunk: (provider: string, id: string, action: GitAction, path: string, hunk: string) =>
     post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/hunk`, { action, path, hunk }),

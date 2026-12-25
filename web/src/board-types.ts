@@ -443,6 +443,8 @@ export interface GitFileState {
   staged: string;
   unstaged: string;
   untracked: boolean;
+  /** Another value once the file is saved again; given back with a discard. */
+  stamp?: string;
 }
 
 export type ReviewArea = 'all' | 'unstaged' | 'staged';

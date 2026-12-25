@@ -524,6 +524,7 @@
     "discoverKnown": "{n} already in the list",
     "skipped": {
       "expired": "{app}: {n} found, but the login has expired. Use {app} once or sign in to it again, then search again.",
+      "sign_in_again": "{app}: {n} found from signing in here in SeeAgents, but the login can no longer be used. In “{add}”, press Claude under “{browser}” and sign in to that account again.",
       "credential_store": "{app}: {n} found, but the credential store refused access or did not answer. Search again and choose Allow when macOS asks.",
       "unreachable": "{app}: {n} found, but the login could not be checked because the service did not answer. Check the internet connection, then search again.",
       "other": "{app}: {n} found, but the login could not be read. Open {app}, make sure it is up to date and signed in, then search again."

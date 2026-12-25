@@ -23,7 +23,6 @@ import type { LibraryView } from '../components/LibraryNav';
 import { clearNewSessionDraft, draftHasWork, isDraftPane, newDraftPane, setDraftFolder } from '../lib/draftPane';
 import { focusedFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { columnsThatFit, splitterWidth, visibleColumns } from '../lib/paneWindow';
-import { readDraft } from '../lib/composerDraft';
 import { carryDraft } from '../lib/handoffCarry';
 import { maskEmails } from '../lib/format';
 import type { ApprovalOrigin } from '../components/Approvals';
@@ -446,11 +445,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       seenFor.current = null;
       revealFocused();
     }
-    // Closing a new-session tab deletes what was written in it.
-    const keep = panes.filter(pane => {
-      const draft = isDraftPane(pane) ? readDraft(pane.id) : undefined;
-      return Boolean(draft?.text.trim() || draft?.images.length);
-    }).map(paneKey);
+    // Closing a new-session tab deletes what was written in it and forgets its worktree.
+    const keep = panes.filter(pane => isDraftPane(pane) && draftHasWork(pane.id)).map(paneKey);
     const action: LayoutAction = { type: 'open', ref, keepFocused: Boolean(here && keep.includes(paneKey(here))), keep };
     const shown = panes.some(pane => paneKey(pane) === paneKey(ref));
     if (!shown && !phoneMode() && reduceLayout(paneLimit, layoutRef.current, action) === layoutRef.current) return false;

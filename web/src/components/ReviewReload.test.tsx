@@ -229,6 +229,39 @@ it('sends what was shown of the file with a discard, for changes the page has no
   expect(text(view.root)).toContain('This has changed since it was shown.');
 });
 
+it.each([
+  ['behind the cut', { truncated: true, files: [state('z.ts', { stamp: '1' })] }, ''],
+  ['at the cut', { truncated: true, files: [state('z.ts', { stamp: '1' })] }, file('z.ts', '+start')],
+  ['left out', { files: [state('z.ts', { unstaged: '?', untracked: true, stamp: '1' })] }, omitted('z.ts')],
+])('discards a file whose content is %s only as it was listed', async (_, over, diff) => {
+  const discard = vi.spyOn(api, 'gitFiles').mockResolvedValue({ backups: [] });
+  load.mockResolvedValue(answer(diff, over));
+  await open();
+  await act(async () => button('Discard').props.onClick());
+  // Saved meanwhile: the diff says nothing about it.
+  load.mockResolvedValue(answer(diff, { ...over, files: [{ ...over.files[0], stamp: '2' }] }));
+  await focus();
+  expect(question()).toHaveLength(0);
+  expect(text(view.root)).toContain('z.ts: This has changed since it was shown.');
+  await act(async () => button('Discard').props.onClick());
+  await confirm();
+  expect(discard).toHaveBeenCalledExactlyOnceWith('codex', 'test', 'discard', ['z.ts'],
+    { ...(diff && { area: 'all', shown: diff }), stamps: { 'z.ts': '2' } });
+});
+
+it('goes on asking about a file that was saved with the same content', async () => {
+  const listed = (stamp: string) => answer(OLD.diff, { files: [state('a.ts', { stamp })] });
+  const discard = vi.spyOn(api, 'gitFiles').mockResolvedValue({ backups: [] });
+  load.mockResolvedValue(listed('1'));
+  await open();
+  await act(async () => button('Discard').props.onClick());
+  load.mockResolvedValue(listed('2'));
+  await focus();
+  expect(question()).toHaveLength(1);
+  await confirm();
+  expect(discard).toHaveBeenCalledExactlyOnceWith('codex', 'test', 'discard', ['a.ts'], { area: 'all', shown: OLD.diff });
+});
+
 it('asks nothing of the server once it is closed', async () => {
   const commit = later<{ commit: string }>();
   vi.spyOn(api, 'gitCommit').mockReturnValue(commit.promise);

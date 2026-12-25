@@ -4543,6 +4543,8 @@ body.is-tray {
 .review-files {
   flex: 1 1 auto;
   overflow: auto;
+  /* A reload keeps the line being read in its place itself (see Review). */
+  overflow-anchor: none;
   padding: var(--space-3) var(--space-4) var(--space-6);
 }
 .review-file {

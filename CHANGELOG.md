@@ -16,7 +16,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Scheduled shows “Waiting for delivery” while a message is waiting to reach its session.
 - The desktop terminal ticket identifies a running native CLI. Reopening the drawer reconnects or returns an unsent direct command to the message box if the CLI ended. Open again restarts the CLI and offers the command for you to send.
 - Scripts can share or unshare a single conversation through `PATCH /api/settings` without replacing the phone list.
-- Desktop chat previews up to four images from the session folder when an agent mentions their paths in a reply.
+- Desktop chat previews up to four images from the session folder when an agent mentions their paths in a reply. An image that cannot be shown, on a phone for example, leaves its description or file name in the text.
 - Reopen the last 10 pull requests you opened on desktop from the command palette. Search by number, repository or title.
 - Chat shows the latest progress message for running Codex MCP tools and elapsed time for Claude tools that report it.
 - Markdown exports include earlier agents’ turns after a handoff, show attachment names, and group answers, shell commands and web searches as in chat.
@@ -45,7 +45,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - When indexing finishes, search updates snippets and counts, removes stale results and adds new matches below the remaining results in their original order.
 - Board refreshes keep a stable set of cached transcripts even when more than 2,048 sessions are recent. While nothing runs, waits or is on screen, the tray and notices have the board rebuilt every 10 seconds instead of 2, and still report a turn that began with your message and ended in between.
 - On macOS, Claude sign-in stops waiting when Credential store access is off. Existing sessions can still resume in their original profile when the saved email matches.
-- If the branch or commit changes during review, Commit refreshes the changes and keeps your message without staging or committing anything.
+- Review loads the changes again when a turn ends or you return to the window, and keeps your place, notes and commit message. If the branch or commit changes meanwhile, Commit refreshes the changes without staging or committing anything. New files that are too large, too many or not text no longer hide tracked changes or the actions on single blocks, and a refused action says why.
 - Commit staged no longer leaves the reverse of a formatter’s edits staged. Folder checks and updates after hooks include staged submodule changes even when Git hides them. Changes staged while hooks run are preserved.
 - Email masking now covers desktop notifications, the tray recommendation, session and folder names, and refresh errors, including while settings load and until the tray has checked them again when it reopens.
 - Open windows, the tray and paired phones follow settings changed in another window within about 15 seconds. Unsaved changes and a field being edited stay as they are.

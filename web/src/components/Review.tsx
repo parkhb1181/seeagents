@@ -1,6 +1,6 @@
 import { useUnsaved } from '../lib/useUnsaved';
 import { InlineError, Button, IconButton } from './common';
-import React, { createContext, useContext, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import React, { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { ChevronDown, ChevronRight, MessageSquarePlus, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
@@ -9,8 +9,29 @@ import type { BoardSession, ChatEvent, GitAction, PaneRef, ReviewArea, ReviewRes
 import { Skeleton, StateCard, ConfirmDialog } from './ui';
 import { phoneMode } from '../lib/phone';
 import type { highlightLine, langOf } from '../lib/highlight';
-import { freeKey, noteKey, placeNotes } from '../lib/reviewNotes';
+import { errorText } from '../lib/apiError';
+import { followLine, freeKey, lineNote, noteKey, placeNotes } from '../lib/reviewNotes';
 import { GitBar } from './GitBar';
+
+/** The rows of the diff in view and where they are: a reload leaves the reader there. */
+function rowsInView(list: HTMLElement | null, files: DiffFile[]) {
+  if (!list?.scrollTop) return null;
+  const { top, bottom } = list.getBoundingClientRect();
+  const seen = new Map<string, number>();
+  for (const row of list.querySelectorAll<HTMLElement>('[data-at]')) {
+    const box = row.getBoundingClientRect();
+    if (box.top >= bottom) break;
+    if (box.bottom > top) seen.set(row.dataset.at!, box.top - top);
+  }
+  const lines = new Map<string, LineNote>();
+  for (const f of files) for (const h of f.hunks) for (const l of h.lines) {
+    const at = noteKey(f.path, l);
+    if (seen.has(at)) lines.set(at, lineNote(f.path, l));
+  }
+  // The longest line is the least likely to be found in another place.
+  return [...seen].map(([at, top]) => ({ at, top, line: lines.get(at) }))
+    .sort((a, b) => (b.line?.code.trim().length ?? 0) - (a.line?.code.trim().length ?? 0));
+}
 
 /**
  * "Review changes": what the session changed in its folder, file by file. Click a line to
@@ -30,7 +51,8 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   const notes = keptNotes ?? ownNotes;
   const setNotes = onNotes ?? setOwnNotes;
   const unsaved = useUnsaved(`review-notes:${pane.provider}:${pane.id}`);
-  const [editing, setEditing] = useState<string | null>(null);
+  /** The note being written: its line, and the key it is stored under ('' for a new one). */
+  const [editing, setEditing] = useState<{ from: string; note: LineNote } | null>(null);
 
   const [area, setArea] = useState<ReviewArea>('all');
   const [filter, setFilter] = useState('');
@@ -46,80 +68,147 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   // A git action started in one area can finish after the view moved to another.
   const shownArea = useRef(area);
   shownArea.current = area;
-  const load = () => {
+  /** The files may have changed since the last load began: a turn ended, or the person was away. */
+  const [stale, setStale] = useState(false);
+  /** Why the last load failed while an earlier diff of this area is still shown. */
+  const [late, setLate] = useState<string | null>(null);
+  const [gitBusy, setGitBusy] = useState(false);
+  const loaded = useRef(false);
+  const list = useRef<HTMLDivElement>(null);
+  const inView = useRef<ReturnType<typeof rowsInView>>(null);
+  const focused = useRef<HTMLElement | null>(null);
+  const load = (background = false) => {
     const seq = ++request.current;
     setBusy(true);
+    setStale(false);
+    if (background) focused.current = globalThis.document?.activeElement as HTMLElement | null;
     api.getReview(pane.provider, pane.id, shownArea.current).then(
-      (r) => { if (request.current === seq) { setData(r); setError(null); } },
-      (e: unknown) => { if (request.current === seq) setError(e instanceof Error ? e.message : String(e)); },
+      (r) => {
+        if (request.current !== seq) return;
+        inView.current = loaded.current ? rowsInView(list.current, filesRef.current) : null;
+        loaded.current = true;
+        setData((old) => (background && JSON.stringify(old) === JSON.stringify(r) ? old : r));
+        setError(null);
+        setLate(null);
+      },
+      (e: unknown) => {
+        if (request.current !== seq) return;
+        if (loaded.current) setLate(errorText(t, e));
+        else setError(errorText(t, e));
+      },
     ).finally(() => { if (request.current === seq) setBusy(false); });
   };
-  useEffect(() => { setError(null); load(); return () => { request.current++; }; }, [pane.provider, pane.id, area]);
-  const states = data?.files ?? [];
+  useEffect(() => { setError(null); loaded.current = false; load(); return () => { request.current++; }; }, [pane.provider, pane.id, area]);
+  // Set while rendering, so the buttons are not free for a moment after the turn.
+  const [ran, setRan] = useState(running);
+  if (ran !== running) {
+    setRan(running);
+    if (!running) setStale(true);
+  }
+  useEffect(() => {
+    const back = () => setStale(true);
+    window.addEventListener('focus', back);
+    return () => window.removeEventListener('focus', back);
+  }, []);
+  const idle = !busy && !mutating && !gitBusy && !running;
+  useEffect(() => { if (stale && idle) load(true); }, [stale, idle]);
+  const blocked = busy || stale || mutating || running || late !== null;
+  // A button loses the focus while it is blocked.
+  useEffect(() => {
+    const el = focused.current;
+    if (busy || !el) return;
+    focused.current = null;
+    if (document.activeElement === document.body && el.closest('.review')) el.focus({ preventScroll: true });
+  }, [busy]);
+  const states = useMemo(() => new Map((data?.files ?? []).map((f) => [f.path, f])), [data]);
   const files = useMemo(() => {
     if (!data) return [];
-    const parsed = parseDiff(data.diff);
+    const parsed = parseDiff(data.diff, data.truncated);
+    const known = new Set(parsed.map((p) => p.path));
     for (const f of data.files ?? []) {
       if (area === 'staged' && f.staged === ' ') continue;
       if (area === 'unstaged' && f.unstaged === ' ') continue;
-      if (!parsed.some((p) => p.path === f.path)) parsed.push({ path: f.path, hunks: [], added: 0, removed: 0, binary: false, status: f.untracked || f.staged === 'A' ? 'added' : f.staged === 'D' || f.unstaged === 'D' ? 'deleted' : 'modified' });
+      if (!known.has(f.path)) parsed.push({ path: f.path, hunks: [], added: 0, removed: 0, binary: false, partial: data.truncated, status: f.untracked || f.staged === 'A' ? 'added' : f.staged === 'D' || f.unstaged === 'D' ? 'deleted' : 'modified' });
     }
     return parsed;
   }, [data, area]);
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  useLayoutEffect(() => {
+    const rows = inView.current;
+    inView.current = null;
+    if (!rows || !list.current) return;
+    const now = new Map([...list.current.querySelectorAll<HTMLElement>('[data-at]')].map((el) => [el.dataset.at, el]));
+    for (const { at, top, line } of rows) {
+      const row = now.get(line ? followLine(line, files) : at);
+      if (!row) continue;
+      list.current.scrollTop += row.getBoundingClientRect().top - list.current.getBoundingClientRect().top - top;
+      return;
+    }
+  }, [data]);
   const { placed, lost } = useMemo(() => placeNotes(notes, files), [notes, files]);
-  // Staged / unstaged and cut diffs leave lines out: a note missing there is not outdated.
-  const outdated = data?.repo && area === 'all' && !data.truncated ? lost : [];
+  // Staged / unstaged views and files that are not whole here leave lines out: a note
+  // missing there is not outdated.
+  const outdated = useMemo(() => {
+    if (!data?.repo || area !== 'all') return [];
+    const whole = new Map(files.map((f) => [f.path, !f.partial]));
+    return lost.filter(({ note }) => whole.get(note.path) ?? !data.truncated);
+  }, [data, area, files, lost]);
+  // The note being written stays with its line; without one it is shown above the files.
+  const editingAt = useMemo(() => {
+    if (!editing) return undefined;
+    if (notes.has(editing.from)) return [...placed].find(([, p]) => p.from === editing.from)?.[0];
+    return followLine(editing.note, files);
+  }, [editing, notes, placed, files]);
   const removeNote = (from: string) => setNotes((m) => { const next = new Map(m); next.delete(from); return next; });
   const operate = async (action: GitAction, path: string, hunk?: string) => {
     setMutating(true); setActionError('');
     try {
       const result = hunk === undefined ? await api.gitFiles(pane.provider, pane.id, action, [path]) : await api.gitHunk(pane.provider, pane.id, action, path, hunk);
       if (result.backups.length) setActionError(t('review.backups', { paths: result.backups.join(', ') }));
-    } catch (e) { setActionError(e instanceof Error ? e.message : String(e)); }
+    } catch (e) { setActionError(errorText(t, e)); }
     finally { setMutating(false); load(); }
   };
   const actions = (path: string, staged: boolean, unstaged: boolean, hunk?: string) => (
     <div className="review-actions" role="group" aria-label={hunk ? hunk.split('\n')[0] : path}>
-      {unstaged && <Button disabled={busy || mutating || running} onClick={() => void operate('stage', path, hunk)}>{t('review.stage')}</Button>}
-      {staged && <Button disabled={busy || mutating || running} onClick={() => void operate('unstage', path, hunk)}>{t('review.unstage')}</Button>}
-      {unstaged && <Button disabled={busy || mutating || running} onClick={() => setDiscard({ path, hunk })}>{t('review.discard')}</Button>}
+      {unstaged && <Button disabled={blocked} onClick={() => void operate('stage', path, hunk)}>{t('review.stage')}</Button>}
+      {staged && <Button disabled={blocked} onClick={() => void operate('unstage', path, hunk)}>{t('review.unstage')}</Button>}
+      {unstaged && <Button disabled={blocked} onClick={() => setDiscard({ path, hunk })}>{t('review.discard')}</Button>}
     </div>
   );
   const code = (path: string, line: DiffLine) => syntax ? syntax.highlightLine(line.text, syntax.langOf(path)).map((token, i) => <span key={i} className={token.kind ? 'diff-syntax-' + token.kind : undefined}>{token.text}</span>) : line.text;
 
   const noteTrigger = useRef<HTMLButtonElement | null>(null);
-  const typing = useRef<string | null>(null);
+  const typing = useRef<Typing>({});
   const closeNote = () => {
-    typing.current = null;
+    typing.current = {};
     setEditing(null);
     noteTrigger.current?.focus({ preventScroll: true });
   };
   const startNote = (file: DiffFile, l: DiffLine, trigger: HTMLButtonElement | null) => {
     noteTrigger.current = trigger;
     const key = noteKey(file.path, l);
-    if (key !== editing) typing.current = null;
-    setEditing(key);
+    if (key === editingAt) return;
+    typing.current = {};
+    const there = placed.get(key);
+    setEditing({ from: there?.from ?? '', note: there?.note ?? lineNote(file.path, l) });
   };
-  const saveNote = (file: DiffFile, l: DiffLine, draft: string) => {
-    const key = noteKey(file.path, l);
+  const keepNote = (key: string, line: LineNote, draft: string) => {
+    const from = editing?.from ?? '';
     setNotes((m) => {
       const next = new Map(m);
-      const at = placed.get(key)?.from ?? freeKey(next, key);
-      if (draft.trim()) {
-        next.set(at, {
-          path: file.path,
-          line: (l.kind === 'del' ? l.old : l.new) ?? 0,
-          removed: l.kind === 'del',
-          code: l.text,
-          note: draft.trim(),
-        });
-      } else next.delete(at);
+      // Another note may have come to this line since: it keeps its place.
+      const at = next.has(from) ? from : freeKey(next, key);
+      if (draft.trim()) next.set(at, { ...line, note: draft.trim() });
+      else next.delete(at);
       return next;
     });
     closeNote();
   };
+  const saveNote = (file: DiffFile, l: DiffLine, draft: string) => keepNote(noteKey(file.path, l), lineNote(file.path, l), draft);
+  const listed = outdated.filter(({ from }) => from !== editing?.from);
 
-  if (error) return <div className="review-pad"><InlineError>{t('common.failed', { msg: error })}</InlineError><Button onClick={load}>{t('review.refresh')}</Button></div>;
+  if (error) return <div className="review-pad"><InlineError>{t('common.failed', { msg: error })}</InlineError><Button onClick={() => load()}>{t('review.refresh')}</Button></div>;
   if (!data) return <div className="review-pad"><Skeleton lines={6} /></div>;
   if (!data.repo) return <div className="review-pad"><StateCard title={t('review.noRepo')} body={t('review.noRepoBody')} /></div>;
 
@@ -145,7 +234,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
               onClick={() => {
                 onInsert(notesPrompt([
                   ...[...placed.values()].map((p) => p.note),
-                  ...lost.map((l) => (outdated.length ? { ...l.note, outdated: true } : l.note)),
+                  ...lost.map((l) => (outdated.includes(l) ? { ...l.note, outdated: true } : l.note)),
                 ], t('review.promptIntro')));
                 setNotes(new Map());
               }}
@@ -154,11 +243,11 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
             </Button>
           </>
         )}
-        <IconButton label={t('review.refresh')} disabled={busy} onClick={load}>
+        <IconButton label={t('review.refresh')} disabled={busy} onClick={() => load()}>
           <RefreshCw size={14} aria-hidden="true" />
         </IconButton>
       </header>
-      <GitBar pane={pane} title={title} dirty={states.length > 0 || files.length > 0 || Boolean(data.hidden)} staged={states.some((f) => f.staged !== ' ')} blocked={mutating || busy || running} session={session} events={events} revision={data} onInsert={onInsert} onChanged={load} />
+      <GitBar pane={pane} title={title} dirty={states.size > 0 || files.length > 0 || Boolean(data.hidden)} staged={[...states.values()].some((f) => f.staged !== ' ')} blocked={blocked} session={session} events={events} revision={data} onInsert={onInsert} onChanged={() => load()} onBusy={setGitBusy} />
       <div className="review-tools">
         <select className="input" aria-label={t('review.area')} value={area} disabled={mutating} onChange={(e) => setArea(e.target.value as ReviewArea)}>
           <option value="all">{t('review.all')}</option><option value="unstaged">{t('review.unstaged')}</option><option value="staged">{t('review.staged')}</option>
@@ -167,16 +256,25 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
         <Button aria-pressed={split} onClick={() => setSplit(!split)}>{t('review.split')}</Button>
       </div>
       {unsaved && <p className="review-pad inline-error small" role="status">{t('common.unsaved')}</p>}
+      {late !== null && <p className="review-pad inline-error small" role="status">{t('review.stale', { msg: late })}</p>}
       {actionError && <p className="review-pad small" role="status">{actionError}</p>}
       {Boolean(data.hidden) && <p className="muted small review-pad" role="status">{t('review.hiddenFiles', { n: data.hidden ?? 0 })}</p>}
       {files.length === 0 && !data.hidden && <div className="review-pad"><StateCard title={t('review.clean')} body={area === 'all' ? t('review.cleanBody') : t('review.cleanScope')} /></div>}
       {data.truncated && <p className="muted small review-pad">{t('review.truncated')}</p>}
-      <div className="review-files">
-        {outdated.length > 0 && (
-          <section className="review-outdated" aria-label={t('review.outdated', { n: outdated.length })}>
-            <strong className="small">{t('review.outdated', { n: outdated.length })}</strong>
+      <div className="review-files" ref={list}>
+        {editing && !editingAt && (
+          <section className="review-outdated" aria-label={t('review.addNote')}>
+            <span className="review-path">{editing.note.path}:{editing.note.line}</span>
+            {editing.note.code.trim() && <code>{editing.note.code.trim()}</code>}
+            <NoteEditor initial={editing.note.note} onCancel={closeNote}
+              onSave={(draft) => keepNote(`${editing.note.path}:${editing.note.removed ? '-' : ''}${editing.note.line}`, editing.note, draft)} />
+          </section>
+        )}
+        {listed.length > 0 && (
+          <section className="review-outdated" aria-label={t('review.outdated', { n: listed.length })}>
+            <strong className="small">{t('review.outdated', { n: listed.length })}</strong>
             <p className="muted small">{t('review.outdatedHint')}</p>
-            <ul>{outdated.map(({ from, note }) => (
+            <ul>{listed.map(({ from, note }) => (
               <li key={from}>
                 <span className="grow">
                   <span className="review-path">{note.path}:{note.line}</span>
@@ -190,12 +288,13 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
         )}
         {files.filter((f) => f.path.toLowerCase().includes(filter.toLowerCase())).map((f) => {
           const open = !closed.has(f.path);
-          const state = states.find((s) => s.path === f.path);
+          const state = states.get(f.path);
           return (
             <div key={f.path} className="review-file">
               <button
                 type="button"
                 className="review-file-head"
+                data-at={f.path}
                 aria-expanded={open}
                 onClick={() =>
                   setClosed((s) => {
@@ -220,7 +319,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
               {open &&
                 f.hunks.map((h, hi) => (
                   <div key={hi}>
-                    {desktop && state && (area === 'staged' || !state.untracked) && !data.truncated && h.lines.length > 0 && area !== 'all' && (h.raw.includes('[REDACTED]')
+                    {desktop && state && (area === 'staged' || !state.untracked) && !(f.partial && hi === f.hunks.length - 1) && h.lines.length > 0 && area !== 'all' && (h.raw.includes('[REDACTED]')
                       ? <p className="muted small review-pad">{t('review.maskedHunk')}</p>
                       : actions(f.path, area === 'staged', area === 'unstaged', h.raw))}
                     <table className={`diff-table${split ? ' diff-split' : ''}`}>
@@ -228,16 +327,16 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
                     <tbody>
                       <tr className="diff-hunk"><td colSpan={split ? 4 : 3}>{h.header}</td></tr>
                       {split ? splitRows(h.lines).map(({ left, right }, li) => (
-                        <SplitLine key={li} left={left} right={right} render={(l) => code(f.path, l)}
+                        <SplitLine key={li} left={left} right={right} at={noteKey(f.path, (right ?? left)!)} render={(l) => code(f.path, l)}
                           noteFor={(l) => placed.get(noteKey(f.path, l))?.note.note}
-                          editing={(l) => editing === noteKey(f.path, l)}
+                          editing={(l) => editingAt === noteKey(f.path, l)}
                           onStart={(l, trigger) => startNote(f, l, trigger)} onSave={(l, draft) => saveNote(f, l, draft)}
                           onCancel={closeNote} />
                       )) : h.lines.map((l, li) => {
                         const key = noteKey(f.path, l);
                         const note = placed.get(key)?.note;
                         return (
-                          <LineRow key={li} line={l} code={code(f.path, l)} note={note?.note} editing={editing === key}
+                          <LineRow key={li} at={key} line={l} code={code(f.path, l)} note={note?.note} editing={editingAt === key}
                             onStart={trigger => startNote(f, l, trigger)} onSave={(draft) => saveNote(f, l, draft)} onCancel={closeNote} />
                         );
                       })}
@@ -250,7 +349,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
         })}
       </div>
       {discard && <ConfirmDialog title={t('review.discard')} onClose={() => setDiscard(null)}
-        confirmLabel={t('review.discard')} disabled={busy || mutating || running}
+        confirmLabel={t('review.discard')} disabled={blocked}
         onConfirm={() => { const { path, hunk } = discard; setDiscard(null); void operate('discard', path, hunk); }}>
         <p>{t('review.confirmDiscard', { path: discard.path })}</p>
         {discard.hunk && <p className="muted small">{discard.hunk.split('\n')[0]}</p>}
@@ -261,6 +360,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
 }
 
 function LineRow({
+  at,
   line,
   code,
   note,
@@ -269,6 +369,7 @@ function LineRow({
   onSave,
   onCancel,
 }: {
+  at: string;
   line: DiffLine;
   code: React.ReactNode;
   note?: string;
@@ -283,7 +384,7 @@ function LineRow({
   const sign = line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' ';
   return (
     <>
-      <tr className={`diff-line diff-${line.kind}${note ? ' has-note' : ''}`}>
+      <tr className={`diff-line diff-${line.kind}${note ? ' has-note' : ''}`} data-at={at}>
         <td className="diff-no">{line.kind === 'add' ? '' : line.old}</td>
         <td className="diff-no">{line.kind === 'del' ? '' : line.new}</td>
         <td className="diff-code">
@@ -311,23 +412,43 @@ function LineRow({
   );
 }
 
-/** The text of the open note editor: folding a file or switching the layout remounts it. */
-const TypingNote = createContext<{ current: string | null } | null>(null);
+/**
+ * The open note editor: folding a file, switching the layout or a new diff remounts it.
+ * `left` is how the last one was left; the focus is taken again only from there.
+ */
+interface Typing { text?: string; left?: { focused: boolean; start: number; end: number } }
+const TypingNote = createContext<{ current: Typing } | null>(null);
 
 function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (draft: string) => void; onCancel: () => void }) {
   const { t } = useT();
   const typing = useContext(TypingNote);
-  const [draft, setDraft] = useState(typing?.current ?? initial);
+  const [draft, setDraft] = useState(typing?.current.text ?? initial);
+  const field = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = field.current;
+    if (!el) return;
+    // Kept with this note: the next one may be open by the time this editor goes.
+    const own = typing?.current ?? {};
+    const left = own.left;
+    if (!left) el.focus();
+    else if (left.focused) {
+      el.focus({ preventScroll: true });
+      el.setSelectionRange(left.start, left.end);
+    }
+    return () => {
+      own.left = { focused: document.activeElement === el, start: el.selectionStart, end: el.selectionEnd };
+    };
+  }, []);
   return (
     <div className="diff-note-edit">
       <textarea
+        ref={field}
         className="input"
         rows={2}
-        autoFocus
         value={draft}
         aria-label={t('review.addNote')}
         placeholder={t('review.notePlaceholder')}
-        onChange={(e) => { setDraft(e.target.value); if (typing) typing.current = e.target.value; }}
+        onChange={(e) => { setDraft(e.target.value); if (typing) typing.current.text = e.target.value; }}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) onSave(draft);
@@ -346,8 +467,8 @@ function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (d
   );
 }
 
-export function SplitLine({ left, right, render, noteFor, editing, onStart, onSave, onCancel }: {
-  left: DiffLine | null; right: DiffLine | null; render: (line: DiffLine) => React.ReactNode;
+export function SplitLine({ left, right, at, render, noteFor, editing, onStart, onSave, onCancel }: {
+  left: DiffLine | null; right: DiffLine | null; at?: string; render: (line: DiffLine) => React.ReactNode;
   noteFor?: (line: DiffLine) => string | undefined; editing?: (line: DiffLine) => boolean;
   onStart?: (line: DiffLine, trigger: HTMLButtonElement | null) => void; onSave?: (line: DiffLine, draft: string) => void; onCancel?: () => void;
 }) {
@@ -356,7 +477,7 @@ export function SplitLine({ left, right, render, noteFor, editing, onStart, onSa
   const start = (line: DiffLine) => onStart?.(line, triggers.current[line === right ? 1 : 0]);
   const lines = left === right ? [right] : [left, right];
   return <>
-    <tr className="diff-line">{([left, right] as const).map((l, side) => (
+    <tr className="diff-line" data-at={at}>{([left, right] as const).map((l, side) => (
       <React.Fragment key={side}>
         <td className="diff-no">{side === 0 ? l?.old : l?.new}</td>
         <td className={`diff-code diff-side-${l?.kind ?? 'empty'}`}>

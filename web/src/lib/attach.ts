@@ -85,14 +85,18 @@ export function messageAttachments(text: string) {
   return { text: names.length ? body.join('\n').trimEnd() : text, names };
 }
 
+/** A path on this computer that can have a preview. */
+export function isLocalImage(path: string): boolean {
+  return /[^/\\]\.(?:png|jpe?g|gif|webp)$/i.test(path)
+    && (/^[a-z]:[/\\]/i.test(path) || !/^(?:[a-z][\w+.-]*:|[/\\]{2})/i.test(path));
+}
+
 /** Local paths in prose, inline code and Markdown destinations, in mention order. */
 export function messageImagePaths(text: string): string[] {
   const paths = new Set<string>();
   const tokens = /(?:^|[\s([<*，。、「])(?:`([^`\r\n]+)`|"([^"\r\n]+)"|'([^'\r\n]+)'|((?:[a-z][\w+.-]*:)?\/\/[^\s<>]+|[^\s<>"'`()\[\]*，。、」]+))/giu;
   function add(path: string) {
-    if (paths.size === 4 || !/[^/\\]\.(?:png|jpe?g|gif|webp)$/i.test(path)) return;
-    if (!/^[a-z]:[/\\]/i.test(path) && /^(?:[a-z][\w+.-]*:|[/\\]{2})/i.test(path)) return;
-    paths.add(path);
+    if (paths.size < 4 && isLocalImage(path)) paths.add(path);
   }
   function prose(value: string) {
     for (const [, code, double, single, bare] of value.matchAll(tokens)) {

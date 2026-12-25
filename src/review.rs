@@ -13,7 +13,7 @@ use std::{
 };
 
 /// Largest diff sent (bytes); the rest is cut and flagged.
-const MAX_DIFF: usize = 1024 * 1024;
+pub(crate) const MAX_DIFF: usize = 1024 * 1024;
 const MAX_NEW_FILES: usize = 20;
 const MAX_NEW_FILE_BYTES: u64 = 64 * 1024;
 
@@ -26,6 +26,8 @@ pub struct Review {
     pub commit: String,
     /// Unified diff (`git diff HEAD`, then new files as additions).
     pub diff: String,
+    /// The diff or the list of new files was cut. A new file whose content is left out says
+    /// so in its own part of the diff instead.
     pub truncated: bool,
     /// Each changed path and where its change is (index / work tree), for staging.
     pub files: Vec<crate::git_ops::FileState>,
@@ -307,8 +309,7 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         .await?;
         if paths_cut {
             truncated = true;
-            // Only complete NUL-terminated paths can be opened.
-            untracked.truncate(untracked.iter().rposition(|b| *b == 0).map_or(0, |p| p + 1));
+            crate::git_ops::whole_records(&mut untracked);
         }
         for (index, bytes) in untracked
             .split(|b| *b == 0)
@@ -329,12 +330,9 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
             };
             match result {
                 Ok(d) => diff.push_str(&d),
-                Err(reason) => {
-                    truncated = true;
-                    diff.push_str(&format!(
-                        "diff --git a/{rel} b/{rel}\nnew file mode 100644\n@@ -0,0 +0,0 @@ Content omitted ({reason})\n"
-                    ));
-                }
+                Err(reason) => diff.push_str(&format!(
+                    "diff --git a/{rel} b/{rel}\nnew file mode 100644\n@@ -0,0 +0,0 @@ Content omitted ({reason})\n"
+                )),
             }
             if diff.len() >= MAX_DIFF {
                 truncated = true;
@@ -350,7 +348,9 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         }
         diff.truncate(cut);
     }
-    let mut files = crate::git_ops::file_states(dir).await?;
+    let (mut files, files_cut) = crate::git_ops::file_states(dir).await?;
+    // Only new files can be missing, and they are no part of what is staged.
+    truncated |= files_cut && area != Area::Staged;
     let changed = files.len();
     if crate::settings::current().privacy.redact_secrets {
         diff = crate::board::redact::redact(&diff);
@@ -2275,8 +2275,9 @@ git update-index --force-remove sub/remove
             std::fs::write(dir.join(format!("{i:02}.txt")), "new").unwrap();
         }
         let r = review_dir(dir.to_str().unwrap()).await.unwrap();
+        // Left out at that file only: the diff itself is whole.
         assert!(
-            r.truncated && r.diff.contains("b/20.txt") && r.diff.contains("new file count limit")
+            !r.truncated && r.diff.contains("b/20.txt") && r.diff.contains("new file count limit")
         );
         std::fs::write(dir.join("00.txt"), "0123456789\n".repeat(MAX_DIFF / 8)).unwrap();
         run(&dir, &["add", "00.txt"]);
@@ -2327,7 +2328,7 @@ git update-index --force-remove sub/remove
         std::fs::create_dir_all(dir.join(".git/info")).unwrap();
         std::fs::write(dir.join(".git/info/attributes"), "* filter=evil\n").unwrap();
         let r = review_dir(&dir.display().to_string()).await.unwrap();
-        assert!(r.repo && r.truncated);
+        assert!(r.repo && !r.truncated);
         assert!(r.diff.contains("-two\n+TWO"), "{}", r.diff);
         assert!(
             r.diff

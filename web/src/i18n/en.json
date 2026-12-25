@@ -1023,7 +1023,19 @@
       "renamed": "Renamed"
     },
     "summary_one": "1 file changed",
-    "sendNotes_one": "Put 1 note in the message"
+    "sendNotes_one": "Put 1 note in the message",
+    "stale": "The changes could not be loaded again, so what is shown may be out of date. {msg} Refresh to continue.",
+    "err": {
+      "changed": "This has changed since it was shown. Check the changes and try again.",
+      "wholeFile": "The blocks of this file cannot be handled one by one (a Git LFS file, one that is new or not text, or changed permissions). Use the file actions.",
+      "notRegular": "Only changes to regular files can be discarded here. Use Git for this one.",
+      "noBackup": "Nothing was discarded: there is no recovery folder to keep a copy in.",
+      "tooMany": "There are too many changes to handle at once. Use Git, or ignore generated folders such as node_modules.",
+      "noFolder": "The folder of this session is no longer there.",
+      "nothingStaged": "Nothing is staged. Stage changes first.",
+      "stagedOutside": "Changes outside this session’s folder are staged too. Nothing was committed. Unstage them, or commit with Git.",
+      "unfinished": "A merge, rebase, cherry-pick or revert is not finished. Finish it in the repository’s top folder first."
+    }
   },
   "limit": {
     "stopped": "Stopped: usage limit reached.",

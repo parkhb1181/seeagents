@@ -24,6 +24,28 @@ const KNOWN: Record<string, TKey> = {
   push_changed: 'git.pushChanged',
   no_push_target: 'git.noPushTarget',
   still_staged: 'git.stillStaged',
+  hunk_changed: 'review.err.changed',
+  not_changed: 'review.err.changed',
+  filtered: 'review.err.wholeFile',
+  mode_changed: 'review.err.wholeFile',
+  binary: 'review.err.wholeFile',
+  non_utf8: 'review.err.wholeFile',
+  untracked: 'review.err.wholeFile',
+  bad_hunk: 'review.err.wholeFile',
+  unsupported_discard_path: 'review.err.notRegular',
+  bad_path: 'review.err.notRegular',
+  no_trash: 'review.err.noBackup',
+  bad_trash: 'review.err.noBackup',
+  git_output_too_large: 'review.err.tooMany',
+  no_folder: 'review.err.noFolder',
+  nothing_staged: 'review.err.nothingStaged',
+  staged_outside: 'review.err.stagedOutside',
+  operation_in_progress: 'review.err.unfinished',
+  bad_message: 'apiError.tooLarge',
+  bad_title: 'apiError.tooLarge',
+  session_busy: 'rewind.busy',
+  git_timeout: 'apiError.timeout',
+  gh_timeout: 'apiError.timeout',
   already_starting: 'library.err.starting',
   'too many terminals open': 'terminal.tooMany',
   quota_account_busy: 'gpt.busy',
@@ -79,6 +101,12 @@ export function describeError(t: TFn, e: unknown): ErrorDescription {
   const message = e instanceof Error ? e.message : String(e ?? '');
   const status = typeof (e as { status?: unknown } | null)?.status === 'number' ? (e as { status: number }).status : null;
   const name = e instanceof Error ? e.name : '';
+  // A discard that stopped after it had made copies: `<code>; backups: <paths>`.
+  const [, code, paths] = /^([a-z_\d]+); backups: ([\s\S]+)$/.exec(message) ?? [];
+  if (code) {
+    const { text } = describeError(t, Object.assign(new Error(code), { status }));
+    return { text: `${text} ${t('review.backups', { paths })}`, detail: `${status} ${message}` };
+  }
   const known = KNOWN[message.trim()];
   if (known) return { text: t(known), detail: status == null ? message : `${status} ${message}` };
   if (isAttachmentMissing(e)) {

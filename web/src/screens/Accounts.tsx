@@ -48,6 +48,8 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
   const syncError = error ?? account.last_error;
   const activeToken = selection?.active === account.id;
   const eligible = !selection || selection.eligible.includes(account.id);
+  // Switching the account on would change nothing while its service is off.
+  const serviceOff = account.provider_enabled === false;
   const detailsLabel = t(!phoneMode() && account.provider === 'claude' ? 'acct.profileDetails' : 'acct.details');
   const detailsId = `acct-more-${account.id}`;
   const synced = syncTimeText(account, t, lang);
@@ -68,7 +70,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
   };
 
   return (
-    <li className={`acct-row prov-tone-${account.provider}${account.enabled ? '' : ' disabled'}${open ? ' open' : ''}${rank ? ' ranked' : ''}`}>
+    <li className={`acct-row prov-tone-${account.provider}${accountInUse(account) ? '' : ' disabled'}${open ? ' open' : ''}${rank ? ' ranked' : ''}`}>
       {rank && (
         <span
           className={`acct-sticker rank-${Math.min(rank, 4)}`}
@@ -87,7 +89,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
           </span>
           <span className="acct-provider">{account.provider_name}</span>
           {plan && <span className="acct-plan">{plan}</span>}
-          {!account.enabled && (
+          {!account.enabled && !serviceOff && (
             <span className="acct-paused" role="img" aria-label={t('acct.disabled')} title={`${t('acct.disabled')} · ${t('edit.enabledHelp')}`}>
               <Power size={13} aria-hidden="true" />
             </span>
@@ -113,6 +115,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
           </button>
         </div>
       </div>
+      {serviceOff && <p className="acct-paused"><Power size={13} aria-hidden="true" />{t('acct.serviceOff')}</p>}
       <QuotaDetails account={account} clock={settings.clock} compact />
       {banked > 0 && (
         <p className="quota-chips">
@@ -145,8 +148,8 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
       )}
       {!phoneMode() && account.source !== 'manual' && (
         <button type="button" className="acct-token-action" aria-pressed={activeToken}
-          title={t(eligible ? 'gpt.scope' : 'gpt.unavailable')}
-          disabled={!!switching || activeToken || !eligible} onClick={() => choose(account.id)}>
+          title={t(serviceOff ? 'acct.serviceOff' : eligible ? 'gpt.scope' : 'gpt.unavailable')}
+          disabled={!!switching || activeToken || !eligible || serviceOff} onClick={() => choose(account.id)}>
           {activeToken && <Check size={13} aria-hidden="true" />}
           {t(switching === account.id ? 'gpt.switching' : activeToken ? 'gpt.active' : 'gpt.use')}
         </button>

@@ -479,8 +479,9 @@ export const SessionComposer = memo(function SessionComposer({
     }
   };
   useImperativeHandle(fileDrop, () => ({ enabled: !locked, add: addFiles }));
-  // An empty speed was chosen too (standard): Codex keeps a fast one until told.
-  const choice = { model: m.model || undefined, effort: m.effort || undefined, fast: m.fast ?? undefined };
+  // An empty one was chosen too (default, standard speed): the session keeps what it runs
+  // with until told.
+  const choice = { model: m.model ?? undefined, effort: m.effort ?? undefined, fast: m.fast ?? undefined };
   const shellBusy = runs.some((r) => !r.result && r.error === null);
 
   const waitingForTurn = Boolean(handoffBlocked || running || (!session.managed && activeRun) || session.status === 'running' || compacting || requestCompact);
@@ -621,6 +622,9 @@ export const SessionComposer = memo(function SessionComposer({
           // can unmount and the target must show it from its very first render.
           outbox.sent(pendingId, sessionKey(target));
           if (target.id !== session.id) {
+            // As for a new session: the branch goes on with what it was started with.
+            const chosen = startChoice({ model: payload.model, effort: payload.effort, fast: payload.fast });
+            if (chosen) update(sessionKey(target), chosen);
             onSwitch(target);
           }
           const done =

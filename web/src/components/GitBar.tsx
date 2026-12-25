@@ -3,7 +3,6 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest, Upload } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { Dialog } from './ui';
-import { useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
 import { openWebLink } from '../lib/recentPrs';
 import { useT, type TFn, type TKey } from '../i18n';
@@ -50,7 +49,6 @@ export function GitBar({
 }) {
   const { t } = useT();
   const errText = (e: unknown) => errorText(t, e);
-  const { settings } = useSettings();
   const [git, setGit] = useState<GitStatus | null>(null);
   const [ownDraft] = useState(reviewDraft);
   const written = keptDraft ?? ownDraft;
@@ -83,10 +81,9 @@ export function GitBar({
     if (!session?.managed) { onInsert(prompt); return; }
     setBusy(true); setMsg(null);
     try {
-      const m = settings.sessionMeta?.[`${pane.provider}:${pane.id}`];
-      // A quick question to the agent at work: it need not wait for other settings.
-      const r = await api.sendPrompt({ provider: pane.provider, session_id: pane.id, cwd: session.cwd, prompt, join: true,
-        model: (m?.model ?? session.model) || undefined, effort: (m?.effort ?? session.effort) || undefined, fast: m?.fast ?? undefined });
+      // A quick question to the agent as it runs: no settings named, so it neither waits for
+      // others nor starts the session's process again.
+      const r = await api.sendPrompt({ provider: pane.provider, session_id: pane.id, cwd: session.cwd, prompt, join: true });
       if (!r.ok || !r.auto_sent || (r.session_id && r.session_id !== pane.id)) throw new Error(r.hint || t('git.draftFailed'));
     } catch (e) {
       // Closed and opened again meanwhile, another one may have been asked for.

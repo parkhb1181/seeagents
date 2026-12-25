@@ -5,7 +5,10 @@ import { History } from 'lucide-react';
 import { api } from '../api';
 import { errorText } from '../lib/apiError';
 import { useT } from '../i18n';
+import { sessionKey } from '../lib/status';
+import { useSessionMeta } from '../state/app';
 import type { BoardSession } from '../types';
+import { startChoice } from './ModelCard';
 import { Dialog } from './ui';
 
 export function RewindAction({ onClick, disabled }: { onClick: () => void; disabled?: boolean }) {
@@ -57,6 +60,10 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
   onBranch: (id: string) => void;
 }) {
   const { t, lang } = useT();
+  const { meta, update } = useSessionMeta();
+  const chosen = meta[sessionKey(session)] ?? {};
+  // An empty one was chosen too: the default.
+  const choice = { model: chosen.model ?? session.model ?? undefined, effort: chosen.effort ?? session.effort ?? undefined, fast: chosen.fast };
   const [listing, setListing] = useState<CheckpointListing>();
   const [selected, setSelected] = useState<number>();
   const [files, setFiles] = useState(false);
@@ -106,8 +113,11 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
       const res = await api.rewindSession(session.provider, session.id, {
         cwd: session.cwd,
         ...(!target?.after && files && preview ? { checkpoint: selected, expected_tree: preview.tree } : {}),
-        ...(conversation && target ? { conversation: { offset: target.offset, prompt, ...(target.after ? { after: true } : {}), model: session.model ?? undefined, effort: session.effort ?? undefined } } : {}),
+        ...(conversation && target ? { conversation: { offset: target.offset, prompt, ...(target.after ? { after: true } : {}), ...choice } } : {}),
       });
+      // The branch goes on with what it was started with.
+      const kept = startChoice(choice);
+      if (res.session_id && kept) update(sessionKey({ provider: session.provider, id: res.session_id }), kept);
       if (target?.after && res.session_id && !res.error) onBranch(res.session_id);
       else setResult(res);
     } catch (e) {

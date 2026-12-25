@@ -896,6 +896,30 @@ it('tells standard speed from no speed chosen', async () => {
   expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => p.fast)).toEqual([undefined, '']);
 });
 
+it('tells a model and effort set back to default from ones never chosen', async () => {
+  let chosen = {};
+  vi.spyOn(app, 'useSessionMeta').mockImplementation(() => ({ meta: { [key]: chosen }, baseline: undefined, update: vi.fn(), updateMany: vi.fn() }));
+  for (chosen of [{}, { model: '', effort: '' }]) {
+    if (view) await act(async () => view.unmount());
+    await mount();
+    await typeMessage('next');
+    await act(async () => sendButton().onClick());
+  }
+  expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => [p.model, p.effort])).toEqual([[undefined, undefined], ['', '']]);
+});
+
+it.each(['branch', 'takeover'])('keeps the choice a new session was started with (%s)', async how => {
+  const update = vi.fn();
+  vi.spyOn(app, 'useSessionMeta').mockImplementation(() => ({ meta: { [key]: { model: 'haiku', effort: 'low', fast: '' } }, baseline: undefined, update, updateMany: vi.fn() }));
+  vi.mocked(api.sendPrompt).mockResolvedValueOnce({ ok: true, auto_sent: true, session_id: 'branch', mode: 'owned' } as never);
+  if (how === 'branch') saveValue('draft-mode:' + key, 'fork');
+  await mount(makeOutbox(), how === 'branch' ? session : { ...session, managed: false, writer: 'alive' } as typeof session);
+  await typeMessage('go on there');
+  await act(async () => sendButton().onClick());
+  expect(vi.mocked(api.sendPrompt).mock.calls[0][0]).toMatchObject({ fork: true, model: 'haiku' });
+  expect(update).toHaveBeenCalledExactlyOnceWith('claude:branch', { model: 'haiku', effort: 'low' });
+});
+
 it.each(['', 'existing'])('copies an offline phone fork back into a "%s" draft', async existing => {
   vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
   vi.mocked(api.sendPrompt).mockRejectedValueOnce(new Error('offline'));

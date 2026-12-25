@@ -836,6 +836,28 @@ pub async fn fits_turn(id: &str, args: &[String]) -> bool {
             && (denies(&run.args) || !denies(&args))
 }
 
+/// Completes the `model_args` of a message for session `id`: a model, effort or speed the
+/// request does not name (`named`, in that order) stays as the session's process has it.
+pub async fn keep_choice(cli: Cli, id: &str, args: &mut Vec<String>, named: [bool; 3]) {
+    // Antigravity's model can hold the effort: one named decides both.
+    if cli == Cli::Agy && named.contains(&true) {
+        return;
+    }
+    let owned = OWNED.lock().await;
+    let Some(run) = owned.get(&key(cli.provider(), id)) else {
+        return;
+    };
+    let mut kept = Vec::new();
+    // In the order of `model_args`, which `same_choice` compares.
+    for (flag, named) in ["--model", "--effort", "--settings"].iter().zip(named) {
+        let from = if named { &*args } else { &run.args };
+        if let Some(at) = from.iter().position(|arg| arg == flag) {
+            kept.extend(from[at..].iter().take(2).cloned());
+        }
+    }
+    *args = kept;
+}
+
 /// Send `prompt` to session `id`, starting (or, with `fork`, branching into a new id;
 /// Claude only) the long-lived process when it is not running yet. `args`: the
 /// model, effort and fast flags (`model_args`); a different set restarts the process.

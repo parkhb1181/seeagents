@@ -491,6 +491,7 @@
     "banked": "{n} banked resets · earliest expires {when}",
     "banked_one": "1 banked reset · expires {when}",
     "disabled": "Paused",
+    "serviceOff": "This service is off in Settings",
     "dashboardUpdated": "Dashboard updated {when}",
     "synced": "Synced {when}",
     "syncTimeUnknown": "Last successful sync time unknown",

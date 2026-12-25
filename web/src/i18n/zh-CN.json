@@ -491,6 +491,7 @@
     "banked": "{n} 个储备重置 · 最早于 {when} 到期",
     "banked_one": "1 个储备重置 · {when} 失效",
     "disabled": "已暂停",
+    "serviceOff": "此服务已在设置中关闭",
     "dashboardUpdated": "面板更新于 {when}",
     "synced": "同步于 {when}",
     "syncTimeUnknown": "上次成功同步的时间未知",

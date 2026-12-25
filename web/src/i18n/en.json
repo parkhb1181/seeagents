@@ -146,7 +146,11 @@
     "archived": "Archive",
     "trash": "Move to Trash",
     "trashTitle": "Move this session to the Trash?",
-    "trashBody": "Move the original transcript for “{title}” to Trash. You can restore it from Trash. Its file checkpoints are deleted for good.",
+    "trashBody": "Move the original transcript for “{title}” to Trash. You can restore it from Trash. Its file checkpoints are deleted for good if SeeAgents finds their repository.",
+    "trashEarlier": "The earlier part with {name} stays and becomes a normal session again.",
+    "trashEarlierBranch": "The earlier part with {name} stays with the branch of this conversation.",
+    "checkpointsLeftTitle": "Checkpoints may remain",
+    "checkpointsLeft": "“{title}” is in the Trash. SeeAgents could not find or change the repository with its file checkpoints. If it had any, they are still there under {ref}.",
     "trashConfirm": "Move to Trash",
     "trashMoving": "Moving to Trash…",
     "agent": "Agent",
@@ -162,8 +166,8 @@
     "pinDrop": "Drop here to pin",
     "searchAll": "Search conversations for “{q}”",
     "subToggle": "Subagents of {title}",
-    "trashAntigravityBody": "Move the local transcript for “{title}” to Trash, including both app and CLI copies if present. Antigravity keeps its native conversation and artifacts. Its file checkpoints are deleted for good.",
-    "trashClaudeBody": "Move the original transcript for “{title}” and any subagent records to Trash. You can restore them from Trash. Its file checkpoints are deleted for good."
+    "trashAntigravityBody": "Move the local transcript for “{title}” to Trash, including both app and CLI copies if present. Antigravity keeps its native conversation and artifacts. Its file checkpoints are deleted for good if SeeAgents finds their repository.",
+    "trashClaudeBody": "Move the original transcript for “{title}” and any subagent records to Trash. You can restore them from Trash. Its file checkpoints are deleted for good if SeeAgents finds their repository."
   },
   "pane": {
     "label": "Pane {n}",

@@ -710,13 +710,12 @@ async fn checkpoints(repo: &Repo, provider: ProviderKind, session: &str) -> Vec<
     v
 }
 
-/// The repository of a session: the board's folder for it, else the one the page
-/// passed, but the latter only when it already holds this session's checkpoints.
-async fn locate(provider: ProviderKind, session: &str, cwd: Option<&str>) -> Option<Repo> {
+/// The folder a session works in, as the app or the board knows it.
+async fn folder_of(provider: ProviderKind, session: &str) -> Option<String> {
     let registered =
         crate::sessions::owned::registry::get(&format!("{}:{session}", slug(provider)))
             .and_then(|r| r.cwd);
-    let board = match registered.or(crate::remote::board_cwd(slug(provider), session).await) {
+    match registered.or(crate::remote::board_cwd(slug(provider), session).await) {
         Some(dir) => Some(dir),
         None => {
             let id = session.to_owned();
@@ -727,7 +726,13 @@ async fn locate(provider: ProviderKind, session: &str, cwd: Option<&str>) -> Opt
             .ok()
             .flatten()
         }
-    };
+    }
+}
+
+/// The repository of a session: the board's folder for it, else the one the page
+/// passed, but the latter only when it already holds this session's checkpoints.
+async fn locate(provider: ProviderKind, session: &str, cwd: Option<&str>) -> Option<Repo> {
+    let board = folder_of(provider, session).await;
     for (dir, trusted) in [(board, true), (cwd.map(str::to_owned), false)] {
         let Some(dir) = dir.filter(|d| !d.trim().is_empty()) else {
             continue;
@@ -1255,27 +1260,70 @@ fn prune_empty_parents(file: &Path, scope: &Path, top: &Path) {
     }
 }
 
-/// Resolve the checkpoint repository while the transcript still exists.
-pub async fn cleanup_location(provider: ProviderKind, session: &str) -> Option<Repo> {
-    if !safe_id(session) {
-        return None;
-    }
-    locate(provider, session, None).await
+/// Where the checkpoints of a session about to be deleted are.
+pub enum Cleanup {
+    /// It has none.
+    Nothing,
+    At(Repo),
+    /// Its folder is gone, and nothing leads to the repository they may still be in.
+    Lost,
 }
 
-/// Drop every checkpoint of a successfully deleted session.
-pub async fn forget(repo: &Repo, provider: ProviderKind, session: &str) {
+/// Resolve the checkpoint repository while the transcript still exists.
+pub async fn cleanup_location(provider: ProviderKind, session: &str) -> Cleanup {
     if !safe_id(session) {
-        return;
+        return Cleanup::Nothing;
+    }
+    let folder = folder_of(provider, session).await;
+    let Some(folder) = folder.filter(|dir| !dir.trim().is_empty()) else {
+        return Cleanup::Nothing;
+    };
+    let folder = PathBuf::from(crate::sessions::expand_dir(&folder));
+    if folder.is_dir() {
+        return repo_of(&folder).await.map_or(Cleanup::Nothing, Cleanup::At);
+    }
+    // All worktrees of a repository share its checkpoints: any that is left will do.
+    // First the repository this one was made beside (`worktree::create`), then the one
+    // the folder was in, then those of the other sessions.
+    let made_beside = folder.ancestors().find_map(|dir| {
+        let repo = dir.file_name()?.to_str()?.strip_suffix(".worktrees")?;
+        Some(dir.with_file_name(repo))
+    });
+    let around = folder.ancestors().find(|dir| dir.is_dir());
+    let mut others: Vec<_> = crate::server::cached_board_access()
+        .iter()
+        .flat_map(|board| board.sessions.values().flat_map(|s| s.values()))
+        .flatten()
+        .map(PathBuf::from)
+        .collect();
+    others.sort();
+    others.dedup();
+    let prefix = prefix_ref(provider, session);
+    let known = made_beside.iter().cloned();
+    for dir in known.chain(around.map(Path::to_path_buf)).chain(others) {
+        if let Some(repo) = repo_of(&dir).await
+            && let Ok(have) = numbers(&repo, &prefix).await
+            && (!have.is_empty() || made_beside.as_ref() == Some(&dir))
+        {
+            return Cleanup::At(repo);
+        }
+    }
+    Cleanup::Lost
+}
+
+/// Drop every checkpoint of a successfully deleted session. False: some are left.
+pub async fn forget(repo: &Repo, provider: ProviderKind, session: &str) -> bool {
+    if !safe_id(session) {
+        return true;
     }
     let lock = lock_for(&repo.top);
     let _held = lock.lock().await;
     let prefix = prefix_ref(provider, session);
     let Ok(have) = numbers(repo, &prefix).await else {
-        return;
+        return false;
     };
     if have.is_empty() {
-        return;
+        return true;
     }
     let lines: String = have
         .iter()
@@ -1291,7 +1339,9 @@ pub async fn forget(repo: &Repo, provider: ProviderKind, session: &str) {
     .await
     {
         tracing::warn!(error = %e, "could not clean up session checkpoints");
+        return false;
     }
+    true
 }
 
 // ── rewind: files, conversation or both ────────────────────────────────────

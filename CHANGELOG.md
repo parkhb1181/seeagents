@@ -19,7 +19,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Desktop chat previews up to four images from the session folder when an agent mentions their paths in a reply. An image that cannot be shown, on a phone for example, leaves its description or file name in the text.
 - Reopen the last 10 pull requests you opened on desktop from the command palette. Search by number, repository or title.
 - Chat shows the latest progress message for running Codex MCP tools and elapsed time for Claude tools that report it.
-- Markdown exports include earlier agents’ turns after a handoff, show attachment names, and group answers, shell commands and web searches as in chat.
+- Markdown exports include earlier agents’ turns after a handoff, also from a rewind or branch, show attachment names, and group answers, shell commands and web searches as in chat.
 - Keep-awake also covers temporary chats and standalone CLI and MCP delegations.
 - The composer shows where an open Codex conversation will queue messages and warns when another process can write to a conversation SeeAgents runs.
 - Export a whole conversation as a Markdown file from the session menu.
@@ -101,7 +101,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - A commit whose hook takes too long no longer leaves Git's lock files or everything staged.
 - A commit or scheduled run goes on when the window that started it is closed.
 - Deleting an account typed in by hand keeps the workspaces found under the same address.
-- Handoff and Trash questions say everything that is passed on or deleted.
+- Handoff and Trash questions say everything that is passed on or deleted, and what becomes of the earlier part of a conversation that was switched to another agent. The app says when file checkpoints may still be in a repository it could not find.
 - After a permission change that failed or was made on another device, the session shows what really holds.
 - A conversation that is no longer shared disappears from the phone, with its saved copy.
 - Limiting phones to shared sessions takes effect with the save, also when the request was cut off.

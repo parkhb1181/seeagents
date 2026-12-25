@@ -95,6 +95,13 @@ fn rfc3339(t: SystemTime) -> String {
     chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()
 }
 
+/// The words of the user in a "user" text. The summary SeeAgents wrote when a
+/// conversation was switched is none of theirs.
+pub(crate) fn typed_text(text: &str) -> Option<String> {
+    crate::sessions::visible_user_text(text)
+        .filter(|text| crate::conversations::handed_over(text).is_none())
+}
+
 /// Text a person or the agent wrote in one transcript record (no tool payloads).
 pub(crate) fn message_texts(v: &Value) -> Vec<(&'static str, String)> {
     let (role, content) = match v["type"].as_str() {
@@ -115,7 +122,7 @@ pub(crate) fn message_texts(v: &Value) -> Vec<(&'static str, String)> {
     };
     let visible = |text: &str| {
         if role == "user" {
-            crate::sessions::visible_user_text(text)
+            typed_text(text)
         } else {
             Some(text.to_owned())
         }

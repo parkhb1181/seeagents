@@ -7,7 +7,7 @@ import { carryOver } from '../lib/handoffCarry';
 import { confirmQueued } from '../lib/sessionQueue';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { ConversationHistory } from './ConversationHistory';
-import { isSeedMessage, type Conversation, type ConversationLink } from '../lib/conversations';
+import { withoutHandoff, type Conversation, type ConversationLink } from '../lib/conversations';
 import { api, ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
 import { drawerOpen, setDrawerOpen } from '../lib/terminals';
@@ -176,7 +176,8 @@ function PaneView({
     let stopped = false;
     const carry = async () => {
       let left = 0;
-      for (const link of conversation.links) left += await carryOver(link.from, conversation.head, cwd);
+      // A branch starts beside the session it left: what waits in the earlier part is that one's.
+      for (const link of conversation.links) if (!link.branch) left += await carryOver(link.from, conversation.head, cwd);
       if (left && !stopped) timer = setTimeout(() => void carry(), 15_000);
     };
     void carry();
@@ -244,8 +245,8 @@ function PaneView({
   const reconnect = useFollowLive(feed, paneRef.provider, paneRef.id,
     followed.current && visible && phoneActive && phoneReady && (!phone || focused && Boolean(session)), state.refresh, focused, visible && Boolean(session || archive));
   const seed = conversation?.links.at(-1)?.marker;
-  const visibleEvents = useMemo(() => seed ? state.events.filter(e => e.kind !== 'user' || !isSeedMessage(e.text, seed)) : state.events, [seed, state.events]);
-  const displayState = useMemo(() => seed ? { ...state, events: visibleEvents } : state, [state, visibleEvents, seed]);
+  const visibleEvents = useMemo(() => withoutHandoff(state.events, seed), [seed, state.events]);
+  const displayState = useMemo(() => visibleEvents === state.events ? state : { ...state, events: visibleEvents }, [state, visibleEvents]);
   const history = conversation && <ConversationHistory chat={conversation} changesOnly={changesOnly} redact={redactApplied ?? settings.privacy.redactSecrets} />;
   const rewindMessages = useMemo(() => visibleEvents.filter((e) => e.kind === 'user').map((e) => ({ offset: e.offset, text: e.text, at: e.timestamp })), [visibleEvents]);
   const userTexts = useMemo(() => visibleEvents.filter((e) => e.kind === 'user').map((e) => e.text), [visibleEvents]);

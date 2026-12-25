@@ -1125,7 +1125,9 @@ pub(crate) fn index_entries(root: &Path, stop: &dyn Fn() -> bool) -> Vec<IndexEn
                 .as_ref()
                 .map(|s| {
                     (
-                        s.title.clone(),
+                        Some(s.title.clone())
+                            .filter(|t| !t.trim_start().starts_with(crate::conversations::MARKER))
+                            .unwrap_or_default(),
                         workspace_dir(&s.workspace_uris).unwrap_or_default(),
                     )
                 })
@@ -1141,6 +1143,13 @@ pub(crate) fn index_entries(root: &Path, stop: &dyn Fn() -> bool) -> Vec<IndexEn
             }
         })
         .collect()
+}
+
+/// The title of a conversation that starts with the summary of a switched one.
+pub(crate) fn switched_title(transcript: &Path) -> Option<String> {
+    let request = &scan(transcript)?.request;
+    crate::conversations::handed_over(request)?;
+    Some(super::prompt_title(request))
 }
 
 /// History uses the same database title and fallback as the board. A database

@@ -500,9 +500,9 @@ export const api = {
       deadline.close();
     }
   },
-  /** Move a session's transcript to the OS Trash (restorable there). */
+  /** Move a session's transcript to the OS Trash (restorable there). checkpoints_left: some may still be in a repository. */
   trashSession: (provider: BoardProvider, id: string) =>
-    post<{ ok: boolean; moved: number }>('/api/sessions/trash', { provider, id }),
+    post<{ ok: boolean; moved: number; checkpoints_left?: boolean }>('/api/sessions/trash', { provider, id }),
   /** The system folder picker (macOS); `path` null when cancelled. */
   pickFolder: () => post<{ path: string | null }>('/api/pick-folder', {}),
   /** Summarise (compact) a session this app runs, now. */

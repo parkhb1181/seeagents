@@ -450,7 +450,9 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       const session = findSession(String(data.provider), String(data.id));
       if (!session) throw notFound();
       SESSIONS.splice(SESSIONS.indexOf(session), 1);
-      return { ok: true, moved: 1 };
+      const at = conversationLinks.findIndex(l => l.to.id === session.session.id);
+      if (at >= 0) conversationLinks.splice(at, 1);
+      return { ok: true, moved: 1, checkpoints_left: false };
     }
     if (seg[1] === 'focus') {
       const m = findSession(String(data.provider), String(data.id));
@@ -528,6 +530,8 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
           { offset: offset + 1, index: 0, kind: 'assistant', text: REPLY, file: '', failed: false, timestamp },
         ];
         SESSIONS.push({ ...m, session: { ...m.session, id, status: 'done', writer: 'absent', managed: false, subagents: [] }, ageSeconds: 0, base, live: undefined, subEvents: {} });
+        const link = conversationLinks.find(l => l.to.id === m.session.id);
+        if (link) conversationLinks.unshift({ ...link, to: { provider: m.session.provider, id }, branch: true });
       }
       return { restored: data.checkpoint ? { undo: 99, written: 2, removed: 1, failed: [] } : null, session_id: id, error: null };
     }

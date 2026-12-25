@@ -1322,7 +1322,8 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
         .iter()
         .rev()
         .find(|m| m.role == "user")
-        .map(|m| clean_snippet(&m.text, 140));
+        .and_then(|m| crate::library::typed_text(&m.text))
+        .map(|text| clean_snippet(&text, 140));
     let last_assistant = messages
         .iter()
         .rev()
@@ -1599,7 +1600,8 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
         .iter()
         .rev()
         .find(|m| m.role == "user")
-        .map(|m| clean_snippet(&m.text, 140));
+        .and_then(|m| crate::library::typed_text(&m.text))
+        .map(|text| clean_snippet(&text, 140));
     let last_assistant = messages
         .iter()
         .rev()
@@ -1807,7 +1809,8 @@ fn parse_antigravity_file(
         .iter()
         .rev()
         .find(|m| m.role == "user")
-        .map(|m| clean_snippet(&m.text, 140));
+        .and_then(|m| crate::library::typed_text(&m.text))
+        .map(|text| clean_snippet(&text, 140));
     let last_assistant = messages
         .iter()
         .rev()
@@ -3109,6 +3112,18 @@ async fn send_verified(
     let picks = session_picks(provider, &session, legacy.unwrap_or(&session));
     let resp = send_prompt_inner(req, picks).await;
     crate::checkpoint::after_send(checkpoint, provider, &session, &resp).await;
+    if let Ok(resp) = &resp
+        && let Some(branch) = &resp.session_id
+        && let Some(dir) = owned::registry::data_dir()
+    {
+        let of = crate::conversations::Segment {
+            provider,
+            id: session,
+        };
+        if let Err(e) = crate::conversations::branched(&dir, &of, legacy, branch) {
+            tracing::warn!(error = %e, "a branch is shown without the earlier part");
+        }
+    }
     resp
 }
 

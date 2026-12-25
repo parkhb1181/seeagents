@@ -7,8 +7,10 @@ use crate::board::{
 use crate::models::ProviderKind;
 use crate::{checkpoint, sessions, store};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Segment {
@@ -26,6 +28,16 @@ pub struct Link {
     pub pending: bool,
     /// External board ids can be aliases for the provider's resume id.
     pub source_id: String,
+    /// `to` is a rewind or branch of the session `from` was switched to. Never in the file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branch: bool,
+}
+
+/// `session` started as a copy of the beginning of `of`, by a rewind or a branch.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Branch {
+    session: Segment,
+    of: Segment,
 }
 
 #[derive(Deserialize)]
@@ -44,11 +56,92 @@ pub(crate) fn slug(p: ProviderKind) -> &'static str {
     }
 }
 
-pub(crate) fn load(dir: &Path) -> Result<Vec<Link>, String> {
-    let raw =
-        store::read_optional(&dir.join("conversation-links.json")).map_err(|e| e.to_string())?;
+const LINKS: &str = "conversation-links.json";
+/// A file of its own: an earlier version rewrites the links without what it does not know,
+/// and allows one link from a session only.
+const BRANCHES: &str = "conversation-branches.json";
+
+fn read<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<Vec<T>, String> {
+    let raw = store::read_optional(&dir.join(name)).map_err(|e| e.to_string())?;
     raw.map(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
         .unwrap_or(Ok(vec![]))
+}
+
+fn write<T: Serialize>(dir: &Path, name: &str, rows: &[T]) -> Result<(), String> {
+    let data = serde_json::to_vec(rows).map_err(|e| e.to_string())?;
+    store::write_private(&dir.join(name), &data).map_err(|e| e.to_string())
+}
+
+/// The switches alone.
+pub(crate) fn load(dir: &Path) -> Result<Vec<Link>, String> {
+    read(dir, LINKS)
+}
+
+/// Without a readable file branches only lose their earlier part: the switches still count.
+fn branches(dir: &Path) -> Vec<Branch> {
+    read(dir, BRANCHES).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "the branches of switched conversations are unreadable");
+        vec![]
+    })
+}
+
+/// The switches, and for every branch of a session a conversation was switched to the same
+/// link into the branch: it starts with the same summary, after the same earlier part.
+pub(crate) fn load_all(dir: &Path) -> Result<Vec<Link>, String> {
+    let mut links = load(dir)?;
+    let branches = branches(dir);
+    let into = |s: &Segment| links.iter().find(|l| l.to == *s);
+    let branched: Vec<_> = branches
+        .iter()
+        .filter(|b| into(&b.session).is_none())
+        .filter_map(|b| {
+            let mut of = &b.of;
+            for _ in &branches {
+                if into(of).is_some() {
+                    break;
+                }
+                of = &branches.iter().find(|b| b.session == *of)?.of;
+            }
+            Some(Link {
+                to: b.session.clone(),
+                branch: true,
+                ..into(of)?.clone()
+            })
+        })
+        .collect();
+    // First, so that a page still open from before the update goes by the switches.
+    links.splice(0..0, branched);
+    Ok(links)
+}
+
+/// Keep that the session `id` is a branch of `of` (or `alias`, its id on the board), when
+/// that one goes on from an earlier part.
+pub(crate) fn branched(
+    dir: &Path,
+    of: &Segment,
+    alias: Option<&str>,
+    id: &str,
+) -> Result<(), String> {
+    let _lock = WRITE.lock().map_err(|_| "conversation index unavailable")?;
+    let links = load(dir)?;
+    let mut branches: Vec<Branch> = read(dir, BRANCHES)?;
+    let provider = of.provider;
+    let segment = |id: &str| Segment {
+        provider,
+        id: id.to_owned(),
+    };
+    let known =
+        |s: &Segment| links.iter().any(|l| l.to == *s) || branches.iter().any(|b| b.session == *s);
+    let of = [Some(of.id.as_str()), alias].into_iter().flatten();
+    let session = segment(id);
+    let Some(of) = of.map(segment).find(known) else {
+        return Ok(());
+    };
+    if of == session || known(&session) {
+        return Ok(());
+    }
+    branches.push(Branch { session, of });
+    write(dir, BRANCHES, &branches)
 }
 
 fn edit(
@@ -58,8 +151,7 @@ fn edit(
     let _lock = WRITE.lock().map_err(|_| "conversation index unavailable")?;
     let mut links = load(dir)?;
     change(&mut links)?;
-    let data = serde_json::to_vec(&links).map_err(|e| e.to_string())?;
-    store::write_private(&dir.join("conversation-links.json"), &data).map_err(|e| e.to_string())
+    write(dir, LINKS, &links)
 }
 
 fn insert(dir: &Path, link: Link) -> Result<(), String> {
@@ -87,6 +179,70 @@ fn finish(dir: &Path, marker: &str, keep: bool) -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+/// The session `gone` is in the trash or its log was cleaned up: the part before it goes
+/// on with the part after it or with a branch of it, or is the end of the conversation again.
+pub(crate) fn release(dir: &Path, gone: &Segment) -> Result<(), String> {
+    let _lock = WRITE.lock().map_err(|_| "conversation index unavailable")?;
+    let mut links = load(dir)?;
+    let mut branches = branches(dir);
+    let none = branches.is_empty();
+    let continued = links.iter().any(|l| l.from == *gone);
+    // Whose branches the other branches of `gone` are from now on.
+    let mut heir = None;
+    if let Some(at) = links.iter().position(|l| l.to == *gone) {
+        if continued {
+            let before = links.remove(at);
+            for after in links.iter_mut().filter(|l| l.from == *gone) {
+                after.from = before.from.clone();
+                after.source_id = before.source_id.clone();
+                heir = Some(after.to.clone());
+            }
+        } else if let Some(first) = branches.iter().position(|b| b.of == *gone) {
+            links[at].to = branches.remove(first).session;
+            heir = Some(links[at].to.clone());
+        } else {
+            links.remove(at);
+        }
+        write(dir, LINKS, &links)?;
+    } else if !continued && let Some(own) = branches.iter().position(|b| b.session == *gone) {
+        heir = Some(branches.remove(own).of);
+    }
+    let Some(heir) = heir.filter(|_| !none) else {
+        return Ok(());
+    };
+    for branch in branches.iter_mut().filter(|b| b.of == *gone) {
+        branch.of = heir.clone();
+    }
+    write(dir, BRANCHES, &branches)
+}
+
+/// How often a part whose log is not found is looked for in every session folder.
+const LOOK_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 600 });
+
+/// The log of a part that was taken over long ago is certainly gone, as after the CLI's
+/// own clean-up. A folder that cannot be reached now says nothing.
+fn cleaned_up(link: &Link) -> bool {
+    static LOOKED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+    if link.pending || chrono::Utc::now().timestamp() - link.started_at < UNCONFIRMED_SECS {
+        return false;
+    }
+    {
+        let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
+        let looked = looked.get_or_insert_default();
+        if looked
+            .get(&link.to.id)
+            .is_some_and(|at| at.elapsed() < LOOK_AGAIN)
+        {
+            return false;
+        }
+        looked.insert(link.to.id.clone(), Instant::now());
+    }
+    let (provider, id) = (slug(link.to.provider), &link.to.id);
+    !sessions::owns_session(link.to.provider, id)
+        && crate::board::transcript_path(provider, id).is_none()
+        && crate::board::session_gone(provider, id)
 }
 
 pub fn check_writer(provider: ProviderKind, id: &str, alias: Option<&str>) -> Result<(), String> {
@@ -139,11 +295,9 @@ const UNCONFIRMED_SECS: i64 = 600;
 
 /// A crash can leave a prepared link. Its target id was recorded before dispatch.
 /// Recover observed targets, or release a never-launched transition. Never replay
-/// the continuation prompt during recovery.
+/// the continuation prompt during recovery. A part that is certainly gone is left out.
 pub fn list(dir: &Path) -> Result<Vec<Link>, String> {
-    let links = load(dir)?;
-    let mut recovered = false;
-    for link in links
+    for link in load(dir)?
         .iter()
         .filter(|l| l.pending && chrono::Utc::now().timestamp() - l.started_at >= 30)
     {
@@ -162,9 +316,11 @@ pub fn list(dir: &Path) -> Result<Vec<Link>, String> {
             continue;
         }
         finish(dir, &link.marker, delivered)?;
-        recovered = true;
     }
-    if recovered { load(dir) } else { Ok(links) }
+    for link in load_all(dir)?.iter().filter(|l| cleaned_up(l)) {
+        release(dir, &link.to)?;
+    }
+    load_all(dir)
 }
 
 fn capped(text: &str, size: usize) -> String {
@@ -177,8 +333,36 @@ fn capped(text: &str, size: usize) -> String {
     out
 }
 
+/// How every marker line starts, also one that was cut short.
+pub(crate) const MARKER: &str = "[SeeAgents handoff ";
+
 pub(crate) fn marker_line(marker: &str) -> String {
-    format!("[SeeAgents handoff {marker}]")
+    format!("{MARKER}{marker}]")
+}
+
+/// The marker of the summary a switched conversation starts with, and what follows it.
+pub(crate) fn handed_over(text: &str) -> Option<(&str, &str)> {
+    let (marker, rest) = text.trim_start().strip_prefix(MARKER)?.split_once(']')?;
+    marker
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        .then(|| (marker, rest.trim_start()))
+}
+
+/// The title of the conversation, kept with the link whose summary has this marker.
+pub(crate) fn kept_title(marker: &str) -> Option<String> {
+    title_where(|l| l.marker == marker)
+}
+
+/// The same by the session it goes on in, before that wrote the summary down.
+pub(crate) fn title_of(provider: &str, id: &str) -> Option<String> {
+    title_where(|l| slug(l.to.provider) == provider && l.to.id == id)
+}
+
+fn title_where(which: impl Fn(&Link) -> bool) -> Option<String> {
+    let links = load_all(&sessions::owned::registry::data_dir()?).ok()?;
+    let title = crate::board::format_title(&links.into_iter().find(|l| which(l))?.title);
+    (!title.is_empty()).then_some(title)
 }
 
 /// Only include visible conversation events and file names. Always mask secrets
@@ -248,11 +432,6 @@ fn handoff_history(
     mut read: impl FnMut(&Segment, Option<u64>) -> Option<crate::board::SessionEvents>,
 ) -> Vec<ChatEvent> {
     let chain = ordered_sources(source, links, usize::MAX);
-    let seeds: Vec<_> = links
-        .iter()
-        .filter(|l| chain.contains(&l.to))
-        .map(|l| marker_line(&l.marker))
-        .collect();
     let mut events = Vec::new();
     let mut requests = 0;
     for (index, segment) in chain.iter().enumerate().rev() {
@@ -268,7 +447,7 @@ fn handoff_history(
             };
             page.events.retain(|e| {
                 e.kind != "user"
-                    || (!e.text.trim().is_empty() && !seeds.iter().any(|s| e.text.starts_with(s)))
+                    || (!e.text.trim().is_empty() && (index == 0 || handed_over(&e.text).is_none()))
             });
             let count = page.events.iter().filter(|e| e.kind == "user").count();
             requests += count;
@@ -357,8 +536,8 @@ pub async fn switch(dir: PathBuf, req: SwitchReq) -> Result<Link, String> {
     .map_err(|e| e.to_string())??;
     let lock = checkpoint::session_lock(req.source.provider, &canonical);
     let _hold = lock.lock().await;
-    let links = load(&dir)?;
-    if let Some(link) = links.iter().find(|l| l.from == req.source) {
+    let links = load_all(&dir)?;
+    if let Some(link) = links.iter().find(|l| !l.branch && l.from == req.source) {
         return if link.to.provider == req.target {
             Ok(link.clone())
         } else {
@@ -390,6 +569,7 @@ pub async fn switch(dir: PathBuf, req: SwitchReq) -> Result<Link, String> {
             marker: marker.clone(),
             started_at: chrono::Utc::now().timestamp(),
             pending: true,
+            branch: false,
         };
         insert(&dir, link.clone())?;
         prepared = Some(link);
@@ -476,6 +656,7 @@ mod tests {
             started_at: 0,
             pending: false,
             source_id: "A".into(),
+            branch: false,
         };
         let mut visited = Vec::new();
         let history = handoff_history(&b, &[link], |segment, before| {
@@ -518,6 +699,7 @@ mod tests {
             started_at: 0,
             pending: true,
             source_id: "source".into(),
+            branch: false,
         };
         insert(dir, link.clone()).unwrap();
         link
@@ -548,6 +730,78 @@ mod tests {
         let links = load(dir.path()).unwrap();
         assert_eq!(links.len(), 1);
         assert!(links[0].pending);
+    }
+
+    /// A rewind or branch of B, to which A was switched, is a second way on from A.
+    #[test]
+    fn a_branch_of_a_switched_conversation_keeps_its_earlier_part() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let segment = |provider, id: &str| Segment {
+            provider,
+            id: id.into(),
+        };
+        let (a, b) = (
+            segment(ProviderKind::Claude, "source"),
+            segment(ProviderKind::Codex, "target"),
+        );
+        let codex = |id: &str| segment(ProviderKind::Codex, id);
+        prepared(dir);
+        finish(dir, "m1", true).unwrap();
+        let file = std::fs::read(dir.join(LINKS)).unwrap();
+        // The board may know the session by another id than its log.
+        branched(dir, &codex("recorded"), Some("target"), "r1").unwrap();
+        branched(dir, &codex("r1"), None, "r2").unwrap();
+        // A session that was never switched to has no earlier part.
+        branched(dir, &a, None, "own").unwrap();
+
+        let sources = |of: &str| ordered_sources(&codex(of), &load_all(dir).unwrap(), 9);
+        assert_eq!(sources("r1"), [a.clone(), codex("r1")]);
+        assert_eq!(sources("r2"), [a.clone(), codex("r2")]);
+        assert_eq!(sources("target"), [a.clone(), b.clone()]);
+        // Earlier versions read and rewrite the links as they were.
+        assert_eq!(std::fs::read(dir.join(LINKS)).unwrap(), file);
+        assert!(!String::from_utf8(file).unwrap().contains("branch"));
+
+        // Switched again, a branch hands on what was really said.
+        let mut read = Vec::new();
+        let history = handoff_history(&codex("r1"), &load_all(dir).unwrap(), |s, _| {
+            read.push(s.id.clone());
+            page(
+                match s.id.as_str() {
+                    "source" => vec![event("user", "Fix the parser")],
+                    _ => vec![
+                        event("user", "[SeeAgents handoff m1]\nold summary"),
+                        event("user", "Go on"),
+                    ],
+                },
+                None,
+            )
+        });
+        assert_eq!(read, ["r1", "source"]);
+        let said: Vec<_> = history.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(said, ["Fix the parser", "Go on"]);
+
+        // With the session itself in the trash, its first branch goes on in its place.
+        release(dir, &b).unwrap();
+        assert_eq!(load(dir).unwrap()[0].to, codex("r1"));
+        assert_eq!(sources("r2"), [a.clone(), codex("r2")]);
+        let mut on = load(dir).unwrap()[0].clone();
+        (on.from, on.to, on.marker) =
+            (codex("r2"), segment(ProviderKind::Claude, "c"), "m2".into());
+        on.source_id = "r2".into();
+        insert(dir, on).unwrap();
+        // A branch that was switched itself still leads to the first part.
+        let c = segment(ProviderKind::Claude, "c");
+        let links = load_all(dir).unwrap();
+        assert_eq!(
+            ordered_sources(&c, &links, 9),
+            [a.clone(), codex("r2"), c.clone()]
+        );
+        release(dir, &c).unwrap();
+        release(dir, &codex("r2")).unwrap();
+        release(dir, &codex("r1")).unwrap();
+        assert!(load_all(dir).unwrap().is_empty() && branches(dir).is_empty());
     }
 
     fn page(events: Vec<ChatEvent>, next_before: Option<u64>) -> Option<SessionEvents> {

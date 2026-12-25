@@ -188,7 +188,7 @@ async fn retention_scope_and_unborn_repository() {
     assert_eq!(list[0].n, 2);
     assert_eq!(list.last().unwrap().n as usize, MAX_PER_SESSION + 1);
     assert!(!f.0.join(".git/index").exists());
-    forget(&repo, PROVIDER, SESSION).await;
+    assert!(forget(&repo, PROVIDER, SESSION).await);
     assert!(checkpoints(&repo, PROVIDER, SESSION).await.is_empty());
 }
 

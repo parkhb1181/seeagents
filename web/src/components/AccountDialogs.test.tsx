@@ -60,14 +60,15 @@ describe('searching for local logins', () => {
     await press(translate(lang, 'onboard.detect'));
     return view.root.findAllByProps({ role: 'status' })[0].children.join('');
   };
-  const reasons = ['expired', 'credential_store', 'unreachable', 'other'] as const;
+  const reasons = ['expired', 'sign_in_again', 'credential_store', 'unreachable', 'other'] as const;
 
   it.each(LANGS)('says what to do for each login that was not added in %s', async lang => {
     const skipped = reasons.map((reason, i) => ({ provider: i ? 'claude' : 'antigravity', reason, count: i + 2 }));
     for (const added of [0, 1]) {
       const shown = await search(lang, { added, skipped });
       reasons.forEach((reason, i) =>
-        expect(shown).toContain(translate(lang, `add.skipped.${reason}`, { app: i ? 'Claude Code' : 'Antigravity', n: i + 2 })));
+        expect(shown).toContain(translate(lang, `add.skipped.${reason}`, { app: i ? 'Claude Code' : 'Antigravity', n: i + 2,
+          add: translate(lang, 'acct.add'), browser: translate(lang, 'add.oauthTitle') })));
       expect(shown).not.toContain(translate(lang, 'add.discoverNone'));
       expect(shown.includes(translate(lang, 'add.discoverResult', { added: 1, updated: 0 }))).toBe(added === 1);
       if (!added) await act(async () => { view.unmount(); });

@@ -36,6 +36,7 @@ beforeEach(async () => {
   }));
   vi.stubGlobal('location', new URL('http://127.0.0.1:4747'));
   vi.stubGlobal('navigator', {});
+  vi.stubGlobal('history', { replaceState() {} });
   vi.stubGlobal('matchMedia', () => Object.assign(new EventTarget(), { matches: false }));
   vi.stubGlobal('requestAnimationFrame', (run: () => void) => { run(); return 0; });
   vi.stubGlobal('cancelAnimationFrame', () => {});
@@ -94,16 +95,11 @@ async function dropInTheMiddle() {
 const sessionShown = () => view.root.findAllByProps({ 'data-id': done.id }).length > 0;
 const draftShown = () => view.root.findAllByType('textarea').length > 0;
 
-it('puts a session dropped on an empty new session in its place', async () => {
-  await open('draft:empty');
-  expect(draftShown()).toBe(true);
-  await dropInTheMiddle();
-  expect(sessionShown()).toBe(true);
-  expect(draftShown()).toBe(false);
-});
-
-it.each(['text', 'attachment', 'worktree', 'making a worktree'])('puts a dropped session beside a new session with %s', async kind => {
-  const id = 'draft:' + kind;
+const WORK = ['text', 'attachment', 'worktree', 'making a worktree'];
+let drafts = 0;
+/** Shows a new session that holds this kind of work. */
+async function openWith(kind: string) {
+  const id = `draft:${kind} ${++drafts}`;
   if (kind === 'text') saveDraft(id, 'unfinished', []);
   if (kind === 'attachment') saveDraft(id, '', [{ id: 1, path: '/saved.png', preview: '' }]);
   if (kind === 'worktree') saveValue('options:' + id, { provider: 'claude', cwd: '/w', useWorktree: true, configuring: true, choice: {}, created: { path: '/topic', branch: 'topic', copied: [], skipped: [], setup } });
@@ -116,7 +112,22 @@ it.each(['text', 'attachment', 'worktree', 'making a worktree'])('puts a dropped
     await act(async () => { view.root.findByProps({ 'data-start': true }).props.onClick(); });
     expect(api.createWorktree).toHaveBeenCalledOnce();
   }
-  await dropInTheMiddle();
+  return id;
+}
+const click = () => act(async () => view.root.findByProps({ 'data-session-key': sessionKey(done) }).props.onClick({}));
+const follow = () => act(async () => view.update(<Workspace openParam={sessionKey(done)} />));
+
+it.each([['dropped', dropInTheMiddle], ['clicked', click], ['linked', follow]] as const)('puts a %s session in the place of an empty new session', async (_, show) => {
+  await open('draft:empty');
+  expect(draftShown()).toBe(true);
+  await show();
+  expect(sessionShown()).toBe(true);
+  expect(draftShown()).toBe(false);
+});
+
+it.each(WORK.flatMap(kind => ([['dropped', dropInTheMiddle], ['clicked', click], ['linked', follow]] as const).map(([how, show]) => [how, kind, show] as const)))('puts a %s session beside a new session with %s', async (_, kind, show) => {
+  const id = await openWith(kind);
+  await show();
   expect(sessionShown()).toBe(true);
   expect(draftShown()).toBe(true);
   expect(savedValue('options:' + id)).toBeDefined();

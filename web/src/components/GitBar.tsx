@@ -9,8 +9,8 @@ import { openWebLink } from '../lib/recentPrs';
 import { useT, type TFn, type TKey } from '../i18n';
 import { fencedBlock, splitDraft } from '../lib/diff';
 import { errorText } from '../lib/apiError';
-import { reviewDraft, type ReviewDraftStore } from '../lib/reviewNotes';
-import type { BoardSession, ChatEvent, GitStatus, PaneRef, PrComment, PushTarget, ReviewResp } from '../types';
+import { reviewDraft, type ReviewDraft, type ReviewDraftStore } from '../lib/reviewNotes';
+import type { BoardSession, ChatEvent, GitStatus, PaneRef, PrComment, ReviewResp } from '../types';
 
 /**
  * Branch, pull request and CI checks of the session's folder, with commit / push /
@@ -34,8 +34,6 @@ export function GitBar({
   events = [],
   revision,
   onInsert,
-  onChanged,
-  onBusy,
   draft: keptDraft,
 }: {
   pane: PaneRef;
@@ -47,29 +45,29 @@ export function GitBar({
   events?: ChatEvent[];
   revision: ReviewResp;
   onInsert: (text: string) => void;
-  onChanged: () => void;
-  /** An operation of this bar began or ended. */
-  onBusy?: (busy: boolean) => void;
-  /** What is being written, held by the pane. */
+  /** What is being written and done, held by the pane: an operation can outlive the review. */
   draft?: ReviewDraftStore;
 }) {
   const { t } = useT();
   const errText = (e: unknown) => errorText(t, e);
   const { settings } = useSettings();
   const [git, setGit] = useState<GitStatus | null>(null);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (!busy) return;
-    onBusy?.(true);
-    return () => onBusy?.(false);
-  }, [busy, onBusy]);
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [ownDraft] = useState(reviewDraft);
   const written = keptDraft ?? ownDraft;
-  const { commitMsg, prTitle, prBody, prForm, asked: draft } = useSyncExternalStore(written.subscribe, written.get, written.get);
+  const { commitMsg, prTitle, prBody, prForm, asked: draft, busy, msg, confirm, done } = useSyncExternalStore(written.subscribe, written.get, written.get);
+  const setBusy = (busy: boolean) => written.set({ busy });
+  const setMsg = (msg: ReviewDraft['msg']) => written.set({ msg });
+  const setConfirm = (confirm: ReviewDraft['confirm']) => written.set({ confirm });
+  // A result or question that was shown goes with the review; one that came while it was
+  // closed waits for it.
+  const shown = useRef<Pick<ReviewDraft, 'msg' | 'confirm'>>({ msg: null, confirm: null });
+  useEffect(() => { if (git) shown.current = { msg, confirm }; });
+  useEffect(() => () => {
+    const now = written.get();
+    if (now.msg && now.msg === shown.current.msg) written.set({ msg: null });
+    if (now.confirm && now.confirm === shown.current.confirm) written.set({ confirm: null });
+  }, [written]);
   const [stagedOnly, setStagedOnly] = useState(true);
-  // What is asked about is what is sent: the server refuses when it changed meanwhile.
-  const [confirm, setConfirm] = useState<{ kind: 'push' | 'pr'; to: PushTarget } | null>(null);
   const desktop = !phoneMode();
   useEffect(() => {
     if (!draft) return;
@@ -97,25 +95,18 @@ export function GitBar({
     finally { setBusy(false); }
   };
   // Not known this time: the bar stays as it was, with the message being written in it.
-  const load = () => api.getGit(pane.provider, pane.id).then(setGit, () => {});
-  // An operation can end after the review was closed: nothing is loaded for it then.
-  const open = useRef(false);
-  useEffect(() => { open.current = true; return () => { open.current = false; }; }, []);
   useEffect(() => {
-    if (desktop) void load();
-    // Reload with the review or for another session.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pane.provider, pane.id, revision, desktop]);
+    if (desktop) void api.getGit(pane.provider, pane.id).then(setGit, () => {});
+    // Reload with the review, after an operation or for another session.
+  }, [pane.provider, pane.id, revision, done, desktop]);
   if (!git) return null;
   const { branch, commit } = revision;
 
   const act = <T,>(p: Promise<T>, ok: (v: T) => string) => {
-    setBusy(true);
-    setMsg(null);
-    p.then(
-      (v) => setMsg({ ok: true, text: ok(v) }),
-      (e: unknown) => setMsg({ ok: false, text: errText(e) }),
-    ).then(() => { if (open.current) { void load(); onChanged(); } }).finally(() => setBusy(false));
+    written.set({ busy: true, msg: null });
+    // At once, so the buttons are not free before the review loads what it changed.
+    const end = (msg: ReviewDraft['msg']) => written.set({ busy: false, msg, done: written.get().done + 1 });
+    p.then((v) => end({ ok: true, text: ok(v) }), (e: unknown) => end({ ok: false, text: errText(e) }));
   };
   const ask = (kind: 'push' | 'pr') => {
     setBusy(true);
@@ -246,6 +237,7 @@ export function GitBar({
         </>
       )}
       {draft && <span className="muted small" role="status">{t('git.draftWaiting')} <Button onClick={() => written.set({ asked: null })}>{t('common.cancel')}</Button></span>}
+      {busy && <span className="muted small" role="status">{t('agents.running')}</span>}
       {msg && <span className={msg.ok ? 'muted small' : 'inline-error small'}>{msg.text}</span>}
       {confirm && <Dialog title={t(confirm.kind === 'push' ? 'git.push' : 'git.openPr')} onClose={() => setConfirm(null)}>
         <p>{confirm.kind === 'push' ? t('git.confirmPush', { branch: confirm.to.branch }) : t('git.confirmPr', { branch: confirm.to.branch, title: prTitle })}</p>

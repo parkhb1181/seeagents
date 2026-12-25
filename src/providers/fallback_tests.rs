@@ -21,6 +21,11 @@ pub(super) fn response(url: &str, token: &str) -> Option<Result<Value, String>> 
             "refused" => return Some(Err("HTTP 401 Unauthorized".into())),
             "offline" => return Some(Err("error sending request for url (private)".into())),
             "nameless" => return Some(Ok(json!({}))),
+            "second" => {
+                return Some(Ok(
+                    json!({"account":{"uuid":"bob","email":"else@example.org"}}),
+                ));
+            }
             _ => {}
         }
         let uuid = if token == "live" { "alice" } else { "other" };
@@ -64,8 +69,10 @@ async fn discovery_says_why_a_login_was_skipped() {
     crate::settings::set_current(settings);
     let default = std::path::PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").unwrap());
     let client = Client::new();
+    let settled = std::cell::RefCell::new(Vec::new());
     let discover = async || {
-        let (found, skipped) = discover_local_accounts(&client, true, &[], &[]).await;
+        let settled = settled.borrow().clone();
+        let (found, skipped) = discover_local_accounts(&client, true, &[], &[], &settled).await;
         assert!(skipped.iter().all(|(p, _)| *p == ProviderKind::Claude));
         let reasons: Vec<_> = skipped.into_iter().map(|(_, reason)| reason).collect();
         (found.len(), reasons)
@@ -121,6 +128,22 @@ async fn discovery_says_why_a_login_was_skipped() {
     assert_eq!(discover().await, (1, vec![]));
     login(&default, "refused", past, "else@example.org");
     assert_eq!(discover().await, (1, vec![SkipReason::Expired]));
+
+    // Using Claude Code renews the default login only.
+    login(&default, "second", later, "else@example.org");
+    for (token, expires, reason) in [
+        ("refused", past, SkipReason::SignInAgain),
+        ("offline", later, SkipReason::Unreachable),
+    ] {
+        login(folder, token, expires, "same@example.org");
+        assert_eq!(discover().await, (1, vec![reason]), "{token}");
+    }
+    // Its account was removed, or asks for it on its own card. That is about the folder:
+    // the default login goes on saying what is wrong with it.
+    *settled.borrow_mut() = vec!["Same@example.org".to_owned()];
+    assert_eq!(discover().await, (1, vec![]));
+    login(&default, "refused", past, "same@example.org");
+    assert_eq!(discover().await, (0, vec![SkipReason::Expired]));
     fs::remove_dir_all(folder).unwrap();
 }
 

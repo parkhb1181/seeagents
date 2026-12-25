@@ -13,8 +13,8 @@ import { errorText } from '../lib/apiError';
 import { followLine, freeKey, lineNote, noteKey, placeNotes, reviewDraft, type ReviewDraftStore, type Typing } from '../lib/reviewNotes';
 import { GitBar } from './GitBar';
 
-/** A file's part of the diff and where its changes are. */
-interface Shown { diff: string; staged?: string; unstaged?: string }
+/** A file's part of the diff and where its changes are; `stamp` when the diff does not have all of it. */
+interface Shown { diff: string; staged?: string; unstaged?: string; stamp?: string }
 
 /** The rows of the diff in view and where they are: a reload leaves the reader there. */
 function rowsInView(list: HTMLElement | null, files: DiffFile[]) {
@@ -60,6 +60,13 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   const written = keptDraft ?? ownDraft;
   const getEditing = () => written.get().editing;
   const editing = useSyncExternalStore(written.subscribe, getEditing, getEditing);
+  const getGitBusy = () => written.get().busy;
+  const gitBusy = useSyncExternalStore(written.subscribe, getGitBusy, getGitBusy);
+  const getDone = () => written.get().done;
+  const done = useSyncExternalStore(written.subscribe, getDone, getDone);
+  /** `done` when the last load began: an operation that ended since may have changed the files. */
+  const [seen, setSeen] = useState(done);
+  const ended = seen !== done;
 
   const [area, setArea] = useState<ReviewArea>('all');
   const [filter, setFilter] = useState('');
@@ -82,7 +89,6 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   const [stale, setStale] = useState(false);
   /** Why the last load failed while an earlier diff of this area is still shown. */
   const [late, setLate] = useState<string | null>(null);
-  const [gitBusy, setGitBusy] = useState(false);
   const loaded = useRef(false);
   const list = useRef<HTMLDivElement>(null);
   const inView = useRef<ReturnType<typeof rowsInView>>(null);
@@ -93,6 +99,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
     const seq = ++request.current;
     setBusy(true);
     setStale(false);
+    setSeen(written.get().done);
     if (background) focused.current = globalThis.document?.activeElement as HTMLElement | null;
     api.getReview(pane.provider, pane.id, shownArea.current).then(
       (r) => {
@@ -123,8 +130,8 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
     return () => window.removeEventListener('focus', back);
   }, []);
   const idle = !busy && !mutating && !gitBusy && !running;
-  useEffect(() => { if (stale && idle) load(true); }, [stale, idle]);
-  const blocked = busy || stale || mutating || running || late !== null;
+  useEffect(() => { if (ended) load(); else if (stale && idle) load(true); }, [stale, idle, ended]);
+  const blocked = busy || stale || ended || mutating || running || late !== null;
   // A button loses the focus while it is blocked.
   useEffect(() => {
     const el = focused.current;
@@ -147,13 +154,16 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   const filesRef = useRef(files);
   filesRef.current = files;
   const shownOf = (path: string): Shown => {
-    const { staged, unstaged } = states.get(path) ?? {};
-    return { diff: files.filter((f) => f.path === path).map((f) => f.raw ?? '').join(''), staged, unstaged };
+    const { staged, unstaged, stamp } = states.get(path) ?? {};
+    const parts = files.filter((f) => f.path === path);
+    const whole = parts.every((f) => f.raw && !f.partial);
+    return { diff: parts.map((f) => f.raw ?? '').join(''), staged, unstaged, stamp: whole ? undefined : stamp };
   };
   useLayoutEffect(() => {
     if (!discard) return;
     const now = shownOf(discard.path);
-    if (now.diff === discard.shown.diff && now.staged === discard.shown.staged && now.unstaged === discard.shown.unstaged) return;
+    const same = (['diff', 'staged', 'unstaged', 'stamp'] as const).every((k) => now[k] === discard.shown[k]);
+    if (same) return;
     setDiscard(null);
     setActionError(`${discard.path}: ${t('review.err.changed')}`);
   }, [files, states]);
@@ -184,10 +194,11 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
     return followLine(editing.note, files);
   }, [editing, notes, placed, files]);
   const removeNote = (from: string) => setNotes((m) => { const next = new Map(m); next.delete(from); return next; });
-  const operate = async (action: GitAction, path: string, hunk?: string, shown?: string) => {
+  const operate = async (action: GitAction, path: string, hunk?: string, shown?: Shown) => {
     setMutating(true); setActionError('');
+    const seen = shown && { ...(shown.diff && { area, shown: shown.diff }), ...(shown.stamp && { stamps: { [path]: shown.stamp } }) };
     try {
-      const result = hunk === undefined ? await api.gitFiles(pane.provider, pane.id, action, [path], shown ? { area, shown } : undefined) : await api.gitHunk(pane.provider, pane.id, action, path, hunk);
+      const result = hunk === undefined ? await api.gitFiles(pane.provider, pane.id, action, [path], seen) : await api.gitHunk(pane.provider, pane.id, action, path, hunk);
       if (result.backups.length) setActionError(t('review.backups', { paths: result.backups.join(', ') }));
     } catch (e) { setActionError(errorText(t, e)); }
     finally { setMutating(false); load(); }
@@ -267,7 +278,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
           <RefreshCw size={14} aria-hidden="true" />
         </IconButton>
       </header>
-      <GitBar pane={pane} title={title} dirty={states.size > 0 || files.length > 0 || Boolean(data.hidden)} staged={[...states.values()].some((f) => f.staged !== ' ')} blocked={blocked} session={session} events={events} revision={data} onInsert={onInsert} onChanged={() => load()} onBusy={setGitBusy} draft={written} />
+      <GitBar pane={pane} title={title} dirty={states.size > 0 || files.length > 0 || Boolean(data.hidden)} staged={[...states.values()].some((f) => f.staged !== ' ')} blocked={blocked} session={session} events={events} revision={data} onInsert={onInsert} draft={written} />
       <div className="review-tools">
         <select className="input" aria-label={t('review.area')} value={area} disabled={mutating} onChange={(e) => setArea(e.target.value as ReviewArea)}>
           <option value="all">{t('review.all')}</option><option value="unstaged">{t('review.unstaged')}</option><option value="staged">{t('review.staged')}</option>
@@ -370,7 +381,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
       </div>
       {discard && <ConfirmDialog title={t('review.discard')} onClose={() => setDiscard(null)}
         confirmLabel={t('review.discard')} disabled={blocked}
-        onConfirm={() => { const { path, hunk, shown } = discard; setDiscard(null); void operate('discard', path, hunk, shown.diff); }}>
+        onConfirm={() => { const { path, hunk, shown } = discard; setDiscard(null); void operate('discard', path, hunk, shown); }}>
         <p>{t('review.confirmDiscard', { path: discard.path })}</p>
         {discard.hunk && <p className="muted small">{discard.hunk.split('\n')[0]}</p>}
       </ConfirmDialog>}

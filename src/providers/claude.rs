@@ -66,24 +66,41 @@ fn read_local_claude_email(config_dir: &Path, default_home: Option<&Path>) -> Op
 /// The default Claude Code login plus every SeeAgents sign-in folder (accounts added
 /// with the official `claude auth login`), each identified by its Anthropic account. Then
 /// why each other login there could not be read, once per account as far as that is known.
+/// `settled`: emails of accounts whose sign-in folder needs no word here, because the
+/// account was removed or its own card asks for a new sign-in.
 pub async fn discover_local_all(
     include_keychain: bool,
     known: &[AccountRecord],
+    settled: &[String],
 ) -> (Vec<AccountRecord>, Vec<SkipReason>) {
     let client = super::build_http_client();
     let mut found: Vec<AccountRecord> = Vec::new();
     let mut unread: Vec<Unread> = Vec::new();
-    let mut logins = vec![local_credentials(include_keychain).await];
+    let mut logins = vec![(false, local_credentials(include_keychain).await)];
     let home = dirs::home_dir();
     for dir in crate::profiles::homes() {
-        logins.push(discover_in(home.as_deref(), Some(&dir), include_keychain).await);
+        let login = discover_in(home.as_deref(), Some(&dir), include_keychain).await;
+        logins.push((true, login));
     }
-    for login in logins {
+    for (own_folder, login) in logins {
+        let mut could_not = |reason: SkipReason, email: Option<String>| {
+            if !own_folder {
+                unread.push((reason, email));
+            } else if let Some(email) = email
+                && !settled.iter().any(|s| s.eq_ignore_ascii_case(&email))
+            {
+                let reason = match reason {
+                    SkipReason::Expired | SkipReason::Other => SkipReason::SignInAgain,
+                    reason => reason,
+                };
+                unread.push((reason, Some(email)));
+            }
+        };
         let mut account = match login {
             Ok(Some(account)) => account,
             Ok(None) => continue,
-            Err(reason) => {
-                unread.push(reason);
+            Err((reason, email)) => {
+                could_not(reason, email);
                 continue;
             }
         };
@@ -112,7 +129,7 @@ pub async fn discover_local_all(
             }
         };
         if let Err(reason) = identified {
-            unread.push((reason, email));
+            could_not(reason, email);
             continue;
         }
         match found.iter_mut().find(|a| a.id == account.id) {

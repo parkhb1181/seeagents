@@ -306,7 +306,10 @@ function PaneView({
   // Off the board (trashed, or past the board window): a remembered title, never the raw id.
   const title = session ? `${session.title || t('sidebar.untitled')} · ${folderOf(session)}`
     : meta[here]?.title || meta[here]?.archiveTitle || t('sidebar.untitled');
-  const onReviewInsert = useCallback((text: string) => toComposer(text, 'append'), [toComposer]);
+  // A log or comments can arrive after the pane moved on: not for another session's message.
+  const shownHere = useRef(here);
+  shownHere.current = here;
+  const onReviewInsert = useCallback((text: string) => { if (shownHere.current === here) toComposer(text, 'append'); }, [here, toComposer]);
   const focusHere = () => onFocus(index);
   const fileDrop = useRef<{ enabled: boolean; add: (files: File[], directory: boolean) => void }>(null);
   const [fileOver, setFileOver] = useState(false);

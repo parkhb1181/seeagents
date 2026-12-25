@@ -232,6 +232,9 @@ fn finish_sync(
 pub enum SkipReason {
     /// Only its own app can renew it.
     Expired,
+    /// A login SeeAgents had made in a folder of its own, which no app the user runs
+    /// renews: only signing in to that account again helps.
+    SignInAgain,
     /// The OS credential store refused access or did not answer.
     CredentialStore,
     /// The provider could not be asked whose login it is.
@@ -291,11 +294,13 @@ fn keychain_answer(code: Option<i32>, secret: Vec<u8>) -> Result<Option<Vec<u8>>
 /// Accounts in `known` are not synced here: the periodic refresh reads their quota, and
 /// a discovered record without a reading keeps the stored limits when merged. Nor are the
 /// logins in `removed`, which the caller leaves out, once it is clear that it is them.
+/// `settled`: see [`claude::discover_local_all`].
 pub async fn discover_local_accounts(
     client: &Client,
     include_keychain: bool,
     known: &[AccountRecord],
     removed: &[crate::models::RemovedLogin],
+    settled: &[String],
 ) -> (Vec<AccountRecord>, Vec<(ProviderKind, SkipReason)>) {
     let settings = crate::settings::current();
     let mut found = Vec::new();
@@ -343,7 +348,7 @@ pub async fn discover_local_accounts(
     }
 
     if settings.provider_enabled(ProviderKind::Claude) {
-        let (logins, unread) = claude::discover_local_all(include_keychain, known).await;
+        let (logins, unread) = claude::discover_local_all(include_keychain, known, settled).await;
         for mut acc in logins {
             if sync_new(&acc) {
                 sync_account(client, &mut acc).await;

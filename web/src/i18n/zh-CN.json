@@ -524,6 +524,7 @@
     "discoverKnown": "已在列表中 {n}",
     "skipped": {
       "expired": "{app}：找到 {n} 个，但登录已过期。请使用一次 {app} 或重新登录，然后再次检测。",
+      "sign_in_again": "{app}：找到 {n} 个在 SeeAgents 中登录的账号，但其登录已失效。请在“{add}”的“{browser}”中点击 Claude，重新登录该账号。",
       "credential_store": "{app}：找到 {n} 个，但凭据存储拒绝访问或没有响应。请再次检测，并在 macOS 询问时选择“允许”。",
       "unreachable": "{app}：找到 {n} 个，但服务没有响应，无法确认登录。请检查网络连接，然后再次检测。",
       "other": "{app}：找到 {n} 个，但无法读取登录信息。请打开 {app}，确认已是最新版本并已登录，然后再次检测。"

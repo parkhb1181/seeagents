@@ -8,6 +8,7 @@ import type { BoardSession, ChatEvent } from '../types';
 import { Pane } from './Pane';
 import { PaneHeader } from './PaneHeader';
 import { ReviewPanel } from './Review';
+import { SessionComposer } from './SessionComposer';
 
 vi.mock('./Transcript', () => ({ Transcript: () => null }));
 vi.mock('./PaneHeader', () => ({ PaneHeader: () => null }));
@@ -104,6 +105,114 @@ it('keeps the pull request text until it is opened', async () => {
   await press('Push and open a PR');
   expect(fields('PR title')[0].props.value).not.toBe('My title');
   expect(fields('PR description')[0].props.value).toBe('');
+});
+
+const pressable = (label: string) => !view.root.findAll(n => n.type === 'button' && text(n).trim() === label)[0].props.disabled;
+const shown = () => text(view.root as never);
+const commit = () => {
+  let done!: (v: { commit: string }) => void, fail!: (e: unknown) => void;
+  vi.spyOn(api, 'gitCommit').mockReturnValue(new Promise((yes, no) => { done = yes; fail = no; }));
+  return { done: () => act(async () => done({ commit: 'abc1234' })), fail: () => act(async () => fail(new Error('hook says no'))) };
+};
+
+it('shows in a review opened again that a commit still runs, and how it ended', async () => {
+  const running = commit();
+  await open();
+  await press('Commit all');
+  await toggle();
+  await toggle();
+  expect(pressable('Commit all')).toBe(false);
+  expect(pressable('Draft commit message')).toBe(false);
+  expect(shown()).toContain('Running');
+  expect(load).toHaveBeenCalledTimes(2);
+  load.mockResolvedValue({ ...DIRTY, diff: '', files: [], commit: 'b'.repeat(40) });
+  await running.done();
+  expect(load).toHaveBeenCalledTimes(3);
+  expect(shown()).not.toContain('Running');
+  expect(shown()).toContain('abc1234');
+  expect(shown()).not.toContain('const b = 2;');
+  expect(pressable('Push')).toBe(true);
+  // Seen: it does not come back.
+  await toggle();
+  await toggle();
+  expect(shown()).not.toContain('abc1234');
+});
+
+it('shows once why a commit was refused while the review was closed', async () => {
+  const running = commit();
+  await open();
+  await press('Commit all');
+  await toggle();
+  await running.fail();
+  expect(load).toHaveBeenCalledTimes(1);
+  await toggle();
+  expect(shown()).toContain('hook says no');
+  expect(pressable('Commit all')).toBe(true);
+  expect(load).toHaveBeenCalledTimes(2);
+  await toggle();
+  await toggle();
+  expect(shown()).not.toContain('hook says no');
+});
+
+it('loads again when a commit ends before the review opened again has loaded', async () => {
+  const running = commit();
+  await open();
+  await press('Commit all');
+  await toggle();
+  let first!: (r: typeof DIRTY) => void;
+  load.mockReturnValueOnce(new Promise(done => { first = done; }));
+  await toggle();
+  load.mockResolvedValue({ ...DIRTY, diff: '', files: [] });
+  await running.done();
+  await act(async () => first(DIRTY));
+  expect(shown()).not.toContain('const b = 2;');
+  expect(shown()).toContain('abc1234');
+});
+
+it('asks about a push that was being prepared when the review was closed', async () => {
+  load.mockResolvedValue({ ...DIRTY, diff: '', files: [] });
+  let found!: (to: never) => void;
+  vi.spyOn(api, 'gitPushTarget').mockReturnValue(new Promise(done => { found = done; }));
+  await open();
+  await press('Push');
+  await toggle();
+  await toggle();
+  await act(async () => found({ branch: 'topic', commit: 'c'.repeat(40), remote: 'origin', url: 'https://example.invalid/r.git', target: 'refs/heads/topic' } as never));
+  expect(shown()).toContain('https://example.invalid/r.git');
+  await toggle();
+  await toggle();
+  expect(shown()).not.toContain('https://example.invalid/r.git');
+});
+
+it('shows nothing of a running commit in another session', async () => {
+  const running = commit();
+  await open();
+  await press('Commit all');
+  await act(async () => view.update(pane(two)));
+  expect(pressable('Commit all')).toBe(true);
+  const loads = load.mock.calls.length;
+  await running.fail();
+  expect(shown()).not.toContain('hook says no');
+  expect(load).toHaveBeenCalledTimes(loads);
+});
+
+it('puts a log that arrives late only in the message of its own session', async () => {
+  const checks = [{ name: 'test', bucket: 'fail', link: '', run_id: '7' }];
+  vi.mocked(api.getGit).mockResolvedValue({ branch: 'topic', gh: true, ahead: 0, behind: 0, pr: { number: 1, title: 'x', state: 'OPEN', url: 'https://example.invalid/pull/1', checks } } as never);
+  let found!: (v: { log: string }) => void;
+  vi.spyOn(api, 'failedLog').mockImplementation(() => new Promise(done => { found = done; }));
+  const inserted = () => view.root.findByType(SessionComposer).props.insert?.text ?? '';
+  const send = () => act(async () => view.root.findAll(n => n.type === 'button' && text(n).includes('test')).at(-1)!.props.onClick());
+  await open();
+  await send();
+  await toggle();
+  await act(async () => found({ log: 'first log' }));
+  expect(inserted()).toContain('first log');
+  await toggle();
+  await send();
+  await act(async () => view.update(pane(two)));
+  await act(async () => found({ log: 'second log' }));
+  expect(inserted()).not.toContain('second log');
 });
 
 const asked = async () => {

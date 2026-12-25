@@ -26,6 +26,22 @@ pub struct FileState {
     /// `git status` letter for the work tree (`' '` when nothing is left to stage).
     pub unstaged: char,
     pub untracked: bool,
+    /// Changes when the file is saved (nothing is read for it): what [`files`] compares for
+    /// a file whose content the diff leaves out. Only set by [`file_states`].
+    pub stamp: String,
+}
+
+/// Size and modification time of `file` itself, as one opaque value.
+fn stamp(file: &Path) -> String {
+    let Ok(meta) = file.symlink_metadata() else {
+        return "missing".into();
+    };
+    let at = meta
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    format!("{:x}-{at:x}", meta.len())
 }
 
 const STATUS: [&str; 5] = [
@@ -44,7 +60,17 @@ pub async fn file_states(dir: &Path) -> Result<(Vec<FileState>, bool), String> {
     if cut {
         whole_records(&mut raw);
     }
-    Ok((parse_status(&raw), cut))
+    let mut files = parse_status(&raw);
+    let top = toplevel(dir).await?;
+    let files = tokio::task::spawn_blocking(move || {
+        for file in &mut files {
+            file.stamp = stamp(&top.join(&file.path));
+        }
+        files
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok((files, cut))
 }
 
 /// Drop what follows the last NUL of a cut list: half a path names another file.
@@ -82,6 +108,7 @@ fn parse_status(raw: &[u8]) -> Vec<FileState> {
             staged: if untracked { ' ' } else { x },
             unstaged: if untracked { '?' } else { y },
             untracked,
+            stamp: String::new(),
         });
     }
     out
@@ -757,6 +784,20 @@ async fn still_shown(dir: &Path, area: crate::review::Area, shown: &str) -> Resu
     }
 }
 
+/// Refuse when one of `paths` was saved after the review that gave its stamp in `stamps`.
+async fn still_stamped(dir: &Path, paths: &[String], stamps: &Stamps) -> Result<(), String> {
+    let top = toplevel(dir).await?;
+    let same = |p: &String| stamps.get(p).is_none_or(|s| *s == stamp(&top.join(p)));
+    if paths.iter().all(same) {
+        Ok(())
+    } else {
+        Err("file_changed".into())
+    }
+}
+
+/// [`FileState::stamp`] by path.
+pub type Stamps = std::collections::HashMap<String, String>;
+
 /// `POST /api/sessions/{provider}/{id}/git/files`
 pub async fn files(
     provider: &str,
@@ -764,6 +805,7 @@ pub async fn files(
     action: &str,
     paths: &[String],
     shown: Option<(crate::review::Area, &str)>,
+    stamps: &Stamps,
 ) -> Result<Outcome, String> {
     let action = Action::parse(action)?;
     let dir = session_dir(provider, id).await?;
@@ -774,6 +816,11 @@ pub async fn files(
     };
     if let Some((area, shown)) = shown {
         still_shown(&dir, area, shown).await?;
+    }
+    if !stamps.is_empty() {
+        // Only changes of this folder: no other file is looked at.
+        pick(&dir, paths).await?;
+        still_stamped(&dir, paths, stamps).await?;
     }
     let trash = discard_dir();
     files_dir(&dir, action, paths, trash.as_deref()).await
@@ -1041,6 +1088,46 @@ mod tests {
             write("b.txt", "two\n");
             write("new.txt", "new\n");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_file_left_out_of_the_diff_is_known_by_its_stamp() {
+        let dir = repo();
+        std::fs::write(dir.join("big.txt"), "one\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "base"]);
+        std::fs::write(dir.join("big.txt"), "0123456789\n".repeat(MAX_DIFF / 8)).unwrap();
+        std::fs::write(dir.join("sub/new.bin"), [0u8, 1]).unwrap();
+        let review = async || {
+            let review = crate::review::review_dir(dir.to_str().unwrap()).await;
+            serde_json::to_value(review.unwrap().files).unwrap()
+        };
+        let before = review().await;
+        assert!(before[0]["stamp"].is_string(), "{before}");
+        assert_eq!(before, review().await);
+        std::fs::write(dir.join("sub/new.bin"), [0u8, 1, 2]).unwrap();
+        let after = review().await;
+        assert_eq!(before[0], after[0]);
+        assert_ne!(before[1]["stamp"], after[1]["stamp"]);
+        let paths = ["big.txt".to_owned(), "sub/new.bin".to_owned()];
+        let given = |files: &serde_json::Value, at: usize| {
+            let stamp = files[at]["stamp"].as_str().unwrap().to_owned();
+            Stamps::from([(paths[at].clone(), stamp)])
+        };
+        for (stamps, same) in [
+            (given(&after, 1), true),
+            (given(&before, 0), true),
+            (Stamps::new(), true),
+            (given(&before, 1), false),
+        ] {
+            // A folder below the root: the paths are relative to the root all the same.
+            let answer = still_stamped(&dir.join("sub"), &paths, &stamps).await;
+            assert_eq!(answer.is_ok(), same, "{stamps:?} {answer:?}");
+        }
+        std::fs::remove_file(dir.join("sub/new.bin")).unwrap();
+        let gone = still_stamped(&dir, &paths, &given(&after, 1)).await;
+        assert_eq!(gone.unwrap_err(), "file_changed");
         std::fs::remove_dir_all(&dir).ok();
     }
 

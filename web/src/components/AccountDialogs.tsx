@@ -42,7 +42,7 @@ export function useDiscover() {
             r.unsaved ? t('add.discoverUnsaved', { n: r.unsaved }) : '',
             read ? t('add.discoverResult', { added: r.added, updated: r.updated }) : '',
             r.known ? t('add.discoverKnown', { n: r.known }) : '',
-            ...r.skipped.map(s => t(`add.skipped.${s.reason}`, { app: APPS[s.provider], n: s.count })),
+            ...r.skipped.map(s => t(`add.skipped.${s.reason}`, { app: APPS[s.provider], n: s.count, add: t('acct.add'), browser: t('add.oauthTitle') })),
           ].filter(Boolean);
           setResult({
             tone: r.unsaved || (r.skipped.length && !read) ? 'error' : 'ok',

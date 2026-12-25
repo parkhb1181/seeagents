@@ -12,6 +12,25 @@ describe('markdown links', () => {
     expect(html).not.toContain('href="#usage"');
     expect(html).toContain('title="src/main.rs"');
   });
+
+  it('ends an address in the text where the sentence goes on', () => {
+    const html = (text: string) => renderToStaticMarkup(<Markdown text={text} />);
+    const link = (url: string) => ['href="' + url + '"', '>' + url + '</a>'];
+    const cases: [string, string, string][] = [
+      ['http://localhost:3000에서 확인하세요', 'http://localhost:3000', '</a>에서 확인하세요'],
+      ['https://github.com/o/r/pull/12를 보세요', 'https://github.com/o/r/pull/12', '</a>를 보세요'],
+      ['**http://localhost:3000**', 'http://localhost:3000', '</a></strong>'],
+      ['**http://localhost:3000**에서 확인', 'http://localhost:3000', '</a></strong>에서 확인'],
+      ['https://host.dev/a。次', 'https://host.dev/a', '</a>。次'],
+    ];
+    for (const [text, url, rest] of cases) for (const part of [...link(url), rest]) expect(html(text), text).toContain(part);
+    expect(html('www.host.dev에서')).toContain('href="http://www.host.dev"');
+    expect(html('https://host.dev/wiki/한국어 참고')).toContain('>https://host.dev/wiki/한국어</a>');
+    // Written as a link, or as code: left as it is.
+    expect(html('[https://host.dev/a를](https://host.dev/a를)')).toContain('>https://host.dev/a를</a>');
+    expect(html('<https://host.dev/a를>')).toContain('>https://host.dev/a를</a>');
+    expect(html('`http://localhost:3000에서`')).not.toContain('<a');
+  });
 });
 
 it('renders each streamed table frame without exposing Markdown delimiters', () => {

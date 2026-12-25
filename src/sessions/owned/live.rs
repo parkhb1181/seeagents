@@ -80,6 +80,9 @@ pub struct Snapshot {
     /// What the agent thinks the user may say next; gone once a message is sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
+    /// Claude's background tasks (a build, a dev server) running in its process now.
+    #[serde(skip_serializing_if = "no_tasks")]
+    pub background_tasks: usize,
     /// Which provider message `text` belongs to (Codex item, Antigravity step).
     #[serde(rename = "message_id", skip_serializing_if = "local_segment")]
     seg_id: Option<String>,
@@ -299,6 +302,10 @@ impl From<SavedReply> for Snapshot {
 }
 
 // ACP can omit messageId; those local segment boundaries have no file identifier.
+fn no_tasks(tasks: &usize) -> bool {
+    *tasks == 0
+}
+
 fn local_segment(id: &Option<String>) -> bool {
     id.as_ref().is_none_or(|s| s.starts_with("local-acp:"))
 }
@@ -350,6 +357,8 @@ pub enum Ev {
     RequiresAction,
     /// A predicted next message (Claude `--prompt-suggestions`), after the turn's result.
     Suggest(String),
+    /// The agent began to summarise the conversation (Codex, asked to or on its own).
+    Compacting,
     /// The conversation was summarised.
     Compacted {
         before: Option<u64>,
@@ -468,6 +477,13 @@ impl Snapshot {
                     self.running = true;
                 }
             }
+            Ev::Compacting => {
+                // Asked for by us: `compacting` noted it, and who asked.
+                if self.running && !self.compacting {
+                    self.compacting = true;
+                    self.compacted = Some(Compacted::default());
+                }
+            }
             Ev::Compacted { before, after } => {
                 let auto = self.compacted.as_ref().is_some_and(|c| c.at == 0 && c.auto);
                 self.compacting = false;
@@ -529,6 +545,7 @@ impl Snapshot {
     /// ACP dispatches one prompt at a time. Unlike a steer/queued send, the
     /// actual RPC start is a hard reply boundary, even if the session stayed busy.
     fn begin_prompt(&mut self, prompt: &str, at: i64, rpc: u64) {
+        self.forget_summary();
         self.sent_generation += 1;
         self.user = Some(UserMsg {
             text: prompt.to_owned(),
@@ -542,7 +559,16 @@ impl Snapshot {
         self.version += 1;
     }
 
+    /// The conversation goes on: its last summary is no news any more. One still running
+    /// keeps who asked for it.
+    fn forget_summary(&mut self) {
+        if !self.compacting {
+            self.compacted = None;
+        }
+    }
+
     fn sent(&mut self, prompt: &str, at: i64) {
+        self.forget_summary();
         self.suggestion = None;
         self.sent_generation += 1;
         self.user = Some(UserMsg {
@@ -688,6 +714,21 @@ pub fn apply(provider: ProviderKind, id: &str, ev: Ev) {
             super::compact::mark(&key(provider, id));
         }
         s.apply(ev);
+    });
+}
+
+/// `tasks` background tasks run in the session's process.
+pub(super) fn background(provider: ProviderKind, id: &str, tasks: usize) {
+    let known = |map: &HashMap<_, _>| map.contains_key(&key(provider, id));
+    // Nobody looks at the session and there is nothing to tell.
+    if tasks == 0 && !LIVE.lock().is_ok_and(|map| known(&map)) {
+        return;
+    }
+    with(provider, id, |s| {
+        if s.background_tasks != tasks {
+            s.background_tasks = tasks;
+            s.version += 1;
+        }
     });
 }
 
@@ -909,7 +950,12 @@ pub fn codex_event(method: &str, params: &Value) -> Option<Ev> {
             },
         );
     }
-    if method == "thread/compacted" {
+    // An item inside a turn; older versions say `thread/compacted`.
+    let summary = item["type"] == "contextCompaction";
+    if summary && method == "item/started" {
+        return Some(Ev::Compacting);
+    }
+    if method == "thread/compacted" || summary && method == "item/completed" {
         return Some(Ev::Compacted {
             before: None,
             after: None,
@@ -1431,6 +1477,46 @@ mod tests {
                 after: None
             })
         );
+    }
+
+    /// The note of an earlier summary goes once a message is sent; one still running keeps
+    /// who asked for it.
+    #[test]
+    fn a_finished_summary_is_told_until_the_next_message() {
+        let done = Ev::Compacted {
+            before: None,
+            after: None,
+        };
+        let compacted = |running: bool| Snapshot {
+            running,
+            compacting: running,
+            compacted: Some(Compacted {
+                at: i64::from(!running),
+                auto: true,
+                ..Compacted::default()
+            }),
+            ..Snapshot::default()
+        };
+        for rpc in [None, Some(1)] {
+            let send = |s: &mut Snapshot| match rpc {
+                Some(rpc) => s.begin_prompt("next", 2, rpc),
+                None => s.sent("next", 2),
+            };
+            let mut s = compacted(false);
+            send(&mut s);
+            assert_eq!(s.compacted, None);
+            let mut s = compacted(true);
+            send(&mut s);
+            s.apply(Ev::Compacted {
+                before: None,
+                after: None,
+            });
+            assert!(s.compacted.is_some_and(|c| c.auto && c.at > 0));
+        }
+        let mut s = compacted(true);
+        s.apply(done);
+        s.apply(Ev::End);
+        assert!(s.compacted.is_some(), "told while nothing else happens");
     }
 
     #[test]

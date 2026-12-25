@@ -310,6 +310,14 @@ struct Waiter {
 /// Late replies kept track of per server: `turn/start` requests that timed out.
 const LATE_KEPT: usize = 64;
 
+/// How Codex says that a summary is done: with a `contextCompaction` item inside the turn,
+/// or `thread/compacted` (deprecated; no longer sent to v2 clients).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SummaryNotice {
+    Item,
+    Thread,
+}
+
 struct Thread {
     turn: Option<String>,
     last_used: Instant,
@@ -330,7 +338,10 @@ struct Thread {
     /// A `turn/start` went unanswered: a turn may run that we have
     /// not seen yet.
     unsure: bool,
+    /// We asked for a summary: kept until the turn it runs in has ended.
     compacting: bool,
+    /// Which notice told last of a finished summary: Codex can send both for one.
+    summary: Option<SummaryNotice>,
     goal_active: bool,
     /// Model / effort / tier the thread's turns run with, as far as we set them or Codex
     /// said so when it opened the thread.
@@ -356,6 +367,7 @@ impl Thread {
             starting: 0,
             unsure: false,
             compacting: false,
+            summary: None,
             goal_active: false,
             applied: Choice::default(),
             workspace: None,
@@ -1645,42 +1657,12 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                 {
                     t.goal_active = str_at(&params, "/goal/status") == Some("active");
                 }
-                if method == "thread/compacted"
+                if let Some(ev @ (live::Ev::Compacting | live::Ev::Compacted { .. })) =
+                    live::codex_event(&method, &params)
                     && let Some(thread) = thread_of(&params)
                 {
-                    let (compacted, next, active) = {
-                        let mut st = state();
-                        st.threads
-                            .get_mut(&thread)
-                            .map_or((false, None, false), |t| {
-                                let compacted = std::mem::replace(&mut t.compacting, false);
-                                if compacted {
-                                    t.settlements += 1;
-                                }
-                                t.last_used = Instant::now();
-                                let next = if compacted
-                                    && t.turn.is_none()
-                                    && t.starting == 0
-                                    && !t.unsure
-                                {
-                                    t.take_next()
-                                } else {
-                                    None
-                                };
-                                (compacted, next, t.active())
-                            })
-                    };
-                    if compacted {
-                        if let Some(ev) = live::codex_event(&method, &params) {
-                            live::apply(CODEX, &thread, ev);
-                        }
-                        if next.is_some() || !active {
-                            live::apply(CODEX, &thread, live::Ev::End);
-                        }
-                        set_busy(CODEX, &thread, active);
-                        start_queued(&thread, next);
-                        return None;
-                    }
+                    summary_event(&thread, &method, str_at(&params, "/turnId"), ev);
+                    return None;
                 }
                 if let Some((item, text)) = file_change_of(&method, &params) {
                     let mut st = state();
@@ -1689,7 +1671,7 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                     }
                     st.files.insert(item, text);
                 }
-                if (method.starts_with("item/") || method == "thread/compacted")
+                if method.starts_with("item/")
                     && let Some(thread) = thread_of(&params)
                 {
                     let current = str_at(&params, "/turnId").is_none_or(|turn| {
@@ -1714,6 +1696,7 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                         return None;
                     }
                     t.opened = Some(turn.clone());
+                    t.summary = None;
                 }
                 live::apply(CODEX, &thread, live::Ev::Turn(turn));
                 registry::touch(CODEX_SERVER);
@@ -1797,6 +1780,62 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
         Frame::Other => {}
     }
     response
+}
+
+/// A summary began or is done (`ev`), in turn `turn` when Codex names it. What we asked for
+/// is over with its turn (`Thread::settle`); only a notice without any turn ends it here.
+fn summary_event(thread: &str, method: &str, turn: Option<&str>, ev: live::Ev) {
+    let done = matches!(ev, live::Ev::Compacted { .. });
+    let (released, next, active) = {
+        let mut st = state();
+        match st.threads.get_mut(thread) {
+            None => (false, None, false),
+            Some(t) => {
+                if turn.is_some_and(|turn| !t.accepts_live(turn, done)) {
+                    return;
+                }
+                t.last_used = Instant::now();
+                if done {
+                    let by = if method == "thread/compacted" {
+                        SummaryNotice::Thread
+                    } else {
+                        SummaryNotice::Item
+                    };
+                    // The other notice of the same summary.
+                    if t.summary.is_some_and(|told| told != by) {
+                        t.summary = None;
+                        return;
+                    }
+                    t.summary = Some(by);
+                } else {
+                    t.summary = None;
+                }
+                if t.compacting
+                    && t.turn.is_none()
+                    && let Some(turn) = turn
+                {
+                    t.running(turn);
+                }
+                let released = done && t.compacting && t.turn.is_none();
+                if released {
+                    t.compacting = false;
+                    t.settlements += 1;
+                }
+                let next = (released && t.starting == 0 && !t.unsure)
+                    .then(|| t.take_next())
+                    .flatten();
+                (released, next, t.active())
+            }
+        }
+    };
+    live::apply(CODEX, thread, ev);
+    if released {
+        if next.is_some() || !active {
+            live::apply(CODEX, thread, live::Ev::End);
+        }
+        set_busy(CODEX, thread, active);
+        start_queued(thread, next);
+    }
 }
 
 /// Whether the thread going idle (or into a system error) ends what runs in it.
@@ -2095,8 +2134,8 @@ pub(crate) fn active(thread: &str) -> bool {
     state().threads.get(thread).is_some_and(Thread::active)
 }
 
-/// Ask Codex to summarise a held thread (`thread/compact/start`); `thread/compacted`
-/// reports the end.
+/// Ask Codex to summarise a held thread (`thread/compact/start`). It runs as a turn;
+/// `summary_event` reads what tells of it.
 pub(super) async fn compact(
     thread: &str,
     auto: bool,
@@ -2748,14 +2787,14 @@ async fn stop(thread: &str) -> bool {
 
 pub(super) async fn stop_result(thread: &str) -> super::StopResult {
     use super::StopResult::*;
-    // A turn being started has no id yet (its `turn/start` reply or `turn/started`
-    // names it): wait a little for it rather than refuse the stop.
+    // A turn being started, also that of a summary, has no id yet (its `turn/start` reply
+    // or `turn/started` names it): wait a little for it rather than refuse the stop.
     let deadline = Instant::now() + STOP_WAIT;
     loop {
         let waiting = state()
             .threads
             .get(thread)
-            .is_some_and(|t| t.turn.is_none() && !t.compacting && t.starting > 0);
+            .is_some_and(|t| t.turn.is_none() && (t.compacting || t.starting > 0));
         if !waiting || Instant::now() >= deadline {
             break;
         }

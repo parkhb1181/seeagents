@@ -7,6 +7,7 @@ import { openWebLink } from '../lib/recentPrs';
 import { useT } from '../i18n';
 import { phoneMode } from '../lib/phone';
 import { REDACTION } from '../lib/blocks';
+import { trimAddress } from '../lib/links';
 import { codeLanguage } from '../lib/actions';
 import { CopyButton } from './ui';
 import { ImageText, WithPreviews } from './MessageImages';
@@ -29,6 +30,40 @@ function imageTargets() {
   };
 }
 
+/** An address the parser found in the text runs up to the next space: ends it where the
+ * sentence goes on (`http://localhost:3000에서`), as for the buttons under a message. */
+function endAddresses() {
+  return (tree: ReturnType<typeof fromMarkdown>) => {
+    visit(tree, 'link', (node, index, parent) => {
+      const label = node.children[0];
+      if (!parent || index === undefined || node.children.length !== 1 || label.type !== 'text') return;
+      const scheme = node.url === label.value ? '' : 'http://';
+      if (node.url !== scheme + label.value || !/^https?:\/\//i.test(node.url)) return;
+      // `[address](address)` and `<address>` take more room than the address.
+      const { start, end } = node.position ?? {};
+      if (start?.offset !== undefined && end?.offset !== undefined && end.offset - start.offset !== label.value.length) return;
+      const address = trimAddress(node.url).slice(scheme.length);
+      let rest = label.value.slice(address.length);
+      if (!rest) return;
+      if (/^(?:https?:\/*)?$/i.test(address)) {
+        parent.children.splice(index, 1, label);
+        return index + 1;
+      }
+      label.value = address;
+      node.url = scheme + address;
+      // The closing `**` was taken for a part of the address, so the text was not bold.
+      const before = parent.children[index - 1];
+      const bold = rest.startsWith('**') && before?.type === 'text' && before.value.endsWith('**');
+      if (bold) {
+        before.value = before.value.slice(0, -2);
+        rest = rest.slice(2);
+      }
+      parent.children.splice(index, 1, bold ? { type: 'strong', children: [node] } : node, { type: 'text', value: rest });
+      return index + 2;
+    });
+  };
+}
+
 /** The last part of an image's path or address; nothing for embedded data. */
 function imageName(target: string): string {
   if (/^data:/i.test(target)) return '';
@@ -43,7 +78,7 @@ export const Markdown = memo(function Markdown({ text, blockKey }: { text: strin
   const hidden = t('tx.hidden');
   const body = (
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, imageTargets]}
+        remarkPlugins={[remarkGfm, endAddresses, imageTargets]}
         components={{
           // Never loaded here. One without a preview below is told in words.
           img: ({ alt, ...props }) => {

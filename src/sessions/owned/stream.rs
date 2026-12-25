@@ -54,6 +54,11 @@ const STOP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// make a stop skip it.
 const UNCONFIRMED_FOR: Duration = Duration::from_secs(30);
 
+/// How long a background task counts as running when Claude only says that it started
+/// (before 2.1.203 there is no full list): its end may have been missed, and must not
+/// keep the process for good.
+const TASKS_FOR: Duration = Duration::from_secs(4 * 60 * 60);
+
 /// How long output is still read after the process exited: a descendant holding the
 /// pipe open must not keep the session waiting for an end of file.
 /// Follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts (CLAUDE_READER_DRAIN_AFTER_EXIT_MS)
@@ -468,6 +473,11 @@ struct TurnState {
     /// Counts the times the process went idle, so a stop's timer can tell that the
     /// turn it stopped ended even if another one began since.
     settled: u64,
+    /// Claude's background tasks (a build, a dev server) that go on after a turn, with
+    /// when we heard of them. They end with the process.
+    tasks: HashMap<String, Instant>,
+    /// Claude sends the full set of them (`background_tasks_changed`).
+    tasks_listed: bool,
     /// The last line the process wrote.
     output_at: Instant,
     /// The last message or answer SeeAgents wrote.
@@ -487,9 +497,49 @@ impl TurnState {
             modes: HashMap::new(),
             unconfirmed: Vec::new(),
             settled: 0,
+            tasks: HashMap::new(),
+            tasks_listed: false,
             output_at: Instant::now(),
             used_at: Instant::now(),
         }
+    }
+
+    /// Keeps up with Claude's background tasks; `true` when `v` was about them. An
+    /// `ambient` one does not count: nothing says that anybody waits for it.
+    fn task_frame(&mut self, v: &Value) -> bool {
+        let counts = |task: &Value| task["ambient"] != true && task["is_backgrounded"] != false;
+        let id = |task: &Value| task["task_id"].as_str().map(str::to_owned);
+        match v["subtype"].as_str().filter(|_| v["type"] == "system") {
+            Some("background_tasks_changed") => {
+                let Some(tasks) = v["tasks"].as_array() else {
+                    return false;
+                };
+                self.tasks_listed = true;
+                let live = tasks.iter().filter(|task| counts(task)).filter_map(id);
+                self.tasks = live.map(|id| (id, Instant::now())).collect();
+            }
+            // Only from versions that never send the full set.
+            Some("task_started") if !self.tasks_listed && counts(v) => {
+                if let Some(id) = id(v) {
+                    self.tasks.entry(id).or_insert_with(Instant::now);
+                }
+            }
+            Some("task_notification") if !self.tasks_listed => {
+                if let Some(id) = id(v) {
+                    self.tasks.remove(&id);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// How many background tasks run in the process.
+    fn background(&self) -> usize {
+        self.tasks
+            .values()
+            .filter(|at| self.tasks_listed || at.elapsed() < TASKS_FOR)
+            .count()
     }
 
     /// A message written lately that Claude has not confirmed yet: an `idle` read
@@ -701,6 +751,15 @@ impl Turns {
     fn settled(&self) -> u64 {
         self.with(|t| t.settled)
     }
+    fn background(&self) -> usize {
+        self.with(|t| t.background())
+    }
+}
+
+/// `tasks` background tasks run in the session's process: told to its view and to the cap.
+fn publish_tasks(provider: ProviderKind, id: &str, tasks: usize) {
+    registry::set_held(&key(provider, id), tasks > 0);
+    live::background(provider, id, tasks);
 }
 
 pub(super) static OWNED: LazyLock<tokio::sync::Mutex<HashMap<String, Owned>>> =
@@ -812,6 +871,40 @@ fn stopped_first(why: &str) -> StartFailed {
 /// The refusal of a message for a running turn with other settings (see `fits_turn`).
 pub const TURN_SETTINGS: &str = "turn_settings_differ";
 
+/// The refusal of a message that needs a new process while background tasks run in the
+/// session's own, which would end with it (see `How::end_tasks`).
+pub const BACKGROUND: &str = "background_tasks_running";
+
+/// How a message goes out.
+#[derive(Clone, Copy, Default)]
+pub struct How {
+    /// Into a new branch of the conversation (Claude).
+    pub fork: bool,
+    /// With the settings the process has, rather than wait for what runs in it.
+    pub join: bool,
+    /// Into a new process if it needs one, though that ends the background tasks.
+    pub end_tasks: bool,
+}
+
+impl From<bool> for How {
+    fn from(fork: bool) -> How {
+        How {
+            fork,
+            ..How::default()
+        }
+    }
+}
+
+fn denies_artifact(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY)
+}
+
+/// `args` without the flag that is no choice of the message's.
+fn chosen(args: &[String]) -> Vec<String> {
+    let own = args.iter().filter(|arg| *arg != LOCAL_ARTIFACT_DENY);
+    own.cloned().collect()
+}
+
 /// Whether a message with these `args` may join what Claude session `id` does now: it
 /// is idle (its process is then replaced if need be), or its turn runs with the model,
 /// effort, speed and permissions asked for. A permission mode Claude can switch to in
@@ -824,16 +917,11 @@ pub async fn fits_turn(id: &str, args: &[String]) -> bool {
     let Some(run) = owned.get(&k).filter(|run| !run.in_turn.retired()) else {
         return true;
     };
-    let denies = |args: &[String]| args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY);
-    let chosen = |args: &[String]| -> Vec<String> {
-        let own = args.iter().filter(|arg| *arg != LOCAL_ARTIFACT_DENY);
-        own.cloned().collect()
-    };
     idle(&k, run)
         || same_choice(&chosen(&run.args), &chosen(&args))
             && mode_switch(Cli::Claude, run, &args) != Switch::Restart
             // A turn that may do less than is allowed now takes the message.
-            && (denies(&run.args) || !denies(&args))
+            && (denies_artifact(&run.args) || !denies_artifact(&args))
 }
 
 /// Completes the `model_args` of a message for session `id`: a model, effort or speed the
@@ -860,7 +948,9 @@ pub async fn keep_choice(cli: Cli, id: &str, args: &mut Vec<String>, named: [boo
 
 /// Send `prompt` to session `id`, starting (or, with `fork`, branching into a new id;
 /// Claude only) the long-lived process when it is not running yet. `args`: the
-/// model, effort and fast flags (`model_args`); a different set restarts the process.
+/// model, effort and fast flags (`model_args`); a different set restarts the process, or
+/// is refused (`BACKGROUND`) while that would end background tasks. `how`: a `How`, or
+/// just whether to fork.
 pub async fn send(
     cli: Cli,
     bin: &Path,
@@ -868,11 +958,12 @@ pub async fn send(
     id: &str,
     prompt: &str,
     mut args: Vec<String>,
-    fork: bool,
+    how: impl Into<How>,
 ) -> Result<Sent, StartFailed> {
     restrict_claude_session(cli, &mut args);
     let provider = cli.provider();
-    let fork = fork && cli == Cli::Claude;
+    let how = how.into();
+    let fork = how.fork && cli == Cli::Claude;
     let k = key(provider, id);
     let target = if fork { new_uuid() } else { id.to_owned() };
     let mut profile = None;
@@ -924,16 +1015,32 @@ pub async fn send(
             }
             continue;
         }
+        // Background tasks this message must not end.
+        let tasks = if how.end_tasks {
+            0
+        } else {
+            run.in_turn.background()
+        };
         // Its token expires soon and cannot be renewed in the process: an idle one is
         // replaced by one on the newer login, when there is one by now. A busy one
-        // keeps the message (a rejected login lets it go anyway).
+        // keeps the message (a rejected login lets it go anyway), and so does one with
+        // background tasks for as long as its token works.
+        let early = if tasks > 0 {
+            0
+        } else {
+            crate::provider_login::RENEW_BEFORE
+        };
         if let Some(expires) = run
             .login_expires
-            .filter(|e| *e < chrono::Utc::now().timestamp() + crate::provider_login::RENEW_BEFORE)
+            .filter(|e| *e < chrono::Utc::now().timestamp() + early)
             && idle(&k, run)
         {
             match renew {
                 Some((pid, true)) if pid == run.pid => {
+                    if tasks > 0 && !how.join {
+                        publish_tasks(provider, id, tasks);
+                        return Err(BACKGROUND.into());
+                    }
                     tracing::info!(key = %k, "renewing a process whose login expires soon");
                     end_process(run);
                     continue;
@@ -952,8 +1059,17 @@ pub async fn send(
         // the old one (a message told to join it runs with the settings it already
         // has; others were refused before, see `fits_turn`).
         let switch = mode_switch(cli, run, &args);
+        if tasks > 0 && idle(&k, run) {
+            // Nothing else is worth ending them: found folders, suggestions.
+            let must =
+                switch == Switch::Restart || denies_artifact(&args) && !denies_artifact(&run.args);
+            if must || !how.join && !same_choice(&chosen(&run.args), &chosen(&args)) {
+                publish_tasks(provider, id, tasks);
+                return Err(BACKGROUND.into());
+            }
+        }
         // Folders found later (`--add-dir`) never restart a running process.
-        if (!same_choice(&run.args, &args)
+        else if (!same_choice(&run.args, &args)
             || dirs_differ(&run.args, &args)
             || switch == Switch::Restart
             || cli == Cli::Claude
@@ -972,9 +1088,7 @@ pub async fn send(
             end_process(run);
             continue;
         }
-        if args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY)
-            && !run.args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY)
-        {
+        if denies_artifact(&args) && !denies_artifact(&run.args) {
             return Err("Local session mode takes effect after the current turn finishes.".into());
         }
         if switch == Switch::Restart {
@@ -1306,6 +1420,8 @@ fn register(owned: &mut HashMap<String, Owned>, cli: Cli, id: &str, run: Owned) 
     );
     clear_error(provider, id);
     set_busy(provider, id, run.in_turn.busy());
+    // The tasks of the process before it ended with it.
+    live::background(provider, id, 0);
     if let Some(old) = owned.insert(key(provider, id), run) {
         old.in_turn.replace();
     }
@@ -1695,6 +1811,7 @@ async fn spawn(
         // Ended in the middle of a turn: say so even when it printed nothing.
         let in_turn = reader.in_turn.busy();
         live::ended(provider, &id);
+        live::background(provider, &id, 0);
         owned.remove(&key(provider, &id));
         let failed = status.as_ref().is_ok_and(|s| !s.success());
         let err = match &status {
@@ -1986,6 +2103,9 @@ impl Reader {
                         .collect();
                 }
             });
+        }
+        if self.in_turn.with(|t| t.task_frame(v)) {
+            publish_tasks(provider, id, self.in_turn.background());
         }
         if let Some(mode) = reported_mode(v) {
             self.claude_mode_changed(id, mode).await;
@@ -2450,8 +2570,11 @@ pub(super) async fn compact(
 }
 
 /// Remove an idle process from the map; admission waits for its actual exit.
-pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) -> Option<u32> {
-    if owned.get(k).is_some_and(|run| idle(k, run))
+/// `end_tasks`: also one in which background tasks run.
+pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str, end_tasks: bool) -> Option<u32> {
+    if owned
+        .get(k)
+        .is_some_and(|run| idle(k, run) && (end_tasks || run.in_turn.background() == 0))
         && let Some(run) = owned.remove(k)
     {
         registry::evicting(k, run.pid);
@@ -2460,12 +2583,17 @@ pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) -> Option<u32
     None
 }
 
-/// Let go of sessions idle past `limit` and not in a turn. Output counts as use, so
-/// background work Claude carries on with never looks idle.
+/// Let go of sessions idle past `limit`, not in a turn and with no background task.
+/// Output counts as use.
 pub(super) async fn sweep(limit: Duration) {
     let owned = OWNED.lock().await;
     for (k, run) in owned.iter() {
-        if run.last_active().elapsed() >= limit && idle(k, run) {
+        let tasks = run.in_turn.background();
+        if let Some(id) = k.strip_prefix("claude:") {
+            // Some may only have expired (`TASKS_FOR`).
+            publish_tasks(ProviderKind::Claude, id, tasks);
+        }
+        if tasks == 0 && run.last_active().elapsed() >= limit && idle(k, run) {
             tracing::info!(key = %k, "letting go of an idle owned session");
             end_process(run);
         }

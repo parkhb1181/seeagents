@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 mod approval;
 mod auth;
+mod background;
 mod interrupt;
 mod restart;
 mod robustness;

@@ -446,9 +446,16 @@ data: {"version":1,"running":true,"user":{"text":"Summarize the tests","at":1000
 `text` is the reply message streaming now (Claude text block, Codex agent message, Antigravity
 answer step); a new message bumps `segment` and starts `text` over. `done`: the turn ended and
 `text` is its last message. `user` is null until SeeAgents sends a message (`at` in Unix ms).
-After compaction, `compacted` contains `at` in Unix ms, `auto` (true for automatic compaction)
-and nullable token counts `before` and `after`. Live message text can contain the original
-prompt and response.
+`compacting` is true while the conversation is summarised, also when Codex starts that on its
+own. After compaction, `compacted` contains `at` in Unix ms, `auto` (true for automatic compaction)
+and nullable token counts `before` and `after`, until the next message is sent. Live message
+text can contain the original prompt and response.
+
+`background_tasks` counts the background tasks (a build, a dev server) running in a Claude
+session's process, also between turns; it is omitted when there are none. While there are any,
+the process is not released for being idle or for `ownedMax`. Tasks Claude marks as `ambient`
+do not count. Claude Code before 2.1.203 does not list its tasks: there each counts from its start
+until its end is reported, and for four hours at most.
 
 While tools run, `running_tools` lists Codex MCP calls and Claude tool uses by
 `item_id` (the transcript's `tool_use_id`) and `name`. A call can include the latest
@@ -508,7 +515,7 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `GET /api/sessions/{provider}/{id}` | | `SessionDetail { summary, messages: [{ role, text, timestamp, model }], active_run, last_run_error }`; `400` invalid provider, `404` not found |
 | `POST /api/sessions/open` | `{ provider, prompt?, app_override?, resume_id?, cwd?, auto_paste?, auto_send? }` | `{ ok, app_opened, deep_linked, copied_prompt, auto_pasted, auto_sent, paste_hint }` |
 | `GET /api/chat-recovery/session/{provider}/{id}` | — | Pending message receipts. For a confirmed fork, either session returns the destination `key`, `resolved: true` and a null `cursor`. A provisional row without `resolved` cannot override a known destination. |
-| `POST /api/sessions/send` | `{ provider, session_id, prompt, resume_id?, cwd?, model?, effort?, fast?, route?, fork?, join?, auto_send? }` | `{ ok, mode, target, auto_sent, hint, session_id? }` |
+| `POST /api/sessions/send` | `{ provider, session_id, prompt, resume_id?, cwd?, model?, effort?, fast?, route?, fork?, join?, end_tasks?, auto_send? }` | `{ ok, mode, target, auto_sent, hint, session_id? }` |
 | `POST /api/sessions/stop` | `{ provider, session_id }` | `{ ok, stopped }` |
 | `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission?, account?, receipt? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. `receipt` (a UUID; version 7, whose time also tells requests from before a damaged receipt file was replaced) makes a repeated request return the session it already started; `409 start_pending` while that is still starting (repeat the same request), `409 start_unconfirmed` when nobody can say whether it started. |
 | `GET /api/profiles` | — | Account profile views: `account_id, provider, state, dir, login_command, logout_command, login_email, uses_saved_login`. State is `unsupported\|none\|needs_login\|ready\|mismatch\|credential_vault_disabled`. `uses_saved_login` is true when the account is the one chosen in Account limits: a session on this profile then runs on the account's saved login instead of the profile's own. |
@@ -569,6 +576,18 @@ Otherwise nothing is sent and the answer is
 `join: true` joins the turn with the settings it has. A permission mode that needs a new
 Claude process is still refused while the turn runs. A Codex message for other settings waits
 in SeeAgents and starts the next turn.
+
+Between turns, a message that needs a new Claude process (other settings, or an expired login
+for which there is a newer one) would end the background tasks running in the present one.
+Nothing is sent then and the answer is
+`400 { error: "background_tasks_running", sent: false }`: send it again once `background_tasks`
+is gone from the live view, or with `end_tasks: true` to end them. `join: true` sends it to the
+present process with the settings that has, unless its permissions or its login need a new one:
+a permission mode that does is refused in the same way, and a new login ends the tasks.
+Scheduled messages are sent with `join`.
+
+When the session's folder is not there any more, nothing is sent and the answer is
+`400 { error: "folder_missing; folder: <path>", sent: false }`.
 
 A failed `send` has `sent: false` when the message certainly did not reach the agent. The
 same request, with the same `receipt`, may then be repeated. Without that field, a failure

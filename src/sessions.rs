@@ -153,6 +153,11 @@ pub struct SendSessionPromptReq {
     /// does not tell the two apart.
     #[serde(default, skip_serializing)]
     pub join: bool,
+    /// Claude: send now though the settings need a new process, which ends the background
+    /// tasks running in the present one (otherwise refused as `background_tasks_running`).
+    /// Like `join`, not part of what is sent.
+    #[serde(default, skip_serializing)]
+    pub end_tasks: bool,
 }
 
 /// A model or effort name is passed to the CLI as one argument: letters, digits
@@ -2477,6 +2482,14 @@ fn resolve_recorded_directory(
     supplied: Option<&str>,
     recorded: Option<PathBuf>,
 ) -> Result<Option<PathBuf>, String> {
+    // Named as the caller knows it: the board can have hidden a part of the recorded one.
+    let missing = supplied.map_or_else(
+        || {
+            let dir = recorded.as_deref().unwrap_or(Path::new(""));
+            crate::board::redact::redact(&dir.to_string_lossy())
+        },
+        str::to_owned,
+    );
     if let Some(dir) = recorded {
         // Only the path read from the session itself may be recreated.
         if provider == ProviderKind::Claude && workdirs::is_scratch(&dir) && !dir.exists() {
@@ -2489,7 +2502,7 @@ fn resolve_recorded_directory(
     } else if supplied.is_none() {
         return Ok(None);
     }
-    Err("The session directory is unavailable. Select its working folder and retry.".into())
+    Err(format!("folder_missing; folder: {missing}"))
 }
 
 fn cli_name_for_board(provider: ProviderKind) -> &'static str {
@@ -3252,8 +3265,12 @@ async fn send_prompt_inner(
             {
                 return Err(owned::stream::TURN_SETTINGS.into());
             }
-            let sent =
-                owned::stream::send(cli, &bin, cwd, resume_id, &prompt, args, req.fork).await?;
+            let how = owned::stream::How {
+                fork: req.fork,
+                join: req.join,
+                end_tasks: req.end_tasks,
+            };
+            let sent = owned::stream::send(cli, &bin, cwd, resume_id, &prompt, args, how).await?;
             let forked = sent.session_id != resume_id;
             if forked {
                 perm::remember(req.provider, &sent.session_id, picks.clone()).await;
@@ -4805,11 +4822,19 @@ mod session_id_tests {
         let gone = std::env::temp_dir().join(format!("seeagents-gone-{}", uuid::Uuid::new_v4()));
         assert!(session_directory(gone.to_str()).is_err());
         // A recorded folder that is gone is an error, not "no folder".
-        assert!(
-            resolve_recorded_directory(ProviderKind::Codex, Some("/x"), Some(gone.clone()))
-                .is_err()
+        // It names the folder, as the pane shows it when it was sent along.
+        assert_eq!(
+            resolve_recorded_directory(ProviderKind::Codex, Some("/x"), Some(gone.clone())),
+            Err("folder_missing; folder: /x".into())
         );
-        assert!(resolve_recorded_directory(ProviderKind::Codex, Some("/x"), None).is_err());
+        assert_eq!(
+            resolve_recorded_directory(ProviderKind::Codex, Some("/x"), None),
+            Err("folder_missing; folder: /x".into())
+        );
+        assert_eq!(
+            resolve_recorded_directory(ProviderKind::Claude, None, Some(gone.clone())),
+            Err(format!("folder_missing; folder: {}", gone.display()))
+        );
         assert_eq!(
             resolve_recorded_directory(ProviderKind::Codex, None, None).unwrap(),
             None
@@ -4879,6 +4904,7 @@ mod session_id_tests {
             fork: false,
             resume_at: None,
             join: false,
+            end_tasks: false,
         };
         assert_eq!(
             try_send_prompt(req).await.unwrap_err().message,

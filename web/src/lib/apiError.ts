@@ -46,6 +46,7 @@ const KNOWN: Record<string, TKey> = {
   bad_title: 'apiError.tooLarge',
   session_busy: 'apiError.sessionBusy',
   turn_settings_differ: 'apiError.sessionBusy',
+  background_tasks_running: 'apiError.backgroundTasks',
   git_timeout: 'apiError.timeout',
   gh_timeout: 'apiError.timeout',
   already_starting: 'library.err.starting',
@@ -81,6 +82,11 @@ export const isAttachmentMissing = (e: unknown): boolean =>
 /** The message was not sent: the running turn has another model, effort, speed or permission. */
 export const isTurnSettings = (e: unknown): boolean =>
   e instanceof Error && e.message === 'turn_settings_differ';
+
+/** The message was not sent: it needs a new process, which would end the session's
+ * background tasks. */
+export const isBackgroundTasks = (e: unknown): boolean =>
+  e instanceof Error && e.message === 'background_tasks_running';
 
 /** The message certainly did not reach the agent: the server says so, or a check in front of
  * it refused the request. Any other failure may have come after the message went out. */
@@ -121,6 +127,9 @@ export function describeError(t: TFn, e: unknown): ErrorDescription {
     const { text } = describeError(t, Object.assign(new Error(code), { status }));
     return { text: `${text} ${t('review.backups', { paths })}`, detail: `${status} ${message}` };
   }
+  // The session's folder was moved or deleted: `folder_missing; folder: <path>`.
+  const [, folder] = /^folder_missing; folder: ([\s\S]*)$/.exec(message) ?? [];
+  if (folder !== undefined) return { text: t('apiError.folderMissing', { folder }), detail: status == null ? message : `${status} ${message}` };
   const known = KNOWN[message.trim()];
   if (known) return { text: t(known), detail: status == null ? message : `${status} ${message}` };
   if (isAttachmentMissing(e)) {

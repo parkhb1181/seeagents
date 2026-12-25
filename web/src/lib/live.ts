@@ -35,6 +35,8 @@ export interface LiveSnapshot {
   /** What the agent thinks the user may say next (Claude), after a turn. */
   suggestion?: string;
   compacted?: { at: number; auto: boolean; before: number | null; after: number | null } | null;
+  /** Claude's background tasks (a build, a dev server) running in the session's process. */
+  background_tasks?: number;
 }
 
 export function isLiveSnapshot(value: unknown): value is LiveSnapshot {

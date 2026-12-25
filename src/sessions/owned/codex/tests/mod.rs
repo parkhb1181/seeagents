@@ -9,6 +9,7 @@ use tokio::io::{AsyncWriteExt, Lines};
 use tokio::net::unix::pipe;
 
 mod approval;
+mod compaction;
 mod queue;
 mod termination;
 mod timeout;

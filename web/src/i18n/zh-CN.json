@@ -14,6 +14,8 @@
     "rateLimited": "请求过多。请稍后重试。",
     "server": "服务器出错。请稍后重试。",
     "badRequest": "无法处理该请求。",
+    "folderMissing": "会话的文件夹已不存在：{folder}。请将其放回原处，或在新位置开始新会话。",
+    "backgroundTasks": "会话中仍有开发服务器等后台任务在运行，发送这条消息会结束它们。请等待任务结束或自行停止后重试。",
     "sessionBusy": "会话正在工作，或已在终端等其他地方打开。请等待任务结束，或在那里退出后重试。",
     "detail": "详细信息：{detail}"
   },
@@ -444,7 +446,10 @@
     "queueJoinNowTip": "跳过队列，立即把这条消息加入正在进行的任务。",
     "sendNowTip": "跳过队列，立即发送这条消息。",
     "sendNowAgyTip": "立即交给 Antigravity。Antigravity 会在当前任务结束后处理。",
+    "queueEndTasks": "结束任务并发送",
+    "queueEndTasksTip": "结束会话的后台任务，并立即发送这条消息。",
     "queueWait": {
+      "tasks": "发送这条消息需要重启会话。开发服务器等后台任务结束后会发送。",
       "sending": "正在发送…",
       "check": "无法确认第 1 项是否已送达。如果对话中没有，请重试；如果已有，请删除。",
       "join": "即将加入正在进行的任务。",
@@ -1233,7 +1238,6 @@
     "ring": "上下文 {pct}% · {used} / {size}",
     "compactNow": "立即压缩",
     "compacting": "正在压缩对话…",
-    "started": "已开始压缩。",
     "done": "已压缩对话{sizes}",
     "doneAuto": "空闲时已自动压缩{sizes}",
     "setAuto": "自动压缩空闲对话",

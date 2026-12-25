@@ -1,9 +1,16 @@
+import type { ReactNode } from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from 'vitest';
 import { api, ApiError } from '../api';
 import type { LineNote } from '../lib/diff';
 import type { ReviewResp } from '../types';
 import { ReviewPanel } from './Review';
+
+vi.mock('./ui', async (original) => ({
+  ...await original<typeof import('./ui')>(),
+  ConfirmDialog: ({ disabled, onConfirm, children }: { disabled?: boolean; onConfirm: () => void; children: ReactNode }) =>
+    <div role="dialog">{children}<button disabled={disabled} onClick={onConfirm}>Confirm</button></div>,
+}));
 
 const file = (path: string, body: string, start = 1) => `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -${start},1 +${start},9 @@\n${body}`;
 const omitted = (path: string) => `diff --git a/${path} b/${path}\nnew file mode 100644\n@@ -0,0 +0,0 @@ Content omitted (binary)\n`;
@@ -179,6 +186,59 @@ it('acts on every block of a cut diff but the last one', async () => {
   await area('unstaged');
   // Two files and two whole blocks.
   expect(buttons('Stage')).toHaveLength(4);
+});
+
+const TWO = [state('a.ts'), state('b.ts')];
+const B = file('b.ts', '+bbb\n');
+const question = () => view.root.findAll(n => n.type === 'div' && n.props.role === 'dialog');
+const confirm = () => act(async () => button('Confirm').props.onClick());
+
+it('closes the question about discarding a file when that file changed meanwhile, and says so', async () => {
+  const discard = vi.spyOn(api, 'gitFiles').mockResolvedValue({ backups: [] });
+  load.mockResolvedValue(answer(OLD.diff + B, { files: TWO }));
+  await open();
+  await act(async () => button('Discard').props.onClick());
+  // Another file is not what was asked about.
+  load.mockResolvedValue(answer(OLD.diff + file('b.ts', '+bbb\n+ccc\n'), { files: TWO }));
+  await focus();
+  expect(text(view.root)).toContain('ccc');
+  expect(question()).toHaveLength(1);
+
+  load.mockResolvedValue(answer(NEW.diff + B, { files: TWO }));
+  await focus();
+  expect(question()).toHaveLength(0);
+  expect(text(view.root)).toContain('a.ts: This has changed since it was shown.');
+
+  // Its changes are gone altogether.
+  await act(async () => button('Discard').props.onClick());
+  load.mockResolvedValue(answer(B, { files: [state('b.ts')] }));
+  await focus();
+  expect(question()).toHaveLength(0);
+  expect(discard).not.toHaveBeenCalled();
+});
+
+it('sends what was shown of the file with a discard, for changes the page has not seen', async () => {
+  const discard = vi.spyOn(api, 'gitFiles').mockRejectedValue(new ApiError(400, 'file_changed'));
+  load.mockResolvedValue(answer(OLD.diff + B, { files: TWO }));
+  await open();
+  await area('unstaged');
+  await act(async () => button('Discard').props.onClick());
+  await confirm();
+  expect(discard).toHaveBeenCalledExactlyOnceWith('codex', 'test', 'discard', ['a.ts'], { area: 'unstaged', shown: OLD.diff });
+  expect(question()).toHaveLength(0);
+  expect(text(view.root)).toContain('This has changed since it was shown.');
+});
+
+it('asks nothing of the server once it is closed', async () => {
+  const commit = later<{ commit: string }>();
+  vi.spyOn(api, 'gitCommit').mockReturnValue(commit.promise);
+  await open();
+  await act(async () => button('Commit all').props.onClick());
+  await act(async () => view.update(<></>));
+  await act(async () => commit.done({ commit: 'abc' }));
+  await focus();
+  expect(load).toHaveBeenCalledTimes(1);
+  expect(api.getGit).toHaveBeenCalledTimes(1);
 });
 
 it('says in words why an operation was refused', async () => {

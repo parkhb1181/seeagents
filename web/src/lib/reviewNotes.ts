@@ -100,6 +100,46 @@ export function useReviewNotes(session: string): [ReviewNotes, Dispatch<SetState
   return [notes, setNotes];
 }
 
+/**
+ * The open note editor: folding a file, switching the layout, a new diff or closing the
+ * review remounts it. `left` is how the last one was left; the focus is taken again only
+ * from there.
+ */
+export interface Typing { text?: string; left?: { focused: boolean; start: number; end: number } }
+
+/** What is being written in a review and was not saved or sent yet. */
+export interface ReviewDraft {
+  commitMsg: string;
+  prTitle: string;
+  prBody: string;
+  prForm: boolean;
+  /** A draft the agent was asked for. */
+  asked: { kind: 'commit' | 'pr'; tag: string } | null;
+  /** The note being written: its line, and the key it is stored under ('' for a new one). */
+  editing: { from: string; note: LineNote; typing: Typing } | null;
+}
+
+/**
+ * Holds a `ReviewDraft` outside the review, which is gone while it is closed. Only what
+ * reads a changed value renders again: typing must not draw the pane or the diff.
+ */
+export function reviewDraft() {
+  let draft: ReviewDraft = { commitMsg: '', prTitle: '', prBody: '', prForm: false, asked: null, editing: null };
+  const watching = new Set<() => void>();
+  return {
+    get: () => draft,
+    set: (part: Partial<ReviewDraft>) => {
+      draft = { ...draft, ...part };
+      for (const refresh of watching) refresh();
+    },
+    subscribe: (refresh: () => void) => {
+      watching.add(refresh);
+      return () => { watching.delete(refresh); };
+    },
+  };
+}
+export type ReviewDraftStore = ReturnType<typeof reviewDraft>;
+
 export interface PlacedNotes {
   /** Key of the line a note is shown on now -> the note, and the key it is stored under. */
   placed: Map<string, { from: string; note: LineNote }>;

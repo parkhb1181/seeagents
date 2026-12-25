@@ -331,8 +331,9 @@ export const api = {
     request<{ log: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/failed-log?run=${enc(run)}`),
   gitCommit: (provider: string, id: string, message: string, stagedOnly: boolean, { branch, commit }: ReviewResp) =>
     post<{ commit: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/commit`, { message, staged_only: stagedOnly, branch, commit }),
-  gitFiles: (provider: string, id: string, action: GitAction, paths: string[]) =>
-    post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/files`, { action, paths }),
+  /** `seen`: their part of the diff on screen; refused when it is no longer the same. */
+  gitFiles: (provider: string, id: string, action: GitAction, paths: string[], seen?: { area: ReviewArea; shown?: string }) =>
+    post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/files`, { action, paths, ...seen }),
   gitHunk: (provider: string, id: string, action: GitAction, path: string, hunk: string) =>
     post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/hunk`, { action, path, hunk }),
   prComments: (provider: string, id: string) => request<PrComment[]>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr-comments`),

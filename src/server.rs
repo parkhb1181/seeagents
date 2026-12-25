@@ -1037,7 +1037,11 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             get(get_push_target).post(post_git_push),
         )
         .route("/sessions/{provider}/{id}/git/pr", post(post_git_pr))
-        .route("/sessions/{provider}/{id}/git/files", post(post_git_files))
+        .route(
+            "/sessions/{provider}/{id}/git/files",
+            // It may carry the part of a diff (up to 1 MB, before JSON escapes it).
+            post(post_git_files).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         .route("/sessions/{provider}/{id}/git/hunk", post(post_git_hunk))
         .route(
             "/sessions/{provider}/{id}/git/pr-comments",
@@ -4602,6 +4606,10 @@ struct GitFilesReq {
     /// `stage` | `unstage` | `discard`
     action: String,
     paths: Vec<String>,
+    /// These files' part of the diff the user saw, and the `area` it was asked for with:
+    /// refused when it is no longer the same.
+    shown: Option<String>,
+    area: Option<String>,
 }
 
 /// Stage, unstage or discard (a copy to the Trash first) whole files.
@@ -4609,9 +4617,10 @@ async fn post_git_files(
     Path((provider, id)): Path<(String, String)>,
     Json(req): Json<GitFilesReq>,
 ) -> axum::response::Response {
-    git_result(
-        crate::git_ops::files(&provider.to_ascii_lowercase(), &id, &req.action, &req.paths).await,
-    )
+    let area = crate::review::Area::parse(req.area.as_deref());
+    let shown = req.shown.as_deref().map(|shown| (area, shown));
+    let provider = provider.to_ascii_lowercase();
+    git_result(crate::git_ops::files(&provider, &id, &req.action, &req.paths, shown).await)
 }
 
 #[derive(Deserialize)]

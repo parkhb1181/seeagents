@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check } from 'lucide-react';
 import { ApiError, api } from '../api';
 import { useT } from '../i18n';
+import { cliPathPlace } from '../lib/apiError';
 import { maskEmail } from '../lib/format';
 import { useSettings } from '../state/app';
 import type { ClaudeLoginStart } from '../types';
@@ -77,7 +78,7 @@ export function ClaudeCliLogin({ onDone, onCancel }: { onDone: () => void; onCan
   return (
     <div className="oauth-wait" role="status">
       <p>
-        {!start.cli_found ? t('add.claudeCliMissing') : start.opened ? t('add.claudeCliOpened') : t('add.claudeCliManual')}
+        {!start.cli_found ? t('add.claudeCliMissing', cliPathPlace(t, 'claude')) : start.opened ? t('add.claudeCliOpened') : t('add.claudeCliManual')}
       </p>
       <div className="profile-cmd">
         <code>{start.command}</code>

@@ -176,6 +176,18 @@ pub(crate) fn run_in_empty_home() -> bool {
             .env("CODEX_HOME", home.path().join(".codex"))
             .env("XDG_CONFIG_HOME", home.path().join(".config"))
             .env("SEEAGENTS_DATA_DIR", home.path().join("data"));
+        // Where Node version managers keep their tools, outside that home.
+        for var in [
+            "NVM_DIR",
+            "FNM_DIR",
+            "VOLTA_HOME",
+            "ASDF_DATA_DIR",
+            "MISE_DATA_DIR",
+            "PNPM_HOME",
+            "XDG_DATA_HOME",
+        ] {
+            test.env_remove(var);
+        }
     })
 }
 

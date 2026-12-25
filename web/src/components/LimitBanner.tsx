@@ -6,6 +6,7 @@ import { useT } from '../i18n';
 import { profileError } from './AccountProfile';
 import { phoneMode } from '../lib/phone';
 import { dateFormat } from '../lib/format';
+import { errorText } from '../lib/apiError';
 import { CONTINUE, SCHEDULES_CHANGED, scheduleError } from '../lib/schedule';
 import type { BoardSession, PaneRef, Schedule } from '../types';
 
@@ -101,7 +102,8 @@ function SessionLimitBanner({ session, onSwitch }: LimitBannerProps) {
       if (r.session_id) onSwitch({ provider: session.provider, id: r.session_id });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      setError(msg.includes('no_ready_account') ? t('profile.noReady') : profileError(t, msg));
+      setError(msg.includes('no_ready_account') ? t('profile.noReady')
+        : msg.startsWith('cli_missing;') ? errorText(t, e) : profileError(t, msg));
     } finally {
       setContinuing(false);
     }

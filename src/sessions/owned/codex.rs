@@ -23,7 +23,7 @@
 use super::registry::{self, CODEX_SERVER, Record, Role};
 use super::{clear_error, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
-use crate::sessions::{StartFailed, enriched_path, run_tracker};
+use crate::sessions::{StartFailed, run_tracker};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -1057,8 +1057,7 @@ pub(crate) async fn local_limits(home: &Path) -> Option<Value> {
     let mut cmd = crate::platform::cli_command(&bin);
     crate::gpt_accounts::configure_auth(&mut cmd, home, false);
     crate::sessions::prepare_process_tree(&mut cmd);
-    cmd.env("PATH", enriched_path())
-        .current_dir(home)
+    cmd.current_dir(home)
         .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1144,8 +1143,7 @@ async fn ensure(bin: &Path) -> Result<(), String> {
         Some(q) => Some(q.tokens(None, false).await?),
         None => None,
     };
-    cmd.env("PATH", enriched_path())
-        .env("LANG", "en_US.UTF-8")
+    cmd.env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .arg("app-server")
         .stdin(std::process::Stdio::piped())

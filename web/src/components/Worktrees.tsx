@@ -8,10 +8,12 @@ import type { BoardSession, PaneRef, WorktreeCreated, WorktreeEntry, WorktreeLis
 import { Dialog } from './ui';
 import './Worktrees.css';
 
-const errorKeys: Record<string, TKey> = {
+/** What goes wrong with a worktree, by the server's code. */
+export const worktreeErrors: Record<string, TKey> = {
   not_a_repo: 'library.err.notRepo',
   bad_worktree_name: 'library.err.worktreeName',
   worktree_exists: 'library.err.worktreeExists',
+  branch_exists: 'library.err.branchExists',
   bad_base: 'worktrees.badBase',
   worktree_unsafe: 'worktrees.unsafe',
   worktree_unknown_status: 'worktrees.unknown',
@@ -21,7 +23,7 @@ const errorKeys: Record<string, TKey> = {
 const errorText = (e: unknown, t: TFn) => {
   if (e instanceof ApiError && e.message === 'worktree_unsafe' && onlySubmodules(e.details as LostWork | undefined)) return t('worktrees.submodulesUnsafe');
   const msg = e instanceof Error ? e.message : String(e);
-  return errorKeys[msg] ? t(errorKeys[msg]) : msg;
+  return worktreeErrors[msg] ? t(worktreeErrors[msg]) : msg;
 };
 const skipKeys: Record<string, TKey> = {
   unsafe_path: 'worktrees.skipUnsafe', pattern: 'worktrees.skipPattern', missing: 'worktrees.skipMissing',
@@ -130,6 +132,7 @@ export function WorktreeSetup({ cwd, created, onRunning }: {
   return <section className="wt-setup">
     <strong>{t('worktrees.created', { branch: created.branch })}</strong>
     <small className="muted wt-path">{created.path}</small>
+    {created.folder_missing && <p role="status">{t('worktrees.folderMissing', { folder: created.folder_missing })}</p>}
     {created.copied.length > 0 && <p>{t('worktrees.copied')}: {created.copied.join(', ')}</p>}
     {created.skipped.length > 0 && <ul className="wt-skipped">{created.skipped.map(s => <li key={s.reason + ':' + s.path}>{s.path} — {skipKeys[s.reason] ? t(skipKeys[s.reason]) : s.reason}</li>)}</ul>}
     {plan.error && <InlineError>{plan.error}</InlineError>}

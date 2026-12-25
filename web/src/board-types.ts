@@ -422,6 +422,8 @@ export interface GitStatus {
     state: string;
     url: string;
     checks: { name: string; bucket: string; link: string; run_id: string | null }[];
+    /** Merged or closed, and the branch has commits that are not in it. */
+    new_commits?: boolean;
   } | null;
 }
 

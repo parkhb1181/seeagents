@@ -10,6 +10,7 @@ import { ConversationHistory } from './ConversationHistory';
 import { withoutHandoff, type Conversation, type ConversationLink } from '../lib/conversations';
 import { api, ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
+import { useFileDrop } from '../lib/attachFiles';
 import { isTextField } from '../lib/textField';
 import { drawerOpen, setDrawerOpen } from '../lib/terminals';
 import { TerminalDrawer } from './TerminalDrawer';
@@ -358,7 +359,10 @@ function PaneView({
   const onReviewInsert = useCallback((text: string) => { if (shownHere.current === here) toComposer(text, 'append'); }, [here, toComposer]);
   const focusHere = () => onFocus(index);
   const fileDrop = useRef<{ enabled: boolean; add: (files: File[], directory: boolean) => void }>(null);
-  const [fileOver, setFileOver] = useState(false);
+  const { over: fileOver, handlers: dropHandlers } = useFileDrop(() => Boolean(fileDrop.current?.enabled), (files, directory) => {
+    focusHere();
+    fileDrop.current?.add(files, directory);
+  });
   // A failed Claude sign-in in the transcript offers this folder's terminal to log in again.
   const canTerminal = Boolean(session) && !phone;
   const authHelp = useMemo<AuthHelp>(() => ({
@@ -393,31 +397,7 @@ function PaneView({
     <AuthHelpContext.Provider value={authHelp}>
     <section ref={observePane}
       className={`pane${focused ? ' focused' : ''}${fileOver ? ' file-over' : ''}`}
-      onDragOver={e => {
-        if (!Array.from(e.dataTransfer.types).includes('Files') || !e.currentTarget.contains(e.target as Node)) return;
-        e.preventDefault();
-        const enabled = Boolean(fileDrop.current?.enabled);
-        e.dataTransfer.dropEffect = enabled ? 'copy' : 'none';
-        if (fileOver !== enabled) setFileOver(enabled);
-      }}
-      onDragLeave={e => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFileOver(false);
-      }}
-      onDrop={e => {
-        if (!Array.from(e.dataTransfer.types).includes('Files') || !e.currentTarget.contains(e.target as Node)) return;
-        e.preventDefault();
-        setFileOver(false);
-        if (!fileDrop.current?.enabled) return;
-        const items = Array.from(e.dataTransfer.items ?? []).filter(item => item.kind === 'file');
-        const files: File[] = [];
-        let directory = false;
-        for (const item of items) {
-          if (item.webkitGetAsEntry?.()?.isDirectory) directory = true;
-          else { const file = item.getAsFile(); if (file) files.push(file); }
-        }
-        focusHere();
-        fileDrop.current.add(files.length || directory ? files : Array.from(e.dataTransfer.files), directory);
-      }}
+      {...dropHandlers}
       aria-label={t('pane.label', { n })}
       aria-current={focused && count > 1 ? 'true' : undefined}
       data-pane={index}

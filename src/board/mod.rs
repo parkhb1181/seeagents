@@ -2156,7 +2156,7 @@ pub fn print_counts(include_old_done: bool) {
         again.elapsed().as_millis()
     );
     for name in ["claude", "codex", "agy"] {
-        let found = crate::platform::find_cli_binary(name);
+        let found = crate::sessions::find_cli_binary(name);
         let kind = found
             .as_deref()
             .and_then(|p| p.extension())

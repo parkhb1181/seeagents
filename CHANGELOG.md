@@ -34,7 +34,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ### Changed
 - The app comes with the licence texts of the software it is built with (`THIRD-PARTY-NOTICES.txt`).
 - A new installation looks for logins on this computer only after you ask for it. The answer also says how many logins were found but could not be added, why, and what to do.
-- Push shows the commit and the remote branch first, and pushes only that.
+- Push shows the commit and the remote branch first, and pushes only that. Push and pull requests no longer wait until everything is committed: the question says that uncommitted changes stay on the computer. When the remote branch has commits you do not have, or a rule of the server or a hook refuses the push, a sentence says so, with Git’s own text. After a pull request was merged or closed, Review offers another one once the branch has commits that are not in it.
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 - Subscription renewal and Codex reset forecast notifications each have a switch in Settings. The notice of a recovered 5-hour limit follows the limit reset switch, which is off by default, and is not sent for a reset already announced.
 - Settings no longer shows the usage statistics switch, which could not be turned on. SeeAgents sends no usage statistics.
@@ -50,10 +50,10 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Email masking now covers desktop notifications, the tray recommendation, session and folder names, and refresh errors, including while settings load and until the tray has checked them again when it reopens.
 - Open windows, the tray and paired phones follow settings changed in another window within about 15 seconds. Unsaved changes and a field being edited stay as they are.
 - Notifications about limits, Banked Resets, renewals and Codex reset forecasts are in the app language.
-- New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. New session checks for changes from other tabs before creating a worktree and again before sending. Sessions can be dropped on a New session pane or beside it; a pane with text, attachments or a worktree is never replaced by opening another session.
+- New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. New session checks for changes from other tabs before creating a worktree and again before sending. The first message takes pasted, dropped and picked files, as later ones do. A session in a new worktree starts in the folder you chose, or says that this folder was never committed and starts at the top. A branch name made from the message gets a number when it is taken; for one you typed, the form says so. Sessions can be dropped on a New session pane or beside it; a pane with text, attachments or a worktree is never replaced by opening another session.
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
 - Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps the CLI running and returns unsent queued commands to the queue for retry or removal. × ends the CLI. The drawer’s shell also reconnects after its session moved to another folder. Up to 64 terminals can run at once, hidden ones included.
-- On phones, New session reopens the draft for that desktop with its attachments, options and sending status. Choose a folder before sending if none was saved or the saved folder is unavailable.
+- On phones, New session reopens the draft for that desktop with its attachments, options and sending status. Choose a folder before sending if none was saved or the saved folder is unavailable. A computer can be removed from the phone’s list; that only forgets it on this phone.
 - Phone creation and history controls follow changes to Local session mode without a reload. If the phone detects this mode before sending a fork, it keeps the draft. If the desktop refuses a send, the outbox shows why and lets you retry the original message or fork, or copy it to the composer when an attachment is gone.
 - Sharing a conversation with a phone in one window no longer undoes sharing changes made in another.
 - Selecting a conversation in the sidebar brings its pane back into view even if it already has focus. The tray and the phone list leave out what the sidebar leaves out: archived sessions, hidden folders and the earlier parts of a conversation that was switched to another agent. Finished conversations stay unread until at least part of their focused pane is on screen. Desktop completion notifications follow the same rule.
@@ -78,6 +78,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Cancelling a Claude sign-in never deletes a profile that has been used.
 - Unsent drafts, queued messages, review notes and schedule edits are kept in more cases.
 - Relay: replaced connections, unpaired phones and failed saves are handled; relay addresses are stored in one form.
+- The app finds `claude`, `codex` and `agy` also where Node version managers (nvm, fnm, Volta, asdf, mise, pnpm) put them, and gives them the `node` they need. Adding a Claude account, too, uses the path set in Settings. When a CLI is not found, the message says where its path can be given.
 - `serve` in the installed app finds the bundled web UI.
 - A damaged `chat-recovery.sqlite3` no longer blocks sending and new sessions: it is kept as a copy and replaced, the app
   says so, and what may have been sent before is not sent a second time by itself.

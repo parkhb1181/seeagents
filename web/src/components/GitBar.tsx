@@ -214,12 +214,12 @@ export function GitBar({
           </Button>
         </span>
       )}
-      {desktop && branch && !dirty && (git.ahead > 0 || git.behind === 0) && (
+      {desktop && branch && (git.ahead > 0 || git.behind === 0) && (
         <Button type="button" disabled={busy || blocked} onClick={() => ask('push')}>
           <Upload size={13} aria-hidden="true" /> {t('git.push')}
         </Button>
       )}
-      {desktop && branch && !dirty && !git.pr && git.gh && branch !== 'main' && branch !== 'master' && (
+      {desktop && branch && (!git.pr || git.pr.new_commits) && git.gh && branch !== 'main' && branch !== 'master' && (
         <>
           <Button disabled={busy || blocked} onClick={() => written.set({ prTitle: prTitle || title.slice(0, 120) || branch, prForm: !prForm })}>
             <GitPullRequest size={13} aria-hidden="true" /> {t('git.openPr')}
@@ -243,8 +243,9 @@ export function GitBar({
           <div><dt>{t('git.pushCommit')}</dt><dd>{confirm.to.commit.slice(0, 10)}</dd></div>
           <div><dt>{t('git.pushTo')}</dt><dd>{confirm.to.target.replace(/^refs\/heads\//, '')} · {confirm.to.url}</dd></div>
         </dl>
+        {dirty && <p>{t('git.leftBehind')}</p>}
         <div className="btn-row">
-          <Button variant="primary" disabled={busy || blocked || dirty} onClick={() => {
+          <Button variant="primary" disabled={busy || blocked} onClick={() => {
             const { kind, to } = confirm;
             setConfirm(null);
             const pushed = api.gitPush(pane.provider, pane.id, to);

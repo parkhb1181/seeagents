@@ -705,9 +705,7 @@ pub fn agy_installed() -> bool {
 }
 
 fn find_agy() -> Option<PathBuf> {
-    crate::settings::current()
-        .cli_override("agy")
-        .or_else(|| crate::platform::find_cli_binary("agy"))
+    crate::settings::current().find_cli("agy")
 }
 
 /// The first `x.y.z` in `agy --version` output.
@@ -724,8 +722,7 @@ fn parse_agy_version(text: &str) -> Option<(u32, u32, u32)> {
 
 fn agy_command(bin: &Path) -> Command {
     let mut cmd = crate::platform::cli_command(bin);
-    cmd.env("PATH", crate::platform::enriched_path())
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

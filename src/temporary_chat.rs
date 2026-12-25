@@ -67,11 +67,9 @@ pub(crate) async fn reply(Json(chat): Json<Chat>) -> Response {
     if !settings.provider_enabled(chat.provider) {
         return error(StatusCode::BAD_REQUEST, "temporary_unsupported");
     }
-    let Some(bin) = settings
-        .cli_override(name)
-        .or_else(|| platform::find_cli_binary(name))
-    else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "temporary_cli_missing");
+    let Some(bin) = settings.find_cli(name) else {
+        let missing = format!("cli_missing; cli: {name}");
+        return error(StatusCode::SERVICE_UNAVAILABLE, &missing);
     };
     let Ok(_slot) = ACTIVE.try_acquire() else {
         return error(StatusCode::TOO_MANY_REQUESTS, "temporary_busy");
@@ -112,7 +110,6 @@ pub(crate) async fn reply(Json(chat): Json<Chat>) -> Response {
     };
     let child = cmd
         .current_dir(dir.path())
-        .env("PATH", platform::enriched_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

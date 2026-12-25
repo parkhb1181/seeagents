@@ -123,7 +123,8 @@ async fn add(
     })?;
     if let Err(e) = git(&root, &["branch", "--no-track", &name, &start]).await {
         let _ = std::fs::remove_dir(&dir);
-        return Err(e);
+        let taken = branch_taken(&root, &name).await;
+        return Err(if taken { "branch_exists".into() } else { e });
     }
     let path = dir.display().to_string();
     // An earlier worktree whose folder is away may hold the path: Git then refuses.
@@ -143,6 +144,39 @@ async fn add(
         tracing::warn!(error = %e, "the branch of a failed worktree stays");
     }
     Err(e)
+}
+
+/// Whether another branch keeps the branch `name` from being made: that name itself, or
+/// one of `a` and `a/b`, which Git cannot hold together.
+async fn branch_taken(root: &Path, name: &str) -> bool {
+    let refs = ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"];
+    let names = git(root, &refs).await.unwrap_or_default();
+    let inside = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'));
+    names
+        .lines()
+        .any(|other| other == name || inside(other, name) || inside(name, other))
+}
+
+/// The folder in the new worktree `top` that matches `cwd` in its own checkout, or the
+/// top and the path that is not in there (it was never committed).
+pub async fn start_folder(cwd: &Path, top: &Path) -> (PathBuf, Option<String>) {
+    let prefix = git_raw(cwd, &["rev-parse", "--show-prefix"]).await;
+    let prefix = prefix.unwrap_or_default();
+    let prefix = prefix.trim_end_matches(['\r', '\n']).trim_end_matches('/');
+    if prefix.is_empty() {
+        return (top.to_path_buf(), None);
+    }
+    let folder = top.join(prefix);
+    // A link that was committed there must not lead out of the worktree.
+    let inside = match (folder.canonicalize(), top.canonicalize()) {
+        (Ok(folder), Ok(top)) => folder.is_dir() && folder.starts_with(top),
+        _ => false,
+    };
+    if inside {
+        (folder, None)
+    } else {
+        (top.to_path_buf(), Some(prefix.to_owned()))
+    }
 }
 
 /// A Git LFS file in the new checkout `dir` that is still its pointer: the filters are
@@ -223,6 +257,26 @@ pub async fn create(cwd: &Path, name: &str, base: Option<&str>) -> Result<PathBu
 
 pub async fn create_with(cwd: &Path, name: &str, base: Option<&str>) -> Result<Created, String> {
     create_within(cwd, name, base, CHECKOUT_LIMIT).await
+}
+
+/// [`create_with`] for a name nobody typed: when it is taken, the next free one behind it
+/// (`name-2`, `name-3`, …).
+pub async fn create_numbered(
+    cwd: &Path,
+    name: &str,
+    base: Option<&str>,
+) -> Result<Created, String> {
+    let mut made = create_with(cwd, name, base).await;
+    for n in 2..=50 {
+        if !matches!(&made, Err(e) if e == "branch_exists" || e == "worktree_exists") {
+            break;
+        }
+        // A name that got this far is plain ASCII of at most 60 characters.
+        let number = format!("-{n}");
+        let start = &name[..name.len().min(60 - number.len())];
+        made = create_with(cwd, &format!("{start}{number}"), base).await;
+    }
+    made
 }
 
 async fn create_within(

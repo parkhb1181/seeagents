@@ -1,11 +1,13 @@
-import { Button } from './common';
+import { Trash2 } from 'lucide-react';
+import { Button, IconButton, InlineError } from './common';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
 import { APK_HOST, APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel } from '../lib/phone';
+import { errorText } from '../lib/apiError';
 import { phonePairingError } from '../lib/pairing';
 import { useBoard } from '../state/app';
 import { clearPhoneSnapshots } from '../lib/phoneCache';
-import { Mark, StateCard } from './ui';
+import { ConfirmDialog, Mark, StateCard } from './ui';
 import { CHANGED } from './Approvals';
 import { NOTICES } from './NoticesBar';
 
@@ -119,18 +121,40 @@ function Unpaired() {
 export function HostSwitcher() {
   const { t } = useT();
   const { hosts, active } = readHosts();
-  const selected = loadCreds()?.desktop ?? active;
+  const creds = loadCreds();
+  const selected = creds?.desktop ?? active;
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const restart = () => {
+    history.replaceState(null, '', '/');
+    location.reload();
+  };
+  // Only here: the computer keeps the phone in its own list until it is removed there.
+  const forget = () => {
+    setBusy(true);
+    setError(null);
+    forgetCreds().then(restart, (e: unknown) => {
+      setBusy(false);
+      setError(errorText(t, e));
+    });
+  };
   return (
     <div className="phone-banner phone-hosts">
       <label htmlFor="phone-host">{t('phoneApp.host')}</label>
       <select id="phone-host" className="input" value={selected ?? ''} onChange={(e) => {
-        void switchHost(e.target.value).then(() => {
-          history.replaceState(null, '', '/');
-          location.reload();
-        });
+        void switchHost(e.target.value).then(restart);
       }}>
         {hosts.map((h) => <option key={h.desktop} value={h.desktop}>{hostLabel(h)}</option>)}
       </select>
+      {creds && <IconButton label={t('phoneApp.removeHost')} onClick={() => { setError(null); setAsking(true); }}>
+        <Trash2 size={16} aria-hidden="true" />
+      </IconButton>}
+      {creds && asking && <ConfirmDialog title={t('phoneApp.removeHostTitle', { name: hostLabel(creds) })} busy={busy}
+        confirmLabel={t('worktrees.remove')} onConfirm={forget} onClose={() => setAsking(false)}>
+        <p>{t('phoneApp.removeHostBody')}</p>
+        {error && <InlineError>{error}</InlineError>}
+      </ConfirmDialog>}
     </div>
   );
 }

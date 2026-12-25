@@ -9,7 +9,8 @@ import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
 import { VoiceInput } from './VoiceInput';
 import { phoneMode } from '../lib/phone';
 import { handleMessageEnter, SEND_KEYS } from '../lib/sendKey';
-import { imageForUpload, attachmentLines, MAX_FILE_BYTES, PHONE_MAX_BYTES } from '../lib/attach';
+import { attachmentLines } from '../lib/attach';
+import { attachFiles, MAX_ATTACHMENTS, nextId } from '../lib/attachFiles';
 import { useT, type TKey } from '../i18n';
 import { sessionKey } from '../lib/status';
 import { useSessionMeta, useSettings } from '../state/app';
@@ -36,7 +37,7 @@ import { startSession } from '../lib/startSession';
 import { freshInsert, readDraft, sameDraft, saveDraft, type ComposerDraft, type DraftImage, joinMoved, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
-import { errorText, isAttachmentMissing, isBackgroundTasks, isRefusedSend, isTurnSettings } from '../lib/apiError';
+import { cliMissingText, errorText, isAttachmentMissing, isBackgroundTasks, isRefusedSend, isTurnSettings } from '../lib/apiError';
 
 /** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
 export interface ComposerInsert {
@@ -198,7 +199,6 @@ export const SessionComposer = memo(function SessionComposer({
   const [notice, setNotice] = useState<Notice>(null);
   const [runs, setRuns] = useState<ShellRun[]>([]);
   const imageSlots = useRef<DraftImage[]>(restored?.images ?? []);
-  const imageSeq = useRef(Math.max(0, ...imageSlots.current.map((image) => image.id)));
   const [images, showImages] = useState<DraftImage[]>(imageSlots.current);
   const setImages = (update: (list: DraftImage[]) => DraftImage[]) => {
     imageSlots.current = update(imageSlots.current);
@@ -277,7 +277,7 @@ export const SessionComposer = memo(function SessionComposer({
       setNewNext(added.mode === 'new');
       setForkNext(added.mode === 'fork');
     }
-    if (added.images.length) setImages(list => [...list, ...added.images.map(image => ({ ...image, id: ++imageSeq.current }))]);
+    if (added.images.length) setImages(list => [...list, ...added.images.map(image => ({ ...image, id: nextId(list) }))]);
   }), [key, session.provider]);
   // While a command is typed over the draft (+ menu), the draft itself is what to keep.
   useEffect(() => { saveDraft(key, menuDraft.current?.text ?? text, images); }, [key, text, images]);
@@ -454,32 +454,8 @@ export const SessionComposer = memo(function SessionComposer({
   };
   const addFiles = (files: File[], directory = false) => {
     if (locked) return;
-    const accepted = files.slice(0, 6 - imageSlots.current.length);
-    if (accepted.length < files.length) {
-      setNotice({ tone: 'error', text: t('composer.imagesSkipped', { n: files.length - accepted.length }) });
-    } else if (directory) setNotice({ tone: 'error', text: t('composer.folderDrop') });
-    for (const file of accepted) {
-      const picture = /^(?:image\/(?:png|jpeg|gif|webp|bmp|avif))$/i.test(file.type)
-        || /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(file.name) || onPhone && file.type.startsWith('image/');
-      if (!picture && (onPhone || file.size > MAX_FILE_BYTES)) {
-        setNotice({ tone: 'error', text: t(onPhone ? 'composer.phoneImages' : 'composer.fileTooLarge', { name: file.name }) });
-        continue;
-      }
-      const id = ++imageSeq.current;
-      setImages(list => [...list, { id, path: '', preview: '' }]);
-      const upload = picture
-        ? imageForUpload(file, onPhone ? PHONE_MAX_BYTES : 8 * 1024 * 1024)
-          .catch(() => Promise.reject(new Error(t('composer.imageUnreadable'))))
-          .then(async preview => ({ path: (await api.attachImage(preview)).path, preview }))
-        : api.attachFile(file).then(({ path }) => ({ path, preview: '' }));
-      upload.then(
-        result => setImages(list => list.map(item => item.id === id ? { id, ...result } : item)),
-        (e: unknown) => {
-          setImages(list => list.filter(item => item.id !== id));
-          setNotice({ tone: 'error', text: t('composer.attachFailed', { msg: errorText(t, e) }) });
-        },
-      );
-    }
+    attachFiles(files, { directory, onPhone, current: () => imageSlots.current, update: setImages,
+      fail: text => setNotice({ tone: 'error', text }), t });
   };
   useImperativeHandle(fileDrop, () => ({ enabled: !locked, add: addFiles }));
   // An empty one was chosen too (default, standard speed): the session keeps what it runs
@@ -621,7 +597,8 @@ export const SessionComposer = memo(function SessionComposer({
             // Any agent can end up handed to its app (no CLI found): give the cleared draft back.
             if (override === undefined && !holdDraft) restoreSubmitted();
             if (queued) { manualPaste = true; return; }
-            setNotice({ tone: 'ok', text: t('composer.manualPaste') });
+            const cli = session.provider === 'antigravity' ? 'agy' : session.provider;
+            setNotice({ tone: 'ok', text: `${t('composer.manualPaste')} ${cliMissingText(t, cli)}` });
             return;
           }
           if (holdDraft) clearSubmitted();
@@ -964,7 +941,7 @@ export const SessionComposer = memo(function SessionComposer({
     ).finally(() => { compactLock.current = false; setRequestCompact(false); });
   };
   const plusItems: MenuItem[] = [
-    { key: 'attach', label: t('composer.attach'), shortcut: 'i', disabled: locked || images.length >= 6, onSelect: () => fileInput.current?.click() },
+    { key: 'attach', label: t('composer.attach'), shortcut: 'i', disabled: locked || images.length >= MAX_ATTACHMENTS, onSelect: () => fileInput.current?.click() },
     { key: 'slash', label: t('composer.plusCommands'), shortcut: '/', disabled: locked, onSelect: () => prefill('/') },
     ...(onPhone ? [] : [{ key: 'bash', label: t('composer.plusShell'), shortcut: '!', disabled: locked, onSelect: () => prefill('!') }]),
     ...(list ? [{ key: 'model', label: t('composer.plusModel'), shortcut: 'm', onSelect: () => setCardOpen((n) => n + 1) }] : []),

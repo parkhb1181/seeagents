@@ -608,9 +608,18 @@ fn codex_filename_id(path: &Path) -> String {
     stem.to_owned()
 }
 
+// Keep the same subset across oversized scans. Reclaim slots from the scan's
+// own path set instead of statting every cached file on each miss.
+fn retain_scanned<T>(cache: &Mutex<HashMap<PathBuf, T>>, seen: &HashSet<PathBuf>) {
+    if let Ok(mut entries) = cache.lock() {
+        entries.retain(|path, _| seen.contains(path));
+    }
+}
+
+static CODEX_IDS: LazyLock<Mutex<CodexIdCache>> = LazyLock::new(Default::default);
+
 fn codex_file_id(path: &Path) -> String {
-    static CACHE: OnceLock<Mutex<CodexIdCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = &CODEX_IDS;
     let signature = std::fs::metadata(path)
         .ok()
         .map(|m| (m.len(), m.modified().ok(), tokens::file_identity(&m)));
@@ -631,8 +640,8 @@ fn codex_file_id(path: &Path) -> String {
     if let Some((len, modified, identity)) = signature
         && let Ok(mut guard) = cache.lock()
     {
-        if guard.len() > 20_000 {
-            guard.clear();
+        if guard.len() >= 20_000 && !guard.contains_key(path) {
+            return id;
         }
         guard.insert(path.to_path_buf(), (len, modified, identity, id.clone()));
     }
@@ -858,8 +867,8 @@ fn first_request(path: &Path, kind: LogKind) -> FirstRequest {
     if let Some((len, modified, identity)) = signature
         && let Ok(mut guard) = title_cache().lock()
     {
-        if guard.len() > 4096 {
-            guard.clear();
+        if guard.len() >= 4096 && !guard.contains_key(path) {
+            return found;
         }
         guard.insert(path.to_path_buf(), (len, modified, identity, found.clone()));
     }
@@ -890,8 +899,8 @@ fn parse_session(kind: LogKind, path: &Path) -> Option<Parsed> {
     }
     let parsed = parse_session_uncached(kind, path);
     if let Ok(mut guard) = parse_cache().lock() {
-        if guard.len() > 2048 {
-            guard.clear();
+        if guard.len() >= 2048 && !guard.contains_key(path) {
+            return parsed;
         }
         guard.insert(
             path.to_path_buf(),
@@ -1054,6 +1063,7 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
         }
         if let Some(parsed) = parse_session(LogKind::Claude, &path) {
             ids.insert(id);
+            seen.extend(children.iter().map(|child| child.1.clone()));
             children.sort_by_key(|child| child.2);
             found.push(Candidate {
                 kind: LogKind::Claude,
@@ -1079,6 +1089,7 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
         if !(fresh(modified) || in_pane) || ids.contains(id.as_str()) {
             continue;
         }
+        seen.insert(path.clone());
         if let Some(parsed) = parse_session(LogKind::Codex, &path) {
             kept.remove(id.as_str());
             ids.insert(id);
@@ -1091,6 +1102,11 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
             });
         }
     }
+    retain_scanned(parse_cache(), &seen);
+    retain_scanned(title_cache(), &seen);
+    retain_scanned(titles::cache(), &seen);
+    retain_scanned(subagents::tail_cache(), &seen);
+    retain_scanned(tokens::cache(), &seen);
     found
 }
 
@@ -2565,8 +2581,8 @@ fn cached_session_path(roots: &Roots, provider: &str, session_id: &str) -> Optio
     if provider != "codex"
         && let Ok(mut m) = paths.lock()
     {
-        if m.len() > 512 {
-            m.clear();
+        if m.len() >= 512 && !m.contains_key(&key) {
+            m.extract_if(|_, _| true).next();
         }
         m.insert(key, path.clone());
     }
@@ -2644,8 +2660,8 @@ pub fn session_events_json(
         if redacted { "r" } else { "p" }
     );
     if let Ok(mut p) = pages.lock() {
-        if p.len() > 64 {
-            p.clear();
+        if p.len() >= 64 && !p.contains_key(&key) {
+            p.extract_if(|_, _| true).next();
         }
         p.insert(key, (len, modified, etag.clone(), body.clone()));
     }
@@ -2860,6 +2876,44 @@ mod tests {
             .chain(&g.stopped)
             .chain(&g.done)
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_releases_missing_and_expired_cache_entries_but_keeps_pins() {
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        let (base, mut roots) = temp_roots("cache-prune");
+        let dir = roots.codex_sessions.clone().unwrap();
+        let file = |id: &str| dir.join(format!("{id}.jsonl"));
+        for id in ["gone", "expired", "pinned"] {
+            write(&file(id), &codex_rows(id), 1);
+        }
+        let now = SystemTime::now();
+        // Start at capacity. Uncached files must still appear without displacing a hit.
+        let pinned = file("pinned");
+        parse_session(LogKind::Codex, &pinned).unwrap();
+        parse_cache()
+            .lock()
+            .unwrap()
+            .extend((1..2048).map(|i| (base.join(i.to_string()), (0, None, None, None))));
+        for id in ["gone", "expired"] {
+            parse_session(LogKind::Codex, &file(id)).unwrap();
+        }
+        assert_eq!(parse_cache().lock().unwrap().len(), 2048);
+        assert!(parse_cache().lock().unwrap().contains_key(&pinned));
+        assert_eq!(discover(&roots, now).len(), 3);
+        assert_eq!(parse_cache().lock().unwrap().len(), 1);
+        assert_eq!(discover(&roots, now).len(), 3);
+        assert_eq!(parse_cache().lock().unwrap().len(), 3);
+        std::fs::remove_file(file("gone")).unwrap();
+        roots.keep.insert("codex:pinned".into());
+        let later = now + Duration::from_secs_f64(roots.thresholds.expire_seconds + 10.);
+        assert_eq!(discover(&roots, later).len(), 1);
+        assert_eq!(parse_cache().lock().unwrap().len(), 1);
+        assert!(parse_cache().lock().unwrap().contains_key(&pinned));
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -573,8 +573,8 @@ fn scan(path: &Path) -> Option<Arc<Scan>> {
     state.lines.reverse();
     let state = Arc::new(state);
     if let Ok(mut guard) = scan_cache().lock() {
-        if guard.len() > 1024 {
-            guard.clear();
+        if guard.len() >= 1024 && !guard.contains_key(path) {
+            return Some(state);
         }
         guard.insert(
             path.to_path_buf(),
@@ -618,10 +618,10 @@ fn git_root(path: &Path) -> Option<PathBuf> {
         }
     }
     if let Ok(mut guard) = git_root_cache().lock() {
-        if guard.len() > 8192 {
-            guard.clear();
-        }
         for dir in visited {
+            if guard.len() >= 8192 {
+                guard.extract_if(|_, _| true).next();
+            }
             guard.insert(dir, found.clone());
         }
     }
@@ -815,9 +815,7 @@ pub(super) fn board_sessions(
     roots: &Roots,
     now: SystemTime,
 ) -> (Vec<(BoardSession, Vec<String>)>, usize) {
-    if roots.antigravity.is_empty() {
-        return (Vec::new(), 0);
-    }
+    let mut scanned = HashSet::new();
     let thresholds = roots.thresholds;
     // App and CLI conversations together; ids are unique UUIDs, the first copy wins.
     let mut top = Vec::new();
@@ -849,6 +847,7 @@ pub(super) fn board_sessions(
         if seconds_between(now, last) > thresholds.expire_seconds && !kept {
             continue;
         }
+        scanned.insert(conversation.path.clone());
         let Some(scan) = scan(&conversation.path) else {
             continue;
         };
@@ -864,6 +863,7 @@ pub(super) fn board_sessions(
             if seconds_between(now, activity(child)) > thresholds.expire_seconds {
                 continue;
             }
+            scanned.insert(child.path.clone());
             let busy = is_busy(child, now, thresholds.stale_seconds);
             if let Some(child_scan) = self::scan(&child.path).filter(|s| !s.last_kind.is_empty()) {
                 let status = classify(child, &child_scan, busy);
@@ -1008,6 +1008,7 @@ pub(super) fn board_sessions(
         };
         out.push((session, prompt_lines));
     }
+    super::retain_scanned(scan_cache(), &scanned);
     (out, total_children)
 }
 

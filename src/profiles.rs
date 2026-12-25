@@ -132,12 +132,15 @@ fn default_claude_email() -> Option<String> {
     let home = dirs::home_dir()?;
     claude_login_email(&home).or_else(|| claude_login_email(&home.join(".claude")))
 }
-pub(crate) fn has_claude_login(dir: &Path) -> bool {
+fn has_claude_login(dir: &Path) -> Result<bool, &'static str> {
     let has_file = dir.join(".credentials.json").is_file();
+    if cfg!(target_os = "macos") && !has_file && !crate::settings::current().credential_vault {
+        return Err("credential_vault_disabled");
+    }
     #[cfg(all(target_os = "macos", not(test)))]
     if !has_file {
         let hash = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
-        return std::process::Command::new("/usr/bin/security")
+        return Ok(std::process::Command::new("/usr/bin/security")
             .args([
                 "find-generic-password",
                 "-s",
@@ -147,9 +150,9 @@ pub(crate) fn has_claude_login(dir: &Path) -> bool {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .is_ok_and(|s| s.success());
+            .is_ok_and(|s| s.success()));
     }
-    has_file
+    Ok(has_file)
 }
 pub(crate) fn command(dir: &Path, args: &str) -> String {
     let d = dir.display().to_string();
@@ -193,8 +196,11 @@ pub fn login_dir(id: &str) -> Option<PathBuf> {
 pub fn drop_login(id: &str) {
     let Some(dir) = login_dir(id) else { return };
     // Signed in now or before (then signed out): it may hold conversations.
-    if has_claude_login(&dir)
-        || claude_login_email(&dir).is_some()
+    if claude_login_email(&dir).is_some()
+        // Without Keychain access only a completely empty home is safe to discard.
+        || has_claude_login(&dir).unwrap_or_else(|_| {
+            !std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none())
+        })
         || std::fs::read_dir(dir.join("projects")).is_ok_and(|mut d| d.next().is_some())
     {
         return;
@@ -207,10 +213,11 @@ pub fn drop_login(id: &str) {
 }
 
 /// The email a CLI home is signed in to, when it has a login.
-pub fn login_email(dir: &Path) -> Option<String> {
-    has_claude_login(dir)
-        .then(|| claude_login_email(dir))
-        .flatten()
+pub fn login_email(dir: &Path) -> Result<Option<String>, &'static str> {
+    let Some(email) = claude_login_email(dir) else {
+        return Ok(None);
+    };
+    Ok(has_claude_login(dir)?.then_some(email))
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct ProfileView {
@@ -227,7 +234,7 @@ fn state(dir: &Path, expected: Option<&str>) -> &'static str {
         return "needs_login";
     }
     match (claude_login_email(dir), expected) {
-        (Some(email), Some(expected)) if has_claude_login(dir) => {
+        (Some(email), Some(expected)) if has_claude_login(dir).unwrap_or(false) => {
             if email.eq_ignore_ascii_case(expected.trim()) {
                 "ready"
             } else {
@@ -466,6 +473,35 @@ mod tests {
         assert!(!folder_name("../a/b").contains('/'));
         assert_ne!(folder_name("a b"), folder_name("a-b"));
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disabled_vault_blocks_only_a_login_without_a_credentials_file() {
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        crate::settings::set_current(crate::Settings {
+            credential_vault: false,
+            ..Default::default()
+        });
+        let (empty, _) = start_login().unwrap();
+        drop_login(&empty);
+        assert_eq!(login_dir(&empty), None);
+        let (id, dir) = start_login().unwrap();
+        assert_eq!(login_email(&dir), Ok(None));
+        std::fs::write(
+            dir.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"a@b.c"}}"#,
+        )
+        .unwrap();
+        assert_eq!(login_email(&dir), Err("credential_vault_disabled"));
+        drop_login(&id);
+        assert_eq!(login_dir(&id), Some(dir.clone()));
+        std::fs::write(dir.join(".credentials.json"), "{}").unwrap();
+        assert_eq!(login_email(&dir), Ok(Some("a@b.c".into())));
+        assert!(!crate::settings::current().credential_vault);
+        std::fs::remove_dir_all(root()).unwrap();
+    }
+
     #[test]
     fn login_requires_matching_email_and_credentials() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

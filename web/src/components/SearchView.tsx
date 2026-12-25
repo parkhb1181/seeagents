@@ -22,7 +22,6 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) =>
   const [indexing, setIndexing] = useState(false);
   const [retry, setRetry] = useState(0);
   const [polls, setPolls] = useState(0);
-  const MAX_INDEX_POLLS = 6;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -45,10 +44,16 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) =>
     let live = true;
     setBusy(true);
     const id = setTimeout(() => {
-      api.search(query).then(
+      api.search(query, undefined, polls === 0).then(
         (page) => {
           if (!live) return;
-          setResult({ query, hits: page.hits });
+          if (polls && page.indexing) return;
+          // Keep rows under the pointer in place and append newly found sessions.
+          setResult(prev => {
+            if (!polls || prev?.query !== query) return { query, hits: page.hits };
+            const added = page.hits.filter(h => !prev.hits.some(p => p.provider === h.provider && p.id === h.id));
+            return { query, hits: [...prev.hits, ...added] };
+          });
           setPartial(page.partial);
           setIndexing(Boolean(page.indexing));
           setError(null);
@@ -60,10 +65,10 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) =>
       live = false;
       clearTimeout(id);
     };
-  }, [q, retry]);
+  }, [q, retry, polls]);
   useEffect(() => {
-    if (!indexing || busy || polls >= MAX_INDEX_POLLS) return;
-    const id = setTimeout(() => { setPolls(v => v + 1); setRetry(v => v + 1); }, 5000);
+    if (!indexing || busy) return;
+    const id = setTimeout(() => setPolls(v => v + 1), 5000);
     return () => clearTimeout(id);
   }, [indexing, busy, polls, retry]);
   return (
@@ -80,11 +85,9 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) =>
         />
       </div>
       <p className="muted small">{t('palette.filters')}</p>
-      {indexing && polls < MAX_INDEX_POLLS && <p className="muted small" role="status">{t('palette.indexing')}</p>}
-      {indexing && polls >= MAX_INDEX_POLLS && !busy && <p className="muted small">{t('library.indexPaused')} <button type="button" className="link-btn" onClick={() => { setPolls(0); setRetry(v => v + 1); }}>{t('common.retry')}</button></p>}
       {error && <InlineError>{t('common.failed', { msg: error })} <button type="button" className="link-btn" onClick={() => { setPolls(0); setRetry(v => v + 1); }}>{t('common.retry')}</button></InlineError>}
       {busy && hits === null && <Skeleton lines={4} />}
-      {hits && hits.length === 0 && !busy && <EmptyState>{t('library.noResults', { q: q.trim() })}</EmptyState>}
+      {hits && hits.length === 0 && !indexing && !busy && !error && <EmptyState>{t('library.noResults', { q: q.trim() })}</EmptyState>}
       {hits && hits.length > 0 && (
         <ul className="library-list" aria-busy={busy}>
           {hits.map((h) => (
@@ -105,6 +108,7 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) =>
           ))}
         </ul>
       )}
+      {indexing && <p className="muted small" role="status">{t('palette.indexing')}</p>}
       {hits && partial && <p className="muted small">{t('library.partial')}</p>}
       {hits === null && !busy && <p className="muted small">{t('library.searchHint')}</p>}
     </>

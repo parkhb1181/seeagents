@@ -35,7 +35,7 @@ export function ClaudeCliLogin({ onDone, onCancel }: { onDone: () => void; onCan
   }, [t]);
 
   useEffect(() => {
-    if (!start || email !== null) return;
+    if (!start || email !== null || error) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     const poll = () => {
@@ -48,14 +48,15 @@ export function ClaudeCliLogin({ onDone, onCancel }: { onDone: () => void; onCan
         },
         e => {
           if (!active) return;
-          if (e instanceof ApiError && e.status === 404) setError(t('common.failed', { msg: errorText(e) }));
+          if (e instanceof ApiError && e.message === 'credential_vault_disabled') setError(t('add.claudeCliVault', { setting: t('set.vault') }));
+          else if (e instanceof ApiError && e.status === 404) setError(t('common.failed', { msg: errorText(e) }));
           else timer = setTimeout(poll, 4000);
         },
       );
     };
     timer = setTimeout(poll, 2000);
     return () => { active = false; clearTimeout(timer); };
-  }, [start, email, onDone, t, settings.privacy.mask]);
+  }, [start, email, error, onDone, t, settings.privacy.mask]);
 
   const cancel = () => {
     if (start && !email) void api.cancelClaudeLogin(start.id).catch(() => {});

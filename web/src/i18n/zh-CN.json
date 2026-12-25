@@ -71,7 +71,7 @@
     "terminal": "切换终端",
     "empty": "没有匹配项。请试试其他命令或会话名称。",
     "filters": "筛选：provider:codex · project:billing · date:today（或 YYYY-MM-DD）",
-    "indexing": "正在建立搜索索引。完成前显示记录扫描结果。",
+    "indexing": "正在更新搜索索引…",
     "hint": "打开命令面板（{shortcut}）"
   },
   "common": {
@@ -534,6 +534,7 @@
     "claudeCliManual": "无法打开终端。请在终端中运行此命令，用 Claude Code 登录。",
     "claudeCliMissing": "未安装 Claude Code（`claude` 命令）。安装后请在终端中运行此命令。",
     "claudeCliWaiting": "正在等待登录完成…",
+    "claudeCliVault": "“{setting}”已关闭，无法从钥匙串读取 Claude 登录信息。",
     "claudeCliByHand": "已以 {email} 登录，但手动输入的账号中已有相同邮箱。请先删除该账号，再重新添加。",
     "claudeCliDone": "已连接：{email}"
   },
@@ -859,7 +860,6 @@
     "searchHint": "搜索这台电脑上所有过往会话的对话内容（至少两个字）。",
     "noResults": "没有与“{q}”匹配的对话。请尝试其他词语或较短的短语。",
     "partial": "为了保持速度提前停止了，较旧的会话可能没有全部搜索到。",
-    "indexPaused": "索引耗时较长，已暂停自动重试。",
     "you": "我",
     "agent": "智能体",
     "more": "本会话还有 {n} 处",

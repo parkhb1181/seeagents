@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- Scripts can use `GET /api/search` with `refresh=false` to check an index update without requesting another one.
 - Review shows the commit ID alongside the branch. Scripts can send both values from the diff when committing.
 - A queued `/fork` stays with its first message. Copying an unconfirmed fork into an empty composer restores the fork choice.
 - Where the browser supports Web Locks, only one tab at a time can start a session from the same draft.
@@ -35,6 +36,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
+- An open search adds newly indexed conversations once and keeps the results you’re reading in place.
+- Board refreshes keep a stable set of cached transcripts even when more than 2,048 sessions are recent.
+- On macOS, Claude sign-in now explains when Credential store access is off and stops waiting for a Keychain login.
 - If the branch or commit changes during review, Commit refreshes the changes and keeps your message without staging or committing anything.
 - Commit staged no longer leaves the reverse of a formatter’s edits staged. Changes staged while hooks run are preserved.
 - Email masking now covers the tray recommendation, session and folder names, and refresh errors, including while settings load.

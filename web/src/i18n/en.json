@@ -71,7 +71,7 @@
     "terminal": "Toggle terminal",
     "empty": "No matches. Try another command or session name.",
     "filters": "Filters: provider:codex · project:billing · date:today (or YYYY-MM-DD)",
-    "indexing": "Building the search index. Showing transcript scan results while it runs.",
+    "indexing": "Updating the search index…",
     "hint": "Open the command palette ({shortcut})"
   },
   "common": {
@@ -534,6 +534,7 @@
     "claudeCliManual": "Couldn't open a terminal. Run this command in one to sign in with Claude Code:",
     "claudeCliMissing": "Claude Code (the `claude` command) isn't installed. Install it, then run this command in a terminal:",
     "claudeCliWaiting": "Waiting for the sign-in to finish…",
+    "claudeCliVault": "SeeAgents can’t read the Claude login from Keychain because “{setting}” is off.",
     "claudeCliByHand": "You signed in as {email}, but an account you entered by hand already has this email. Delete that account, then add this one again.",
     "claudeCliDone": "Connected: {email}"
   },
@@ -859,7 +860,6 @@
     "searchHint": "Searches the messages of every past session on this computer (two letters or more).",
     "noResults": "No conversations match “{q}”. Try another word or a shorter phrase.",
     "partial": "Stopped early to stay fast: older sessions were not all searched.",
-    "indexPaused": "Indexing is taking longer than expected. Automatic retries paused.",
     "you": "You",
     "agent": "Agent",
     "more": "+{n} more in this session",

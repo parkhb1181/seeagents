@@ -71,7 +71,7 @@
     "terminal": "터미널 접기/펴기",
     "empty": "일치하는 항목이 없습니다. 다른 명령이나 세션 이름을 입력하세요.",
     "filters": "필터: provider:codex · project:billing · date:today (또는 YYYY-MM-DD)",
-    "indexing": "검색 색인 구축 중입니다. 완료될 때까지 기록 스캔 결과를 표시합니다.",
+    "indexing": "검색 색인을 업데이트하고 있어요.",
     "hint": "명령 팔레트 열기 ({shortcut})"
   },
   "common": {
@@ -534,6 +534,7 @@
     "claudeCliManual": "터미널을 열지 못했습니다. 터미널에서 이 명령을 실행해 Claude Code로 로그인하세요.",
     "claudeCliMissing": "Claude Code(`claude` 명령)가 설치되어 있지 않습니다. 설치한 뒤 터미널에서 이 명령을 실행하세요.",
     "claudeCliWaiting": "로그인이 끝나기를 기다리는 중…",
+    "claudeCliVault": "‘{setting}’이 꺼져 있어 키체인에서 Claude 로그인 정보를 읽을 수 없어요.",
     "claudeCliByHand": "{email}(으)로 로그인했지만, 직접 입력한 계정에 같은 이메일이 있습니다. 그 계정을 삭제한 뒤 다시 추가하세요.",
     "claudeCliDone": "연결됨: {email}"
   },
@@ -859,7 +860,6 @@
     "searchHint": "이 컴퓨터의 지난 세션 대화 내용 전체를 찾습니다 (두 글자 이상).",
     "noResults": "“{q}”에 맞는 대화가 없습니다. 다른 단어나 더 짧은 문구로 검색하세요.",
     "partial": "빠르게 보여 드리려고 중간에 멈췄습니다. 오래된 세션은 다 찾지 못했을 수 있습니다.",
-    "indexPaused": "색인에 시간이 오래 걸려 자동 재시도를 멈췄습니다.",
     "you": "나",
     "agent": "에이전트",
     "more": "이 세션에 {n}건 더",

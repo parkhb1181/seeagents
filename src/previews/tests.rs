@@ -734,7 +734,9 @@ async fn a_short_time_ends_by_itself() {
         .unwrap();
     let at = address(&remote, 4801);
     timeout(Duration::from_secs(2), async {
-        while TcpStream::connect(&at).await.is_ok() {
+        // Windows takes seconds to say that a port is closed, an open one answers at once.
+        let open = || timeout(Duration::from_millis(500), TcpStream::connect(&at));
+        while matches!(open().await, Ok(Ok(_))) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })

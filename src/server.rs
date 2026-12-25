@@ -1648,14 +1648,21 @@ pub(crate) async fn save_account_refresh(
     before: &AccountRecord,
     refreshed: AccountRecord,
 ) -> std::result::Result<bool, String> {
-    Ok(store
+    let saved = store
         .update_account(&before.id, |current| {
             if let Some(merged) = merge_refresh(before, current, &refreshed) {
                 *current = merged;
             }
         })
-        .await?
-        .is_some())
+        .await;
+    match saved {
+        Ok(account) => Ok(account.is_some()),
+        Err(error) => {
+            // The refresh may have spent the old token: keep the new one for the next save.
+            store.assume_credentials(before, refreshed).await;
+            Err(error)
+        }
+    }
 }
 
 /// Quota nobody else saved meanwhile is replaced whatever the clock says (it can be set
@@ -4248,14 +4255,47 @@ fn cached_board_with(
     cached.map(|(_, body)| body)
 }
 
+fn start_board_rebuild(index: usize) {
+    tokio::spawn(async move {
+        if let Err(e) = rebuild_board(index).await {
+            tracing::warn!(error = %e, "background board rebuild failed");
+        }
+    });
+}
+
 fn cached_board_for(index: usize) -> Option<CachedBoard> {
-    cached_board_with(&BOARD_CACHE, index, || {
-        tokio::spawn(async move {
-            if let Err(e) = rebuild_board(index).await {
-                tracing::warn!(error = %e, "background board rebuild failed");
-            }
-        });
-    })
+    cached_board_with(&BOARD_CACHE, index, || start_board_rebuild(index))
+}
+
+/// The oldest a watched board gets while nothing needs it, and how often it is looked at.
+const BOARD_IDLE: Duration = Duration::from_secs(10);
+const BOARD_LOOK: Duration = Duration::from_secs(2);
+
+fn watched_board_with(
+    cache: &std::sync::Mutex<BoardCache>,
+    needed: impl FnOnce(&Bytes) -> bool,
+    rebuild: impl FnOnce(),
+) -> Option<Bytes> {
+    let young = {
+        let cache = cache.lock().ok()?;
+        cache.last[0]
+            .as_ref()
+            .filter(|(built, _)| !cache.stale[0] && built.elapsed() + BOARD_LOOK <= BOARD_IDLE)
+            .map(|(_, board)| board.body.clone())
+    };
+    if let Some(body) = young
+        && !needed(&body)
+    {
+        return Some(body);
+    }
+    cached_board_with(cache, 0, rebuild).map(|board| board.body)
+}
+
+/// The default board for the loops that only watch it (tray, notices). Like the other
+/// readers they get the cached one; a rebuild starts at every look while `needed` says
+/// so of that board, and otherwise only every [`BOARD_IDLE`].
+pub(crate) fn watched_board(needed: impl FnOnce(&Bytes) -> bool) -> Option<Bytes> {
+    watched_board_with(&BOARD_CACHE, needed, || start_board_rebuild(0))
 }
 
 /// The default board for in-process callers: the cached body, refreshed in the
@@ -4649,14 +4689,9 @@ async fn post_terminal_ticket(
     // same folder differently (casing, `\\?\` prefix, separators), and the shell
     // already running under this id must match it on the next attach.
     let cwd = crate::remote::board_cwd(&provider, &id).await;
-    match cwd.as_deref().and_then(crate::terminal::checked_dir) {
-        Some(cwd) => {
-            let term = crate::terminal::session_term_id(&provider, &id);
-            Json(serde_json::json!({
-                "ticket": crate::terminal::issue(term.clone(), cwd),
-                "term": term,
-            }))
-            .into_response()
+    match cwd.and_then(|cwd| crate::terminal::session_ticket(&provider, &id, &cwd)) {
+        Some((ticket, term)) => {
+            Json(serde_json::json!({ "ticket": ticket, "term": term })).into_response()
         }
         _ => (
             StatusCode::NOT_FOUND,
@@ -5899,6 +5934,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rotated_token_outlives_a_full_disk() {
+        let dir = temp_dir("refresh-full");
+        let store = Store::load_from(&dir);
+        let before: AccountRecord = serde_json::from_value(json!({
+            "id": "fixture", "provider": "codex", "source": "o_auth", "label": "original",
+            "enabled": true, "credentials": {"refresh_token": "old"}
+        }))
+        .unwrap();
+        store.upsert_account(before.clone()).await.unwrap();
+        let with_token = |base: &AccountRecord, token: &str| {
+            let mut account = base.clone();
+            account.credentials.as_mut().unwrap().refresh_token = Some(token.into());
+            account
+        };
+        async fn token(store: &Store) -> String {
+            let account = store.snapshot().await.accounts.remove(0);
+            account.credentials.unwrap().refresh_token.unwrap()
+        }
+        // The file cannot be replaced: a folder is in its place.
+        let (path, saved) = (dir.join("store.json"), dir.join("saved.json"));
+        let fill = || {
+            std::fs::rename(&path, &saved).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        };
+        let free = || {
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&saved, &path).unwrap();
+        };
+        fill();
+        let mut read = with_token(&before, "rotated");
+        read.plan = Some("plus".into());
+        assert!(save_account_refresh(&store, &before, read).await.is_err());
+        assert_eq!(token(&store).await, "rotated");
+        let kept = store.snapshot().await.accounts.remove(0);
+        assert_eq!(kept.plan, None, "only the login");
+        // The next refresh starts from it.
+        let next = with_token(&kept, "rotated again");
+        assert!(save_account_refresh(&store, &kept, next).await.is_err());
+        free();
+        assert_eq!(token(&Store::load_from(&dir)).await, "old");
+        store
+            .update_notifications(serde_json::from_value(json!({})).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(token(&Store::load_from(&dir)).await, "rotated again");
+
+        // Connected again while the refresh ran: the refresh has the older login.
+        let asked = store.snapshot().await.accounts.remove(0);
+        store
+            .upsert_account(with_token(&asked, "reconnected"))
+            .await
+            .unwrap();
+        fill();
+        let late = with_token(&asked, "late");
+        assert!(save_account_refresh(&store, &asked, late).await.is_err());
+        assert_eq!(token(&store).await, "reconnected");
+        // A removal that could not be saved leaves the account, with its newest login.
+        assert!(store.delete_account("fixture", &[]).await.is_err());
+        let current = store.snapshot().await.accounts.remove(0);
+        let last = with_token(&current, "last");
+        assert!(save_account_refresh(&store, &current, last).await.is_err());
+        assert_eq!(token(&store).await, "last");
+        free();
+        store.delete_account("fixture", &[]).await.unwrap();
+        fill();
+        let gone = with_token(&current, "gone");
+        assert!(!save_account_refresh(&store, &current, gone).await.unwrap());
+        assert!(store.snapshot().await.accounts.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn data_directory_has_one_writer_until_shutdown() {
         async fn assert_contended(dir: &std::path::Path) {
             // Advance the startup retry deadline without spending five real seconds.
@@ -6085,6 +6192,37 @@ mod tests {
             let pending = cached_board_with(&cache, index, || panic!("duplicate rebuild"));
             assert_eq!(pending.map(|board| board.body), Some(stale));
         }
+    }
+
+    #[test]
+    fn a_board_nobody_needs_is_rebuilt_every_ten_seconds_and_otherwise_at_once() {
+        let cache = std::sync::Mutex::new(BoardCache::default());
+        let look = |age: Option<u64>, stale: bool, needed: bool| {
+            {
+                let mut cache = cache.lock().unwrap();
+                *cache = BoardCache::default();
+                cache.stale[0] = stale;
+                cache.last[0] = age.map(|age| {
+                    let board = CachedBoard {
+                        body: Bytes::from_static(b"{}"),
+                        ..CachedBoard::default()
+                    };
+                    (Instant::now() - Duration::from_secs(age), board)
+                });
+            }
+            let mut started = 0;
+            let body = watched_board_with(&cache, |_| needed, || started += 1);
+            assert_eq!(body.is_some(), age.is_some());
+            started
+        };
+        for age in [2, 4, 6] {
+            assert_eq!(look(Some(age), false, false), 0, "{age} s old");
+        }
+        // The next look, two seconds on, would be later than ten.
+        assert_eq!(look(Some(9), false, false), 1);
+        assert_eq!(look(Some(2), false, true), 1, "needed again");
+        assert_eq!(look(Some(2), true, false), 1, "a changed setting");
+        assert_eq!(look(None, false, false), 1, "the first board");
     }
 
     /// Regression (QA H2): an invalidated board is still served while the rebuild

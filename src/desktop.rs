@@ -6,8 +6,10 @@
 //! project folder name.
 
 use crate::{board::status::Status, i18n::Lang, server, settings};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 static SHELL_ATTACHED: AtomicBool = AtomicBool::new(false);
@@ -125,9 +127,20 @@ pub struct SessionBrief {
     pub project: Option<String>,
     /// The session's title (phone notices only; sealed end to end).
     pub title: Option<String>,
+    /// When its newest turn started, once that is over and when the record says.
+    pub turn_at: Option<DateTime<Utc>>,
 }
 
 impl SessionBrief {
+    /// Its newest turn started after `before` and is over: also when it came and went
+    /// between two looks at the board.
+    pub fn ended_since(&self, before: Option<DateTime<Utc>>) -> bool {
+        matches!(self.state, SessionState::Done | SessionState::Failed)
+            && before
+                .zip(self.turn_at)
+                .is_some_and(|(before, turn)| turn > before)
+    }
+
     /// `provider:id`, the key the web UI uses in `#/?open=<key>` and in the saved layout.
     pub fn key(&self) -> String {
         format!("{}:{}", self.provider, self.id)
@@ -136,6 +149,7 @@ impl SessionBrief {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoardBrief {
+    pub generated_at: Option<DateTime<Utc>>,
     pub sessions: Vec<SessionBrief>,
 }
 
@@ -155,6 +169,8 @@ struct RawSession {
     cwd: Option<String>,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    turn_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -170,6 +186,8 @@ struct RawGroups {
 
 #[derive(Deserialize)]
 struct RawBoard {
+    #[serde(default)]
+    generated_at: Option<DateTime<Utc>>,
     groups: RawGroups,
 }
 
@@ -217,18 +235,66 @@ pub fn brief_from_board_json(body: &[u8]) -> Option<BoardBrief> {
                 provider: raw.provider,
                 id: raw.id,
                 state,
+                turn_at: raw.turn_at,
             })
         })
         .collect();
-    Some(BoardBrief { sessions })
+    Some(BoardBrief {
+        generated_at: raw.generated_at,
+        sessions,
+    })
+}
+
+static LAST_ASKED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// A window, a phone or a script used the API.
+pub(crate) fn note_api_request() {
+    if let Ok(mut at) = LAST_ASKED.lock() {
+        *at = Some(Instant::now());
+    }
+}
+
+/// How long after an API request the board is still kept current. A window on screen asks
+/// more often than this; a hidden one only every ten seconds.
+const ASKED_LATELY: Duration = Duration::from_secs(5);
+
+/// Whether the watchers need a new board at every look. `busy`: a turn SeeAgents runs, or
+/// an approval waiting. `asked`: time since the last API request.
+fn board_needed(last: &BoardBrief, busy: bool, asked: Option<Duration>) -> bool {
+    busy || asked.is_some_and(|ago| ago < ASKED_LATELY)
+        || last
+            .sessions
+            .iter()
+            .any(|s| matches!(s.state, SessionState::Running | SessionState::Needs))
+}
+
+/// [`brief_from_board_json`], reading the same body only once.
+fn brief_of(body: &axum::body::Bytes) -> Option<BoardBrief> {
+    static LAST: std::sync::Mutex<Option<(axum::body::Bytes, BoardBrief)>> =
+        std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((read, brief)) = &*last
+        && read.as_ptr() == body.as_ptr()
+        && read.len() == body.len()
+    {
+        return Some(brief.clone());
+    }
+    let brief = brief_from_board_json(body)?;
+    *last = Some((body.clone(), brief.clone()));
+    Some(brief)
 }
 
 /// The current agent board, straight from the server's cache (the same
 /// stale-while-revalidate board `GET /api/board` serves). `None` until the first
-/// board has been built.
+/// board has been built. Its watchers look every two seconds; while nothing needs the
+/// board ([`board_needed`]) they get the last one, up to ten seconds old.
 pub async fn board() -> Option<BoardBrief> {
-    let body = server::cached_board().await?;
-    brief_from_board_json(&body)
+    let body = server::watched_board(|last| {
+        let busy = crate::sessions::working_turns() > 0 || !crate::approvals::pending().is_empty();
+        let asked = LAST_ASKED.lock().ok().and_then(|at| *at);
+        brief_of(last).is_none_or(|brief| board_needed(&brief, busy, asked.map(|at| at.elapsed())))
+    })?;
+    brief_of(&body)
 }
 
 /// UI language: the `language` setting, or the OS language when it is `system`.
@@ -378,6 +444,32 @@ mod tests {
         assert_eq!(brief.count(SessionState::Running), 1);
         assert_eq!(brief.count(SessionState::Stopped), 0);
         assert!(brief_from_board_json(b"not json").is_none());
+    }
+
+    #[test]
+    fn a_board_is_needed_while_anything_works_waits_or_asks() {
+        let brief = |group: &str| {
+            let mut groups = serde_json::json!({});
+            groups[group] = serde_json::json!([{ "id": "a", "provider": "claude" }]);
+            let body = serde_json::json!({ "groups": groups });
+            brief_from_board_json(body.to_string().as_bytes()).unwrap()
+        };
+        for (group, needed) in [
+            ("running", true),
+            ("needs", true),
+            ("failed", false),
+            ("unknown", false),
+            ("stopped", false),
+            ("done", false),
+        ] {
+            assert_eq!(board_needed(&brief(group), false, None), needed, "{group}");
+        }
+        let quiet = brief("done");
+        assert!(board_needed(&quiet, true, None), "a turn or an approval");
+        let asked = |seconds| Some(Duration::from_secs(seconds));
+        assert!(board_needed(&quiet, false, asked(1)));
+        // A hidden window still asks every ten seconds or more.
+        assert!(!board_needed(&quiet, false, asked(6)));
     }
 
     #[test]

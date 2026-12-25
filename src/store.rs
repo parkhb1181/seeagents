@@ -735,6 +735,22 @@ impl Store {
         self.data.write().await.settings = settings.to_value();
     }
 
+    /// Go on with the credentials a refresh of `before` brought though they could not be
+    /// saved: the next save has them. An account that is gone, or has another login by
+    /// now, stays as it is.
+    pub(crate) async fn assume_credentials(
+        &self,
+        before: &AccountRecord,
+        refreshed: AccountRecord,
+    ) {
+        let mut data = self.data.write().await;
+        if let Some(account) = data.accounts.iter_mut().find(|a| a.id == before.id)
+            && account.credentials == before.credentials
+        {
+            account.credentials = refreshed.credentials;
+        }
+    }
+
     /// `update_settings`, returning the settings it replaced and handing those and the saved
     /// ones to `apply` under the store lock, so concurrent patches apply in save order.
     pub async fn update_settings_then(

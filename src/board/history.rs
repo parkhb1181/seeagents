@@ -9,6 +9,7 @@ use super::{
     LogKind, Parsed, Roots, apply_record, folder_name, jsonl_files_until, provider_title,
     renamed_title, transcript_title,
 };
+use crate::search_index::comparable;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -226,15 +227,14 @@ fn matches(item: &HistoryItem, words: &[String]) -> bool {
     if words.is_empty() {
         return true;
     }
-    let hay = format!(
+    let hay = comparable(&format!(
         "{} {} {} {} {}",
         item.title,
         item.folder.as_deref().unwrap_or(""),
         item.cwd,
         item.id,
         item.provider
-    )
-    .to_lowercase();
+    ));
     words.iter().all(|w| hay.contains(w.as_str()))
 }
 
@@ -260,7 +260,7 @@ fn history_in_window(
 ) -> HistoryPage {
     let words: Vec<String> = query
         .split_whitespace()
-        .map(str::to_lowercase)
+        .map(comparable)
         .filter(|w| !w.is_empty())
         .collect();
     let limit = limit.clamp(1, HISTORY_LIMIT);
@@ -442,6 +442,40 @@ mod tests {
             .set_modified(now)
             .unwrap();
         assert_eq!(list().total, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_is_found_however_its_letters_are_composed() {
+        let dir = std::env::temp_dir().join(format!("seeagents-nfc-{}", uuid::Uuid::new_v4()));
+        let (composed, split) = (
+            "프로젝트",
+            "\u{1111}\u{1173}\u{1105}\u{1169}\u{110c}\u{1166}\u{11a8}\u{1110}\u{1173}",
+        );
+        for (id, name) in [("nfc", composed), ("nfd", split)] {
+            write(
+                &dir.join(format!("p/{id}.jsonl")),
+                &[
+                    serde_json::json!({"type":"user","cwd":format!("/work/{name}"),
+                    "message":{"content":"hello"}}),
+                ],
+            );
+        }
+        let roots = Roots {
+            claude_projects: Some(dir.clone()),
+            desktop_titles: false,
+            ..Roots::default()
+        };
+        for query in [composed, split] {
+            assert_eq!(history_from(&roots, query, None, 20).total, 2);
+        }
+        let all = history_from(&roots, "", None, 20).items;
+        let stored = all.iter().find(|i| i.id == "nfd").unwrap();
+        assert_eq!(
+            stored.cwd,
+            format!("/work/{split}"),
+            "shown as it is stored"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

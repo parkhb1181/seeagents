@@ -136,6 +136,8 @@ pub struct TailState {
     pub limit: Option<Option<chrono::DateTime<chrono::Utc>>>,
     /// An outstanding call looks something up: web search or fetch, code or file search.
     pub researching: bool,
+    /// When the newest turn (or a message sent into it) started, as recorded.
+    pub turn_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Tools that look things up rather than change them: web search and fetch, code
@@ -287,6 +289,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
     let mut approvals_off = false;
     // Codex approval request (`exec_approval_request`, ...) not answered yet: (tool, hint).
     let mut approvals: Vec<(String, String, String)> = Vec::new();
+    let mut turn_at = None;
 
     fn settle(outstanding: &mut Vec<Outstanding>, id: &str) {
         outstanding.retain(|call| call.id != id);
@@ -301,6 +304,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
             approvals.clear();
         }
         let record_type = str_of(record, "type");
+        let recorded_at = || str_of(record, "timestamp").parse().ok();
         match (record_type, payload_of(record)) {
             ("turn_context", Some(payload)) => {
                 let policy = str_of(payload, "approval_policy");
@@ -334,6 +338,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                 }
                 "task_started" | "turn_started" => {
                     turn_id = payload.get("turn_id").and_then(Value::as_str);
+                    turn_at = recorded_at().or(turn_at);
                     aborted = false;
                     final_response = false;
                     ended_with_error = false;
@@ -341,6 +346,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                     approvals.clear();
                 }
                 "user_message" => {
+                    turn_at = recorded_at().or(turn_at);
                     aborted = false;
                     final_response = false;
                     ended_with_error = false;
@@ -420,6 +426,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                     if !codex_user_prompt(payload.get("content")) {
                         continue;
                     }
+                    turn_at = recorded_at().or(turn_at);
                     final_response = false;
                     ended_with_error = false;
                     aborted = false;
@@ -517,6 +524,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                     }
                     if !had_result {
                         // A new human prompt starts a new turn; calls of an interrupted turn are moot.
+                        turn_at = recorded_at().or(turn_at);
                         outstanding.clear();
                     }
                 } else {
@@ -576,6 +584,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
             ended_with_error,
             aborted,
             limit,
+            turn_at,
             ..TailState::default()
         };
     }
@@ -605,6 +614,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
         pending_tool,
         pending_hint,
         limit,
+        turn_at,
     }
 }
 

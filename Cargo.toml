@@ -36,7 +36,9 @@ sys-locale = "0.3"
 # Cross-platform core (Windows + macOS)
 open = "5"
 sysinfo = "0.37"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "functions"] }
+# Searches compare folder names in one normal form (macOS can hand out decomposed Hangul)
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 # Redaction rules ported from agent-board need look-around and back-references
 fancy-regex = "0.16"
 regex = "1"

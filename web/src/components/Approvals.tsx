@@ -165,14 +165,17 @@ export function ApprovalsBar({ skip, initial, remoteList, origin }: {
   useEffect(() => {
     if (managed) return;
     let live = true;
-    const load = () => api.getApprovals().then((a) => live && setList(a.filter(item => !answered.current.has(item.id))), () => {});
+    // Only what this page shows depends on it: the server raises the notices itself.
+    const load = () => document.hidden ? undefined : api.getApprovals().then((a) => live && setList(a.filter(item => !answered.current.has(item.id))), () => {});
     if (initial === undefined) load();
     const timer = setInterval(load, isPhoneOrigin() ? 15_000 : 3000);
     window.addEventListener(CHANGED, load);
+    document.addEventListener('visibilitychange', load);
     return () => {
       live = false;
       clearInterval(timer);
       window.removeEventListener(CHANGED, load);
+      document.removeEventListener('visibilitychange', load);
     };
   }, [managed]);
   const available = remoteList?.filter(a => !answered.current.has(a.id)) ?? list;

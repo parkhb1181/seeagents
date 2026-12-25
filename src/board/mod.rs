@@ -308,6 +308,10 @@ pub struct BoardSession {
     pub events: Vec<EventLine>,
     pub started_at: Option<String>,
     pub updated_at: String,
+    /// When the newest turn started, once its answer or error is recorded: tells a turn
+    /// that began and ended between two boards.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_at: Option<chrono::DateTime<chrono::Utc>>,
     pub age_seconds: u64,
     pub elapsed_seconds: u64,
     pub tool_calls: usize,
@@ -1303,6 +1307,7 @@ fn registered_card(
         events: Vec::new(),
         started_at: started.map(iso),
         updated_at: iso(updated),
+        turn_at: None,
         age_seconds: seconds_between(now, updated) as u64,
         elapsed_seconds: started.map_or(0, |at| seconds_between(now, at) as u64),
         tool_calls: 0,
@@ -1565,6 +1570,9 @@ fn build_board_recording(
             events: lines,
             started_at: started.map(iso),
             updated_at: iso(candidate.activity),
+            turn_at: (parsed.tail.final_response || parsed.tail.ended_with_error)
+                .then_some(parsed.tail.turn_at)
+                .flatten(),
             age_seconds: age as u64,
             elapsed_seconds: seconds_between(end, started.unwrap_or(candidate.activity)) as u64,
             tool_calls,
@@ -2875,6 +2883,61 @@ mod tests {
             .chain(&g.stopped)
             .chain(&g.done)
             .collect()
+    }
+
+    #[test]
+    fn a_session_says_when_its_newest_turn_started() {
+        let (base, roots) = temp_roots("turn");
+        let at = |second: u32| format!("2026-12-01T10:00:{second:02}.250Z");
+        let user = |second, content: Value| {
+            json!({"type":"user","sessionId":"c","cwd":"/w","timestamp":at(second),
+                "message":{"role":"user","content":content}})
+        };
+        let claude = [
+            user(1, json!("first")),
+            json!({"type":"assistant","timestamp":at(2),"message":{"content":[
+                {"type":"tool_use","id":"t","name":"Bash","input":{"command":"ls"}}]}}),
+            user(
+                3,
+                json!([{"type":"tool_result","tool_use_id":"t","content":"ok"}]),
+            ),
+            json!({"type":"assistant","timestamp":at(4),"message":{"stop_reason":"end_turn",
+                "content":[{"type":"text","text":"done"}]}}),
+            // A local command starts no turn.
+            user(5, json!("<command-name>/model</command-name>")),
+        ];
+        // Just sent: the turn is not over, whatever the process says about itself.
+        let mut sent = claude.to_vec();
+        sent.push(user(9, json!("next")));
+        write(&base.join("claude/-w/sent.jsonl"), &sent, 600);
+        write(&base.join("claude/-w/c.jsonl"), &claude, 600);
+        let event = |second, payload: Value| json!({"type":"event_msg","timestamp":at(second),"payload":payload});
+        let codex = [
+            json!({"type":"session_meta","payload":{"id":"x","cwd":"/w"}}),
+            event(1, json!({"type":"task_started","turn_id":"1"})),
+            event(2, json!({"type":"task_complete","turn_id":"1"})),
+            event(6, json!({"type":"task_started","turn_id":"2"})),
+            event(7, json!({"type":"user_message","message":"again"})),
+            event(8, json!({"type":"task_complete","turn_id":"2"})),
+        ];
+        write(&base.join("codex/2026/12/01/rollout-x.jsonl"), &codex, 600);
+        let board = build_board_from(
+            &roots,
+            SystemTime::now(),
+            &ProcessSnapshot::unreliable(),
+            false,
+        );
+        let body = serde_json::to_vec(&board).unwrap();
+        let brief = crate::desktop::brief_from_board_json(&body).unwrap();
+        assert!(brief.generated_at.is_some());
+        let sent = brief.sessions.iter().find(|s| s.id == "sent").unwrap();
+        assert_eq!(sent.turn_at, None);
+        for (id, second) in [("c", 1), ("x", 7)] {
+            let session = brief.sessions.iter().find(|s| s.id == id).unwrap();
+            assert_eq!(session.state, crate::desktop::SessionState::Done);
+            assert_eq!(session.turn_at, at(second).parse().ok(), "{id}");
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]

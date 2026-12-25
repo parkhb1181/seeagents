@@ -2823,16 +2823,24 @@ async fn get_search(Query(q): Query<SearchQuery>) -> impl IntoResponse {
 struct ArtifactsQuery {
     days: Option<u64>,
     limit: Option<usize>,
+    q: Option<String>,
+    page: Option<bool>,
 }
 
-/// Files agents wrote recently.
-async fn get_artifacts(Query(q): Query<ArtifactsQuery>) -> impl IntoResponse {
+/// Files agents wrote recently: a plain array, or with `page=true` an object that also
+/// says whether the list is cut.
+async fn get_artifacts(Query(q): Query<ArtifactsQuery>) -> axum::response::Response {
     let days = q.days.unwrap_or(14);
     let limit = q.limit.unwrap_or(300);
-    let list = tokio::task::spawn_blocking(move || crate::library::artifacts(days, limit))
+    let query = q.q.unwrap_or_default();
+    let page = tokio::task::spawn_blocking(move || crate::library::artifacts(days, &query, limit))
         .await
         .unwrap_or_default();
-    Json(list)
+    if q.page == Some(true) {
+        Json(page).into_response()
+    } else {
+        Json(page.items).into_response()
+    }
 }
 
 /// Skills and plugins installed for each agent.

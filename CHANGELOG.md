@@ -59,7 +59,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Codex logins for different people in the same ChatGPT workspace now keep separate credentials, billing and quota. A login renewed while the disk is full stays in use and is saved once there is space.
 - Overlapping quota checks and account searches keep the latest reading. Codex credit updates no longer make old percentages look current, and reconnecting clears limits Codex explicitly removed.
 - Claude messages with shell output and attachments leave the queue, fork delivery warnings follow the message, queued Codex turns show their own result, and Usage rolls over at local midnight.
-- `seeagents delegate --help` shows usage without starting an agent. Invalid options before the task are reported.
+- `--help` after a `seeagents` command shows usage without running it. An unknown option or a value that cannot be read is named and ends the command with exit code 2 instead of being ignored. Long options also take `--name=value`.
 - Failed quota refreshes show when the displayed values were last confirmed, or say when that time is unknown.
   If Codex OAuth authentication fails, SeeAgents can read usage from a CLI login with the same account ID and email.
 - Removing a worktree asks again, and names them, when ignored files or folders exist only there; files that could not be

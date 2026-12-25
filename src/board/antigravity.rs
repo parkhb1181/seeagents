@@ -1039,6 +1039,33 @@ pub(crate) fn native_title(path: &Path, id: &str) -> Option<String> {
         .find(|s| !s.is_empty())
 }
 
+/// Id and title of the conversation a child agent's transcript belongs to: its own when
+/// it is no child agent's.
+pub(crate) fn main_conversation(path: &Path, id: &str) -> (String, String) {
+    let db = path
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "brain"))
+        .and_then(Path::parent)
+        .map(|root| root.join("conversation_summaries.db"));
+    let row = |id: &str| {
+        read_summaries(db.as_ref()?, &|| false, Some(id))?
+            .into_iter()
+            .next()
+    };
+    let (mut id, mut title) = (id.to_owned(), String::new());
+    let mut next = row(&id);
+    // Bounded: a damaged database could name a circle of parents.
+    for _ in 0..8 {
+        let Some(summary) = next else { break };
+        title = super::format_title(&summary.title);
+        id = summary.id;
+        next = (!summary.parent.is_empty())
+            .then(|| row(&summary.parent))
+            .flatten();
+    }
+    (id, title)
+}
+
 pub(super) fn export_metadata(roots: &Roots, path: &Path, id: &str) -> Option<super::Parsed> {
     let scan = scan(path)?;
     Some(super::Parsed {
@@ -1422,6 +1449,31 @@ mod tests {
                 rusqlite::params![id, title, now, status, parent, killed],
             )
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_child_agent_belongs_to_the_conversation_that_started_it() {
+        let dir = tempfile::tempdir().unwrap();
+        create_db(
+            dir.path(),
+            &[
+                ("top", "Build it", "", "", false),
+                ("mid", "Part", "", "top", false),
+                ("leaf", "Detail", "", "mid", false),
+                ("lost", "Orphan", "", "gone", false),
+                ("loop", "Circle", "", "loop", false),
+            ],
+        );
+        let of = |id: &str| main_conversation(&transcript_path(dir.path(), id), id);
+        for (id, main, title) in [
+            ("top", "top", "Build it"),
+            ("leaf", "top", "Build it"),
+            ("lost", "lost", "Orphan"),
+            ("loop", "loop", "Circle"),
+            ("unknown", "unknown", ""),
+        ] {
+            assert_eq!(of(id), (main.to_owned(), title.to_owned()));
         }
     }
 

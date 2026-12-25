@@ -397,6 +397,9 @@ pub struct PullRequest {
     pub state: String,
     pub url: String,
     pub checks: Vec<Check>,
+    /// It is merged or closed, and the branch has commits that are not in it: another one
+    /// can be opened.
+    pub new_commits: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -582,6 +585,38 @@ async fn branch_status(dir: &Path) -> GitStatus {
     }
 }
 
+/// Whether `HEAD` has commits that are neither in its pull request nor already on the branch
+/// that one went to (where a squashed one arrives as another commit).
+async fn commits_after_pr(dir: &Path) -> bool {
+    let fields = "headRefOid,baseRefName,commits";
+    let Ok(raw) = gh(dir, &["pr", "view", "--json", fields]).await else {
+        return false;
+    };
+    let pr: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let listed = pr["commits"].as_array().into_iter().flatten();
+    let mut known: Vec<String> = listed
+        .map(|commit| &commit["oid"])
+        .chain([&pr["headRefOid"]])
+        .filter_map(|oid| oid.as_str())
+        .filter(|oid| !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect();
+    if known.is_empty() {
+        return false;
+    }
+    if let Some(base) = pr["baseRefName"].as_str() {
+        let remotes = format!("refs/remotes/*/{base}");
+        let refs = git(dir, &["for-each-ref", "--format=%(refname)", &remotes]).await;
+        let refs = refs.unwrap_or_default();
+        known.extend(String::from_utf8_lossy(&refs).lines().map(str::to_owned));
+    }
+    // Some of the pull request may never have been fetched ("Update branch" on GitHub).
+    let mut args = vec!["rev-list", "--count", "--ignore-missing", "HEAD", "--not"];
+    args.extend(known.iter().map(String::as_str));
+    let count = git(dir, &args).await.unwrap_or_default();
+    !matches!(String::from_utf8_lossy(&count).trim(), "" | "0")
+}
+
 pub async fn git_status_dir(cwd: &str) -> Result<GitStatus, String> {
     let dir = Path::new(cwd);
     let mut status = branch_status(dir).await;
@@ -608,7 +643,10 @@ pub async fn git_status_dir(cwd: &str) -> Result<GitStatus, String> {
             }
         })
         .collect();
+    let new_commits =
+        v.get("state").and_then(|s| s.as_str()) != Some("OPEN") && commits_after_pr(dir).await;
     status.pr = Some(PullRequest {
+        new_commits,
         number: v.get("number").and_then(|n| n.as_u64()).unwrap_or(0),
         title: crate::board::redact::summary(
             v.get("title").and_then(|t| t.as_str()).unwrap_or(""),
@@ -1208,8 +1246,19 @@ async fn push_confirmed(dir: &Path, confirmed: &PushTarget) -> Result<(), String
     // by name: its address may hold a login, which has no place in a process list, and
     // who can change this repository's configuration can also run hooks in it.
     let refspec = format!("{}:{}", now.commit, now.target);
-    let push = ["push", "--no-follow-tags", "--", &remote, &refspec];
-    git_plain(dir, &push).await?;
+    let push = [
+        "push",
+        "--porcelain",
+        "--no-follow-tags",
+        "--",
+        &remote,
+        &refspec,
+    ];
+    // A hook may print more than is kept: the push goes on all the same.
+    let (out, _) = run_plain(dir, &push, None).await?;
+    if !out.status.success() {
+        return Err(push_refusal(&out));
+    }
     if !has_upstream {
         // What `--set-upstream` writes; that needs a branch to push from.
         for (key, value) in [("remote", &remote), ("merge", &now.target)] {
@@ -1222,6 +1271,58 @@ async fn push_confirmed(dir: &Path, confirmed: &PushTarget) -> Result<(), String
         }
     }
     Ok(())
+}
+
+/// Why a push failed. A refusal is `<code>; git: <what Git and the server said>`, which the
+/// app has a sentence for; anything else (no network, no login) stays Git's own text.
+fn push_refusal(out: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let summary = stdout.lines().find_map(|line| {
+        let mut fields = line.strip_prefix("!\t")?.split('\t');
+        fields.nth(1)
+    });
+    let said = stderr.lines().map(str::trim);
+    if let Some(summary) = summary {
+        // What the server printed: its rule, and often where to read more.
+        let rule = said
+            .filter_map(|line| line.strip_prefix("remote:"))
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        return rejected([summary].into_iter().chain(rule), summary);
+    }
+    let said: Vec<_> = said
+        .filter(|line| !line.starts_with("error: failed to push some refs"))
+        .collect();
+    // Without a line for the branch and without a fatal error of its own, Git was stopped
+    // by the `pre-push` hook of this repository.
+    let hook = out.status.code() == Some(1) && !said.iter().any(|line| line.starts_with("fatal:"));
+    let said = said.join("\n");
+    let text = if said.trim().is_empty() {
+        stdout.trim()
+    } else {
+        said.trim()
+    };
+    let text: String = text.chars().take(300).collect();
+    match (hook, text.is_empty()) {
+        (true, _) => format!("push_hook; git: {text}"),
+        (false, true) => "git push failed".into(),
+        (false, false) => text,
+    }
+}
+
+/// The error for a branch that Git reported as `summary`, one of `[rejected] (fetch first)`,
+/// `[remote rejected] (pre-receive hook declined)` and the like.
+fn rejected<'a>(said: impl Iterator<Item = &'a str>, summary: &str) -> String {
+    let behind = ["fetch first", "non-fast-forward"];
+    let code = if behind.iter().any(|reason| summary.contains(reason)) {
+        "push_behind"
+    } else {
+        "push_refused"
+    };
+    let said = said.collect::<Vec<_>>().join("\n");
+    let said: String = said.trim().chars().take(300).collect();
+    format!("{code}; git: {said}")
 }
 
 /// A remote's address as shown to the user: `https://user:token@host/…` keeps its secret.
@@ -1361,7 +1462,10 @@ async fn pushed_ref(
         return Err("ambiguous_push_target".into());
     }
     match found {
-        Some(("!", _, summary)) => Err(summary.unwrap_or("rejected").trim().to_owned()),
+        Some(("!", _, summary)) => {
+            let summary = summary.unwrap_or("rejected");
+            Err(rejected([summary].into_iter(), summary))
+        }
         Some((_, refs, _)) => {
             let to = text.lines().find_map(|line| line.strip_prefix("To "));
             Ok(Some((refs.to_owned(), to.unwrap_or_default().to_owned())))
@@ -1474,6 +1578,24 @@ async fn git_plain_index(
     args: &[&str],
     index: Option<&Path>,
 ) -> Result<Vec<u8>, String> {
+    // A successful commit/push remains successful even when its hook printed
+    // more than the retained output limit; drain instead of killing the command.
+    let (out, _) = run_plain(dir, args, index).await?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let outp = String::from_utf8_lossy(&out.stdout);
+        let text = if err.trim().is_empty() { outp } else { err };
+        return Err(text.trim().chars().take(300).collect());
+    }
+    Ok(out.stdout)
+}
+
+/// What Git answered, and whether more than the limit was left out of it.
+async fn run_plain(
+    dir: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+) -> Result<(std::process::Output, bool), String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(dir)
         .args(args)
@@ -1483,16 +1605,7 @@ async fn git_plain_index(
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
-    // A successful commit/push remains successful even when its hook printed
-    // more than the retained output limit; drain instead of killing the command.
-    let (out, _) = capture_command(&mut cmd, git_limit(), MAX_DIFF, false, "git").await?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let outp = String::from_utf8_lossy(&out.stdout);
-        let text = if err.trim().is_empty() { outp } else { err };
-        return Err(text.trim().chars().take(300).collect());
-    }
-    Ok(out.stdout)
+    capture_command(&mut cmd, git_limit(), MAX_DIFF, false, "git").await
 }
 
 #[cfg(test)]
@@ -2158,6 +2271,176 @@ git update-index --force-remove sub/remove
         ] {
             assert_eq!(without_login(url), shown);
         }
+    }
+
+    /// A repository on `main` with one commit, pushed to the bare `origin` beside it.
+    fn pushed_repo(dir: &Path) -> (PathBuf, PathBuf) {
+        let (repo, origin) = (dir.join("repo"), dir.join("origin"));
+        test_repo(&repo);
+        std::fs::create_dir_all(&origin).unwrap();
+        run(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        std::fs::write(repo.join("f"), "one\n").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-qm", "one"]);
+        run(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        run(&repo, &["push", "-qu", "origin", "main"]);
+        (repo, origin)
+    }
+
+    #[cfg(unix)]
+    fn hook(git_dir: &Path, name: &str, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = git_dir.join("hooks").join(name);
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run(git_dir, &["config", "core.hooksPath", "hooks"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_push_says_why_and_changes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, origin) = pushed_repo(&temp.path().canonicalize().unwrap());
+        let commit = async |file: &str| {
+            std::fs::write(repo.join(file), file).unwrap();
+            run(&repo, &["add", file]);
+            run(&repo, &["commit", "-qm", file]);
+        };
+        let there = async || git(&origin, &["rev-parse", "main"]).await.unwrap();
+
+        // The remote's own rule, with what it said.
+        commit("a").await;
+        let before = there().await;
+        hook(
+            &origin,
+            "pre-receive",
+            "echo 'GH006: Protected branch update failed.' >&2; exit 1",
+        );
+        let said = push_dir(&repo).await.unwrap_err();
+        assert!(said.starts_with("push_refused; git: "), "{said}");
+        assert!(said.contains("GH006: Protected branch update failed."));
+        assert!(said.contains("[remote rejected]"), "{said}");
+        std::fs::remove_file(origin.join("hooks/pre-receive")).unwrap();
+
+        // A check of this repository.
+        hook(
+            &repo.join(".git"),
+            "pre-push",
+            "echo 'tests failed' >&2; exit 1",
+        );
+        run(&repo, &["config", "core.hooksPath", ".git/hooks"]);
+        let said = push_dir(&repo).await.unwrap_err();
+        assert_eq!(said, "push_hook; git: tests failed");
+        std::fs::remove_file(repo.join(".git/hooks/pre-push")).unwrap();
+        assert_eq!(there().await, before);
+
+        // Someone else pushed first: seen before anything is asked, fetched or not.
+        let other = temp.path().join("other");
+        test_repo(&other);
+        run(&other, &["pull", "-q", origin.to_str().unwrap(), "main"]);
+        run(&other, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+        run(&other, &["push", "-q", origin.to_str().unwrap(), "main"]);
+        let theirs = there().await;
+        for fetched in [false, true] {
+            if fetched {
+                run(&repo, &["fetch", "-q"]);
+            }
+            let said = push_dir(&repo).await.unwrap_err();
+            assert!(said.starts_with("push_behind; git: [rejected]"), "{said}");
+        }
+        assert_eq!(there().await, theirs);
+    }
+
+    #[tokio::test]
+    async fn a_push_sends_the_commit_and_no_uncommitted_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, origin) = pushed_repo(temp.path());
+        std::fs::write(repo.join("f"), "two\n").unwrap();
+        run(&repo, &["commit", "-qam", "two"]);
+        std::fs::write(repo.join("f"), "edited\n").unwrap();
+        std::fs::write(repo.join("staged"), "staged\n").unwrap();
+        run(&repo, &["add", "staged"]);
+        std::fs::write(repo.join("new"), "new\n").unwrap();
+        let status = git(&repo, &["status", "--porcelain"]).await.unwrap();
+        push_dir(&repo).await.unwrap();
+        assert_eq!(
+            git(&origin, &["rev-parse", "main"]).await.unwrap(),
+            git(&repo, &["rev-parse", "HEAD"]).await.unwrap()
+        );
+        assert_eq!(git(&origin, &["show", "main:f"]).await.unwrap(), b"two\n");
+        assert_eq!(
+            git(&origin, &["ls-tree", "--name-only", "main"])
+                .await
+                .unwrap(),
+            b"f\n"
+        );
+        assert_eq!(
+            git(&repo, &["status", "--porcelain"]).await.unwrap(),
+            status
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_finished_pull_request_knows_of_commits_after_it() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let (repo, _) = pushed_repo(&home);
+        // A stand-in for `gh`, found before any real one, which answers from a file.
+        let gh = home.join(".local/bin/gh");
+        std::fs::create_dir_all(gh.parent().unwrap()).unwrap();
+        let text = "#!/bin/sh\n[ \"$1 $2\" = 'pr view' ] || exit 1\ncat \"$HOME/pr.json\"\n";
+        std::fs::write(&gh, text).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let head = async || {
+            let head = git(&repo, &["rev-parse", "HEAD"]).await.unwrap();
+            String::from_utf8(head).unwrap().trim().to_owned()
+        };
+        let new_commits = async |state: &str, last: &str, commits: &[&str]| {
+            let commits: Vec<_> = commits
+                .iter()
+                .map(|oid| serde_json::json!({ "oid": oid }))
+                .collect();
+            let pr = serde_json::json!({ "number": 7, "title": "t", "state": state, "url": "u",
+                "headRefOid": last, "baseRefName": "main", "commits": commits });
+            std::fs::write(home.join("pr.json"), pr.to_string()).unwrap();
+            let status = git_status_dir(repo.to_str().unwrap()).await.unwrap();
+            let pr = serde_json::to_value(status.pr.unwrap()).unwrap();
+            assert_eq!(pr["state"], state);
+            pr["new_commits"].clone()
+        };
+        run(&repo, &["switch", "-qc", "develop"]);
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        let merged = head().await;
+        for state in ["OPEN", "MERGED", "CLOSED"] {
+            assert_eq!(new_commits(state, &merged, &[&merged]).await, false);
+        }
+        // GitHub added one that was never fetched ("Update branch").
+        let unknown = "1".repeat(40);
+        assert_eq!(
+            new_commits("MERGED", &unknown, &[&merged, &unknown]).await,
+            false
+        );
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        for state in ["MERGED", "CLOSED"] {
+            assert_eq!(new_commits(state, &merged, &[&merged]).await, true);
+            let commits = [merged.as_str(), &unknown];
+            assert_eq!(new_commits(state, &unknown, &commits).await, true);
+        }
+        // Squashed into `main`, and the branch then moved on to that.
+        run(&repo, &["switch", "-q", "main"]);
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "squashed"]);
+        run(&repo, &["push", "-q", "origin", "main"]);
+        run(&repo, &["switch", "-q", "develop"]);
+        run(&repo, &["reset", "-q", "--hard", "main"]);
+        assert_eq!(new_commits("MERGED", &merged, &[&merged]).await, false);
     }
 
     #[tokio::test]

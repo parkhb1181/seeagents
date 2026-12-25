@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { CornerDownLeft } from 'lucide-react';
 import { api, ApiError, type TemporaryMessage } from '../api';
 import { useT } from '../i18n';
+import { errorText } from '../lib/apiError';
 import { handleMessageEnter } from '../lib/sendKey';
 import { useSettings } from '../state/app';
 import { IconButton, InlineError } from './common';
@@ -45,7 +46,7 @@ export function TemporaryChat() {
     } catch (e) {
       if (!controller.signal.aborted) {
         const key = e instanceof ApiError ? e.message : '';
-        setError(t(e instanceof ApiError && e.status === 413 ? 'composer.tooLong'
+        setError(key.startsWith('cli_missing;') ? errorText(t, e) : t(e instanceof ApiError && e.status === 413 ? 'composer.tooLong'
           : key === 'temporary_cli_missing' ? 'temporary.missing'
           : key === 'temporary_account' ? 'temporary.account'
           : key === 'temporary_busy' ? 'temporary.busy'

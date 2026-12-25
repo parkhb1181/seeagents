@@ -243,9 +243,7 @@ fn target_enabled(settings: &Settings, target: Target) -> Result<(), String> {
 }
 
 fn binary(target: Target, settings: &Settings) -> Option<PathBuf> {
-    settings
-        .cli_override(target.bin())
-        .or_else(|| platform::find_cli_binary(target.bin()))
+    settings.find_cli(target.bin())
 }
 
 /// Ask this CLI which login its effective settings select. A saved profile entry
@@ -254,7 +252,6 @@ async fn claude_identity(bin: &Path, cwd: &Path) -> Option<String> {
     const LIMIT: usize = 64 * 1024;
     let mut cmd = platform::cli_command(bin);
     cmd.current_dir(cwd)
-        .env("PATH", platform::enriched_path())
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .args(["auth", "status"])
@@ -1294,11 +1291,15 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
             target.name()
         ));
     }
-    let bin =
-        binary(target, &settings).ok_or_else(|| format!("`{}` is not installed", target.bin()))?;
+    let bin = binary(target, &settings).ok_or_else(|| {
+        let named = match target {
+            Target::Agy => "",
+            _ => ", or give its path in SeeAgents under Settings → Sessions · agents",
+        };
+        format!("`{}` was not found. Install it{named}.", target.bin())
+    })?;
     let mut cmd = platform::cli_command(&bin);
     cmd.current_dir(&cwd)
-        .env("PATH", platform::enriched_path())
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .env(DEPTH_ENV, (level + 1).to_string())

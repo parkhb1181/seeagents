@@ -162,15 +162,22 @@ fn has_claude_login(dir: &Path) -> Result<bool, &'static str> {
     }
     Ok(has_file)
 }
+/// The command for a terminal that runs Claude Code in the CLI home `dir`: the one named
+/// in Settings, else the `claude` that terminal finds.
 pub(crate) fn command(dir: &Path, args: &str) -> String {
-    let d = dir.display().to_string();
+    let quoted = |path: &Path| {
+        let inside = if cfg!(windows) { "''" } else { r"'\''" };
+        format!("'{}'", path.display().to_string().replace('\'', inside))
+    };
+    let dir = quoted(dir);
+    let named = crate::settings::current().cli_override("claude");
+    let named = named.as_deref().map(quoted);
     if cfg!(windows) {
-        format!(
-            "$env:{CLAUDE_ENV}='{}'; claude {args}",
-            d.replace('\'', "''")
-        )
+        let claude = named.map_or_else(|| "claude".into(), |path| format!("& {path}"));
+        format!("$env:{CLAUDE_ENV}={dir}; {claude} {args}")
     } else {
-        format!("{CLAUDE_ENV}='{}' claude {args}", d.replace('\'', r"'\''"))
+        let claude = named.as_deref().unwrap_or("claude");
+        format!("{CLAUDE_ENV}={dir} {claude} {args}")
     }
 }
 /// A sign-in folder made by "Add a Claude account": the user signs in with Claude

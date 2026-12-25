@@ -56,6 +56,26 @@ describe('describeError', () => {
     for (const t of [ko, en]) expect(errorText(t, new ApiError(404, 'not found'))).not.toMatch(/not found$/);
   });
 
+  it.each(['ko', 'en', 'ja', 'zh-CN'] as const)('says where the path of a CLI that was not found goes (%s)', lang => {
+    const t: TFn = (k, p) => translate(lang, k, p);
+    for (const [cli, field] of [['claude', 'set.claudePath'], ['codex', 'set.codexPath']] as const) {
+      const said = errorText(t, new ApiError(500, `cli_missing; cli: ${cli}`));
+      for (const part of [cli, t('set.sessions'), t(field), t('nav.settings')]) expect(said).toContain(part);
+      expect(said).not.toContain('cli_missing');
+    }
+    // It has no field there.
+    expect(errorText(t, new ApiError(500, 'cli_missing; cli: agy'))).toBe(t('apiError.cliMissingAgy'));
+    // A schedule keeps the code of its last error.
+    expect(scheduleError(t, 'cli_missing; cli: agy')).toContain(t('apiError.cliMissingAgy'));
+  });
+
+  it.each([['push_behind', 'git.pushBehind'], ['push_refused', 'git.pushRefused'], ['push_hook', 'git.pushHook']] as const)('explains %s, with what Git said', (code, key) => {
+    const git = '[rejected] (fetch first)';
+    const e = new ApiError(409, `${code}; git: ${git}`);
+    expect(describeError(ko, e)).toEqual({ text: translate('ko', key, { git }), detail: `409 ${e.message}` });
+    expect(errorText(ko, new ApiError(409, `${code}; git: `))).toBe(translate('ko', key, { git: '—' }));
+  });
+
   it('feeds schedule errors: known codes by name, others localized', () => {
     expect(scheduleError(ko, new ApiError(400, 'too_many'))).toBe(translate('ko', 'library.err.tooMany'));
     expect(scheduleError(ko, new ApiError(404, 'not found'))).toBe(translate('ko', 'common.failed', { msg: translate('ko', 'apiError.notFound') }));

@@ -663,9 +663,8 @@ fn bad(e: String) -> Response {
 fn refusal(e: String) -> Answer {
     let status = match e.as_str() {
         "not_a_repo" | "not_a_worktree" => StatusCode::NOT_FOUND,
-        "main_worktree" | "worktree_locked" | "worktree_exists" | "setup_not_approved" => {
-            StatusCode::CONFLICT
-        }
+        "main_worktree" | "worktree_locked" | "worktree_exists" | "branch_exists"
+        | "setup_not_approved" => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
     };
     (status, json!({ "error": e }))
@@ -704,10 +703,14 @@ pub struct CreateReq {
     name: String,
     #[serde(default)]
     base: Option<String>,
+    /// The name was made up by the app: a taken one gets a number behind it.
+    #[serde(default)]
+    auto: bool,
 }
 
-/// `POST /api/worktrees` `{cwd, name, base?}`: the new worktree, what was copied
-/// into it, and the setup plan (commands are started separately).
+/// `POST /api/worktrees` `{cwd, name, base?, auto?}`: the new worktree, the folder in it
+/// to start in, what was copied into it, and the setup plan (commands are started
+/// separately).
 pub async fn post_create(Json(r): Json<CreateReq>) -> Response {
     let dir = match folder(&r.cwd) {
         Ok(d) => d,
@@ -717,8 +720,15 @@ pub async fn post_create(Json(r): Json<CreateReq>) -> Response {
 }
 
 async fn created(dir: &Path, r: CreateReq) -> Answer {
-    match crate::worktree::create_with(dir, r.name.trim(), r.base.as_deref()).await {
+    let (name, base) = (r.name.trim(), r.base.as_deref());
+    let made = if r.auto {
+        crate::worktree::create_numbered(dir, name, base).await
+    } else {
+        crate::worktree::create_with(dir, name, base).await
+    };
+    match made {
         Ok(c) => {
+            let (cwd, folder_missing) = crate::worktree::start_folder(dir, &c.path).await;
             let root = c.root.clone();
             let mut setup = tokio::task::spawn_blocking(move || worktree_setup::plan(&root))
                 .await
@@ -734,6 +744,8 @@ async fn created(dir: &Path, r: CreateReq) -> Answer {
             let body = json!({
                 "setup_job": setup_job,
                 "path": c.path,
+                "cwd": cwd,
+                "folder_missing": folder_missing,
                 "branch": c.branch,
                 "copied": c.copied,
                 "skipped": c.skipped,
@@ -862,6 +874,68 @@ mod tests {
         }
         assert_eq!(ignored_only_here(&root, &dir, ".env\0", &[]), [".env"]);
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_worktree_starts_in_the_chosen_folder_under_a_free_name() {
+        use crate::worktree::own_git;
+        if own_git::ran_apart() {
+            return;
+        }
+        let (_temp, repo) = own_git::repo(&[("a.txt", "a")]);
+        let web = repo.join("packages/web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("b.txt"), "b").unwrap();
+        own_git::sh(&repo, &["add", "."]);
+        own_git::sh(&repo, &["commit", "-q", "-m", "web"]);
+        let new = repo.join("packages/new");
+        std::fs::create_dir(&new).unwrap();
+        let make = async |from: &Path, name: &str, auto: bool| {
+            let request = json!({ "cwd": from, "name": name, "auto": auto });
+            created(from, serde_json::from_value(request).unwrap()).await
+        };
+        let trees = repo.with_file_name("app.worktrees");
+
+        // Where it was asked for, inside the new checkout.
+        let (status, body) = make(&web, "one", false).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["path"], json!(trees.join("one")));
+        assert_eq!(body["cwd"], json!(trees.join("one/packages/web")));
+        assert_eq!(body["folder_missing"], json!(null));
+        // Never committed, so it is not in there: the top, and it says so.
+        let (_, body) = make(&new, "two", false).await;
+        assert_eq!(body["cwd"], json!(trees.join("two")));
+        assert_eq!(body["folder_missing"], "packages/new");
+        let (_, body) = make(&repo, "three", false).await;
+        assert_eq!(body["cwd"], json!(trees.join("three")));
+        assert_eq!(body["folder_missing"], json!(null));
+
+        // Only the folder is gone: the branch still has the name.
+        for branch in ["one", "seeagents/readme"] {
+            own_git::sh(&repo, &["branch", "--force", "kept"]);
+            if branch != "one" {
+                own_git::sh(&repo, &["branch", branch]);
+            }
+        }
+        remove(&repo, &trees.join("one"), true, false)
+            .await
+            .unwrap();
+        // Typed: refused in words the app knows, and nothing else is made.
+        // A name inside a taken one, or around it, cannot be a branch either.
+        for taken in ["one", "one/more", "seeagents"] {
+            let refused = make(&repo, taken, false).await;
+            let said = json!({ "error": "branch_exists" });
+            assert_eq!(refused, (StatusCode::CONFLICT, said), "{taken}");
+        }
+        assert!(!trees.join("one").exists());
+        // Made up from the message: the next free one.
+        for free in ["seeagents/readme-2", "seeagents/readme-3"] {
+            let (status, body) = make(&repo, "seeagents/readme", true).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["branch"], free);
+        }
+        let (_, body) = make(&repo, "not a name", true).await;
+        assert_eq!(body["error"], "bad_worktree_name");
     }
 
     #[tokio::test]

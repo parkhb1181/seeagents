@@ -224,6 +224,120 @@ it.each(['before', 'during', 'empty'])('checks the draft around worktree creatio
   expect(view.root.findByType('textarea').props.value).toBe(change === 'during' ? 'second' : '');
 });
 
+const page = () => JSON.stringify(view.toJSON());
+const pressStart = () => act(async () => view.root.findByProps({ 'data-start': true }).props.onClick());
+
+it('says in words why no worktree can be made', async () => {
+  vi.spyOn(api, 'getWorktrees').mockRejectedValue(new ApiError(404, 'not_a_repo'));
+  saveValue('options:draft:norepo', { useWorktree: true, branch: 'topic' });
+  await openDraft('draft:norepo');
+  expect(page()).toContain(translate('en', 'library.err.notRepo'));
+  expect(page()).not.toContain('not_a_repo');
+  await act(async () => view.unmount());
+
+  const setup = { sources: [], copy: [], run: [], trusted: false, error: null };
+  vi.mocked(api.getWorktrees).mockResolvedValue({ root: '/w', base: null, branches: [], worktrees: [], setup });
+  const create = vi.spyOn(api, 'createWorktree').mockRejectedValue(new ApiError(409, 'branch_exists'));
+  // A typed name is the user's: only a made-up one may get a number.
+  for (const [branch, asked] of [['topic', ['topic', false]], ['', ['seeagents/readme', true]]] as const) {
+    const id = 'draft:taken-' + branch;
+    saveDraft(id, 'README 고쳐 줘', []);
+    saveValue('options:' + id, { useWorktree: true, branch });
+    await openDraft(id);
+    await pressStart();
+    expect(create).toHaveBeenLastCalledWith('/w', asked[0], 'HEAD', asked[1]);
+    expect(page()).toContain(translate('en', 'library.err.branchExists'));
+    expect(page()).not.toContain('branch_exists');
+    if (!branch) break;
+    await act(async () => view.unmount());
+  }
+  vi.mocked(api.newSession).mockRejectedValue(new ApiError(400, 'cli_missing; cli: codex'));
+  await act(async () => view.root.findAllByProps({ type: 'checkbox' }).at(-1)!.props.onChange({ target: { checked: false } }));
+  await pressStart();
+  expect(page()).toContain('codex executable');
+  expect(page()).not.toContain('cli_missing');
+});
+
+it.each([['packages/web', null], [null, 'packages/new']])('starts in the chosen folder of a new worktree (%s), or says it is not there (%s)', async (inside, missing) => {
+  const id = 'draft:folder-' + inside;
+  saveDraft(id, 'first', []);
+  saveValue('options:' + id, { useWorktree: true, branch: 'topic' });
+  const setup = { sources: [], copy: [], run: [], trusted: false, error: null };
+  vi.spyOn(api, 'getWorktrees').mockResolvedValue({ root: '/w', base: null, branches: [], worktrees: [], setup });
+  const cwd = inside ? '/topic/' + inside : '/topic';
+  vi.spyOn(api, 'createWorktree').mockResolvedValue({ path: '/topic', cwd, folder_missing: missing, branch: 'topic', copied: [], skipped: [], setup });
+  await openDraft(id);
+  await pressStart();
+  if (missing) {
+    // Told before anything runs there.
+    expect(api.newSession).not.toHaveBeenCalled();
+    expect(page()).toContain(translate('en', 'worktrees.folderMissing', { folder: missing }));
+    await pressStart();
+  }
+  expect(api.newSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd }));
+});
+
+const files = (n: number, type = 'text/plain') => Array.from({ length: n }, (_, i) => new File(['x'], `note-${i}.txt`, { type }));
+const paste = (list: File[]) => act(async () => view.root.findByType('section').props.onPaste({ clipboardData: { files: list }, preventDefault: vi.fn() }));
+const drop = async (list: File[]) => {
+  const e = { dataTransfer: { types: ['Files'], files: list, items: list.map(file => ({ kind: 'file', getAsFile: () => file })) }, currentTarget: { contains: () => true }, target: {}, preventDefault: vi.fn() };
+  await act(async () => view.root.findByType('section').props.onDrop(e));
+  return e.preventDefault;
+};
+const pickFiles = (list: File[]) => act(async () => view.root.findByProps({ type: 'file' }).props.onChange({ target: { files: list, value: '' } }));
+
+it('sends pasted, dropped and picked files with the first message', async () => {
+  const id = 'draft:files';
+  const attach = vi.spyOn(api, 'attachFile').mockImplementation(async file => ({ path: `/a/attachments/${file.name}` }));
+  await openDraft(id);
+  await act(async () => view.root.findByType('textarea').props.onChange({ target: { value: 'look' } }));
+  await paste(files(1));
+  // The page itself does not open what is dropped.
+  expect(await drop(files(1))).toHaveBeenCalled();
+  await pickFiles(files(6));
+  expect(attach).toHaveBeenCalledTimes(6);
+  expect(page()).toContain(translate('en', 'composer.imagesSkipped', { n: 2 }));
+  expect(readDraft(id)).toMatchObject({ text: 'look', images: Array(6).fill({}) });
+  await pressStart();
+  const sent = vi.mocked(api.newSession).mock.lastCall![0].prompt!;
+  expect(sent.startsWith('look\n\n')).toBe(true);
+  expect(sent.match(/\[Attached image: \/a\/attachments\/note-/g)).toHaveLength(6);
+  expect(readDraft(id)).toBeUndefined();
+});
+
+it('waits for a file on its way, and tells one that failed', async () => {
+  const id = 'draft:slow-file';
+  let finish!: (path: string) => void, refuse!: (e: unknown) => void;
+  vi.spyOn(api, 'attachFile').mockImplementation(() => new Promise((yes, no) => { finish = path => yes({ path }); refuse = no; }));
+  await openDraft(id);
+  await paste(files(1));
+  await pressStart();
+  expect(api.newSession).not.toHaveBeenCalled();
+  await act(async () => view.root.findByType('textarea').props.onChange({ target: { value: 'typed meanwhile' } }));
+  await act(async () => finish('/a/attachments/one'));
+  expect(readDraft(id)).toMatchObject({ text: 'typed meanwhile', images: [{ path: '/a/attachments/one' }] });
+  await paste(files(1));
+  await act(async () => refuse(new ApiError(500, 'HTTP 500')));
+  expect(view.root.findByType(DraftAttachments).props.images).toHaveLength(1);
+  expect(page()).toContain('Could not attach file');
+  // Arriving after the form was closed, it does not bring the draft back.
+  await paste(files(1));
+  await act(async () => view.unmount());
+  saveDraft(id, '', []);
+  await act(async () => finish('/a/attachments/late'));
+  expect(readDraft(id)).toBeUndefined();
+  await openDraft(id);
+});
+
+it('says that a terminal takes no files instead of dropping them', async () => {
+  const attach = vi.spyOn(api, 'attachFile');
+  await openDraft('draft:terminal-files');
+  await act(async () => view.root.findAllByProps({ type: 'checkbox' })[0].props.onChange({ target: { checked: true } }));
+  expect(await drop(files(1))).toHaveBeenCalled();
+  expect(attach).not.toHaveBeenCalled();
+  expect(page()).toContain('A terminal cannot take attached files');
+});
+
 it('can start a desktop draft when storage is full', async () => {
   await openDraft('draft:full');
   vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('full'); });

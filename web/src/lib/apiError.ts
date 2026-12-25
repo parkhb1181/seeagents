@@ -112,6 +112,19 @@ function statusKey(status: number, message: string, body: unknown): TKey {
   return 'apiError.badRequest';
 }
 
+/** Where the path of an agent's program can be given in Settings, as its labels read there. */
+export const cliPathPlace = (t: TFn, cli: 'claude' | 'codex') =>
+  ({ section: t('set.sessions'), field: t(cli === 'claude' ? 'set.claudePath' : 'set.codexPath') });
+
+/** The agent's program was not found on the computer: `cli_missing; cli: <name>`. */
+export function cliMissingText(t: TFn, cli: string): string {
+  if (cli !== 'claude' && cli !== 'codex') return t('apiError.cliMissingAgy');
+  return t('apiError.cliMissing', { cli, ...cliPathPlace(t, cli) });
+}
+
+/** A push that Git or the remote refused: `<code>; git: <what they said>`. */
+const PUSH: Record<string, TKey> = { push_behind: 'git.pushBehind', push_refused: 'git.pushRefused', push_hook: 'git.pushHook' };
+
 /**
  * Turn a failed request into words for the UI. HTTP statuses, error codes and network
  * failures become a localized sentence, with the raw status and message kept in `detail`;
@@ -130,6 +143,10 @@ export function describeError(t: TFn, e: unknown): ErrorDescription {
   // The session's folder was moved or deleted: `folder_missing; folder: <path>`.
   const [, folder] = /^folder_missing; folder: ([\s\S]*)$/.exec(message) ?? [];
   if (folder !== undefined) return { text: t('apiError.folderMissing', { folder }), detail: status == null ? message : `${status} ${message}` };
+  const [, cli] = /^cli_missing; cli: (\w+)$/.exec(message) ?? [];
+  if (cli) return { text: cliMissingText(t, cli), detail: status == null ? message : `${status} ${message}` };
+  const [, refused, git] = /^(push_\w+); git: ([\s\S]*)$/.exec(message) ?? [];
+  if (PUSH[refused]) return { text: t(PUSH[refused], { git: git.trim() || '—' }), detail: status == null ? message : `${status} ${message}` };
   const known = KNOWN[message.trim()];
   if (known) return { text: t(known), detail: status == null ? message : `${status} ${message}` };
   if (isAttachmentMissing(e)) {

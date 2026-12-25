@@ -123,7 +123,7 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       setError(target?.after && message.includes('conversation_unsupported') ? t('chapter.forkUnsupported')
-        : message === 'session_busy' || message.startsWith('folder_missing;') ? errorText(t, e) : message);
+        : message === 'session_busy' || /^(folder|cli)_missing;/.test(message) ? errorText(t, e) : message);
     }
     finally { setPending(false); }
   };

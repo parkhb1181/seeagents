@@ -881,6 +881,12 @@ impl Settings {
         Some(expand_home(raw)).filter(|p| p.is_file())
     }
 
+    /// The one search for a provider's CLI: the path set here, else where it is installed.
+    pub fn find_cli(&self, name: &str) -> Option<PathBuf> {
+        self.cli_override(name)
+            .or_else(|| crate::platform::find_cli_binary(name))
+    }
+
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }

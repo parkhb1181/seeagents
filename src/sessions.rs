@@ -2144,9 +2144,12 @@ fn cli_name(provider: ProviderKind) -> &'static str {
 
 /// `sessions.claudePath` / `sessions.codexPath` when set (and present), else auto-discovery.
 pub(crate) fn find_cli_binary(name: &str) -> Option<PathBuf> {
-    crate::settings::current()
-        .cli_override(name)
-        .or_else(|| crate::platform::find_cli_binary(name))
+    crate::settings::current().find_cli(name)
+}
+
+/// [`find_cli_binary`], or the error the app has words for (`apiError.cliMissing`).
+fn need_cli(name: &str) -> Result<PathBuf, String> {
+    find_cli_binary(name).ok_or_else(|| format!("cli_missing; cli: {name}"))
 }
 
 fn enriched_path() -> String {
@@ -2183,14 +2186,12 @@ fn format_cli_error(
 
 async fn try_codex_queue_fallback(
     bin: &Path,
-    path_env: &str,
     cwd: Option<&str>,
     resume_id: &str,
     prompt: &str,
 ) -> Result<String, String> {
     let mut qcmd = crate::platform::cli_command(bin);
-    qcmd.env("PATH", path_env)
-        .env("LANG", "en_US.UTF-8")
+    qcmd.env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -2250,7 +2251,7 @@ async fn send_to_live_session(
         .to_owned();
     match req.provider {
         ProviderKind::Codex => {
-            let bin = find_cli_binary("codex").ok_or("codex is not installed")?;
+            let bin = need_cli("codex")?;
             // The thread is named by id; a folder is only a hint, and never one that is
             // redacted, empty or gone (the queue would fail to start there).
             let cwd = req
@@ -2258,7 +2259,7 @@ async fn send_to_live_session(
                 .as_deref()
                 .map(str::trim)
                 .filter(|c| !c.contains(crate::board::redact::MASK) && Path::new(c).is_dir());
-            try_codex_queue_fallback(&bin, &enriched_path(), cwd, &id, prompt).await?;
+            try_codex_queue_fallback(&bin, cwd, &id, prompt).await?;
             Ok(SendSessionPromptResp {
                 ok: true,
                 mode: "live_queued".into(),
@@ -2557,8 +2558,7 @@ async fn finish_pipe(
 
 fn codex_exec_command(bin: &Path, cwd: Option<&Path>) -> tokio::process::Command {
     let mut cmd = crate::platform::cli_command(bin);
-    cmd.env("PATH", enriched_path())
-        .env("LANG", "en_US.UTF-8")
+    cmd.env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -2605,20 +2605,16 @@ async fn queue_codex(
         return Err(LOCAL_SESSION_REQUIRED.into());
     }
     check_wanted()?;
-    try_codex_queue_fallback(
-        bin,
-        &enriched_path(),
-        cwd.and_then(Path::to_str),
-        id,
-        prompt,
-    )
-    .await
-    .map_err(|e| StartFailed {
-        message: format!("CODEX_ACTIVE_WRITER: The thread is in use and queueing failed ({e})."),
-        // It may have queued the message before it hung: not to be sent again by itself.
-        uncertain: e == QUEUE_TIMED_OUT,
-        stopped: false,
-    })?;
+    try_codex_queue_fallback(bin, cwd.and_then(Path::to_str), id, prompt)
+        .await
+        .map_err(|e| StartFailed {
+            message: format!(
+                "CODEX_ACTIVE_WRITER: The thread is in use and queueing failed ({e})."
+            ),
+            // It may have queued the message before it hung: not to be sent again by itself.
+            uncertain: e == QUEUE_TIMED_OUT,
+            stopped: false,
+        })?;
     Ok(codex_delivery("native_cli_queued"))
 }
 
@@ -2958,8 +2954,7 @@ pub async fn native_terminal(provider: ProviderKind, id: &str) -> Result<Value, 
                         );
                     }
                 }
-                let bin =
-                    find_cli_binary(cli_name(provider)).ok_or("Provider CLI is not installed")?;
+                let bin = need_cli(cli_name(provider))?;
                 let native = crate::platform::cli_command(&bin);
                 let native = native.as_std();
                 let mut cmd = portable_pty::CommandBuilder::new(native.get_program());
@@ -2977,7 +2972,6 @@ pub async fn native_terminal(provider: ProviderKind, id: &str) -> Result<Value, 
                         cmd.env_remove(k);
                     }
                 }
-                cmd.env("PATH", enriched_path());
                 crate::terminal::terminal_env(&mut cmd);
                 // As a message from chat would run (`send_verified`).
                 let picks = session_picks(provider, &id, &legacy);
@@ -3047,7 +3041,7 @@ pub async fn codex_goal(id: &str, command: GoalCommand) -> Result<Value, String>
     if !matches!(command, GoalCommand::Get) && crate::terminal::native_open("codex", &recorded) {
         return Err("End this session's native CLI before changing its goal in chat".into());
     }
-    let bin = find_cli_binary("codex").ok_or("Codex CLI not found")?;
+    let bin = need_cli("codex")?;
     let cwd = resume_directory(ProviderKind::Codex, id, None).await?;
     owned::codex::goal(&bin, &recorded, cwd.as_deref(), &command).await
 }
@@ -3339,23 +3333,14 @@ async fn send_prompt_inner(
         args.extend(perm::codex_args(&picks, true));
         return legacy_codex_resume(&bin, cwd, resume_id, &prompt, args).await;
     }
-    if crate::provider_login::selection(req.provider)?.is_some() {
-        return Err("The selected account requires its local CLI.".into());
-    }
-    if req.provider == ProviderKind::Codex && crate::gpt_accounts::customized()? {
-        return Err("The selected GPT account requires a local Codex CLI.".into());
-    }
-    if req.fork {
-        return Err("Forking a session requires a CLI that supports it.".into());
-    }
-
-    // Nobody is there to paste it: a schedule must not take over the clipboard.
-    if WANTED.try_with(|_| ()).is_ok() {
-        return Err(format!(
-            "{} needs its CLI for a scheduled message",
-            req.provider.display_name()
-        )
-        .into());
+    // An account chosen for it, or a fork, needs the CLI. And nobody is there to paste a
+    // scheduled message: that must not take over the clipboard.
+    if crate::provider_login::selection(req.provider)?.is_some()
+        || (req.provider == ProviderKind::Codex && crate::gpt_accounts::customized()?)
+        || req.fork
+        || WANTED.try_with(|_| ()).is_ok()
+    {
+        return Err(format!("cli_missing; cli: {}", cli_name(req.provider)).into());
     }
     // Fallback when the CLI is missing (Antigravity without `agy`): copy to clipboard & focus app ONLY.
     // Never auto-paste or press Enter into an unverified conversation window (prevents context pollution).
@@ -3487,9 +3472,7 @@ pub(crate) async fn try_start_session(
         GoalCommand::for_new_session(&prompt)?;
     }
     let mut dir = session_directory(req.cwd.as_deref())?;
-    let bin_name = cli_name(req.provider);
-    let bin = find_cli_binary(bin_name)
-        .ok_or_else(|| format!("'{bin_name}' CLI binary not found on this machine"))?;
+    let bin = need_cli(cli_name(req.provider))?;
 
     let worktree = req
         .worktree
@@ -3497,7 +3480,8 @@ pub(crate) async fn try_start_session(
         .map(str::trim)
         .filter(|n| !n.is_empty());
     if let Some(name) = worktree {
-        dir = crate::worktree::create(&dir, name, req.worktree_base.as_deref()).await?;
+        let top = crate::worktree::create(&dir, name, req.worktree_base.as_deref()).await?;
+        (dir, _) = crate::worktree::start_folder(&dir, &top).await;
     }
     let created = worktree.map(|_| dir.clone());
     start_session_in(req, &bin, dir, &prompt).await.map_err(|mut e| {
@@ -3565,9 +3549,7 @@ pub(crate) async fn start_handoff(
 ) -> Result<String, StartFailed> {
     handoff_target_enabled(&crate::settings::current(), provider)?;
     let _login = crate::provider_login::reading(provider).await;
-    let cli = cli_name(provider);
-    // `find_cli_binary` honours `sessions.<cli>Path` before discovery.
-    let bin = find_cli_binary(cli).ok_or_else(|| format!("'{cli}' CLI not found"))?;
+    let bin = need_cli(cli_name(provider))?;
     let picks = perm::Picks::new();
     let checkpoint =
         crate::checkpoint::begin((provider != ProviderKind::Codex).then_some(cwd), prompt).await;

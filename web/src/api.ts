@@ -538,8 +538,9 @@ export const api = {
   // ── worktrees (src/worktree_manage.rs) ──
   getWorktrees: (cwd: string, base?: string) =>
     request<WorktreeListing>(`/api/worktrees?cwd=${enc(cwd)}${base ? `&base=${enc(base)}` : ''}`),
-  createWorktree: (cwd: string, name: string, base?: string) =>
-    postLong<WorktreeCreated>('/api/worktrees', { cwd, name, ...(base ? { base } : {}) }),
+  /** `auto`: the name was made up here, so a taken one gets a number behind it. */
+  createWorktree: (cwd: string, name: string, base?: string, auto?: boolean) =>
+    postLong<WorktreeCreated>('/api/worktrees', { cwd, name, ...(base ? { base } : {}), ...(auto ? { auto } : {}) }),
   /** 409 `worktree_unsafe` (with `changed`, `unpushed`, `ignored`, `submodules`) unless `force`. */
   removeWorktree: (cwd: string, path: string, force: boolean, deleteBranch: boolean) =>
     postLong<{ ok: boolean; branch_deleted: boolean; branch_note: string | null }>('/api/worktrees/remove', {

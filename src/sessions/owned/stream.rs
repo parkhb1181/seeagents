@@ -28,7 +28,7 @@ use super::registry::{self, Record, Role};
 use super::{clear_error, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
 use crate::sessions::perm;
-use crate::sessions::{StartFailed, enriched_path, run_tracker};
+use crate::sessions::{StartFailed, run_tracker};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -836,7 +836,6 @@ pub(crate) fn can_suggest(bin: &Path) -> bool {
 async fn knows_suggestions(bin: &Path) -> bool {
     let mut cmd = crate::platform::cli_command(bin);
     cmd.arg("--help")
-        .env("PATH", enriched_path())
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -1484,8 +1483,7 @@ async fn spawn(
     for k in stripped_env(cli, env) {
         cmd.env_remove(k);
     }
-    cmd.env("PATH", enriched_path())
-        .env("LANG", "en_US.UTF-8")
+    cmd.env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

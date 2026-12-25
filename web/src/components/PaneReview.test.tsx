@@ -107,6 +107,43 @@ it('keeps the pull request text until it is opened', async () => {
   expect(fields('PR description')[0].props.value).toBe('');
 });
 
+const buttons = (label: string) => view.root.findAll(n => n.type === 'button' && text(n).trim() === label);
+const LEFT = 'uncommitted changes stay on this computer';
+
+it('pushes a commit while other changes are left, and says that they stay', async () => {
+  const to = { branch: 'topic', commit: 'a'.repeat(40), remote: 'origin', url: 'https://example.invalid/r.git', target: 'refs/heads/topic' };
+  vi.spyOn(api, 'gitPushTarget').mockResolvedValue(to);
+  const push = vi.spyOn(api, 'gitPush').mockResolvedValue({ ok: true });
+  await open();
+  expect(buttons('Push and open a PR')).toHaveLength(1);
+  await press('Push');
+  expect(text(view.root as never)).toContain(LEFT);
+  expect(buttons('Push').at(-1)!.props.disabled).toBeFalsy();
+  await act(async () => buttons('Push').at(-1)!.props.onClick());
+  expect(push).toHaveBeenCalledExactlyOnceWith(one.provider, one.id, to);
+  // Nothing left over: nothing to say about it.
+  load.mockResolvedValue({ ...DIRTY, diff: '', files: [] });
+  await toggle();
+  await toggle();
+  await press('Push');
+  expect(text(view.root as never)).toContain('https://example.invalid/r.git');
+  expect(text(view.root as never)).not.toContain(LEFT);
+});
+
+it.each(['MERGED', 'CLOSED', 'OPEN'])('offers another pull request only for commits after a finished one (%s)', async state => {
+  const pr = { number: 7, title: 'x', state, url: 'https://example.invalid/pull/7', checks: [], new_commits: false };
+  const git = { branch: 'topic', gh: true, ahead: 0, behind: 0 };
+  vi.mocked(api.getGit).mockResolvedValue({ ...git, pr });
+  await open();
+  expect(buttons('Push and open a PR')).toHaveLength(0);
+  if (state === 'OPEN') return;
+  vi.mocked(api.getGit).mockResolvedValue({ ...git, pr: { ...pr, new_commits: true } });
+  await toggle();
+  await toggle();
+  expect(buttons('Push and open a PR')).toHaveLength(1);
+  expect(text(view.root as never)).toContain('#7');
+});
+
 const pressable = (label: string) => !view.root.findAll(n => n.type === 'button' && text(n).trim() === label)[0].props.disabled;
 const shown = () => text(view.root as never);
 const commit = () => {

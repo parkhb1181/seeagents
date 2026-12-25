@@ -26,7 +26,7 @@ use super::registry::{self, Record, Role};
 use super::{clear_error, key, live, set_busy, set_error, terminate};
 use crate::approvals::{Decision, Question, QuestionOption, Reply};
 use crate::models::ProviderKind;
-use crate::sessions::{enriched_path, run_tracker};
+use crate::sessions::run_tracker;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1410,9 +1410,8 @@ async fn spawn(
 ) -> Result<(Arc<Peer>, u32, String), String> {
     let mut cmd = crate::platform::cli_command(bin);
     crate::provider_login::configure(&mut cmd, AGY).await?;
-    cmd.env("PATH", enriched_path())
-        // Orca (stablyai/orca, MIT): antigravity-acp-launch-spec.ts.
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+    // Orca (stablyai/orca, MIT): antigravity-acp-launch-spec.ts.
+    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .args(acp_args(skip_permissions))

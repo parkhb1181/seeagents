@@ -385,6 +385,10 @@ export interface WorktreeListing {
 export interface WorktreeCreated {
   setup_job?: WorktreeSetupJob | null;
   path: string;
+  /** The folder in it to start in: the one it was made from, or its top. */
+  cwd?: string;
+  /** That folder's path in the repository when it is not in the new worktree. */
+  folder_missing?: string | null;
   branch: string;
   copied: string[];
   skipped: { path: string; reason: string }[];

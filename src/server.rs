@@ -2591,7 +2591,7 @@ async fn post_claude_login() -> impl IntoResponse {
         }
     };
     let command = crate::profiles::command(&dir, "auth login");
-    let cli_found = crate::platform::find_cli_binary("claude").is_some();
+    let cli_found = sessions::find_cli_binary("claude").is_some();
     let opened = cli_found && crate::platform::open_terminal(&command);
     Json(serde_json::json!({
         "id": id,
@@ -5369,6 +5369,28 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_claude_sign_in_uses_the_cli_named_in_settings() {
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        // Only named, never run: tests open no terminal.
+        let bin = dirs::home_dir().unwrap().join("it's mine");
+        std::fs::write(&bin, "").unwrap();
+        let mut settings = crate::Settings::default();
+        settings.sessions.claude_path = Some(bin.to_string_lossy().into_owned());
+        settings::set_current(settings);
+        let (status, body) = answered(post_claude_login().await.into_response()).await;
+        assert_eq!((status, &body["cli_found"]), (200, &json!(true)));
+        let command = body["command"].as_str().unwrap();
+        let quoted = bin.display().to_string().replace('\'', r"'\''");
+        assert!(
+            command.ends_with(&format!(" '{quoted}' auth login")),
+            "{command}"
+        );
     }
 
     #[cfg(unix)]

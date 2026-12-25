@@ -2948,8 +2948,7 @@ pub async fn native_terminal(provider: ProviderKind, id: &str) -> Result<Value, 
                     }
                 }
                 cmd.env("PATH", enriched_path());
-                cmd.env("TERM", "xterm-256color");
-                cmd.env("COLORTERM", "truecolor");
+                crate::terminal::terminal_env(&mut cmd);
                 // As a message from chat would run (`send_verified`).
                 let picks = session_picks(provider, &id, &legacy);
                 match provider {

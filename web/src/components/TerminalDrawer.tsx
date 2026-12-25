@@ -3,6 +3,7 @@ import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import { ChevronDown, X } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
+import { errorText } from '../lib/apiError';
 import { sessionTermId } from '../lib/terminals';
 import type { PaneRef } from '../types';
 import { Skeleton } from './ui';
@@ -56,9 +57,9 @@ export function TerminalDrawer({ pane, launchNative, native, queued, onNativeSen
         if (r.term) termId.current = r.term;
         if (r.term && endedEarly.current) void api.closeTerminal(r.term).catch(() => undefined);
         return r;
-      }).catch(error => { setConnectError(error instanceof Error ? error.message : String(error)); throw error; });
+      }).catch(error => { setConnectError(errorText(t, error)); throw error; });
     },
-    [pane.provider, pane.id, launchNative, attachedNative],
+    [pane.provider, pane.id, launchNative, attachedNative, t],
   );
   useEffect(() => { if (native && attachedNative === false) onNativeGone(); }, [native, attachedNative]);
   useEffect(() => {

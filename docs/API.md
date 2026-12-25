@@ -179,7 +179,7 @@ settings that did not take effect; sending them again tries again.
 | `sendKey` | `enter` (default) `shiftEnter` `modEnter` | Desktop windows follow saved changes unless a local edit is pending. The shortcut also sends a nonempty first message from any field of the new-session dialog. IME composition never submits. `modEnter` uses Cmd+Enter on macOS and Ctrl+Enter elsewhere. Alt+Enter always inserts a newline. |
 | `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 16 session `{provider,id}` or terminal `{provider:"terminal",id,cwd}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
 | `layout.rows`, `sizes`, `heights` | arrays of positive integers, omitted when empty | `rows` gives the number of panes per column and sums to the pane count (default one per column). `sizes` has one width per column and `heights` one height per pane. Weights are 1–10000 and default to equal. |
-| `launchAtLogin` | bool | under the desktop app, the app sets the OS login item (macOS and Windows); a standalone server applies it on macOS only (LaunchAgent) |
+| `launchAtLogin` | bool | under the desktop app, the app sets the OS login item (macOS and Windows) and, at its next start after it was moved, writes the new path (on macOS only from an Applications folder). An item turned off in Task Manager stays off until this setting is turned on again; a standalone server applies it on macOS only (LaunchAgent) |
 | `providers.*` | bool | filters board providers. Discovery does not look for logins of a provider that is off. Bulk refresh skips disabled providers and accounts. Refresh by account ID answers `409 provider_disabled` for a provider that is off. |
 | `credentialVault` | bool | When off, discovery and Claude profile checks skip the OS credential store. File-based logins still work. On macOS, a Claude profile with a matching saved email and no credentials file reports `credential_vault_disabled`. A session already bound to that email can resume in its original CLI home. New sessions and handoffs that require an unchecked profile return `400 credential_vault_disabled`. |
 | `autoDelegate`, `phoneApprovals` | bool | manages the cross-agent delegation skill and the Claude Code phone approval hook, respectively |
@@ -575,7 +575,12 @@ binary frames. Disconnecting the socket leaves the shell alive; closing the tab,
 the shell, or shutting down the server ends it. A collapsed drawer reconnects through
 the session’s `/terminal` route. Collapsing immediately returns an unsent queued
 command to the queue for retry or removal. Only a direct command stays on offer
-when the drawer reconnects. Terminal routes are desktop/local only.
+when the drawer reconnects. Up to 64 terminals run at once, hidden ones included. With 64
+running, a socket that would start another closes with code `4001`, and `/native-terminal` returns
+`409 cli_unavailable` with `too many terminals open` as its `message`. Code `4000` means the
+page fell behind the output: attach again for the recent output. On macOS and Linux, a shell or
+CLI gets `LANG=en_US.UTF-8` when `LC_ALL`, `LC_CTYPE` and `LANG` are all unset or empty.
+Terminal routes are desktop/local only.
 
 ## Accounts and quota advisor
 

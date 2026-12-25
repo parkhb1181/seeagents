@@ -1045,6 +1045,7 @@
     "collapse": "Hide terminal and keep shell running",
     "end": "End shell",
     "toggle": "Show or hide the current folder’s terminal",
+    "tooMany": "Too many terminals are running. Hidden ones keep running too: show one you no longer need, end it with ×, then open this one again.",
     "endFailed": "Couldn’t end the shell. Try again. {msg}"
   },
   "tabs": {

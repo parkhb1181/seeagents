@@ -2,6 +2,7 @@ import { Button } from './common';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
 import { APK_HOST, APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel } from '../lib/phone';
+import { phonePairingError } from '../lib/pairing';
 import { useBoard } from '../state/app';
 import { clearPhoneSnapshots } from '../lib/phoneCache';
 import { Mark, StateCard } from './ui';
@@ -55,7 +56,7 @@ function PairScreen({
   replacing: ReturnType<typeof loadCreds>;
 }) {
   const { t } = useT();
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Error | null>(null);
   // Already paired: a link alone never switches this phone to another computer.
   const [confirmed, setConfirmed] = useState(replacing === null);
   const started = useRef(false);
@@ -68,7 +69,7 @@ function PairScreen({
         history.replaceState(null, '', '/');
         location.reload();
       },
-      (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
+      (e: unknown) => setError(e instanceof Error ? e : new Error(String(e))),
     );
   }, [offer, confirmed]);
   if (!confirmed) {
@@ -97,7 +98,7 @@ function PairScreen({
     <div className="phone-gate">
       <Mark size={48} />
       {error ? (
-        <StateCard tone="error" title={t('phoneApp.pairFailed')} body={t('phoneApp.pairFailedBody', { msg: error })} />
+        <StateCard tone="error" title={t('phoneApp.pairFailed')} body={phonePairingError(t, error)} />
       ) : (
         <StateCard title={t('phoneApp.pairing')} body={t('phoneApp.pairingBody')} />
       )}

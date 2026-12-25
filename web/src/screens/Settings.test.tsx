@@ -59,6 +59,31 @@ it('keeps thresholds being edited when another window changes them', async () =>
   expect(field().value).toBe('40, 5');
 });
 
+// Escape that cancels a conversion in an input method, as browsers report it.
+const composing = [{ isComposing: true, keyCode: 27 }, { isComposing: false, keyCode: 229 }];
+
+it('stays open while Escape cancels a conversion', async () => {
+  await act(async () => { view = create(<Settings />); });
+  const escape = (how: object) => act(async () => {
+    window.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }, how));
+  });
+  for (const how of composing) await escape(how);
+  expect(location.hash).toBe('#/settings');
+  await escape({ isComposing: false, keyCode: 27 });
+  expect(location.hash).toBe('#/');
+});
+
+it('keeps the text of a field while Escape cancels a conversion', async () => {
+  await act(async () => { view = create(<TextRow row={{ kind: 'text', label: 'Folder', value: 'a', set: vi.fn() }} />); });
+  await type('mine');
+  const escape = (nativeEvent: object) => act(async () =>
+    field().onKeyDown({ key: 'Escape', nativeEvent, preventDefault: vi.fn(), stopPropagation: vi.fn() }));
+  for (const how of composing) await escape(how);
+  expect(field().value).toBe('mine');
+  await escape({ isComposing: false, keyCode: 27 });
+  expect(field().value).toBe('a');
+});
+
 it('offers a switch for renewal and forecast notices, and none that cannot be turned on', async () => {
   await act(async () => { view = create(<Settings />); });
   const open = (label: string) => act(async () => view.root.findAllByType('button').find(b => b.children.includes(label))!.props.onClick());

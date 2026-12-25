@@ -40,6 +40,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Settings no longer shows the usage statistics switch, which could not be turned on. SeeAgents sends no usage statistics.
 
 ### Fixed
+- Launch at login works again after the app was moved: at its next start it writes the new path (on macOS from an Applications folder). An item turned off in Task Manager stays off.
+- In Settings, Escape that cancels a conversion while typing Japanese or Chinese no longer closes the screen.
 - When indexing finishes, search updates snippets and counts, removes stale results and adds new matches below the remaining results in their original order.
 - Board refreshes keep a stable set of cached transcripts even when more than 2,048 sessions are recent. While nothing runs, waits or is on screen, the tray and notices have the board rebuilt every 10 seconds instead of 2, and still report a turn that began with your message and ended in between.
 - On macOS, Claude sign-in stops waiting when Credential store access is off. Existing sessions can still resume in their original profile when the saved email matches.
@@ -50,7 +52,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Notifications about limits, Banked Resets, renewals and Codex reset forecasts are in the app language.
 - New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. New session checks for changes from other tabs before creating a worktree and again before sending.
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
-- Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps the CLI running and returns unsent queued commands to the queue for retry or removal. × ends the CLI. The drawer’s shell also reconnects after its session moved to another folder.
+- Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps the CLI running and returns unsent queued commands to the queue for retry or removal. × ends the CLI. The drawer’s shell also reconnects after its session moved to another folder. Up to 64 terminals can run at once, hidden ones included.
 - On phones, New session reopens the draft for that desktop with its attachments, options and sending status. Choose a folder before sending if none was saved or the saved folder is unavailable.
 - Phone creation and history controls follow changes to Local session mode without a reload. If the phone detects this mode before sending a fork, it keeps the draft. If the desktop refuses a send, the outbox shows why and lets you retry the original message or fork, or copy it to the composer when an attachment is gone.
 - Sharing a conversation with a phone in one window no longer undoes sharing changes made in another.

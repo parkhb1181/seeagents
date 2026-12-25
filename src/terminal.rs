@@ -30,7 +30,10 @@ use tokio::{
 };
 
 const TICKET_TTL: Duration = Duration::from_secs(30);
-const MAX_TERMINALS: usize = crate::settings::MAX_PANES;
+/// Terminals running at once. More than the panes: a hidden terminal keeps its shell.
+const MAX_TERMINALS: usize = 64;
+/// The web UI words this one itself (`web/src/lib/apiError.ts`).
+const FULL: &str = "too many terminals open";
 const MAX_TICKETS: usize = 64;
 const INPUT_QUEUE: usize = 32;
 const MAX_INPUT_BYTES: usize = 256 * 1024;
@@ -235,9 +238,43 @@ fn spawn_shell(slave: &dyn SlavePty, cwd: &Path) -> Result<Box<dyn Child + Send 
     let mut cmd =
         CommandBuilder::new(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()));
     cmd.cwd(cwd);
+    terminal_env(&mut cmd);
+    slave.spawn_command(cmd).map_err(|e| e.to_string())
+}
+
+/// What a shell or a native CLI needs to know about the terminal it runs in.
+pub(crate) fn terminal_env(cmd: &mut CommandBuilder) {
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    slave.spawn_command(cmd).map_err(|e| e.to_string())
+    // An app started from the Finder or the Dock has no locale, and the shell then takes
+    // every character outside ASCII for single bytes. A locale the person set stays.
+    #[cfg(unix)]
+    if ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .all(|key| cmd.get_env(key).is_none_or(|v| v.is_empty()))
+    {
+        cmd.env("LANG", "en_US.UTF-8");
+    }
+}
+
+/// Every terminal holds three descriptors, and macOS starts apps with a limit of 256.
+#[cfg(unix)]
+fn allow_open_files() {
+    const WANTED: libc::rlim_t = 1024;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls only use the struct they are given.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < WANTED {
+                limit.rlim_cur = WANTED.min(limit.rlim_max);
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            }
+        }
+    });
 }
 
 /// Keep the terminal shell and its descendants in the same Windows Job Object.
@@ -566,8 +603,10 @@ fn open_with_shell(
         };
     }
     if reg.len() >= MAX_TERMINALS {
-        return Err("too many terminals open".into());
+        return Err(FULL.into());
     }
+    #[cfg(unix)]
+    allow_open_files();
     let pty = NativePtySystem::default()
         .openpty(PtySize {
             rows: 24,
@@ -736,6 +775,8 @@ async fn run(
 /// Close code for a page too slow to keep up: it attaches again and gets the
 /// scrollback (`TerminalPanel.tsx` reconnects on it instead of showing "closed").
 pub const LAGGED_CLOSE: u16 = 4000;
+/// Close code when [`MAX_TERMINALS`] run already: the page says what to do about it.
+const FULL_CLOSE: u16 = 4001;
 
 /// Attach `socket` to terminal `id` (starting it in `cwd` when it is not running):
 /// replay its scrollback, then stream until the page or the shell goes away. The
@@ -747,9 +788,15 @@ pub async fn serve(mut socket: WebSocket, ticket: String) {
     {
         Ok(t) => t,
         Err(e) => {
-            let _ = socket
-                .send(Message::Text(format!("\r\n[{e}]\r\n").into()))
-                .await;
+            let refusal = if e == FULL {
+                Message::Close(Some(CloseFrame {
+                    code: FULL_CLOSE,
+                    reason: FULL.into(),
+                }))
+            } else {
+                Message::Text(format!("\r\n[{e}]\r\n").into())
+            };
+            let _ = socket.send(refusal).await;
             return;
         }
     };
@@ -900,6 +947,66 @@ mod tests {
         assert!(run().success());
         std::fs::remove_dir(cwd).unwrap();
         assert!(!run().success());
+    }
+
+    /// An app started from the Finder or the Dock has no locale in its environment.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_without_a_locale_gets_a_utf8_one() {
+        let locale = |set: &[(&str, &str)]| {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.env_clear();
+            for (key, value) in set {
+                cmd.env(key, value);
+            }
+            terminal_env(&mut cmd);
+            ["LC_ALL", "LC_CTYPE", "LANG"]
+                .map(|key| cmd.get_env(key).map(|v| v.to_str().unwrap().to_owned()))
+        };
+        let utf8 = Some("en_US.UTF-8".to_owned());
+        assert_eq!(locale(&[]), [None, None, utf8.clone()]);
+        assert_eq!(
+            locale(&[("LC_ALL", ""), ("LANG", "")]),
+            [Some(String::new()), None, utf8]
+        );
+        // Whatever the person set stays the only thing set.
+        for (i, key) in ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().enumerate() {
+            let mut expected = [None, None, None];
+            expected[i] = Some("C".to_owned());
+            assert_eq!(locale(&[(key, "C")]), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn more_terminals_than_panes_can_run() {
+        let _gate = crate::sessions::owned::test_gate::slot().await;
+        let ids: Vec<_> = (0..=crate::settings::MAX_PANES)
+            .map(|_| format!("term-test-{}", uuid::Uuid::new_v4().simple()))
+            .collect();
+        let opened: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let mut cmd = CommandBuilder::new("/bin/cat");
+                cmd.env_clear();
+                open_native(id, &std::env::temp_dir(), cmd)
+            })
+            .collect();
+        for id in &ids {
+            close(id);
+        }
+        assert_eq!(opened, vec![Ok(()); ids.len()]);
+        // There are descriptors for as many as may run.
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit only writes the struct it is given.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        assert!(limit.rlim_cur >= limit.rlim_max.min(1024));
     }
 
     #[cfg(unix)]

@@ -237,6 +237,25 @@ async function followLive(provider: BoardProvider, id: string, onSnap: (s: LiveS
 }
 const post = <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body });
 
+/** Work that can take minutes. A WebView gives up on a silent request after one, so the
+ * server answers `{pending}` before that and is asked again until the work has ended. */
+async function postLong<T>(path: string, body: unknown): Promise<T> {
+  let answer = await post<T | { pending: string }>(path, body);
+  let lost = 0;
+  while (answer && typeof answer === 'object' && 'pending' in answer) {
+    const waiting: { pending: string } = answer;
+    try {
+      answer = await request<T | { pending: string }>(`/api/worktrees/pending/${enc(waiting.pending)}`);
+      lost = 0;
+    } catch (e) {
+      // Asking again is safe: it does not start the work a second time.
+      if (!(e instanceof ApiError) || e.status !== 0 || ++lost > 5) throw e;
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+  return answer as T;
+}
+
 /** Set once the paged events route is known to be missing (older backend). */
 let eventsRouteMissing = false;
 let phoneBoardMissing = false;
@@ -499,10 +518,10 @@ export const api = {
   getWorktrees: (cwd: string, base?: string) =>
     request<WorktreeListing>(`/api/worktrees?cwd=${enc(cwd)}${base ? `&base=${enc(base)}` : ''}`),
   createWorktree: (cwd: string, name: string, base?: string) =>
-    post<WorktreeCreated>('/api/worktrees', { cwd, name, ...(base ? { base } : {}) }),
-  /** 409 `worktree_unsafe` (with `changed`, `unpushed`, `ignored`) unless `force`. */
+    postLong<WorktreeCreated>('/api/worktrees', { cwd, name, ...(base ? { base } : {}) }),
+  /** 409 `worktree_unsafe` (with `changed`, `unpushed`, `ignored`, `submodules`) unless `force`. */
   removeWorktree: (cwd: string, path: string, force: boolean, deleteBranch: boolean) =>
-    post<{ ok: boolean; branch_deleted: boolean; branch_note: string | null }>('/api/worktrees/remove', {
+    postLong<{ ok: boolean; branch_deleted: boolean; branch_note: string | null }>('/api/worktrees/remove', {
       cwd,
       path,
       force,

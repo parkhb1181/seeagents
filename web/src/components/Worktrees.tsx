@@ -19,6 +19,7 @@ const errorKeys: Record<string, TKey> = {
   setup_running: 'worktrees.setupRunning',
 };
 const errorText = (e: unknown, t: TFn) => {
+  if (e instanceof ApiError && e.message === 'worktree_unsafe' && onlySubmodules(e.details as LostWork | undefined)) return t('worktrees.submodulesUnsafe');
   const msg = e instanceof Error ? e.message : String(e);
   return errorKeys[msg] ? t(errorKeys[msg]) : msg;
 };
@@ -26,6 +27,7 @@ const skipKeys: Record<string, TKey> = {
   unsafe_path: 'worktrees.skipUnsafe', pattern: 'worktrees.skipPattern', missing: 'worktrees.skipMissing',
   symlink: 'worktrees.skipSymlink', not_ignored: 'worktrees.skipTracked', exists: 'worktrees.skipExists',
   outside: 'worktrees.skipUnsafe', budget: 'worktrees.skipBudget', failed: 'worktrees.skipFailed',
+  lfs_pointer: 'worktrees.skipLfs',
 };
 const normalizePath = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '');
 
@@ -55,11 +57,14 @@ export function cleanupCandidate(entry: WorktreeEntry, linked: BoardSession[], d
 }
 
 /** What a refused removal (`worktree_unsafe`) would have lost. */
-interface LostWork { changed: number; unpushed: number; ignored?: string[] }
+interface LostWork { changed: number; unpushed: number; ignored?: string[]; submodules?: boolean }
+/** Nothing was found to lose, but Git removes a worktree with submodules only by force. */
+const onlySubmodules = (counts?: LostWork) => Boolean(counts?.submodules && !counts.changed && !counts.unpushed);
 export function LostWorkNote({ counts }: { counts: LostWork }) {
   const { t } = useT();
   return <>
-    <p>{t('worktrees.changed', { n: counts.changed })} · {t('worktrees.unpushed', { n: counts.unpushed })}</p>
+    {!onlySubmodules(counts) && <p>{t('worktrees.changed', { n: counts.changed })} · {t('worktrees.unpushed', { n: counts.unpushed })}</p>}
+    {counts.submodules && <p>{t('worktrees.submodulesLost')}</p>}
     {Boolean(counts.ignored?.length) && <p className="wt-path">{t('worktrees.ignoredLost', { list: counts.ignored!.join(', ') })}</p>}
   </>;
 }
@@ -126,7 +131,7 @@ export function WorktreeSetup({ cwd, created, onRunning }: {
     <strong>{t('worktrees.created', { branch: created.branch })}</strong>
     <small className="muted wt-path">{created.path}</small>
     {created.copied.length > 0 && <p>{t('worktrees.copied')}: {created.copied.join(', ')}</p>}
-    {created.skipped.length > 0 && <ul className="wt-skipped">{created.skipped.map(s => <li key={s.path}>{s.path} — {skipKeys[s.reason] ? t(skipKeys[s.reason]) : s.reason}</li>)}</ul>}
+    {created.skipped.length > 0 && <ul className="wt-skipped">{created.skipped.map(s => <li key={s.reason + ':' + s.path}>{s.path} — {skipKeys[s.reason] ? t(skipKeys[s.reason]) : s.reason}</li>)}</ul>}
     {plan.error && <InlineError>{plan.error}</InlineError>}
     {plan.run.length > 0 && <>
       <p>{t('worktrees.setupReview')}</p>
@@ -199,6 +204,13 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
   const [days, setDays] = useState(30);
   const [selected, setSelected] = useState(new Set<string>());
   const [busy, setBusy] = useState(false);
+  // A large checkout can take minutes: say that it is still being worked on.
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setTimeout(() => setSlow(true), 3000);
+    return () => { clearTimeout(timer); setSlow(false); };
+  }, [busy]);
   const [setupRunning, setSetupRunning] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -309,11 +321,12 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
       </>}
       {created && !readOnly && <div ref={setupRef}><WorktreeSetup key={created.path} cwd={created.path} created={created} onRunning={setSetupRunning} /></div>}
       {confirm && !readOnly && <section className="wt-confirm" role="alert" ref={confirmationRef}>
-        <strong>{t(confirm.prune ? 'worktrees.pruneConfirm' : confirm.force ? 'worktrees.forceConfirm' : 'worktrees.removeConfirm', { n: confirm.paths.length })}</strong>
+        <strong>{t(confirm.prune ? 'worktrees.pruneConfirm' : confirm.force ? (onlySubmodules(confirm.counts) ? 'worktrees.submodulesConfirm' : 'worktrees.forceConfirm') : 'worktrees.removeConfirm', { n: confirm.paths.length })}</strong>
         {confirm.counts && <LostWorkNote counts={confirm.counts} />}
         {confirm.paths.map(path => <small className="wt-path" key={path}>{path}</small>)}
         <div className="btn-row"><Button variant="danger" disabled={busy} onClick={remove}>{t(confirm.force ? 'worktrees.force' : confirm.prune ? 'worktrees.prune' : 'worktrees.remove')}</Button><Button ref={cancelRemoval} onClick={() => { setConfirm(null); removalTrigger.current?.focus(); }}>{t('common.cancel')}</Button></div>
       </section>}
+      {slow && <p role="status">{t('worktrees.slow')}</p>}
       {notice && <p role="status">{notice}</p>}
       {error && <InlineError className="wt-path">{t('common.failed', { msg: error })}</InlineError>}
       {!listing && error && <Button onClick={() => void action(() => refresh())}>{t('common.retry')}</Button>}

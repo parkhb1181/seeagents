@@ -778,7 +778,10 @@ remove a device. A new installation needs either a relay URL or explicit LAN acc
 The **LAN phone listener** serves the web app over plain HTTP on the advertised private
 address (preferred port 4748). It checks the peer address, the advertised `Host`, and
 `X-SeeAgents: 1` on methods other than GET and HEAD. Phones derive a one-use proof from
-the pairing QR and use their per-device key for RPC and events.
+the pairing QR and use their per-device key for RPC and events. The listener keeps its
+address while the computer has it, also when the default route moves to a dock or a VPN.
+Once the address is gone, the listener closes (`address` is null), a LAN pairing offer
+ends, and the private address of the default route is used as soon as there is one.
 
 | Phone route | Request | Response |
 | --- | --- | --- |
@@ -856,10 +859,21 @@ setup commands and outputs are desktop-only.
 | --- | --- | --- |
 | `GET /api/worktrees` | query `cwd`, optional `base` | `{ root, base, branches, worktrees, setup }`; paths, branches, ahead/behind, changed count, unintegrated commits, lock/prune state and last activity in Unix milliseconds |
 | `POST /api/worktrees` | `{ cwd, name, base? }` | `{ path, branch, copied, skipped, setup, setup_job? }` |
-| `POST /api/worktrees/remove` | `{ cwd, path, force?, delete_branch? }` | `{ ok, branch_deleted, branch_note }`; 409 `worktree_unsafe` with `changed`, `unpushed` and `ignored` before force. `ignored` names up to 20 Git-ignored files and folders found only there, which `changed` counts too; folders that tools make again, such as `node_modules`, are left out |
+| `POST /api/worktrees/remove` | `{ cwd, path, force?, delete_branch? }` | `{ ok, branch_deleted, branch_note }`; 409 `worktree_unsafe` with `changed`, `unpushed`, `ignored` and `submodules` before force. `ignored` names up to 20 Git-ignored files and folders found only there, which `changed` counts too; folders that tools make again, such as `node_modules`, are left out. `submodules` is true when it has submodules that were filled in: Git removes it only by force, and commits made inside them are lost with it |
+| `GET /api/worktrees/pending/{id}` | — | the answer of a create or remove request that took long, or 202 `{ pending }` again; 404 when the ID is unknown (after a restart, for one) |
 | `POST /api/worktrees/prune` | `{ cwd }` | `{ ok, pruned }`; stale registrations only |
 | `POST /api/worktrees/setup` | `{ cwd, path, approve?, commands? }` | setup job; approval must include the exact displayed command list |
 | `GET /api/worktrees/setup/{id}` | — | `{ id, path, commands, step, done, ok, output }` |
+
+`POST /api/worktrees` and `POST /api/worktrees/remove` answer within about 20 seconds. If the
+work is not done by then, the answer is 202 `{ pending: "<id>" }`. The work goes on, also
+when the client goes away, and `GET /api/worktrees/pending/{id}` waits up to 20 seconds
+for its answer; ask again on another 202. Git gets ten minutes to write or delete the
+checkout (`git_timeout`). When creation fails or is cut off, the folder and branch it made
+are removed again.
+
+Repository filters do not run on creation, so Git LFS files stay pointers. One of them is
+then named in `skipped` with the reason `lfs_pointer`; run `git lfs pull` in the worktree.
 
 In the main repository checkout, put `{ "worktree": { "copy": [".env"], "setup": ["npm ci"] } }`
 in `.seeagents.json`, and/or list literal relative paths in `.worktreeinclude` (one

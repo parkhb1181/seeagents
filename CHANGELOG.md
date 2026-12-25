@@ -65,7 +65,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Failed quota refreshes show when the displayed values were last confirmed, or say when that time is unknown.
   If Codex OAuth authentication fails, SeeAgents can read usage from a CLI login with the same account ID and email.
 - Removing a worktree asks again, and names them, when ignored files or folders exist only there; files that could not be
-  read count too.
+  read count too. It also asks again when the worktree has submodules, whose commits are lost with it.
 - A draft or review note saved earlier is not written over when the app opened before it could read it.
 - With a session open in two windows, a queued `/new` or `/fork` applies to the messages behind it whichever window sends them.
 - A one-time schedule whose prompt may already have been received is not run again; relative folders are stored as

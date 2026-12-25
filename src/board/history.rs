@@ -6,8 +6,8 @@
 
 use super::redact::{redact, summary};
 use super::{
-    LogKind, Parsed, Roots, apply_record, folder_name, jsonl_files_until, provider_title,
-    renamed_title, transcript_title,
+    LogKind, Parsed, Roots, apply_record, folder_name, handed_title, jsonl_files_until,
+    provider_title, renamed_title, transcript_title,
 };
 use crate::search_index::comparable;
 use serde::Serialize;
@@ -50,6 +50,8 @@ pub(crate) struct Light {
     pub(crate) id: String,
     pub(crate) cwd: String,
     pub(crate) title: String,
+    /// `title` is that of the switched conversation this one goes on with.
+    kept: bool,
     /// Codex subagent rollouts are not sessions of their own.
     pub(crate) subagent: bool,
     /// Codex: the session that started this subagent.
@@ -128,11 +130,12 @@ fn read_light(kind: LogKind, path: &Path) -> Option<Light> {
             return None;
         }
     }
-    let title = transcript_title(&parsed);
+    let kept = handed_title(&parsed.request);
     Some(Light {
+        kept: kept.is_some(),
+        title: kept.unwrap_or_else(|| transcript_title(&parsed)),
         id: parsed.id,
         cwd: parsed.cwd,
-        title,
         subagent: parsed.codex_subagent,
         parent: parsed.codex_parent,
         non_interactive: parsed.non_interactive,
@@ -141,7 +144,8 @@ fn read_light(kind: LogKind, path: &Path) -> Option<Light> {
 
 pub(crate) fn light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
     let mut light = cached_light(kind, path)?;
-    if let Some(title) = provider_title(roots, kind, path, &light.id) {
+    let kept = light.kept.then(|| light.title.clone());
+    if let Some(title) = provider_title(roots, kind, path, &light.id, kept) {
         light.title = title;
     }
     Some(light)

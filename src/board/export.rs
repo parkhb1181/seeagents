@@ -1,10 +1,12 @@
 //! Stream records in order, spooling masked Markdown and web details to an
 //! anonymous file. A late web update replaces the span at its first position.
 use super::{
-    ChatEvent, LogKind, Roots, antigravity, cached_session_path, format_title, parse_session,
-    prompt_title, provider_title, redact, renamed_title, transcript,
+    ChatEvent, LogKind, Roots, antigravity, cached_session_path, format_title, handed_title,
+    parse_session, prompt_title, provider_title, redact, renamed_title, transcript,
 };
-use crate::conversations::{MARKER, handed_over, load_all, marker_line, ordered_sources, slug};
+use crate::conversations::{
+    MARKER, handed_over, load_all, marker_line, ordered_sources, slug, title_in,
+};
 use axum::body::Body;
 use regex::Regex;
 use serde_json::Value;
@@ -80,27 +82,16 @@ fn header(
     agent: &str,
     segment: bool,
 ) -> (Option<String>, String) {
-    let (parsed, native) = if provider == antigravity::PROVIDER {
-        (
-            antigravity::export_metadata(roots, path, id),
-            (!segment)
-                .then(|| antigravity::native_title(path, id))
-                .flatten(),
-        )
-    } else {
-        let kind = if provider == "claude" {
-            LogKind::Claude
-        } else {
-            LogKind::Codex
-        };
-        (
-            parse_session(kind, path),
-            (!segment)
-                .then(|| provider_title(roots, kind, path, id))
-                .flatten(),
-        )
+    let kind = match provider {
+        antigravity::PROVIDER => None,
+        "claude" => Some(LogKind::Claude),
+        _ => Some(LogKind::Codex),
     };
-    let parsed = parsed.unwrap_or_default();
+    let parsed = match kind {
+        Some(kind) => parse_session(kind, path),
+        None => antigravity::export_metadata(roots, path, id),
+    }
+    .unwrap_or_default();
     let field = |value: &str| {
         if value.is_empty() {
             "—".to_string()
@@ -117,6 +108,11 @@ fn header(
         field(&parsed.cwd),
         field(&parsed.timestamp)
     );
+    let kept = handed_title(&parsed.request);
+    let native = match kind {
+        Some(kind) => provider_title(roots, kind, path, id, kept),
+        None => kept.or_else(|| antigravity::native_title(path, id)),
+    };
     (native, metadata)
 }
 
@@ -389,7 +385,11 @@ pub(crate) fn session(
         .map(|l| ordered_sources(&l.to, &links, 128))
         .unwrap_or_default();
     let joined = chain.len() > 1;
-    let mut title = renamed_title(roots, provider, id).or_else(|| link.map(|l| l.title.clone()));
+    let mut title = renamed_title(roots, provider, id).or_else(|| {
+        let kept = link.and_then(title_in)?;
+        let own = (provider == "claude").then(|| super::titles::claude_titles(&path).custom);
+        Some(own.filter(|t| !t.is_empty()).unwrap_or(kept))
+    });
     if joined && links.iter().any(|l| l.to == chain[0]) {
         spool.append("> Part of this transcript could not be read.\n\n".to_owned())?;
     }

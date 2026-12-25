@@ -839,6 +839,7 @@ pub(super) fn board_sessions(
             }
         }
     }
+    let kept_titles = crate::conversations::kept_titles(PROVIDER);
     let mut out = Vec::new();
     let mut total_children = 0;
     for conversation in top {
@@ -938,13 +939,17 @@ pub(super) fn board_sessions(
             .or_else(|| owned_cwd(&conversation.id))
             .or_else(|| infer_cwd(&scan.paths))
             .unwrap_or_default();
-        let named = super::renamed_title(roots, PROVIDER, &conversation.id).or_else(|| {
-            conversation
-                .summary
-                .as_ref()
-                .map(|s| super::format_title(&s.title))
-                .filter(|s| !s.is_empty())
-        });
+        // The database does not say whether the user or the agent made its title.
+        let named = super::renamed_title(roots, PROVIDER, &conversation.id)
+            .or_else(|| kept_titles.get(&conversation.id).cloned())
+            .or_else(|| super::handed_title(&scan.request))
+            .or_else(|| {
+                conversation
+                    .summary
+                    .as_ref()
+                    .map(|s| super::format_title(&s.title))
+                    .filter(|s| !s.is_empty())
+            });
         let prompt_lines = if named.is_some() {
             Vec::new()
         } else {
@@ -1105,7 +1110,8 @@ pub(crate) struct IndexEntry {
     pub written: SystemTime,
     /// Last activity (database row or transcript).
     pub updated: SystemTime,
-    /// The app's title; empty when the database has none.
+    /// The title kept when the conversation was switched to this one, else the app's;
+    /// empty when there is neither.
     pub title: String,
     /// The workspace folder from the database; empty when unknown.
     pub cwd: String,
@@ -1116,6 +1122,7 @@ pub(crate) struct IndexEntry {
 /// are part of their parent's run and are not listed).
 pub(crate) fn index_entries(root: &Path, stop: &dyn Fn() -> bool) -> Vec<IndexEntry> {
     let (top, _) = conversations(root, stop);
+    let mut kept = crate::conversations::kept_titles(PROVIDER);
     top.into_iter()
         .take_while(|_| !stop())
         .map(|c| {
@@ -1132,6 +1139,7 @@ pub(crate) fn index_entries(root: &Path, stop: &dyn Fn() -> bool) -> Vec<IndexEn
                     )
                 })
                 .unwrap_or_default();
+            let title = kept.remove(&c.id).unwrap_or(title);
             IndexEntry {
                 id: c.id,
                 transcript: c.path,

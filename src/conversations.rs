@@ -359,10 +359,27 @@ pub(crate) fn title_of(provider: &str, id: &str) -> Option<String> {
     title_where(|l| slug(l.to.provider) == provider && l.to.id == id)
 }
 
+/// The same for every session of a provider a conversation goes on in, by id.
+pub(crate) fn kept_titles(provider: &str) -> HashMap<String, String> {
+    all_links()
+        .into_iter()
+        .filter(|l| slug(l.to.provider) == provider)
+        .filter_map(|l| Some((l.to.id.clone(), title_in(&l)?)))
+        .collect()
+}
+
 fn title_where(which: impl Fn(&Link) -> bool) -> Option<String> {
-    let links = load_all(&sessions::owned::registry::data_dir()?).ok()?;
-    let title = crate::board::format_title(&links.into_iter().find(|l| which(l))?.title);
-    (!title.is_empty()).then_some(title)
+    title_in(all_links().iter().find(|l| which(l))?)
+}
+
+fn all_links() -> Vec<Link> {
+    sessions::owned::registry::data_dir()
+        .and_then(|dir| load_all(&dir).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn title_in(link: &Link) -> Option<String> {
+    Some(crate::board::format_title(&link.title)).filter(|t| !t.is_empty())
 }
 
 /// Only include visible conversation events and file names. Always mask secrets

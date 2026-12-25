@@ -2631,7 +2631,7 @@ async fn get_claude_login(
             .is_some_and(|e| e.eq_ignore_ascii_case(&email));
         // An account of that name saved earlier proves nothing about this login.
         let merged = if signed_in {
-            state.store.merge_discovered_account(acc.clone()).await
+            state.store.merge_signed_in_account(acc.clone()).await
         } else {
             state.store.merge_found_account(acc.clone()).await
         };
@@ -3599,7 +3599,28 @@ async fn post_trash_session(
     State(state): State<Arc<AppState>>,
     Json(req): Json<TrashSessionReq>,
 ) -> axum::response::Response {
-    trash_session(&state.data_dir, state.checkpoints.clone(), req).await
+    // To the end, also when the page that asked is gone by then.
+    tokio::spawn(
+        async move { trash_session(&state.data_dir, state.checkpoints.clone(), req).await },
+    )
+    .await
+    .unwrap_or_else(|e| {
+        error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "trash_failed",
+            e.to_string(),
+        )
+    })
+}
+
+/// One request at a time moves a session: another one finds it whole or gone.
+fn trash_lock(provider: &str, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    type Locks = HashMap<String, Arc<tokio::sync::Mutex<()>>>;
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<Locks>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    locks.entry(format!("{provider}:{id}")).or_default().clone()
 }
 
 async fn trash_session(
@@ -3608,6 +3629,8 @@ async fn trash_session(
     req: TrashSessionReq,
 ) -> axum::response::Response {
     let (provider, id) = (req.provider.clone(), req.id.clone());
+    let lock = trash_lock(&provider, &id);
+    let _held = lock.lock().await;
     let prepared = match tokio::task::spawn_blocking(move || {
         board::prepare_session_trash(&req.provider, &req.id)
     })
@@ -5479,7 +5502,7 @@ mod tests {
     }
 
     /// The summary a switched conversation starts with never names it, nor is it a message
-    /// of the user.
+    /// of the user. Neither does a title the agent made up; the user's own name does.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_switched_conversation_goes_by_the_title_kept_with_its_link() {
@@ -5516,10 +5539,15 @@ mod tests {
                 json!({"type": "user", "cwd": "/w", "sessionId": id, "timestamp": now,
                 "message": {"role": "user", "content": text}}),
             ];
+            rows.push(json!({"type": "ai-title", "aiTitle": "Made up"}));
             rows.extend(name.map(|n| json!({"type": "custom-title", "customTitle": n})));
             write_log(&home.join(format!(".claude/projects/p/{id}.jsonl")), &rows);
         };
-        write_links(&[("claude", "a-1"), ("codex", "b-1")], false);
+        let chain = [("claude", "a-1"), ("codex", "b-1"), ("antigravity", "agy1")];
+        write_links(&chain, false);
+        let named = ["b-1", "own"].map(|id| json!({"id": id, "thread_name": "Made up"}));
+        write_log(&home.join(".codex/session_index.jsonl"), &named);
+        codex("own", "Never switched".into());
         codex("b-1", brief("to-b-1"));
         codex("lost", brief("unknown"));
         claude("a-1", "Fix the login".into(), None);
@@ -5535,16 +5563,28 @@ mod tests {
             &agy.join("transcript.jsonl"),
             &[
                 json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": now,
-                "content": brief("to-b-1")}),
+                "content": brief("to-agy1")}),
             ],
         );
+        let db = home.join(".gemini/antigravity-cli/conversation_summaries.db");
+        let db = rusqlite::Connection::open(db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id text, title text, status text,
+                 not_fully_idle numeric, killed numeric, workspace_uris text,
+                 parent_conversation_id text, last_modified_time datetime);
+             INSERT INTO conversation_summaries
+                 VALUES ('agy1', 'Made up', '', 0, 0, '', '', '2026-12-25 10:00:00+00:00');",
+        )
+        .unwrap();
+        drop(db);
         let expected = [
-            ("a-1", "Fix the login"),
+            ("a-1", "Made up"),
             ("agy1", "Fix the login"),
             ("b-1", "Fix the login"),
             ("echo", "Fix the login"),
             ("lost", "Repair the zebra parser"),
             ("named", "My name"),
+            ("own", "Made up"),
         ];
         let check = |place: &str, mut titles: Vec<(String, String)>| {
             titles.sort();
@@ -5568,7 +5608,31 @@ mod tests {
             history.into_iter().map(|h| (h.id, h.title)).collect(),
         );
 
+        let listed = crate::sessions::list_unified_sessions(20);
+        check(
+            "sessions",
+            listed
+                .into_iter()
+                .map(|s| (s.resume_id.unwrap_or(s.id), s.title))
+                .collect(),
+        );
+
         let roots = board::Roots::from_settings(&settings::current());
+        let mut exported = Vec::new();
+        for (id, _) in expected {
+            let provider = match id {
+                "agy1" => "antigravity",
+                "b-1" | "lost" | "own" => "codex",
+                _ => "claude",
+            };
+            let export = board::export::session(&roots, Some(&data), provider, id, false);
+            let body = export.unwrap().unwrap().body;
+            let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            let title = text.lines().next().unwrap().trim_start_matches("# ");
+            exported.push((id.to_owned(), title.to_owned()));
+        }
+        check("export", exported);
         let scan = |query: &str| {
             crate::library::search_from(&roots, query, 20, Duration::from_secs(5)).hits
         };
@@ -5579,11 +5643,11 @@ mod tests {
         let file = data.join(crate::search_index::FILE_NAME);
         let old = rusqlite::Connection::open(&file).unwrap();
         old.execute_batch(
-            "UPDATE sessions SET title = '[SeeAgents handoff to-b-1]'; PRAGMA user_version = 5;",
+            "UPDATE sessions SET title = '[SeeAgents handoff to-b-1]'; PRAGMA user_version = 6;",
         )
         .unwrap();
         drop(old);
-        assert_eq!(crate::search_index::run_pass(&roots).unwrap().read, 6);
+        assert_eq!(crate::search_index::run_pass(&roots).unwrap().read, 7);
         assert_eq!(crate::search_index::run_pass(&roots).unwrap().read, 0);
         let find = |query: &str| {
             let page = crate::search_index::search(&roots, query, 20, false);
@@ -5654,6 +5718,91 @@ mod tests {
         std::fs::create_dir(&plain).unwrap();
         session("plain", &plain);
         assert_eq!(trash("claude", "plain").await, answer(false));
+    }
+
+    /// The home folder with a session whose folder is gone, and a board that knows others.
+    #[cfg(unix)]
+    fn gone_session(id: &str, others: &[PathBuf]) -> PathBuf {
+        let home = dirs::home_dir().unwrap();
+        let row = json!({"type": "user", "cwd": home.join("gone/tree"), "sessionId": id,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "message": {"role": "user", "content": "hi"}});
+        let log = home.join(format!(".claude/projects/p/{id}.jsonl"));
+        write_log(&log, &[row]);
+        let mut access = BoardAccess::default();
+        let claude = access.sessions.entry("claude".into()).or_default();
+        for (i, dir) in others.iter().enumerate() {
+            let cwd = dir.to_str().unwrap().to_owned();
+            claude.insert(format!("other-{i}"), Some(cwd));
+        }
+        let board = CachedBoard {
+            access: Arc::new(access),
+            ..Default::default()
+        };
+        BOARD_CACHE.lock().unwrap().last[0] = Some((Instant::now(), board));
+        log
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_repository_is_searched_once_for_the_checkpoints_of_a_removed_folder() {
+        use crate::worktree::own_git;
+        if crate::keep_awake::run_in_empty_home() || own_git::ran_apart() {
+            return;
+        }
+        let (_temp, repo) = own_git::repo(&[("a.txt", "a")]);
+        std::fs::create_dir(repo.join("a")).unwrap();
+        std::fs::create_dir(repo.join("b")).unwrap();
+        let tree = crate::worktree::create(&repo, "fix", None).await.unwrap();
+        let known = [repo.clone(), repo.join("a"), repo.join("b"), tree];
+        let log = gone_session("many", &known);
+        let runs = dirs::home_dir().unwrap().join("runs");
+        std::fs::create_dir(&runs).unwrap();
+        let target = ["config", "--global", "trace2.eventTarget"];
+        own_git::sh(&repo, &[&target[..], &[runs.to_str().unwrap()]].concat());
+        let (status, body) = trash("claude", "many").await;
+        assert_eq!((status, &body["checkpoints_left"]), (200, &json!(true)));
+        assert!(!log.exists());
+        let listed = std::fs::read_dir(&runs)
+            .unwrap()
+            .filter(|run| {
+                let run = std::fs::read_to_string(run.as_ref().unwrap().path());
+                run.unwrap().contains("for-each-ref")
+            })
+            .count();
+        assert_eq!(listed, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_goes_to_the_trash_while_git_hangs_and_only_once() {
+        use crate::worktree::own_git;
+        if crate::keep_awake::run_in_empty_home() || own_git::ran_apart() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        // Git waits forever for the rest of the configuration of these.
+        let stuck = [home.join("stuck-1"), home.join("stuck-2")];
+        for dir in &stuck {
+            std::fs::create_dir(dir).unwrap();
+            own_git::sh(dir, &["init"]);
+            own_git::sh(dir, &["config", "include.path", "pipe"]);
+            let pipe = std::process::Command::new("mkfifo")
+                .arg(dir.join(".git/pipe"))
+                .status();
+            assert!(pipe.unwrap().success());
+        }
+        let log = gone_session("slow", &stuck);
+        let start = Instant::now();
+        let first = tokio::spawn(trash("claude", "slow"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let second = trash("claude", "slow").await;
+        assert!(start.elapsed() < Duration::from_secs(9));
+        // It was only looked at once the first was through.
+        assert!(first.is_finished() && second.0 == 400, "{second:?}");
+        let (status, body) = first.await.unwrap();
+        assert_eq!((status, &body["checkpoints_left"]), (200, &json!(true)));
+        assert!(!log.exists());
     }
 
     #[cfg(unix)]

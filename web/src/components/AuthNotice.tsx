@@ -59,7 +59,7 @@ export function AuthNotice({ raw, blockKey }: { raw: string; blockKey?: string }
       {login?.login === 'default' && <p className="tx-auth-body"><WithCode text={t('tx.authExpiredBody')} /></p>}
       {inAccounts && <>
         <p className="tx-auth-body">{t(login.login === 'local' ? 'tx.authLocalBody' : 'tx.authSavedBody', {
-          accounts: t('acct.title'), add: t('acct.add'), browser: t('add.oauthTitle'), edit: t('acct.edit'), remove: t('edit.remove'),
+          accounts: t('acct.title'), add: t('acct.add'), browser: t('add.oauthTitle'),
           use: t('gpt.use'), restore: t('gpt.restore', { provider: 'Claude' }),
         })}</p>
         <a className="link-btn small" href="#/accounts">{t('limit.otherAccount')}</a>

@@ -207,7 +207,7 @@
     "authSessionTitle": "The sign-in of this session has expired",
     "authProfileBody": "This session runs on the login of an account profile. Run the command below in a terminal, sign in to the same account again, then send your message again.",
     "authLocalBody": "This session runs on the account chosen in Account limits. Its login came from this computer and is no longer there. In {accounts}, press “{add}”, pick Claude under “{browser}” and sign in to the same account. Then send your message again.",
-    "authSavedBody": "This session runs on the account chosen in Account limits, whose login SeeAgents keeps itself. In {accounts}, press “{restore}”, or “{use}” on another account. To stay on this account, remove it (“{edit}”, then “{remove}”), sign in to it again with “{add}” (Claude under “{browser}”) and press “{use}” on it. Then send your message again.",
+    "authSavedBody": "This session runs on the account chosen in Account limits, whose login SeeAgents keeps itself. In {accounts}, press “{restore}”, or “{use}” on another account. To stay on this account, press “{add}”, pick Claude under “{browser}” and sign in to the same account again: its name, its settings and the choice in Account limits stay. Then send your message again.",
     "authOpenTerminal": "Open terminal",
     "authRawError": "Original error",
     "cut": "The rest of this reply will be available in the transcript.",

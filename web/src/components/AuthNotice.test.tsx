@@ -71,7 +71,8 @@ it.each([
     expect(text()).not.toContain('Reconnect');
     const named = (...keys: Parameters<typeof translate>[1][]) => keys.every(k => text().includes(translate('en', k, { provider: 'Claude' })));
     if (inAccounts) expect(named('acct.title', 'acct.add', 'add.oauthTitle')).toBe(true);
-    if (kind === 'saved') expect(named('gpt.restore', 'gpt.use', 'acct.edit', 'edit.remove')).toBe(true);
+    if (kind === 'saved') expect(named('gpt.restore', 'gpt.use')).toBe(true);
+    expect(named('edit.remove')).toBe(false);
   } finally {
     await act(async () => view.unmount());
     vi.restoreAllMocks();

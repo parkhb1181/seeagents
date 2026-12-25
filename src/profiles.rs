@@ -409,7 +409,8 @@ pub enum SessionLogin {
     /// The account chosen in Account limits, read from a login on this computer that is
     /// not there any more.
     Local,
-    /// The account chosen in Account limits, whose login SeeAgents keeps itself.
+    /// The account chosen in Account limits, whose login SeeAgents keeps itself. Signing in
+    /// to the same account again renews it (`Store::merge_signed_in_account`).
     Saved,
 }
 

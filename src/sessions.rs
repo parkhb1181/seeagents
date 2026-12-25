@@ -1331,16 +1331,16 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
         .map(|m| clean_snippet(&m.text, 160));
 
     let project = project_basename(cwd.as_deref());
-    let desktop_title = resume_id
-        .as_deref()
-        .and_then(|rid| codex_title_for_path(path, rid));
+    let asked = first_user
+        .map(crate::board::plain_request)
+        .unwrap_or_default();
+    let desktop_title = crate::board::handed_title(&asked).or_else(|| {
+        resume_id
+            .as_deref()
+            .and_then(|rid| codex_title_for_path(path, rid))
+    });
     let title = desktop_title
-        .or_else(|| {
-            first_user
-                .map(crate::board::plain_request)
-                .map(|s| crate::board::prompt_title(&s))
-                .filter(|s| !s.is_empty())
-        })
+        .or_else(|| Some(crate::board::prompt_title(&asked)).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "Codex Session".into());
 
     let updated_at = last_message_timestamp(&messages, mtime);
@@ -1621,19 +1621,18 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
         .unwrap_or("unknown")
         .to_owned();
 
+    let asked = first_user
+        .map(crate::board::plain_request)
+        .unwrap_or_default();
     let desktop_title = crate::board::provider_title(
         &crate::board::Roots::from_home(),
         crate::board::tokens::LogKind::Claude,
         path,
         &id,
+        crate::board::handed_title(&asked),
     );
     let title = desktop_title
-        .or_else(|| {
-            first_user
-                .map(crate::board::plain_request)
-                .map(|s| crate::board::prompt_title(&s))
-                .filter(|s| !s.is_empty())
-        })
+        .or_else(|| Some(crate::board::prompt_title(&asked)).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "Claude Session".into());
 
     let msg_count = messages.len();
@@ -1817,13 +1816,12 @@ fn parse_antigravity_file(
         .find(|m| m.role == "assistant")
         .map(|m| clean_snippet(&m.text, 160));
 
-    let title = crate::board::antigravity::native_title(path, id)
-        .or_else(|| {
-            first_user
-                .map(crate::board::plain_request)
-                .map(|s| crate::board::prompt_title(&s))
-                .filter(|s| !s.is_empty())
-        })
+    let asked = first_user
+        .map(crate::board::plain_request)
+        .unwrap_or_default();
+    let title = crate::board::handed_title(&asked)
+        .or_else(|| crate::board::antigravity::native_title(path, id))
+        .or_else(|| Some(crate::board::prompt_title(&asked)).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "Antigravity".into());
 
     let updated_at = last_message_timestamp(&messages, mtime);

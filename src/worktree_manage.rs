@@ -147,7 +147,7 @@ fn mtime_ms(p: &Path) -> Option<i64> {
 }
 
 /// The worktree's own git folder (`.git` file → `gitdir:`), for its index / HEAD.
-fn gitdir(path: &Path) -> Option<PathBuf> {
+pub(crate) fn gitdir(path: &Path) -> Option<PathBuf> {
     let dot = path.join(".git");
     if dot.is_dir() {
         return Some(dot);

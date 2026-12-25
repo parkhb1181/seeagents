@@ -41,11 +41,27 @@ fn is_rejected(id: &str) -> bool {
         .iter()
         .any(|r| r == id)
 }
-fn clear_rejected(id: &str) {
+pub(crate) fn clear_rejected(id: &str) {
     REJECTED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|r| r != id);
+}
+/// The provider refused the login of an account, or it expired and nothing renews it.
+/// An access token that only has to be refreshed is neither.
+pub(crate) fn login_refused(account: &AccountRecord) -> bool {
+    let refreshes = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.refresh_token.as_deref())
+        .is_some_and(|token| !token.is_empty());
+    account.needs_reconnect
+        || is_rejected(&account.id)
+        || account
+            .last_error
+            .as_deref()
+            .is_some_and(crate::providers::auth_failure)
+        || !refreshes && expires_at(account).is_some_and(|at| at <= Utc::now().timestamp())
 }
 /// How long before its token expires a Claude process is renewed (`newer_login`), and
 /// a new one is started on a newer token when there is one: a process gets only the
@@ -248,7 +264,10 @@ async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> 
             }
             _ => return Err("quota_account_unavailable".into()),
         };
-        if refreshed.is_err() {
+        if let Err(error) = &refreshed {
+            if needed && crate::providers::auth_failure(error) {
+                mark_rejected(id);
+            }
             // Renewed early only: the current token still works.
             return if needed {
                 Err("quota_account_reconnect".into())
@@ -505,6 +524,123 @@ mod tests {
             .find(|(k, _)| *k == "CLAUDE_CODE_OAUTH_TOKEN")
             .and_then(|(_, v)| v);
         assert_eq!(token, Some("fixture".as_ref()));
+    }
+
+    /// Signing in again to an account whose login SeeAgents keeps itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_sign_in_renews_a_refused_account_in_place() {
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        use crate::models::ProviderKind::Claude;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::store::Store::load_from(dir.path()));
+        super::init(dir.path(), &store, &reqwest::Client::new());
+        let now = chrono::Utc::now().timestamp();
+        // Each account is a person of its own; `extra` is what is known about its login.
+        let kept = |id: &str, extra: serde_json::Value| -> AccountRecord {
+            let mut account = json!({
+                "id": id, "label": "Work", "provider": "claude", "source": "o_auth",
+                "enabled": false, "email": format!("{id}@example.invalid"),
+                "native_app_note": "my note", "billing": {"monthly_cost": 20.0},
+                "credentials": {"access_token": "old", "refresh_token": "r",
+                    "external_account_id": id, "expires_at": now + 3600},
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                account[key] = value.clone();
+            }
+            serde_json::from_value(account).unwrap()
+        };
+        let signed_in = |id: &str| -> AccountRecord {
+            serde_json::from_value(json!({
+                "id": format!("claude-local-account-{id}"), "label": "found", "provider": "claude",
+                "source": "local_auto", "enabled": true, "email": format!("{id}@example.invalid"),
+                "credentials": {"access_token": "new", "external_account_id": id,
+                    "expires_at": now + 7200},
+            }))
+            .unwrap()
+        };
+        let saved = async |id: &str| {
+            let accounts = store.snapshot().await.accounts;
+            accounts.into_iter().find(|a| a.id == id).unwrap()
+        };
+        let token = |a: &AccountRecord| a.credentials.clone().unwrap().access_token.unwrap();
+
+        let refused = json!({"last_error": "token refresh rejected (HTTP 401 Unauthorized)",
+            "failed_sync_started_at": chrono::Utc::now()});
+        let ended = json!({"credentials": {"access_token": "old", "expires_at": 1,
+            "external_account_id": "ended"}});
+        for (id, extra) in [
+            ("refused", refused.clone()),
+            ("borrowed", json!({"needs_reconnect": true})),
+            ("ended", ended),
+            ("rejected", json!({})),
+        ] {
+            let old = kept(id, extra);
+            store.upsert_account(old.clone()).await.unwrap();
+            if id == "rejected" {
+                super::choose(Claude, Some(id)).await.unwrap();
+                super::login_rejected(Claude);
+            }
+            // Not by a search, asked for or not.
+            store.merge_found_account(signed_in(id)).await.unwrap();
+            store.merge_discovered_account(signed_in(id)).await.unwrap();
+            assert_eq!(token(&saved(id).await), "old", "{id}");
+
+            let merged = store.merge_signed_in_account(signed_in(id)).await;
+            assert_eq!(merged.unwrap(), Some(false), "{id}");
+            let new = saved(id).await;
+            assert_eq!(token(&new), "new", "{id}");
+            assert!(new.last_error.is_none() && !new.needs_reconnect, "{id}");
+            assert_eq!(
+                (&new.label, &new.native_app_note, new.billing.monthly_cost),
+                (&old.label, &old.native_app_note, Some(20.0))
+            );
+            assert!(!new.enabled, "{id}");
+            // The same login found again is no other account.
+            let again = store.merge_discovered_account(signed_in(id)).await;
+            assert_eq!(again.unwrap(), None, "{id}");
+        }
+        assert_eq!(store.snapshot().await.accounts.len(), 4);
+
+        // The choice in Account limits stays, and runs on the new login.
+        assert_eq!(
+            super::selection(Claude).unwrap().as_deref(),
+            Some("rejected")
+        );
+        let mut cmd = tokio::process::Command::new("unused");
+        super::configure(&mut cmd, Claude).await.unwrap();
+        let used = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "CLAUDE_CODE_OAUTH_TOKEN");
+        assert_eq!(used.and_then(|(_, v)| v), Some("new".as_ref()));
+
+        // One that works, or only has to be refreshed, and a refused one of someone else.
+        let busy = json!({"last_error": "Claude API HTTP 529"});
+        store.upsert_account(kept("works", busy)).await.unwrap();
+        let mut due = kept("due", json!({}));
+        due.credentials.as_mut().unwrap().expires_at = Some(1);
+        store.upsert_account(due).await.unwrap();
+        for id in ["works", "due"] {
+            let merged = store.merge_signed_in_account(signed_in(id)).await;
+            assert_eq!(merged.unwrap(), None, "{id}");
+            assert_eq!(token(&saved(id).await), "old", "{id}");
+        }
+        store.upsert_account(kept("else", refused)).await.unwrap();
+        let mut namesake = signed_in("namesake");
+        namesake.email = Some("else@example.invalid".into());
+        namesake.label = "Work".into();
+        let merged = store.merge_signed_in_account(namesake).await;
+        assert_eq!(merged.unwrap(), Some(true));
+        assert_eq!(token(&saved("else").await), "old");
+        // A new login the provider refuses as well is no better.
+        let mut bad = signed_in("else");
+        bad.last_error = Some("Claude API HTTP 401 Unauthorized".into());
+        store.merge_signed_in_account(bad).await.unwrap();
+        assert_eq!(token(&saved("else").await), "old");
     }
 
     #[test]

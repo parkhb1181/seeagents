@@ -9,7 +9,7 @@ import { useT } from '../i18n';
 import type { UsageRow } from '../types';
 import { QuotaDetails, syncErrorText, syncTimeText } from './QuotaDetails';
 import { useDashboard, useSettings } from '../state/app';
-import { allQuotaFailed, maskEmail, maskEmails, accountName, fmtCompact as compact, numberFormat } from '../lib/format';
+import { accountInUse, allQuotaFailed, maskEmail, maskEmails, accountName, fmtCompact as compact, numberFormat } from '../lib/format';
 import { ProviderMark, Skeleton, SlowSkeleton, StateCard } from './ui';
 
 const tokensOf = (r: UsageRow) => r.input + r.output + r.cache_write + r.cache_read;
@@ -60,7 +60,7 @@ function CurrentQuotaSection() {
   const { t, lang } = useT();
   const dashboard = useDashboard();
   const { settings } = useSettings();
-  const accounts = (dashboard.data?.accounts ?? []).filter(a => a.enabled);
+  const accounts = (dashboard.data?.accounts ?? []).filter(accountInUse);
   const mask = settings.privacy.mask;
   return (
     <section className="usage-section quota-usage" aria-labelledby="usage-quota-title">

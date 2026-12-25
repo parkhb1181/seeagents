@@ -190,6 +190,10 @@ impl<'a> Command<'a> {
                     days = value
                         .parse()
                         .map_err(|_| format!("invalid --days value `{value}`"))?;
+                    if !crate::usage::DAYS.contains(&days) {
+                        let (first, last) = (crate::usage::DAYS.start(), crate::usage::DAYS.end());
+                        return Err(format!("--days takes a number from {first} to {last}"));
+                    }
                 }
                 ("--json", _) => json = true,
                 _ => return Err(unknown(arg)),
@@ -265,7 +269,7 @@ impl<'a> Command<'a> {
             Self::Help => println!(
                 "seeagents [serve] [--port N] [--no-port-fallback] [--static-dir DIR] [--data-dir DIR] [--no-background]   (standalone build; the desktop app opens its window instead)\n\
                  seeagents cook | status | refresh [--lang ko|en|ja|zh-CN] [--refresh] [--json]   (--task T: filter Cook Order)\n\
-                 seeagents usage [--days N] [--json]\n\
+                 seeagents usage [--days N] [--json]   (N: 1 to 120, default 30)\n\
                  seeagents delegate [--to auto|codex|claude|agy] [--write] [--fresh] [--cd DIR] [--max-chars N] [--timeout SECS] [--json] TASK...\n\
                  seeagents board [--all] | open | update [--check] | skill | --mcp | version"
             ),
@@ -719,6 +723,8 @@ mod tests {
         for (line, named) in [
             ("usage --days 7d", "`7d`"),
             ("usage --days=-1", "`-1`"),
+            ("usage --days 0", "from 1 to 120"),
+            ("usage --days 121", "from 1 to 120"),
             ("usage --days", "--days"),
             ("usage --day 7", "`--day`"),
             ("usage 7", "`7`"),

@@ -286,6 +286,8 @@ pub struct PublicAccount {
     pub last_error: Option<String>,
     pub has_credentials: bool,
     pub enabled: bool,
+    /// Its provider is on in Settings. An account of one that is off is only listed.
+    pub provider_enabled: bool,
     pub quota_eligible: bool,
     pub needs_reconnect: bool,
     pub burn_score: f64,

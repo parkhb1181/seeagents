@@ -29,6 +29,9 @@ use std::{
 
 const LINE_CAP: usize = 4 * 1024 * 1024;
 
+/// How many days a report can cover.
+pub const DAYS: std::ops::RangeInclusive<u64> = 1..=120;
+
 #[derive(Default, Serialize)]
 pub struct UsageReport {
     pub rows: Vec<UsageRow>,
@@ -525,7 +528,7 @@ fn report_priced(
     overrides: &[crate::settings::PriceOverride],
 ) -> UsageReport {
     let mut skipped = Skipped::default();
-    let days = days.clamp(1, 120);
+    let days = days.clamp(*DAYS.start(), *DAYS.end());
     let today = Local::now().date_naive();
     let first_day = today - chrono::Days::new(days - 1);
     let first_day_label = first_day.to_string();
@@ -882,6 +885,37 @@ mod tests {
             let got = rows[0].cost.unwrap();
             assert!((got - cost).abs() < 1e-9, "{got} is not {cost}");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Codex reports what it wrote to the cache as a part of the input.
+    #[test]
+    fn codex_cache_writes_are_paid_once() {
+        let dir = std::env::temp_dir().join(format!("seeagents-usage-cw-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("codex/2026/01/01/rollout-w.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"w1","cwd":"/w/api"}}),
+            serde_json::json!({"type":"turn_context","payload":{"model":"gpt-6.2-sol"}}),
+            serde_json::json!({"type":"event_msg","timestamp":Utc::now().to_rfc3339(),
+                "payload":{"type":"token_count","info":{"total_token_usage":{
+                    "input_tokens":1_000_000,"cached_input_tokens":400_000,
+                    "cache_write_input_tokens":600_000,"output_tokens":100_000,
+                    "total_tokens":1_100_000}}}}),
+        ];
+        fs::write(&path, rows.map(|r| r.to_string()).join("\n")).unwrap();
+        let roots = Roots {
+            codex_sessions: Some(dir.join("codex")),
+            ..Roots::default()
+        };
+        let rows = report_priced(&roots, 7, &[]).rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].input, rows[0].cache_read, rows[0].cache_write),
+            (0, 400_000, 600_000)
+        );
+        let (got, want) = (rows[0].cost.unwrap(), 0.4 * 0.10 + 0.6 * 2.5 + 0.1 * 10.0);
+        assert!((got - want).abs() < 1e-9, "{got} is not {want}");
         fs::remove_dir_all(dir).unwrap();
     }
 

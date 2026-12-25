@@ -111,6 +111,8 @@ export interface PublicAccount {
   token_estimate: TokenEstimate;
   last_synced_at: string | null;
   last_error: string | null;
+  /** Its provider is on in Settings; one that is off is shown only where accounts are managed. */
+  provider_enabled?: boolean;
   quota_eligible?: boolean;
   /** Quota was read with another login; sessions cannot start on the saved one. */
   needs_reconnect?: boolean;

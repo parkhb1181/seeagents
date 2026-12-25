@@ -372,7 +372,7 @@ pub fn list() -> Vec<ScheduleView> {
 
 fn validate(input: &ScheduleInput) -> Result<(), String> {
     // Every agent can be scheduled: Antigravity starts and continues through `agy acp`
-    // like a message sent from the app (`sessions::start_new_session` / `send_prompt_to_session`).
+    // like a message sent from the app (`sessions::start_new_session` / `try_send_prompt`).
     let prompt = input.prompt.trim();
     if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT {
         return Err("bad_prompt".into());
@@ -734,6 +734,8 @@ async fn launch(s: &Schedule) -> Result<Option<codex::Later>, StartFailed> {
             route: None,
             fork: false,
             resume_at: None,
+            // No queue holds a schedule's message until the turn ends.
+            join: true,
         };
         let (sent, later) = codex::tracked(crate::sessions::try_send_prompt(req)).await?;
         if !sent.auto_sent {

@@ -9,7 +9,7 @@ import { QuotaDetails, syncErrorText, syncTimeText } from '../components/QuotaDe
 import { ProfileSection } from '../components/AccountProfile';
 import { ProviderMark, Skeleton, StateCard } from '../components/ui';
 import { useT, type TFn, type TKey } from '../i18n';
-import { accountName, fmtDate, fmtPercent, fmtRelative, maskEmail, maskEmails, displayAccounts, allQuotaFailed, quotaEligible } from '../lib/format';
+import { accountInUse, accountName, fmtDate, fmtPercent, fmtRelative, maskEmail, maskEmails, displayAccounts, allQuotaFailed, quotaEligible } from '../lib/format';
 import { useDashboard, useSettings } from '../state/app';
 import type { BurnRecommendation, ProviderKind, PublicAccount, TimelineEvent } from '../types';
 
@@ -246,7 +246,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
   };
 
   // Already in the advisor's order, so the list itself is the recommendation.
-  const accounts = data ? [...displayAccounts(data.accounts, data.recommendations), ...data.accounts.filter((a) => !a.enabled)] : [];
+  const accounts = data ? [...displayAccounts(data.accounts, data.recommendations), ...data.accounts.filter((a) => !accountInUse(a))] : [];
   const recs = new Map((data?.recommendations ?? []).map((r) => [r.account_id, r]));
   const editingAccount = accounts.find((a) => a.id === editing);
   const forecast = data?.news.codex_forecast?.prob_24h;

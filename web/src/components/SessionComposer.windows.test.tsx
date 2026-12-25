@@ -808,6 +808,94 @@ it('removes the fork with a queued message blocked by Local session mode', async
   expect(savedQueueMode(key)).toBeNull();
 });
 
+const settingsDiffer = () => new ApiError(400, 'turn_settings_differ', undefined, { error: 'turn_settings_differ', sent: false });
+const working = { ...session, status: 'running' as const } as typeof session;
+const turn = (running: boolean) => ({ version: 1, segment: 0, text: '', running, done: !running }) as never;
+
+it.each([false, true])('puts a message for other settings than the running turn\'s in the queue (phone: %s)', async onPhone => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(onPhone);
+  vi.mocked(api.liveSnapshot).mockResolvedValue(turn(true));
+  let refuse!: () => void;
+  vi.mocked(api.sendPrompt).mockReturnValueOnce(new Promise((_, reject) => { refuse = () => reject(settingsDiffer()); }));
+  const outbox = phoneOutbox();
+  await mount(outbox, working);
+  await typeMessage('first');
+  await act(async () => { sendButton().onClick(); });
+  await typeMessage('second');
+  await act(async () => { sendButton().onClick(); });
+  await act(async () => refuse());
+  await wait();
+  // In the order they were written, and nothing that looks lost or failed.
+  expect(queueEntries(key).map(e => [e.text, e.phase])).toEqual([['first', 'waiting'], ['second', 'waiting']]);
+  expect(outbox.get()).toEqual([]);
+  expect(api.sendPrompt).toHaveBeenCalledOnce();
+  // The turn ended: the message starts the next one.
+  vi.mocked(api.liveSnapshot).mockResolvedValue(turn(false));
+  await act(async () => { view.update(<SessionComposer session={session} activeRun={false} title="Fixture" outbox={outbox} onSwitch={onSwitch}
+    getHistory={() => []} feed={createLiveStore()} refreshBoard={vi.fn()} />); });
+  await wait(); await wait();
+  expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => p.prompt)).toEqual(['first', 'first', 'second']);
+  expect(queueEntries(key)).toEqual([]);
+});
+
+it('lets a queued message wait when the turn it was to join runs with other settings, and joins it when told to', async () => {
+  vi.mocked(api.liveSnapshot).mockResolvedValue(turn(true));
+  vi.mocked(api.sendPrompt).mockRejectedValueOnce(settingsDiffer());
+  const outbox = phoneOutbox();
+  enqueue(key, { ...message('follow up'), joinTurn: true });
+  const [{ id }] = queueEntries(key);
+  await mount(outbox, working);
+  await wait();
+  expect(queueEntries(key)).toMatchObject([{ id, text: 'follow up', phase: 'waiting', joinTurn: false }]);
+  expect(outbox.get()).toEqual([]);
+  expect(api.sendPrompt).toHaveBeenCalledOnce();
+  expect(vi.mocked(api.sendPrompt).mock.calls[0][0].join).toBeUndefined();
+  const join = () => view.root.findAllByType('button').find(b => b.props.title === translate('en', 'composer.queueJoinNowTip'))!.props.onClick();
+  // It cannot take it at all (a permission mode that needs a new process): it goes on waiting.
+  vi.mocked(api.sendPrompt).mockRejectedValueOnce(new ApiError(400, 'the session must be idle', undefined, { sent: false }));
+  await act(async () => join());
+  expect(queueEntries(key)).toMatchObject([{ id, phase: 'waiting', joinTurn: false }]);
+  expect(JSON.stringify(view.toJSON())).toContain('the session must be idle');
+  await act(async () => join());
+  expect(vi.mocked(api.sendPrompt).mock.calls[2][0]).toMatchObject({ prompt: 'follow up', join: true, receipt: { id } });
+  expect(queueEntries(key)).toEqual([]);
+  expect(outbox.get()).toMatchObject([{ text: 'follow up', state: 'sent' }]);
+});
+
+it('says a message the server refused was not sent, also after a restart', async () => {
+  const outbox = phoneOutbox();
+  vi.mocked(api.sendPrompt).mockRejectedValueOnce(new ApiError(400, 'The folder is gone.', undefined, { error: 'The folder is gone.', sent: false }));
+  await mount(outbox);
+  await typeMessage('refused');
+  await act(async () => { sendButton().onClick(); });
+  const [row] = outbox.get();
+  expect(row).toMatchObject({ text: 'refused', state: 'failed', error: 'The folder is gone.', copy: false });
+  // Nothing says what became of this one.
+  vi.mocked(api.sendPrompt).mockRejectedValueOnce(new ApiError(0, 'network error'));
+  await typeMessage('lost');
+  await act(async () => { sendButton().onClick(); });
+  expect(outbox.get()[1]).toMatchObject({ text: 'lost', state: 'unconfirmed' });
+  const reopened = createPendingOutbox();
+  reopened.restore(outbox.get());
+  expect(reopened.get()).toMatchObject([{ state: 'failed', error: 'The folder is gone.', copy: true }, { state: 'unconfirmed' }]);
+  await act(async () => outbox.retry(row.id, []));
+  expect(outbox.get()[0].state).toBe('sent');
+});
+
+it('tells standard speed from no speed chosen', async () => {
+  let fast: string | undefined;
+  vi.spyOn(app, 'useSessionMeta').mockImplementation(() => ({ meta: { [key]: { fast } }, baseline: undefined, update: vi.fn(), updateMany: vi.fn() }));
+  await mount();
+  await typeMessage('as it runs');
+  await act(async () => sendButton().onClick());
+  await act(async () => view.unmount());
+  fast = '';
+  await mount();
+  await typeMessage('standard');
+  await act(async () => sendButton().onClick());
+  expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => p.fast)).toEqual([undefined, '']);
+});
+
 it.each(['', 'existing'])('copies an offline phone fork back into a "%s" draft', async existing => {
   vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
   vi.mocked(api.sendPrompt).mockRejectedValueOnce(new Error('offline'));

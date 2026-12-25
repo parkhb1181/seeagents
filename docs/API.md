@@ -323,7 +323,7 @@ Multi-session hosts such as Codex Desktop alone cannot identify a thread.
 | `POST /api/attachments/file?name=<filename>` | Binary file body, up to 10 MiB | Saves a local attachment and returns its absolute `{ path }` on the desktop. |
 | `GET /api/attachments/{name}/preview` | Server-issued image basename | Returns a JPEG thumbnail as a `{ data }` data URL, or 404 for unavailable attachments. |
 | `GET /api/notices` | Optional `since`, default 0 | `{ notices: [{ seq, at, kind, key, project, title }], last }`. Use `last` as the next cursor. Sequence numbers are per server run. |
-| `GET /api/usage` | Optional `days` (default 30, range 1–120) | Array of `{ day, provider, model, project, input, output, cache_write, cache_read, cost, price_source }` from local logs. `day` is a local date. `cache_write` counts every cache write. `cost` is API-equivalent USD or null: Claude cache writes kept for an hour count at twice the input price and the others at 1.25 times, unless `prices` has the model, whose cache-write rate then covers all of them. `price_source` is `list`, `estimate`, `custom` or null. |
+| `GET /api/usage` | Optional `days` (default 30, range 1–120) | Array of `{ day, provider, model, project, input, output, cache_write, cache_read, cost, price_source }` from local logs. `day` is a local date. `input` leaves out what `cache_read` and `cache_write` count, for Codex too. `cache_write` counts every cache write. `cost` is API-equivalent USD or null: Claude cache writes kept for an hour count at twice the input price and the others at 1.25 times, unless `prices` has the model, whose cache-write rate then covers all of them. `price_source` is `list`, `estimate`, `custom` or null. |
 | `GET /api/ports` | — | Array of listening TCP ports with `{ port, pid, command, cwd, local_only }`. |
 | `GET /api/owned` | — | Array of SeeAgents-managed sessions and processes with `{ provider, session_id, role, state, pid, cwd, started_at, last_used, last_error }`. `started_at` is Unix seconds or null. `last_used` is Unix milliseconds. |
 | `GET /api/models` | — | `{ claude, codex, antigravity }` (Antigravity from `agy models`, cached 10 minutes; a slug ending in a level such as `gemini-4-neon-high` is listed as model `gemini-4-neon` with that effort, and joined again when sent). Each entry has `models`, `efforts`, `fast`, `default_model` and `default_effort`. Each model supplies its `id`, `label`, `efforts` and `fast` tiers. |
@@ -494,7 +494,7 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `GET /api/sessions/{provider}/{id}` | | `SessionDetail { summary, messages: [{ role, text, timestamp, model }], active_run, last_run_error }`; `400` invalid provider, `404` not found |
 | `POST /api/sessions/open` | `{ provider, prompt?, app_override?, resume_id?, cwd?, auto_paste?, auto_send? }` | `{ ok, app_opened, deep_linked, copied_prompt, auto_pasted, auto_sent, paste_hint }` |
 | `GET /api/chat-recovery/session/{provider}/{id}` | — | Pending message receipts. For a confirmed fork, either session returns the destination `key`, `resolved: true` and a null `cursor`. A provisional row without `resolved` cannot override a known destination. |
-| `POST /api/sessions/send` | `{ provider, session_id, prompt, resume_id?, cwd?, model?, effort?, fast?, route?, fork?, auto_send? }` | `{ ok, mode, target, auto_sent, hint, session_id? }` |
+| `POST /api/sessions/send` | `{ provider, session_id, prompt, resume_id?, cwd?, model?, effort?, fast?, route?, fork?, join?, auto_send? }` | `{ ok, mode, target, auto_sent, hint, session_id? }` |
 | `POST /api/sessions/stop` | `{ provider, session_id }` | `{ ok, stopped }` |
 | `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission?, account?, receipt? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. `receipt` (a UUID; version 7, whose time also tells requests from before a damaged receipt file was replaced) makes a repeated request return the session it already started; `409 start_pending` while that is still starting (repeat the same request), `409 start_unconfirmed` when nobody can say whether it started. |
 | `GET /api/profiles` | — | Account profile views: `account_id, provider, state, dir, login_command, logout_command, login_email, uses_saved_login`. State is `unsupported\|none\|needs_login\|ready\|mismatch\|credential_vault_disabled`. `uses_saved_login` is true when the account is the one chosen in Account limits: a session on this profile then runs on the account's saved login instead of the profile's own. |
@@ -536,7 +536,21 @@ and `fork: false`, SeeAgents can queue to the live Codex thread or paste and sub
 matching Claude window on macOS. Local session mode blocks live delivery. The board flags
 the external Codex queue as unavailable in that mode, with a custom execution login or
 while the session is open in SeeAgents’ native terminal. `fork: true` requests a separate session on supported paths.
-`model`, `effort` and `fast` are optional strings for supported provider choices.
+`model`, `effort` and `fast` are optional strings for supported provider choices. An empty
+`fast` means standard speed: a Codex session that ran a fast turn here is told so once.
+Without `fast`, Codex keeps the speed the session has.
+
+A message sent while a Claude turn runs joins it only if that turn has the same model,
+effort, speed and permissions. A permission mode Claude can switch to at once does not
+count as different. Otherwise nothing is sent and the answer is
+`400 { error: "turn_settings_differ", sent: false }`: send it again once the turn has ended.
+`join: true` joins the turn with the settings it has. A permission mode that needs a new
+Claude process is still refused while the turn runs. A Codex message for other settings waits
+in SeeAgents and starts the next turn.
+
+A failed `send` has `sent: false` when the message certainly did not reach the agent. The
+same request, with the same `receipt`, may then be repeated. Without that field, a failure
+from `send` itself can have come after the message was handed over.
 
 The `send` result's `mode` is one of `owned`, `native_cli`, `native_cli_queued`, `native_app`,
 `live_queued` or `live_pasted`. When the response includes a new `session_id`, use it for
@@ -617,7 +631,7 @@ BurnRecommendation { rank, account_id, provider, provider_name, label, email, ti
 PublicAccount { id, provider, provider_name, source: "local_auto"|"o_auth"|"manual", label, email, plan, native_app_note,
                 task_tags, billing, next_renewal_iso, renewal_days_left, banked_resets, earliest_banked_expiry_hours,
                 windows: [{ id, label, remaining_percent, used_percent, window_seconds, resets_at, extra_note }],
-                extra_credits_balance, window_paces: [WindowPace], token_estimate, last_synced_at, last_error, quota_eligible, needs_reconnect, has_credentials, enabled,
+                extra_credits_balance, window_paces: [WindowPace], token_estimate, last_synced_at, last_error, quota_eligible, needs_reconnect, has_credentials, enabled, provider_enabled,
                 burn_score, burn_reasons }
 WindowPace { window_id, label, kind, remaining_percent, window_seconds, started_at, resets_at,
              pct_per_hour, even_pct_per_hour, empty_at, status, basis, samples: [{at, remaining}] }
@@ -630,8 +644,11 @@ quota reading, or `null` if unknown. A failed refresh keeps the previous reading
 
 `quota_eligible` is the advisor's decision at `generated_at`. Only eligible accounts
 contribute to quota totals and recommendations. Dates and money (banked resets, renewals,
-monthly cost, the timeline) include every enabled account. Automatic delegation treats the
-quota of the others as unknown and prefers a measured login. Schedules run regardless.
+monthly cost, the timeline) include every enabled account of an enabled provider.
+`provider_enabled` is false while the provider is switched off in Settings: the account stays
+in `accounts`, so that it can be managed, and counts nowhere else until the provider is
+switched on again. Notifications, the tray, the CLI and MCP leave it out. Automatic delegation treats the
+quota of accounts that are not eligible as unknown and prefers a measured login. Schedules run regardless.
 Disabled accounts, rejected logins and unknown failures are excluded immediately. For
 network failures, timeouts, HTTP 408, 429 and any 5xx, an enabled account stays eligible
 only while its last successful reading is less than 3 hours old. Repeated failures never
@@ -815,8 +832,8 @@ that fork, set `resume_at` or specify a different `resume_id` return
 ends before the send reaches the desktop, it returns `403 session_not_shared`.
 If the phone already knows Local session mode is on, it keeps a fork draft in
 the composer without sending it. Otherwise a send consumes the fork choice once,
-including a queued `/fork`. For either refusal from `/api/sessions/send`, the phone
-marks the outbox row as failed with the translated reason. Retry repeats the
+including a queued `/fork`. For either refusal, as for any other answer that says the
+message was not sent, the phone marks the outbox row as failed with the reason. Retry repeats the
 original request, including its fork choice, without restoring it to the composer.
 Handoff and rewind routes are unavailable over phone RPC in either mode.
 

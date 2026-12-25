@@ -130,6 +130,7 @@ pub struct SendSessionPromptReq {
     #[serde(default)]
     pub effort: Option<String>,
     /// Fast mode: Claude `fast`, Codex a service tier id (`priority`, `ultrafast`).
+    /// Empty: standard speed. None = as the session runs (Codex).
     #[serde(default)]
     pub fast: Option<String>,
     /// `live`: hand the message to the program that has the session open (Codex
@@ -145,6 +146,11 @@ pub struct SendSessionPromptReq {
     /// `--resume-session-at`, Codex `lastTurnId`).
     #[serde(default)]
     pub resume_at: Option<String>,
+    /// Claude: join the running turn even when it runs with other settings (otherwise
+    /// refused as `turn_settings_differ`). How it goes out, not what is sent: a receipt
+    /// does not tell the two apart.
+    #[serde(default, skip_serializing)]
+    pub join: bool,
 }
 
 /// A model or effort name is passed to the CLI as one argument: letters, digits
@@ -227,7 +233,11 @@ fn codex_choice(
     owned::codex::Choice {
         model: clean_choice(model.as_deref()),
         effort: clean_choice(effort.as_deref()),
-        service_tier: clean_choice(fast.as_deref()),
+        // Empty: standard speed was chosen, which clears the one set before.
+        service_tier: match fast.as_deref().map(str::trim) {
+            Some("") => Some(String::new()),
+            fast => clean_choice(fast),
+        },
         approval: policy.approval,
         reviewer: policy.reviewer,
         sandbox: policy.sandbox,
@@ -2255,6 +2265,10 @@ async fn send_to_live_session(
     }
 }
 
+const NATIVE_TIMED_OUT: &str = "native command timed out";
+const PASTED_NOT_SENT: &str =
+    "Another app came to the front · the message was pasted into Claude but not sent";
+
 #[cfg(target_os = "macos")]
 async fn native_output(cmd: &mut tokio::process::Command) -> std::io::Result<std::process::Output> {
     tokio::time::timeout(
@@ -2262,7 +2276,7 @@ async fn native_output(cmd: &mut tokio::process::Command) -> std::io::Result<std
         cmd.kill_on_drop(true).output(),
     )
     .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "native command timed out"))?
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, NATIVE_TIMED_OUT))?
 }
 
 /// The clipboard's text. `None` when it holds no text (an image or files, which
@@ -2400,7 +2414,7 @@ async fn paste_into_session_window(
 #[cfg(any(target_os = "macos", test))]
 fn live_paste_error(stderr: &str) -> &'static str {
     if stderr.contains("9002") {
-        "Another app came to the front · the message was pasted into Claude but not sent"
+        PASTED_NOT_SENT
     } else if stderr.contains("9001") {
         "Claude did not come to the front · the message is copied, paste it there with ⌘V"
     } else if stderr.contains("-1743") || stderr.contains("Not authorized") {
@@ -3050,14 +3064,7 @@ pub(crate) fn check_wanted() -> Result<(), StartFailed> {
 /// the process SeeAgents holds for them (`owned`); a Codex thread another program is
 /// writing (Codex Desktop) gets it through `codex queue`. Without an app-server Codex
 /// uses `codex exec resume`; without the CLI it falls back to native GUI app
-/// activation + safe copy.
-pub async fn send_prompt_to_session(
-    req: SendSessionPromptReq,
-) -> Result<SendSessionPromptResp, String> {
-    try_send_prompt(req).await.map_err(String::from)
-}
-
-/// [`send_prompt_to_session`], telling a message that may have been taken from one
+/// activation + safe copy. A failure tells a message that may have been taken from one
 /// that was not.
 pub(crate) async fn try_send_prompt(
     mut req: SendSessionPromptReq,
@@ -3136,7 +3143,16 @@ async fn send_prompt_inner(
         && !req.fork
         && !(req.provider == ProviderKind::Codex && crate::gpt_accounts::customized()?)
     {
-        return Ok(send_to_live_session(&req, &prompt).await?);
+        return send_to_live_session(&req, &prompt)
+            .await
+            .map_err(|message| StartFailed {
+                // The other program may have it, or has it in its input already.
+                uncertain: message == QUEUE_TIMED_OUT
+                    || message == PASTED_NOT_SENT
+                    || message == NATIVE_TIMED_OUT,
+                stopped: false,
+                message,
+            });
     }
 
     let resume_id = req
@@ -3211,6 +3227,13 @@ async fn send_prompt_inner(
             }
             if let Some(at) = req.resume_at.as_deref().filter(|_| req.fork) {
                 args.push(format!("--resume-session-at={at}"));
+            }
+            if req.provider == ProviderKind::Claude
+                && !req.fork
+                && !req.join
+                && !owned::stream::fits_turn(resume_id, &args).await
+            {
+                return Err(owned::stream::TURN_SETTINGS.into());
             }
             let sent =
                 owned::stream::send(cli, &bin, cwd, resume_id, &prompt, args, req.fork).await?;
@@ -4829,9 +4852,10 @@ mod session_id_tests {
             route: None,
             fork: false,
             resume_at: None,
+            join: false,
         };
         assert_eq!(
-            send_prompt_to_session(req).await.unwrap_err(),
+            try_send_prompt(req).await.unwrap_err().message,
             "Invalid session id"
         );
     }

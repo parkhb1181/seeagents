@@ -161,13 +161,18 @@ export function modelName(
   return maskEmails(who && who !== base ? `${base} (${who})` : base, mask);
 }
 
+/** On, and its provider is on in Settings. Older dashboards omit the provider's switch. */
+export function accountInUse(a: PublicAccount): boolean {
+  return a.enabled && a.provider_enabled !== false;
+}
+
 /** Older dashboards omit the advisor's decision. */
 export function quotaEligible(a: PublicAccount): boolean {
-  return a.enabled && (a.quota_eligible ?? !a.last_error);
+  return accountInUse(a) && (a.quota_eligible ?? !a.last_error);
 }
 
 export function allQuotaFailed(accounts: PublicAccount[]): boolean {
-  return accounts.some(a => a.enabled) && !accounts.some(quotaEligible);
+  return accounts.some(accountInUse) && !accounts.some(quotaEligible);
 }
 
 export function topRecommendation(accounts: PublicAccount[], recs: BurnRecommendation[]): BurnRecommendation | undefined {
@@ -176,7 +181,7 @@ export function topRecommendation(accounts: PublicAccount[], recs: BurnRecommend
 
 /** Keep previous readings visible below the advisor's list. */
 export function displayAccounts(accounts: PublicAccount[], recs: BurnRecommendation[]): PublicAccount[] {
-  return [...rankedAccounts(accounts, recs), ...accounts.filter(a => a.enabled && !quotaEligible(a))];
+  return [...rankedAccounts(accounts, recs), ...accounts.filter(a => accountInUse(a) && !quotaEligible(a))];
 }
 
 export function rankedAccounts(accounts: PublicAccount[], recs: BurnRecommendation[]): PublicAccount[] {

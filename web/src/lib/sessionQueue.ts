@@ -127,7 +127,7 @@ function store(key: string, id: string, entry?: QueueEntry) {
   return true;
 }
 
-export function enqueue(key: string, work: QueuedWork, demoMode = false, moved?: Pick<QueueEntry, 'id' | 'at' | 'phase'>) {
+export function enqueue(key: string, work: QueuedWork, demoMode = false, moved?: Partial<Pick<QueueEntry, 'id' | 'at' | 'phase'>>) {
   if (demoMode && !demo.has(key)) demo.set(key, new Map());
   const id = moved?.id ?? newReceiptId();
   const at = moved?.at ?? Math.max(Date.now(), (queueEntries(key).at(-1)?.at ?? 0) + 1);
@@ -174,11 +174,13 @@ export async function changeQueued(key: string, id: string, retry = false) {
 }
 
 type QueuedMessage = Extract<QueueEntry, { kind: 'message' }>;
+/** `wait`: the running turn did not take the message, so it starts the next one. */
+export type Dispatched = void | 'wait';
 
 // The same item lock guards automatic dispatch, an explicit send and recovery edits.
 async function dispatchQueued<T extends QueueEntry>(
   key: string, id: string, ready: () => boolean | Promise<boolean>,
-  select: (entries: QueueEntry[]) => T | undefined, run: (entry: T) => Promise<void>, wait = false,
+  select: (entries: QueueEntry[]) => T | undefined, run: (entry: T) => Promise<Dispatched>, wait = false,
 ) {
   await exclusive(key, id, async () => {
     if (!await ready()) return;
@@ -188,8 +190,8 @@ async function dispatchQueued<T extends QueueEntry>(
     active.add(id);
     try {
       if (!store(key, id, { ...entry, phase: 'claimed' })) return;
-      await run(entry);
-      store(key, id);
+      const waits = await run(entry) === 'wait' && entry.kind === 'message';
+      store(key, id, waits ? { ...entry, phase: 'waiting', joinTurn: false } : undefined);
     } finally {
       active.delete(id);
       for (const refresh of listeners.get(key) ?? []) refresh();
@@ -197,11 +199,11 @@ async function dispatchQueued<T extends QueueEntry>(
   }, wait);
 }
 
-export function dispatchHead(key: string, id: string, ready: () => Promise<boolean>, run: (entry: QueueEntry) => Promise<void>) {
+export function dispatchHead(key: string, id: string, ready: () => Promise<boolean>, run: (entry: QueueEntry) => Promise<Dispatched>) {
   return dispatchQueued(key, id, ready, entries => entries[0], run);
 }
 
-export function sendQueuedNow(key: string, id: string, ready: () => boolean, run: (entry: QueuedMessage) => Promise<void>) {
+export function sendQueuedNow(key: string, id: string, ready: () => boolean, run: (entry: QueuedMessage) => Promise<Dispatched>) {
   return dispatchQueued(key, id, ready, entries => entries.find((entry): entry is QueuedMessage =>
     entry.id === id && entry.kind === 'message'), run, true);
 }

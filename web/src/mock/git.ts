@@ -37,7 +37,7 @@ export function mockGit(key: string, route: string, area: ReviewArea, data: Reco
       const visible = parts.filter((p) => area === 'all' || p.state === area);
       if (visible.length) diff += visible[0].header + visible.map((p) => p.raw).join('');
     }
-    return { cwd, repo: true, diff, truncated: false, files } satisfies ReviewResp;
+    return { cwd, repo: true, branch: 'feature/review', commit: 'abc1234def5678', diff, truncated: false, files } satisfies ReviewResp;
   }
   if (route === 'git') return { branch: 'feature/review', gh: true, ahead: s.ahead, behind: 0, pr: s.pr } satisfies GitStatus;
   if (route === 'files' || route === 'hunk') {

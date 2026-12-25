@@ -4416,6 +4416,8 @@ async fn get_failed_log(
 #[derive(Deserialize)]
 struct CommitReq {
     message: String,
+    branch: Option<String>,
+    commit: Option<String>,
     /// Commit only what is staged (default: everything in the folder).
     #[serde(default)]
     staged_only: bool,
@@ -4447,7 +4449,12 @@ async fn post_git_commit(
     // On its own: a client that goes away must not leave everything staged.
     let commit = tokio::spawn(async move {
         let provider = provider.to_ascii_lowercase();
-        crate::review::commit(&provider, &id, &req.message, req.staged_only).await
+        let from = match (req.branch.as_deref(), req.commit.as_deref()) {
+            (None, None) => None,
+            (Some(branch), Some(commit)) => Some((branch, commit)),
+            _ => return Err("branch_and_commit".into()),
+        };
+        crate::review::commit(&provider, &id, &req.message, req.staged_only, from).await
     });
     let made = commit.await.unwrap_or_else(|e| Err(e.to_string()));
     git_result(made.map(|sha| serde_json::json!({ "commit": sha })))

@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- Review shows the commit ID alongside the branch. Scripts can send both values from the diff when committing.
 - A queued `/fork` stays with its first message. Copying an unconfirmed fork into an empty composer restores the fork choice.
 - Where the browser supports Web Locks, only one tab at a time can start a session from the same draft.
 - While Antigravity is sending a draft, you can queue an edit without sending the original twice, even after reopening the conversation.
@@ -34,6 +35,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
+- If the branch or commit changes during review, Commit refreshes the changes and keeps your message without staging or committing anything.
+- Commit staged no longer leaves the reverse of a formatter’s edits staged. Changes staged while hooks run are preserved.
+- Email masking now covers the tray recommendation, session and folder names, and refresh errors, including while settings load.
 - New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. New session checks for changes from other tabs before creating a worktree and again before sending.
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
 - Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps the CLI running and returns unsent queued commands to the queue for retry or removal. × ends the CLI.

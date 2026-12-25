@@ -1075,6 +1075,7 @@
     "confirmPush": "推送分支 {branch}？",
     "pushCommit": "提交",
     "pushTo": "推送到",
+    "commitChanged": "分支或提交已更改，本次未提交。请重新检查更改后再试。",
     "pushChanged": "确认期间分支、提交或远程仓库发生了变化，因此没有推送。请检查后重新推送。",
     "stillStaged": "提交失败，且未能恢复暂存状态。所有更改可能都已暂存，请检查 Git 状态。",
     "noPushTarget": "无法确定此分支要推送到哪个远程分支。请先在 Git 中设置。",

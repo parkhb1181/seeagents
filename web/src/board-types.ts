@@ -423,6 +423,8 @@ export interface GitStatus {
 
 /** `GET /api/sessions/{provider}/{id}/diff` */
 export interface ReviewResp {
+  branch: string;
+  commit: string;
   cwd: string;
   repo: boolean;
   diff: string;

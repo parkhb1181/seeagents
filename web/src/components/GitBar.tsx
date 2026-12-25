@@ -9,7 +9,7 @@ import { openWebLink } from '../lib/recentPrs';
 import { useT, type TFn, type TKey } from '../i18n';
 import { fencedBlock, splitDraft } from '../lib/diff';
 import { errorText } from '../lib/apiError';
-import type { BoardSession, ChatEvent, GitStatus, PaneRef, PrComment, PushTarget } from '../types';
+import type { BoardSession, ChatEvent, GitStatus, PaneRef, PrComment, PushTarget, ReviewResp } from '../types';
 
 /**
  * Branch, pull request and CI checks of the session's folder, with commit / push /
@@ -42,7 +42,7 @@ export function GitBar({
   blocked?: boolean;
   session?: BoardSession;
   events?: ChatEvent[];
-  revision?: object;
+  revision: ReviewResp;
   onInsert: (text: string) => void;
   onChanged: () => void;
 }) {
@@ -89,8 +89,8 @@ export function GitBar({
     // Reload with the review or for another session.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pane.provider, pane.id, revision, desktop]);
-  if (!git || !git.branch) return null;
-  const branch = git.branch;
+  if (!git) return null;
+  const { branch, commit } = revision;
 
   const act = <T,>(p: Promise<T>, ok: (v: T) => string) => {
     setBusy(true);
@@ -121,7 +121,7 @@ export function GitBar({
   return (
     <div className="git-bar">
       <span className="git-branch">
-        <GitBranch size={13} aria-hidden="true" /> {branch}
+        <GitBranch size={13} aria-hidden="true" /> {branch} {commit.slice(0, 10)}
         {(git.ahead > 0 || git.behind > 0) && (
           <span className="muted small">
             {' '}
@@ -199,7 +199,10 @@ export function GitBar({
             type="button"
             disabled={busy || blocked || !!draft}
             onClick={() =>
-              act(api.gitCommit(pane.provider, pane.id, commitMsg.trim() || fallbackTitle, staged && stagedOnly), (v) => {
+              act(api.gitCommit(pane.provider, pane.id, commitMsg.trim() || fallbackTitle, staged && stagedOnly, revision).catch((e: unknown) => {
+                if (e instanceof Error && e.message === 'push_changed') throw new Error(t('git.commitChanged'));
+                throw e;
+              }), (v) => {
                 setCommitMsg((now) => now === commitMsg ? '' : now);
                 return t('git.committed', { sha: v.commit });
               })
@@ -209,12 +212,12 @@ export function GitBar({
           </Button>
         </span>
       )}
-      {desktop && !dirty && (git.ahead > 0 || git.behind === 0) && (
+      {desktop && branch && !dirty && (git.ahead > 0 || git.behind === 0) && (
         <Button type="button" disabled={busy || blocked} onClick={() => ask('push')}>
           <Upload size={13} aria-hidden="true" /> {t('git.push')}
         </Button>
       )}
-      {desktop && !dirty && !git.pr && git.gh && branch !== 'main' && branch !== 'master' && (
+      {desktop && branch && !dirty && !git.pr && git.gh && branch !== 'main' && branch !== 'master' && (
         <>
           <Button disabled={busy || blocked} onClick={() => { if (!prTitle) setPrTitle(title.slice(0, 120) || branch); setPrForm(!prForm); }}>
             <GitPullRequest size={13} aria-hidden="true" /> {t('git.openPr')}

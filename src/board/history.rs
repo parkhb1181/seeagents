@@ -6,9 +6,10 @@
 
 use super::redact::{redact, summary};
 use super::{
-    LogKind, Parsed, Roots, apply_record, folder_name, jsonl_files_until, provider_title,
-    renamed_title, transcript_title,
+    LogKind, Parsed, Roots, apply_record, folder_name, handed_title, jsonl_files_until,
+    provider_title, renamed_title, transcript_title,
 };
+use crate::search_index::comparable;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -49,8 +50,12 @@ pub(crate) struct Light {
     pub(crate) id: String,
     pub(crate) cwd: String,
     pub(crate) title: String,
+    /// `title` is that of the switched conversation this one goes on with.
+    kept: bool,
     /// Codex subagent rollouts are not sessions of their own.
     pub(crate) subagent: bool,
+    /// Codex: the session that started this subagent.
+    pub(crate) parent: String,
     non_interactive: bool,
 }
 
@@ -125,19 +130,22 @@ fn read_light(kind: LogKind, path: &Path) -> Option<Light> {
             return None;
         }
     }
-    let title = transcript_title(&parsed);
+    let kept = handed_title(&parsed.request);
     Some(Light {
+        kept: kept.is_some(),
+        title: kept.unwrap_or_else(|| transcript_title(&parsed)),
         id: parsed.id,
         cwd: parsed.cwd,
-        title,
         subagent: parsed.codex_subagent,
+        parent: parsed.codex_parent,
         non_interactive: parsed.non_interactive,
     })
 }
 
 pub(crate) fn light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
     let mut light = cached_light(kind, path)?;
-    if let Some(title) = provider_title(roots, kind, path, &light.id) {
+    let kept = light.kept.then(|| light.title.clone());
+    if let Some(title) = provider_title(roots, kind, path, &light.id, kept) {
         light.title = title;
     }
     Some(light)
@@ -158,8 +166,8 @@ fn cached_light(kind: LogKind, path: &Path) -> Option<Light> {
     }
     let read = read_light(kind, path);
     if let Ok(mut guard) = light_cache().lock() {
-        if guard.len() > 20_000 {
-            guard.clear();
+        if guard.len() >= 20_000 && !guard.contains_key(path) {
+            return read;
         }
         guard.insert(
             path.to_path_buf(),
@@ -205,6 +213,14 @@ pub(crate) fn files_in_root_order(
         }
     }
 
+    if !stop() {
+        super::retain_scanned(light_cache(), &seen);
+        // By every file, not only those a board lists: finding a title again reads the
+        // whole file.
+        super::retain_scanned(super::titles::cache(), &seen);
+        // Locating pinned Codex sessions can read IDs well outside the board age window.
+        super::retain_scanned(&super::CODEX_IDS, &seen);
+    }
     out
 }
 
@@ -218,15 +234,14 @@ fn matches(item: &HistoryItem, words: &[String]) -> bool {
     if words.is_empty() {
         return true;
     }
-    let hay = format!(
+    let hay = comparable(&format!(
         "{} {} {} {} {}",
         item.title,
         item.folder.as_deref().unwrap_or(""),
         item.cwd,
         item.id,
         item.provider
-    )
-    .to_lowercase();
+    ));
     words.iter().all(|w| hay.contains(w.as_str()))
 }
 
@@ -252,7 +267,7 @@ fn history_in_window(
 ) -> HistoryPage {
     let words: Vec<String> = query
         .split_whitespace()
-        .map(str::to_lowercase)
+        .map(comparable)
         .filter(|w| !w.is_empty())
         .collect();
     let limit = limit.clamp(1, HISTORY_LIMIT);
@@ -434,6 +449,40 @@ mod tests {
             .set_modified(now)
             .unwrap();
         assert_eq!(list().total, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_is_found_however_its_letters_are_composed() {
+        let dir = std::env::temp_dir().join(format!("seeagents-nfc-{}", uuid::Uuid::new_v4()));
+        let (composed, split) = (
+            "프로젝트",
+            "\u{1111}\u{1173}\u{1105}\u{1169}\u{110c}\u{1166}\u{11a8}\u{1110}\u{1173}",
+        );
+        for (id, name) in [("nfc", composed), ("nfd", split)] {
+            write(
+                &dir.join(format!("p/{id}.jsonl")),
+                &[
+                    serde_json::json!({"type":"user","cwd":format!("/work/{name}"),
+                    "message":{"content":"hello"}}),
+                ],
+            );
+        }
+        let roots = Roots {
+            claude_projects: Some(dir.clone()),
+            desktop_titles: false,
+            ..Roots::default()
+        };
+        for query in [composed, split] {
+            assert_eq!(history_from(&roots, query, None, 20).total, 2);
+        }
+        let all = history_from(&roots, "", None, 20).items;
+        let stored = all.iter().find(|i| i.id == "nfd").unwrap();
+        assert_eq!(
+            stored.cwd,
+            format!("/work/{split}"),
+            "shown as it is stored"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -2,6 +2,7 @@ import { Button, IconButton } from './common';
 import { useState, type FormEvent } from 'react';
 import { Trash2 } from 'lucide-react';
 import { useT } from '../i18n';
+import { useFieldDraft } from '../lib/fieldDraft';
 import type { PriceOverride } from '../types';
 import './quota.css';
 
@@ -14,10 +15,10 @@ export function parseLevels(value: string): number[] | null {
 
 export function ThresholdEditor({ levels, save }: { levels: number[]; save: (levels: number[]) => void }) {
   const { t } = useT();
-  const [draft, setDraft] = useState(levels.join(', '));
+  const { draft, edit, finish } = useFieldDraft(levels.join(', '));
   const parsed = parseLevels(draft);
-  return <form className="quota-editor" onSubmit={(e) => { e.preventDefault(); if (parsed) save(parsed); }}>
-    <label>{t('quota.threshold')}<input className="input" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="20, 10" /></label>
+  return <form className="quota-editor" onSubmit={(e) => { e.preventDefault(); if (parsed && finish()) save(parsed); }}>
+    <label>{t('quota.threshold')}<input className="input" value={draft} onChange={(e) => edit(e.target.value)} placeholder="20, 10" /></label>
     <span className="muted small">{t('quota.thresholdHelp')}</span>
     <Button disabled={parsed === null} type="submit">{t('quota.save')}</Button>
   </form>;

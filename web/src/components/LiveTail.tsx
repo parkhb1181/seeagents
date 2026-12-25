@@ -11,7 +11,8 @@ import { ATX_HEADING, streamBlocks, type StreamBlocks, type Block } from '../lib
 import { after, normalize, REPLY_CORRELATION_MS, replyRecord, sameMessage, segmentKey, type EventCursor, type Pending } from '../lib/live';
 import { NO_STORE, useLiveSelect, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { phoneMode } from '../lib/phone';
-import { UserMessageContent } from './MessageImages';
+import { parseOpenKey } from '../lib/route';
+import { AgentImages, ImageSessionContext, PreviewedContext, usePreviewed, UserMessageContent } from './MessageImages';
 import { liveTableTail } from '../lib/streamTable';
 import { Markdown } from './Markdown';
 import { isLongUserText, LinkButtons } from './TranscriptBlocks';
@@ -60,6 +61,7 @@ function LiveReplyView({ reply, interruptionRecorded }: { reply: LiveReply; inte
   const typing = !finished || shown.length < text.length;
   const table = typing ? liveTableTail(text.slice(chunkStart), visible - chunkStart) : undefined;
   const authHelp = useContext(AuthHelpContext);
+  const [previewed, onImageFailed] = usePreviewed(text, typing);
   if (finished && authHelp?.provider === 'claude' && isAuthFailure(text)) return <AuthNotice raw={text.trim()} />;
   // An open code fence streams as a code block (closed for now), not as plain text
   // that turns into a differently sized block when the fence ends.
@@ -71,13 +73,16 @@ function LiveReplyView({ reply, interruptionRecorded }: { reply: LiveReply; inte
       <div className="tx-msg tx-msg-live">
         <MaskedContent><div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
           <span className="sr-only">{t('tx.replying')}</span>
+          <PreviewedContext.Provider value={previewed}>
           {done.map((c, i) => (
             <StreamChunk key={i} text={c} />
           ))}
           {tail.trim() && (typing && table === undefined && !fence
             ? <PlainTail key={`tail:${done.length}`} text={tail} />
             : <StreamChunk key={done.length} text={table ?? (fence ? `${tail}${tail.endsWith('\n') ? '' : '\n'}${fence}` : tail)} />)}
+          </PreviewedContext.Provider>
           {cut && <small className="muted">{t('tx.cut')}</small>}
+          {!typing && <AgentImages text={text} onFailed={onImageFailed} />}
         </div></MaskedContent>
         {!typing && <LinkButtons text={text} />}
         <div className="tx-acts" aria-hidden="true" />
@@ -108,7 +113,7 @@ function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: nu
           <span className="tx-pending-fail" role="alert">
             <span>▲ {p.state === 'unconfirmed' ? t('tx.unconfirmed') : t('tx.notSent', { msg: p.error ?? '' })}</span>
             <button type="button" className="link-btn" onClick={() => onRetry(p.id)}>
-              {t(p.state === 'unconfirmed' ? 'tx.copyDraft' : 'common.retry')}
+              {t(p.state === 'unconfirmed' || p.copy ? 'tx.copyDraft' : 'common.retry')}
             </button>
             <button type="button" className="link-btn" onClick={() => onDiscard(p.id)}>
               {t('tx.discard')}
@@ -385,13 +390,19 @@ export const LiveTail = memo(function LiveTail({
   const waiting = turnDone && visible.some(reply => reply.snap.done && reply.snap.end_reason !== 'interrupted');
   useLayoutEffect(() => onWaiting(waiting), [waiting, onWaiting]);
   useLayoutEffect(() => onShowing(showing), [showing, onShowing]);
-  if (changesOnly || !tail.length) return <>{children}</>;
-  if (!tail.some(item => item.before)) return <>{[...children, ...tail.map(item => item.node)]}</>;
+  // A matching record can replace the live bubble before the last delta arrives.
+  const latest = replies.at(-1)?.snap;
+  const streaming = latest?.done || latest?.awaiting_record ? undefined : positions.at(-1)?.record;
+  const session = useMemo(() => parseOpenKey(store.session), [store.session]);
+  const images = useMemo(() => ({ session, streaming }), [session, streaming]);
+  const render = (rows: ReactElement[]) => <ImageSessionContext.Provider value={images}>{rows}</ImageSessionContext.Provider>;
+  if (changesOnly || !tail.length) return render(children);
+  if (!tail.some(item => item.before)) return render([...children, ...tail.map(item => item.node)]);
   const ordered: ReactElement[] = [];
   for (const row of children) {
     for (const item of tail) if (item.before === row.key) ordered.push(item.node);
     ordered.push(row);
   }
   for (const item of tail) if (!item.before) ordered.push(item.node);
-  return <>{ordered}</>;
+  return render(ordered);
 });

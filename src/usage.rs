@@ -29,6 +29,9 @@ use std::{
 
 const LINE_CAP: usize = 4 * 1024 * 1024;
 
+/// How many days a report can cover.
+pub const DAYS: std::ops::RangeInclusive<u64> = 1..=120;
+
 #[derive(Default, Serialize)]
 pub struct UsageReport {
     pub rows: Vec<UsageRow>,
@@ -67,7 +70,12 @@ pub struct UsageRow {
     pub price_source: Option<&'static str>,
 }
 
-/// $ per million tokens: input, output, cache write (5 min), cache read.
+/// Input, output, cache write and cache read tokens, then how many of the cache
+/// writes are kept for an hour (a part of the third number, not more tokens).
+type Tokens = [u64; 5];
+
+/// $ per million tokens: input, output, cache write (5 min; see `cost_with` for an
+/// hour), cache read.
 pub fn price(model: &str) -> Option<[f64; 4]> {
     let m = model.to_ascii_lowercase();
     let m = m
@@ -80,6 +88,7 @@ pub fn price(model: &str) -> Option<[f64; 4]> {
         ("fable-5-1", 10.0, 50.0, 1.0),
         ("mythos-5-1", 10.0, 50.0, 1.0),
         ("fable-5", 10.0, 50.0, 1.0),
+        ("opus-5-6", 4.0, 20.0, 0.20),
         ("opus-5-5", 4.0, 20.0, 0.20),
         ("opus-5", 5.0, 25.0, 0.50),
         ("opus-4-8", 5.0, 25.0, 0.50),
@@ -88,6 +97,7 @@ pub fn price(model: &str) -> Option<[f64; 4]> {
         ("opus-4-5", 5.0, 25.0, 0.50),
         ("opus-4-1", 15.0, 75.0, 1.50),
         ("opus-4", 15.0, 75.0, 1.50),
+        ("sonnet-5-6", 2.0, 10.0, 0.10),
         ("sonnet-5-5", 2.0, 10.0, 0.10),
         ("sonnet-5", 2.0, 10.0, 0.20),
         ("sonnet-4-6", 3.0, 15.0, 0.30),
@@ -117,6 +127,7 @@ fn family(model: &str, prefix: &str) -> bool {
 /// Sources: https://developers.openai.com/api/docs/pricing and
 /// https://ai.google.dev/gemini-api/docs/pricing (standard text, <=200k Gemini prompts).
 const OTHER_TABLE: &[(&str, f64, f64, f64)] = &[
+    ("gpt-6.3-astra", 8.0, 40.0, 0.40),
     ("gpt-6.2-astra", 8.0, 40.0, 0.40),
     ("gpt-6.2-sol", 2.0, 10.0, 0.10),
     ("gpt-6.1-sol", 2.0, 10.0, 0.10),
@@ -228,16 +239,26 @@ pub fn price_for(
         .map(|p| (p, "estimate"))
 }
 
-fn cost_with(price: [f64; 4], t: [u64; 4]) -> f64 {
-    t.iter()
-        .zip(price)
-        .map(|(n, per)| *n as f64 * per / 1e6)
-        .sum()
+/// Cache writes kept for an hour cost twice the input price. A price the user set
+/// (`custom`) covers every cache write.
+fn cost_with((price, source): ([f64; 4], &str), t: Tokens) -> f64 {
+    let [input, output, write, read, hour] = t.map(|n| n as f64);
+    let hour_price = if source == "custom" {
+        price[2]
+    } else {
+        price[0] * 2.0
+    };
+    (input * price[0]
+        + output * price[1]
+        + (write - hour) * price[2]
+        + hour * hour_price
+        + read * price[3])
+        / 1e6
 }
 
 #[cfg(test)]
-fn cost_of(model: &str, t: [u64; 4]) -> Option<f64> {
-    price(model).map(|p| cost_with(p, t))
+fn cost_of(model: &str, t: Tokens) -> Option<f64> {
+    price(model).map(|p| cost_with((p, "list"), t))
 }
 
 fn local_day(ts: &str, fallback: SystemTime) -> String {
@@ -271,8 +292,8 @@ enum Src {
 /// Antigravity transcripts name no folder; their rows are grouped under this project.
 const AGY_PROJECT: &str = "(Antigravity)";
 
-fn add(acc: &mut HashMap<Key, [u64; 4]>, key: Key, t: [u64; 4]) {
-    let slot = acc.entry(key).or_insert([0; 4]);
+fn add(acc: &mut HashMap<Key, Tokens>, key: Key, t: Tokens) {
+    let slot = acc.entry(key).or_insert([0; 5]);
     for (a, b) in slot.iter_mut().zip(t) {
         *a = a.saturating_add(b);
     }
@@ -301,10 +322,10 @@ fn scan(src: Src, path: &Path, modified: SystemTime, usage: &mut FileUsage) {
     };
     let mut cwd = String::new();
     // Claude: (message id, request id) → (day, model, max per field).
-    let mut responses: HashMap<(String, String), (String, String, [u64; 4])> = HashMap::new();
+    let mut responses: HashMap<(String, String), (String, String, Tokens)> = HashMap::new();
     // Codex: running model and the last cumulative totals.
     let mut codex_model = String::from("codex");
-    let mut last = [0u64; 4];
+    let mut last: Tokens = [0; 5];
     for v in records {
         if cwd.is_empty() {
             if let Some(c) = v.get("cwd").and_then(Value::as_str) {
@@ -324,11 +345,17 @@ fn scan(src: Src, path: &Path, modified: SystemTime, usage: &mut FileUsage) {
                     continue;
                 };
                 let f = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                let writes = f("cache_creation_input_tokens");
+                let hour = u
+                    .pointer("/cache_creation/ephemeral_1h_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 let seen = [
                     f("input_tokens"),
                     f("output_tokens"),
-                    f("cache_creation_input_tokens"),
+                    writes,
                     f("cache_read_input_tokens"),
+                    hour.min(writes),
                 ];
                 let id = (
                     msg.get("id")
@@ -353,7 +380,7 @@ fn scan(src: Src, path: &Path, modified: SystemTime, usage: &mut FileUsage) {
                 }
                 let e = responses
                     .entry(id)
-                    .or_insert_with(|| (local_day(ts, modified), model, [0; 4]));
+                    .or_insert_with(|| (local_day(ts, modified), model, [0; 5]));
                 for (a, b) in e.2.iter_mut().zip(seen) {
                     *a = (*a).max(b);
                 }
@@ -367,17 +394,12 @@ fn scan(src: Src, path: &Path, modified: SystemTime, usage: &mut FileUsage) {
                 let Some(u) = crate::board::tokens::codex_usage_from_record(&v) else {
                     continue;
                 };
-                let now = [u.input, u.output, u.cache_creation, u.cache_read];
+                let now = [u.input, u.output, u.cache_creation, u.cache_read, 0];
                 // Cumulative: count the growth (a reset starts over).
-                let delta: [u64; 4] = if now.iter().zip(last).any(|(n, l)| *n < l) {
+                let delta: Tokens = if now.iter().zip(last).any(|(n, l)| *n < l) {
                     now
                 } else {
-                    [
-                        now[0] - last[0],
-                        now[1] - last[1],
-                        now[2] - last[2],
-                        now[3] - last[3],
-                    ]
+                    std::array::from_fn(|i| now[i] - last[i])
                 };
                 last = now;
                 if delta.iter().any(|d| *d > 0) {
@@ -406,7 +428,7 @@ fn scan(src: Src, path: &Path, modified: SystemTime, usage: &mut FileUsage) {
 fn scan_agy(
     records: impl Iterator<Item = Value>,
     modified: SystemTime,
-    acc: &mut HashMap<Key, [u64; 4]>,
+    acc: &mut HashMap<Key, Tokens>,
 ) {
     for v in records {
         if v.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
@@ -418,6 +440,7 @@ fn scan_agy(
             f("output_tokens"),
             0,
             f("cache_read_tokens"),
+            0,
         ];
         if t.iter().all(|n| *n == 0) {
             continue;
@@ -461,8 +484,8 @@ type ResponseId = (String, String);
 #[derive(Default)]
 struct FileUsage {
     skipped: Skipped,
-    responses: HashMap<ResponseId, (Key, [u64; 4])>,
-    rows: HashMap<Key, [u64; 4]>,
+    responses: HashMap<ResponseId, (Key, Tokens)>,
+    rows: HashMap<Key, Tokens>,
 }
 type UsageCache = std::sync::Mutex<HashMap<std::path::PathBuf, (u64, SystemTime, Arc<FileUsage>)>>;
 
@@ -505,12 +528,12 @@ fn report_priced(
     overrides: &[crate::settings::PriceOverride],
 ) -> UsageReport {
     let mut skipped = Skipped::default();
-    let days = days.clamp(1, 120);
+    let days = days.clamp(*DAYS.start(), *DAYS.end());
     let today = Local::now().date_naive();
     let first_day = today - chrono::Days::new(days - 1);
     let first_day_label = first_day.to_string();
     let last_day_label = today.to_string();
-    let mut acc: HashMap<Key, [u64; 4]> = HashMap::new();
+    let mut acc: HashMap<Key, Tokens> = HashMap::new();
     let mut logs = all_files(roots);
     let mut children = Vec::new();
     for (_, path, _) in logs.iter().filter(|(kind, _, _)| *kind == LogKind::Claude) {
@@ -542,7 +565,7 @@ fn report_priced(
             let project = id.1.is_empty().then(|| key.3.clone());
             let (_, maxima) = responses
                 .entry((id.clone(), project))
-                .or_insert_with(|| (key.clone(), [0u64; 4]));
+                .or_insert_with(|| (key.clone(), [0; 5]));
             for (max, count) in maxima.iter_mut().zip(tokens) {
                 *max = (*max).max(*count);
             }
@@ -586,7 +609,7 @@ fn report_priced(
         .map(|((day, provider, model, project), t)| {
             let price = price_for(&model, overrides);
             UsageRow {
-                cost: price.map(|(p, _)| cost_with(p, t)),
+                cost: price.map(|p| cost_with(p, t)),
                 price_source: price.map(|(_, source)| source),
                 day,
                 provider,
@@ -627,11 +650,13 @@ mod tests {
     #[test]
     fn prices_known_models_only() {
         assert_eq!(price("claude-opus-5-5"), Some([4.0, 20.0, 5.0, 0.20]));
+        assert_eq!(price("claude-opus-5-6"), Some([4.0, 20.0, 5.0, 0.20]));
+        assert_eq!(price("claude-sonnet-5-6"), Some([2.0, 10.0, 2.5, 0.10]));
         assert_eq!(price("claude-sonnet-4-5-20250929").map(|p| p[0]), Some(3.0));
         assert_eq!(price("claude-opus-4-20250514").map(|p| p[1]), Some(75.0));
         assert_eq!(price("claude-opus-4-5-20251101").map(|p| p[1]), Some(25.0));
         assert_eq!(price("gpt-5.2-codex"), None, "not guessed");
-        let c = cost_of("claude-opus-5-5", [1_000_000, 100_000, 0, 2_000_000]).unwrap();
+        let c = cost_of("claude-opus-5-5", [1_000_000, 100_000, 0, 2_000_000, 0]).unwrap();
         assert!((c - (4.0 + 2.0 + 0.4)).abs() < 1e-9, "{c}");
     }
 
@@ -660,6 +685,10 @@ mod tests {
         assert_eq!(
             price_for("claude-opus-5-5", none).map(|p| p.1),
             Some("list")
+        );
+        assert_eq!(
+            price_for("gpt-6.3-astra", none),
+            Some(([8.0, 40.0, 10.0, 0.40], "list"))
         );
         assert_eq!(
             price_for("gpt-6.2-sol", none),
@@ -806,6 +835,87 @@ mod tests {
             report_from(&roots, 2).iter().map(|r| r.input).sum::<u64>(),
             6
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Cache writes kept for an hour cost twice the input price, the others 1.25 times.
+    #[test]
+    fn one_hour_cache_writes_have_their_own_price() {
+        let dir = std::env::temp_dir().join(format!("seeagents-usage-1h-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("claude/-w/s1.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let row = |id: &str, usage: Value| {
+            serde_json::json!({"type":"assistant","cwd":"/w/app","timestamp":now,"requestId":"r",
+                "message":{"id":id,"model":"claude-opus-5-6","usage":usage}})
+        };
+        let mixed = serde_json::json!({"cache_creation_input_tokens":1_000_000,
+            "cache_creation":{"ephemeral_5m_input_tokens":400_000,"ephemeral_1h_input_tokens":600_000}});
+        let plain = serde_json::json!({"cache_creation_input_tokens":1_000_000});
+        // More than the total cannot be right: it never adds tokens.
+        let over = serde_json::json!({"cache_creation_input_tokens":100_000,
+            "cache_creation":{"ephemeral_1h_input_tokens":900_000}});
+        // The same response twice, once without the split, counts once.
+        let rows = [
+            row("a", mixed.clone()),
+            row("a", plain.clone()),
+            row("b", plain),
+            row("c", over),
+        ];
+        fs::write(&path, rows.map(|r| r.to_string()).join("\n")).unwrap();
+        let roots = Roots {
+            claude_projects: Some(dir.join("claude")),
+            ..Roots::default()
+        };
+        let mine = |cache_write| crate::settings::PriceOverride {
+            model: "claude-opus".into(),
+            input: 1.0,
+            output: 1.0,
+            cache_write,
+            cache_read: None,
+        };
+        for (prices, cost) in [
+            (vec![], 1.4 * 5.0 + 0.7 * 8.0),
+            (vec![mine(Some(3.0))], 2.1 * 3.0),
+            (vec![mine(None)], 2.1),
+        ] {
+            let rows = report_priced(&roots, 7, &prices).rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].cache_write, 2_100_000);
+            let got = rows[0].cost.unwrap();
+            assert!((got - cost).abs() < 1e-9, "{got} is not {cost}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Codex reports what it wrote to the cache as a part of the input.
+    #[test]
+    fn codex_cache_writes_are_paid_once() {
+        let dir = std::env::temp_dir().join(format!("seeagents-usage-cw-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("codex/2026/01/01/rollout-w.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"w1","cwd":"/w/api"}}),
+            serde_json::json!({"type":"turn_context","payload":{"model":"gpt-6.2-sol"}}),
+            serde_json::json!({"type":"event_msg","timestamp":Utc::now().to_rfc3339(),
+                "payload":{"type":"token_count","info":{"total_token_usage":{
+                    "input_tokens":1_000_000,"cached_input_tokens":400_000,
+                    "cache_write_input_tokens":600_000,"output_tokens":100_000,
+                    "total_tokens":1_100_000}}}}),
+        ];
+        fs::write(&path, rows.map(|r| r.to_string()).join("\n")).unwrap();
+        let roots = Roots {
+            codex_sessions: Some(dir.join("codex")),
+            ..Roots::default()
+        };
+        let rows = report_priced(&roots, 7, &[]).rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].input, rows[0].cache_read, rows[0].cache_write),
+            (0, 400_000, 600_000)
+        );
+        let (got, want) = (rows[0].cost.unwrap(), 0.4 * 0.10 + 0.6 * 2.5 + 0.1 * 10.0);
+        assert!((got - want).abs() < 1e-9, "{got} is not {want}");
         fs::remove_dir_all(dir).unwrap();
     }
 

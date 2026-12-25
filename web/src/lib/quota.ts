@@ -1,4 +1,13 @@
-import type { QuotaWindow } from '../types';
+import type { PublicAccount, QuotaWindow } from '../types';
+
+/** An account's limits as far as they are known now: when the last check failed, one that
+ *  has reset since its reading says nothing, as in the advisor and the menu bar. */
+export function currentWindows(a: Pick<PublicAccount, 'windows' | 'last_error'>, now = Date.now()): QuotaWindow[] {
+  if (!a.last_error) return a.windows;
+  return a.windows.map((w) => w.resets_at && Date.parse(w.resets_at) <= now
+    ? { ...w, remaining_percent: null, used_percent: null, resets_at: null }
+    : w);
+}
 
 /** Paid-credit balances are not a plan limit: they never bind and have no reset. */
 const CREDIT_WINDOW = /^claude-extra-usage$|^extra usage\b/i;

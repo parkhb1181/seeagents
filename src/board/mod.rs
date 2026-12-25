@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 pub mod antigravity;
+pub(crate) mod export;
 pub mod history;
 pub mod limits;
 pub mod process;
@@ -35,7 +36,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::SystemTime,
 };
 use subagents::{SubagentSummary, iso, parse_timestamp, seconds_between};
@@ -290,6 +291,11 @@ pub struct BoardSession {
     pub actively_running: bool,
     /// Result of writer detection for this session.
     pub writer: Writer,
+    /// On a managed session, only an independently identified second writer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer_app: Option<&'static str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub queue_unavailable: bool,
     /// Status Claude Code reports about itself in `~/.claude/sessions/<pid>.json` (unverified pass-through).
     pub reported_status: Option<String>,
     /// Present when `status` is `needs`: what the session is waiting for and how we know.
@@ -302,6 +308,10 @@ pub struct BoardSession {
     pub events: Vec<EventLine>,
     pub started_at: Option<String>,
     pub updated_at: String,
+    /// When the newest turn started, once its answer or error is recorded: tells a turn
+    /// that began and ended between two boards.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_at: Option<chrono::DateTime<chrono::Utc>>,
     pub age_seconds: u64,
     pub elapsed_seconds: u64,
     pub tool_calls: usize,
@@ -498,7 +508,9 @@ fn strip_tag_blocks(text: &str) -> String {
     out
 }
 
-/// First line a human actually typed, skipping injected instruction wrappers.
+/// First line a human actually typed, skipping injected instruction wrappers. Of the
+/// summary a switched conversation starts with: its marker, then the oldest request in it
+/// (`prompt_title` makes a title of the two).
 pub fn plain_request(text: &str) -> String {
     let text = text.trim_start();
     let text = if text.starts_with("# AGENTS.md instructions") {
@@ -514,6 +526,11 @@ pub fn plain_request(text: &str) -> String {
         || text.starts_with("The following is a <SYSTEM_MESSAGE>")
     {
         return String::new();
+    }
+    if let Some((marker, brief)) = crate::conversations::handed_over(text) {
+        let asked = brief.split_once("\nUser: ").map(|(_, asked)| asked);
+        let asked = asked.map(plain_request).unwrap_or_default();
+        return format!("{} {asked}", crate::conversations::marker_line(marker));
     }
     let stripped = strip_tag_blocks(text);
     stripped
@@ -539,6 +556,8 @@ struct Parsed {
     model: String,
     effort: String,
     request: String,
+    /// `request_title` of `request`, set by `parse_session`.
+    title: String,
     /// The first prompt's lines (redacted, trimmed, capped), to tell apart sessions
     /// whose prompts start with the same line.
     request_lines: Vec<String>,
@@ -587,7 +606,7 @@ fn read_first_record_with_len(path: &Path, cap: u64) -> Option<(Value, u64)> {
 
 type CodexIdCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(u64, u64)>, String)>;
 
-fn codex_filename_id(path: &Path) -> String {
+pub(crate) fn codex_filename_id(path: &Path) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     if stem.starts_with("rollout-")
         && let Some((prefix, id)) = stem
@@ -602,9 +621,22 @@ fn codex_filename_id(path: &Path) -> String {
     stem.to_owned()
 }
 
+/// Files each cache of the board holds at most: every session of a very large history. The
+/// board drops the entries of files it no longer lists, so this bounds only the extreme.
+const MAX_CACHED_FILES: usize = 20_000;
+
+// Keep the same subset across oversized scans. Reclaim slots from the scan's
+// own path set instead of statting every cached file on each miss.
+fn retain_scanned<T>(cache: &Mutex<HashMap<PathBuf, T>>, seen: &HashSet<PathBuf>) {
+    if let Ok(mut entries) = cache.lock() {
+        entries.retain(|path, _| seen.contains(path));
+    }
+}
+
+static CODEX_IDS: LazyLock<Mutex<CodexIdCache>> = LazyLock::new(Default::default);
+
 fn codex_file_id(path: &Path) -> String {
-    static CACHE: OnceLock<Mutex<CodexIdCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = &CODEX_IDS;
     let signature = std::fs::metadata(path)
         .ok()
         .map(|m| (m.len(), m.modified().ok(), tokens::file_identity(&m)));
@@ -625,8 +657,8 @@ fn codex_file_id(path: &Path) -> String {
     if let Some((len, modified, identity)) = signature
         && let Ok(mut guard) = cache.lock()
     {
-        if guard.len() > 20_000 {
-            guard.clear();
+        if guard.len() >= MAX_CACHED_FILES && !guard.contains_key(path) {
+            return id;
         }
         guard.insert(path.to_path_buf(), (len, modified, identity, id.clone()));
     }
@@ -740,8 +772,12 @@ fn apply_record(parsed: &mut Parsed, kind: LogKind, record: &Value) {
 }
 
 /// Lines of a prompt worth showing: tag blocks and markup removed, at most 60 lines
-/// of at most 160 characters.
+/// of at most 160 characters. None of the summary a switched conversation starts with:
+/// it shares its title with the part before it, not with other prompts.
 fn request_lines(text: &str) -> Vec<String> {
+    if crate::conversations::handed_over(text).is_some() {
+        return Vec::new();
+    }
     let stripped = strip_tag_blocks(text);
     stripped
         .lines()
@@ -852,45 +888,45 @@ fn first_request(path: &Path, kind: LogKind) -> FirstRequest {
     if let Some((len, modified, identity)) = signature
         && let Ok(mut guard) = title_cache().lock()
     {
-        if guard.len() > 4096 {
-            guard.clear();
+        if guard.len() >= MAX_CACHED_FILES && !guard.contains_key(path) {
+            return found;
         }
         guard.insert(path.to_path_buf(), (len, modified, identity, found.clone()));
     }
     found
 }
 
-type ParseCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(u64, u64)>, Option<Parsed>)>;
+/// What a file was, and whether secrets were masked, when it was parsed.
+type ParseKey = (u64, Option<SystemTime>, Option<(u64, u64)>, bool);
+type ParseCache = HashMap<PathBuf, (ParseKey, Option<Arc<Parsed>>)>;
 
 fn parse_cache() -> &'static Mutex<ParseCache> {
     static CACHE: OnceLock<Mutex<ParseCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// `parse_session_uncached`, memoized on (size, mtime). Only already-redacted
-/// values are held (events are masked when they are created).
-fn parse_session(kind: LogKind, path: &Path) -> Option<Parsed> {
+/// `parse_session_uncached`, memoized on the file and the redaction setting (a build that
+/// runs while it changes must not leave old text behind). Only already-redacted values
+/// are held (events are masked when they are created), never the messages themselves.
+fn parse_session(kind: LogKind, path: &Path) -> Option<Arc<Parsed>> {
     let meta = std::fs::metadata(path).ok()?;
     let signature = (
         meta.len(),
         meta.modified().ok(),
         tokens::file_identity(&meta),
+        redact::is_enabled(),
     );
-    if let Some((len, modified, identity, cached)) =
-        parse_cache().lock().ok().and_then(|g| g.get(path).cloned())
-        && (len, modified, identity) == signature
+    if let Some((parsed_as, cached)) = parse_cache().lock().ok().and_then(|g| g.get(path).cloned())
+        && parsed_as == signature
     {
         return cached;
     }
-    let parsed = parse_session_uncached(kind, path);
+    let parsed = parse_session_uncached(kind, path).map(Arc::new);
     if let Ok(mut guard) = parse_cache().lock() {
-        if guard.len() > 2048 {
-            guard.clear();
+        if guard.len() >= MAX_CACHED_FILES && !guard.contains_key(path) {
+            return parsed;
         }
-        guard.insert(
-            path.to_path_buf(),
-            (signature.0, signature.1, signature.2, parsed.clone()),
-        );
+        guard.insert(path.to_path_buf(), (signature, parsed.clone()));
     }
     parsed
 }
@@ -942,6 +978,7 @@ fn parse_session_uncached(kind: LogKind, path: &Path) -> Option<Parsed> {
         let first = first_request(path, kind);
         (parsed.request, parsed.request_lines) = first;
     }
+    parsed.title = request_title(&parsed.request);
     Some(parsed)
 }
 
@@ -1012,7 +1049,7 @@ struct Candidate {
     path: PathBuf,
     /// Last write to the session itself or any of its subagents.
     activity: SystemTime,
-    parsed: Parsed,
+    parsed: Arc<Parsed>,
 }
 
 fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
@@ -1031,6 +1068,11 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
         in_root.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
         files.extend(in_root);
     }
+    // Titles and ids are kept for older files too, until the file is gone.
+    retain_scanned(
+        titles::cache(),
+        &files.iter().map(|f| f.0.clone()).collect(),
+    );
     for (path, modified) in files {
         let id = path.file_stem().unwrap_or_default().to_os_string();
         if ids.contains(&id) {
@@ -1048,6 +1090,7 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
         }
         if let Some(parsed) = parse_session(LogKind::Claude, &path) {
             ids.insert(id);
+            seen.extend(children.iter().map(|child| child.1.clone()));
             children.sort_by_key(|child| child.2);
             found.push(Candidate {
                 kind: LogKind::Claude,
@@ -1064,7 +1107,9 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
         .iter()
         .filter_map(|key| key.strip_prefix("codex:"))
         .collect();
-    for (path, modified) in codex_files(roots) {
+    let files = codex_files(roots);
+    retain_scanned(&CODEX_IDS, &files.iter().map(|f| f.0.clone()).collect());
+    for (path, modified) in files {
         if !fresh(modified) && kept.is_empty() {
             break;
         }
@@ -1073,6 +1118,7 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
         if !(fresh(modified) || in_pane) || ids.contains(id.as_str()) {
             continue;
         }
+        seen.insert(path.clone());
         if let Some(parsed) = parse_session(LogKind::Codex, &path) {
             kept.remove(id.as_str());
             ids.insert(id);
@@ -1085,6 +1131,10 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
             });
         }
     }
+    retain_scanned(parse_cache(), &seen);
+    retain_scanned(title_cache(), &seen);
+    retain_scanned(subagents::tail_cache(), &seen);
+    retain_scanned(tokens::cache(), &seen);
     found
 }
 
@@ -1103,7 +1153,11 @@ fn desktop_title(roots: &Roots, kind: LogKind, path: &Path, id: &str) -> Option<
     (!title.trim().is_empty()).then_some(title)
 }
 
+/// Empty for one a CLI made of the marker line of a switched conversation.
 pub(crate) fn format_title(title: &str) -> String {
+    if title.trim_start().starts_with(crate::conversations::MARKER) {
+        return String::new();
+    }
     // Redact before shortening; collapse all whitespace to a single line.
     let safe = redact(title);
     summary(&safe.split_whitespace().collect::<Vec<_>>().join(" "), 120)
@@ -1111,11 +1165,15 @@ pub(crate) fn format_title(title: &str) -> String {
 
 /// A provider title wins over the first prompt, and a CLI rename wins over
 /// generated metadata. Only the prompt-derived fallback is disambiguated.
+/// `kept`: the title of a switched conversation (`handed_title`). Only the user's own
+/// rename comes before it; the names Codex and the desktop apps store do not say whose
+/// they are.
 pub(crate) fn provider_title(
     roots: &Roots,
     kind: LogKind,
     path: &Path,
     id: &str,
+    kept: Option<String>,
 ) -> Option<String> {
     let claude = if kind == LogKind::Claude {
         titles::claude_titles(path)
@@ -1125,14 +1183,34 @@ pub(crate) fn provider_title(
     if !claude.custom.is_empty() {
         return Some(claude.custom);
     }
-    desktop_title(roots, kind, path, id)
+    kept.or_else(|| desktop_title(roots, kind, path, id))
         .or_else(|| (!claude.ai.is_empty()).then_some(claude.ai))
         .or_else(|| (!claude.summary.is_empty()).then_some(claude.summary))
 }
 
+/// The title kept with the link of the switched conversation that starts with `request`.
+pub(crate) fn handed_title(mut request: &str) -> Option<String> {
+    while let Some((marker, asked)) = crate::conversations::handed_over(request) {
+        if let Some(title) = crate::conversations::kept_title(marker) {
+            return Some(title);
+        }
+        request = asked;
+    }
+    None
+}
+
 /// Prompt-only cleanup: drop short leading [tags], but never the redaction
-/// marker, and preserve a prompt consisting solely of a tag.
+/// marker, and preserve a prompt consisting solely of a tag. A switched conversation
+/// goes by the title kept with its link.
 pub(crate) fn prompt_title(request: &str) -> String {
+    handed_title(request).unwrap_or_else(|| request_title(request))
+}
+
+/// The part of `prompt_title` that depends on the request alone.
+fn request_title(mut request: &str) -> String {
+    while let Some((_, asked)) = crate::conversations::handed_over(request) {
+        request = asked;
+    }
     let safe = redact(request);
     let original = safe.trim_start().trim_start_matches('#').trim_start();
     let mut title = original;
@@ -1238,6 +1316,15 @@ fn candidate_writers(candidates: &[Candidate], snapshot: &ProcessSnapshot) -> Ve
     writers
 }
 
+/// The title of a session nothing else is known of yet.
+pub(crate) fn agent_name(provider: &str) -> &'static str {
+    match provider {
+        "codex" => "Codex",
+        "claude" => "Claude Code",
+        _ => "Antigravity",
+    }
+}
+
 /// A live session can be registered before its transcript is written.
 #[allow(clippy::too_many_arguments)]
 fn registered_card(
@@ -1255,14 +1342,9 @@ fn registered_card(
     BoardSession {
         id: id.to_owned(),
         provider,
-        title: renamed_title(roots, provider, id).unwrap_or_else(|| {
-            match provider {
-                "codex" => "Codex",
-                "claude" => "Claude Code",
-                _ => "Antigravity",
-            }
-            .into()
-        }),
+        title: renamed_title(roots, provider, id)
+            .or_else(|| crate::conversations::title_of(provider, id))
+            .unwrap_or_else(|| agent_name(provider).into()),
         project: cwd.as_deref().and_then(folder_name).map(|f| redact(&f)),
         cwd: cwd.as_deref().map(redact),
         actual_cwd: cwd,
@@ -1272,6 +1354,8 @@ fn registered_card(
         root_status: status,
         actively_running: status == Status::Running,
         writer: Writer::Alive,
+        writer_app: None,
+        queue_unavailable: false,
         reported_status,
         needs: (status == Status::Needs)
             .then(|| needs_info(NeedsSource::Registry, &TailState::default())),
@@ -1280,6 +1364,7 @@ fn registered_card(
         events: Vec::new(),
         started_at: started.map(iso),
         updated_at: iso(updated),
+        turn_at: None,
         age_seconds: seconds_between(now, updated) as u64,
         elapsed_seconds: started.map_or(0, |at| seconds_between(now, at) as u64),
         tool_calls: 0,
@@ -1372,6 +1457,10 @@ fn build_board_recording(
     let mut counts = StatusCounts::default();
     let mut prompt_lines: HashMap<String, Vec<String>> = HashMap::new();
     let mut total_subagents = 0;
+    let kept_titles = HashMap::from(
+        [(LogKind::Claude, "claude"), (LogKind::Codex, "codex")]
+            .map(|(kind, provider)| (kind, crate::conversations::kept_titles(provider))),
+    );
 
     for (i, candidate) in candidates.iter().enumerate() {
         if is_child[i] {
@@ -1504,8 +1593,11 @@ fn build_board_recording(
             LogKind::Claude => "claude",
             LogKind::Codex => "codex",
         };
-        let named = renamed_title(roots, provider, &parsed.id)
-            .or_else(|| provider_title(roots, candidate.kind, &candidate.path, &parsed.id));
+        let named = renamed_title(roots, provider, &parsed.id).or_else(|| {
+            let kept = handed_title(&parsed.request)
+                .or_else(|| kept_titles[&candidate.kind].get(&parsed.id).cloned());
+            provider_title(roots, candidate.kind, &candidate.path, &parsed.id, kept)
+        });
         if named.is_none() && !parsed.request_lines.is_empty() {
             prompt_lines.insert(
                 format!("{provider}:{}", parsed.id),
@@ -1523,7 +1615,8 @@ fn build_board_recording(
                 LogKind::Claude => "claude",
                 LogKind::Codex => "codex",
             },
-            title: named.unwrap_or_else(|| transcript_title(parsed)),
+            // `named` already holds the title kept for a switched conversation.
+            title: named.unwrap_or_else(|| parsed.title.clone()),
             project: folder_name(&parsed.cwd).map(|f| redact(&f)),
             cwd: Some(redact(&parsed.cwd)).filter(|c| !c.is_empty()),
             actual_cwd: Some(parsed.cwd.clone()).filter(|c| !c.is_empty()),
@@ -1533,6 +1626,8 @@ fn build_board_recording(
             actively_running: root_status == Status::Running,
             root_status,
             writer,
+            writer_app: None,
+            queue_unavailable: false,
             reported_status,
             needs,
             doing: doing_line(&lines),
@@ -1540,6 +1635,9 @@ fn build_board_recording(
             events: lines,
             started_at: started.map(iso),
             updated_at: iso(candidate.activity),
+            turn_at: (parsed.tail.final_response || parsed.tail.ended_with_error)
+                .then_some(parsed.tail.turn_at)
+                .flatten(),
             age_seconds: age as u64,
             elapsed_seconds: seconds_between(end, started.unwrap_or(candidate.activity)) as u64,
             tool_calls,
@@ -1682,6 +1780,41 @@ fn build_board_recording(
             .chain(groups.stopped.iter_mut())
             .chain(groups.done.iter_mut())
             .collect();
+        let owned_pid = |pid| {
+            owned_sessions
+                .iter()
+                .any(|s| s.state.live() && s.pid == Some(pid))
+        };
+        let queue_blocked = std::cell::LazyCell::new(|| {
+            crate::settings::current().privacy.local_sessions_only
+                || crate::gpt_accounts::customized().unwrap_or(true)
+        });
+        for session in all
+            .iter_mut()
+            .filter(|s| s.managed || s.writer == Writer::Alive)
+        {
+            let kind = match session.provider {
+                "claude" => LogKind::Claude,
+                "codex" => LogKind::Codex,
+                _ => continue,
+            };
+            session.writer_app = if session.managed {
+                snapshot
+                    .foreign_writer(kind, &session.id)
+                    .filter(|(pid, _)| !owned_pid(*pid))
+                    .map(|(_, app)| app)
+            } else {
+                session.queue_unavailable = kind == LogKind::Codex
+                    && (*queue_blocked
+                        || crate::terminal::native_open(session.provider, &session.id));
+                // Only single-session CLIs can be attributed by directory.
+                Some(
+                    snapshot
+                        .identified_writer(kind, &session.id)
+                        .map_or("terminal", |(_, app)| app),
+                )
+            };
+        }
         disambiguate_titles(&mut all, &prompt_lines);
     }
 
@@ -1716,7 +1849,7 @@ fn build_board_recording(
             claude_reliable: snapshot.reliable_claude,
             codex_reliable: snapshot.reliable_codex,
             claude_pid_registry: snapshot.claude_registry_present,
-            note: "Writer detection checks whether the owning agent process is alive (pid registry / working directory), not which file it has open. An ambiguous process match is unknown. Input waits require a waiting report, approval request or question.",
+            note: "Writer detection checks whether the owning agent process is alive (pid registry / resume ID / working directory), not which file it has open. An ambiguous process match is unknown. Input waits require a waiting report, approval request or question.",
         },
         groups,
     }
@@ -1881,9 +2014,7 @@ pub struct SessionOwner {
     pub desktop_hosted: bool,
 }
 
-/// Find the process that owns `id`: Claude Code's pid registry first, then an agent
-/// process of the same kind in the session's working directory (the N-th newest
-/// session of a directory goes with the N-th newest process there).
+/// Find the process that owns `id` by session ID, then by a unique directory match.
 pub fn session_owner_from(
     roots: &Roots,
     provider: &str,
@@ -1916,40 +2047,24 @@ pub fn session_owner_from(
             .filter(|cwd| !cwd.is_empty()),
         ..SessionOwner::default()
     };
-    if kind == LogKind::Claude
-        && let Some(entry) = snapshot.claude_sessions.get(id).filter(|e| e.alive)
-    {
+    if let Some((pid, app)) = snapshot.identified_writer(kind, id) {
         owner.found = true;
-        owner.pid = Some(entry.pid);
-        owner.desktop_hosted = entry
-            .entrypoint
-            .as_deref()
-            .is_some_and(|e| e.to_ascii_lowercase().contains("desktop"));
+        owner.pid = Some(pid);
+        owner.desktop_hosted = app == "desktop";
         return owner;
     }
     let (Some(_), Some(cwd)) = (target, owner.cwd.as_deref()) else {
         return owner;
     };
     let cwd = process::normalize_path(cwd);
-    let registered: Vec<u32> = snapshot
-        .claude_sessions
-        .values()
-        .filter(|e| e.alive)
-        .map(|e| e.pid)
-        .collect();
-    let registered_sessions: Vec<&str> = snapshot
-        .claude_sessions
-        .values()
-        .filter(|e| e.alive)
-        .map(|e| e.session_id.as_str())
-        .collect();
+    let registered = snapshot.identified_pids();
     // Sessions of this kind in this directory that the registry does not explain, newest first.
     let peers: Vec<&Candidate> = candidates
         .iter()
         .filter(|c| {
             c.kind == kind
                 && process::normalize_path(&c.parsed.cwd) == cwd
-                && !registered_sessions.contains(&c.parsed.id.as_str())
+                && snapshot.identified_writer(kind, &c.parsed.id).is_none()
         })
         .collect();
     let owners: Vec<&process::AgentProcess> = snapshot
@@ -2058,7 +2173,7 @@ pub fn print_counts(include_old_done: bool) {
         again.elapsed().as_millis()
     );
     for name in ["claude", "codex", "agy"] {
-        let found = crate::platform::find_cli_binary(name);
+        let found = crate::sessions::find_cli_binary(name);
         let kind = found
             .as_deref()
             .and_then(|p| p.extension())
@@ -2133,7 +2248,7 @@ pub(crate) fn recorded_cwd(provider: &str, id: &str) -> Option<String> {
     }
     let (kind, file) = session_file(&roots, provider, id)?;
     parse_session(kind, &file)
-        .map(|p| p.cwd)
+        .map(|p| p.cwd.clone())
         .filter(|s| !s.is_empty())
 }
 
@@ -2538,8 +2653,8 @@ fn cached_session_path(roots: &Roots, provider: &str, session_id: &str) -> Optio
     if provider != "codex"
         && let Ok(mut m) = paths.lock()
     {
-        if m.len() > 512 {
-            m.clear();
+        if m.len() >= 512 && !m.contains_key(&key) {
+            m.extract_if(|_, _| true).next();
         }
         m.insert(key, path.clone());
     }
@@ -2550,6 +2665,91 @@ fn cached_session_path(roots: &Roots, provider: &str, session_id: &str) -> Optio
 pub fn transcript_path(provider: &str, session_id: &str) -> Option<PathBuf> {
     let settings = crate::settings::current();
     cached_session_path(&Roots::from_settings(&settings), provider, session_id)
+}
+
+/// Whether a session without a readable transcript certainly has none any more, rather
+/// than one that cannot be reached now: every session folder could be read to the end and
+/// holds no file of it, and neither does Codex's own archive.
+pub fn session_gone(provider: &str, session_id: &str) -> bool {
+    if !is_safe_id(session_id) {
+        return true;
+    }
+    let roots = Roots::from_settings(&crate::settings::current());
+    let home = dirs::home_dir();
+    // Folders that need not exist: a profile's is made by its first session, and the
+    // usual one may never have been used when an environment variable names another.
+    let (dirs, depth, usual, main, mut unused) = match provider {
+        "claude" => {
+            let Ok(homes) = crate::profiles::known_homes() else {
+                return false;
+            };
+            let unused: Vec<_> = homes.iter().map(|h| h.join("projects")).collect();
+            let main = roots.claude_projects.as_deref();
+            (roots.claude_dirs(), 2, ".claude/projects", main, unused)
+        }
+        "codex" => {
+            let main = roots.codex_sessions.as_deref();
+            (roots.codex_dirs(), 5, ".codex/sessions", main, Vec::new())
+        }
+        // What is read of an Antigravity conversation is only an export of it.
+        antigravity::PROVIDER => return false,
+        _ => return true,
+    };
+    let profiles = unused.len();
+    unused.extend(home.map(|h| h.join(usual)));
+    let absent = |dir: &Path| {
+        std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let readable = |dir: Option<&Path>| dir.is_some_and(|d| std::fs::read_dir(d).is_ok());
+    let without = |dir: &Path| {
+        if let Some(at) = unused.iter().position(|d| d == dir)
+            && main != Some(dir)
+            && absent(dir)
+        {
+            let parent = dir.parent();
+            return readable(parent)
+                || at >= profiles
+                    && parent.is_some_and(absent)
+                    && readable(parent.and_then(Path::parent));
+        }
+        // An empty folder may be where a drive is mounted.
+        let empty = std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
+        if empty && !unused[..profiles].iter().any(|d| d == dir) {
+            return false;
+        }
+        if !holds_no_file_of(dir, depth, session_id, false) {
+            return false;
+        }
+        let archive = dir.with_file_name("archived_sessions");
+        provider != "codex" || absent(&archive) || holds_no_file_of(&archive, 5, session_id, true)
+    };
+    !dirs.is_empty() && dirs.into_iter().all(without)
+}
+
+/// Whether all of `dir` could be read, as deep as sessions are looked for, and no file
+/// there is one of the session. `inside`: also by the id a Codex log gives itself.
+fn holds_no_file_of(dir: &Path, depth: usize, session_id: &str, inside: bool) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.into_iter().all(|entry| {
+        let Ok((path, kind)) = entry.and_then(|e| Ok((e.path(), e.file_type()?))) else {
+            return false;
+        };
+        if kind.is_dir() {
+            return holds_no_file_of(&path, depth - 1, session_id, inside);
+        }
+        // Links to folders are not followed, so what is in them is not known.
+        if kind.is_symlink() && !path.is_file() {
+            return false;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let log = path.extension().is_some_and(|e| e == "jsonl");
+        !name.contains(session_id) && !(inside && log && codex_file_id(&path) == session_id)
+    })
 }
 
 type EventPageKey = (
@@ -2617,8 +2817,8 @@ pub fn session_events_json(
         if redacted { "r" } else { "p" }
     );
     if let Ok(mut p) = pages.lock() {
-        if p.len() > 64 {
-            p.clear();
+        if p.len() >= 64 && !p.contains_key(&key) {
+            p.extract_if(|_, _| true).next();
         }
         p.insert(key, (len, modified, etag.clone(), body.clone()));
     }
@@ -2719,7 +2919,7 @@ pub fn subagent_events_from(
             while !parent.is_empty() && parent != session_id && seen.insert(parent.clone()) {
                 let (_, p) = session_file(roots, "codex", &parent)?;
                 let meta = parse_session(LogKind::Codex, &p)?;
-                parent = meta.codex_parent;
+                parent = meta.codex_parent.clone();
                 depth = depth.saturating_add(1);
             }
             if parent != session_id && !parsed.codex_parent.is_empty() {
@@ -2836,6 +3036,173 @@ mod tests {
     }
 
     #[test]
+    fn a_session_says_when_its_newest_turn_started() {
+        let (base, roots) = temp_roots("turn");
+        let at = |second: u32| format!("2026-12-01T10:00:{second:02}.250Z");
+        let user = |second, content: Value| {
+            json!({"type":"user","sessionId":"c","cwd":"/w","timestamp":at(second),
+                "message":{"role":"user","content":content}})
+        };
+        let claude = [
+            user(1, json!("first")),
+            json!({"type":"assistant","timestamp":at(2),"message":{"content":[
+                {"type":"tool_use","id":"t","name":"Bash","input":{"command":"ls"}}]}}),
+            user(
+                3,
+                json!([{"type":"tool_result","tool_use_id":"t","content":"ok"}]),
+            ),
+            json!({"type":"assistant","timestamp":at(4),"message":{"stop_reason":"end_turn",
+                "content":[{"type":"text","text":"done"}]}}),
+            // A local command starts no turn.
+            user(5, json!("<command-name>/model</command-name>")),
+        ];
+        // Just sent: the turn is not over, whatever the process says about itself.
+        let mut sent = claude.to_vec();
+        sent.push(user(9, json!("next")));
+        write(&base.join("claude/-w/sent.jsonl"), &sent, 600);
+        write(&base.join("claude/-w/c.jsonl"), &claude, 600);
+        let event = |second, payload: Value| json!({"type":"event_msg","timestamp":at(second),"payload":payload});
+        let codex = [
+            json!({"type":"session_meta","payload":{"id":"x","cwd":"/w"}}),
+            event(1, json!({"type":"task_started","turn_id":"1"})),
+            event(2, json!({"type":"task_complete","turn_id":"1"})),
+            event(6, json!({"type":"task_started","turn_id":"2"})),
+            event(7, json!({"type":"user_message","message":"again"})),
+            event(8, json!({"type":"task_complete","turn_id":"2"})),
+        ];
+        write(&base.join("codex/2026/12/01/rollout-x.jsonl"), &codex, 600);
+        let board = build_board_from(
+            &roots,
+            SystemTime::now(),
+            &ProcessSnapshot::unreliable(),
+            false,
+        );
+        let body = serde_json::to_vec(&board).unwrap();
+        let brief = crate::desktop::brief_from_board_json(&body).unwrap();
+        assert!(brief.generated_at.is_some());
+        let sent = brief.sessions.iter().find(|s| s.id == "sent").unwrap();
+        assert_eq!(sent.turn_at, None);
+        for (id, second) in [("c", 1), ("x", 7)] {
+            let session = brief.sessions.iter().find(|s| s.id == id).unwrap();
+            assert_eq!(session.state, crate::desktop::SessionState::Done);
+            assert_eq!(session.turn_at, at(second).parse().ok(), "{id}");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_releases_missing_and_expired_cache_entries_but_keeps_pins() {
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        let (base, mut roots) = temp_roots("cache-prune");
+        let dir = roots.codex_sessions.clone().unwrap();
+        let file = |id: &str| dir.join(format!("{id}.jsonl"));
+        for id in ["gone", "expired", "pinned"] {
+            write(&file(id), &codex_rows(id), 1);
+        }
+        let now = SystemTime::now();
+        // Start at capacity. Uncached files must still appear without displacing a hit.
+        let pinned = file("pinned");
+        parse_session(LogKind::Codex, &pinned).unwrap();
+        parse_cache().lock().unwrap().extend(
+            (1..MAX_CACHED_FILES)
+                .map(|i| (base.join(i.to_string()), ((0, None, None, true), None))),
+        );
+        for id in ["gone", "expired"] {
+            parse_session(LogKind::Codex, &file(id)).unwrap();
+        }
+        assert_eq!(parse_cache().lock().unwrap().len(), MAX_CACHED_FILES);
+        assert!(parse_cache().lock().unwrap().contains_key(&pinned));
+        assert_eq!(discover(&roots, now).len(), 3);
+        assert_eq!(parse_cache().lock().unwrap().len(), 1);
+        assert_eq!(discover(&roots, now).len(), 3);
+        assert_eq!(parse_cache().lock().unwrap().len(), 3);
+        std::fs::remove_file(file("gone")).unwrap();
+        roots.keep.insert("codex:pinned".into());
+        let later = now + Duration::from_secs_f64(roots.thresholds.expire_seconds + 10.);
+        assert_eq!(discover(&roots, later).len(), 1);
+        assert_eq!(parse_cache().lock().unwrap().len(), 1);
+        assert!(parse_cache().lock().unwrap().contains_key(&pinned));
+        // The id of a file is kept past its age, but not past the file.
+        let ids = || CODEX_IDS.lock().unwrap().contains_key(&file("gone"));
+        CODEX_IDS
+            .lock()
+            .unwrap()
+            .insert(file("gone"), (0, None, None, "gone".into()));
+        assert!(ids());
+        discover(&roots, now);
+        assert!(!ids());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_redaction_setting_shows_at_once_in_a_cached_title() {
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let (base, roots) = temp_roots("title-redaction");
+        let path = roots.claude_projects.clone().unwrap().join("-w/s.jsonl");
+        write(
+            &path,
+            &[
+                json!({"type":"user","cwd":"/w","message":{"content":"[TASK] use password=hunter2 now"}}),
+            ],
+            0,
+        );
+        let title = || {
+            let quiet = ProcessSnapshot::unreliable();
+            all(&build_board_from(&roots, SystemTime::now(), &quiet, false))[0]
+                .title
+                .clone()
+        };
+        for _ in 0..2 {
+            // No `clear_caches`: a build that was running while it was called.
+            redact::set_enabled(true);
+            assert_eq!(title(), "use password=[REDACTED] now");
+            redact::set_enabled(false);
+            assert_eq!(title(), "use password=hunter2 now");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Finding a title reads the whole file, so a board scan, which skips files
+    /// past its age window, must not throw their titles away.
+    #[cfg(unix)]
+    #[test]
+    fn a_board_scan_keeps_the_titles_of_old_files_until_they_are_gone() {
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        let (base, roots) = temp_roots("old-titles");
+        let old = roots
+            .claude_projects
+            .clone()
+            .unwrap()
+            .join("-w/old-title.jsonl");
+        write(
+            &old,
+            &[
+                json!({"type":"user","cwd":"/w","message":{"content":"hello"}}),
+                json!({"type":"ai-title","aiTitle":"Old work"}),
+            ],
+            90 * 86400,
+        );
+        let cached = || titles::cache().lock().unwrap().contains_key(&old);
+        let listed = || history::history_from(&roots, "", None, 10).total;
+        assert_eq!(listed(), 1);
+        assert!(cached());
+        assert!(discover(&roots, SystemTime::now()).is_empty());
+        assert!(cached(), "the next search reads the file from its start");
+        std::fs::remove_file(&old).unwrap();
+        assert_eq!(listed(), 0);
+        assert!(!cached(), "a file that is gone leaves nothing behind");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn managed_sessions_show_before_the_first_record_and_merge_by_provider_and_id() {
         use crate::models::ProviderKind::{Antigravity, Claude, Codex};
         use crate::sessions::owned::registry::{Record, Role, State};
@@ -2886,6 +3253,84 @@ mod tests {
         roots.codex_sessions = None;
         assert_eq!(board(&roots).total_sessions, 2);
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn managed_writer_app_requires_a_foreign_process_with_the_same_id() {
+        use crate::models::ProviderKind::{Claude, Codex};
+        use crate::sessions::owned::registry::{Record, Role};
+        let (base, roots) = temp_roots("other-writer");
+        let id = "019fcc07-ad86-7b30-bed8-2012d9471d60";
+        let mut claude = Record::new(Claude, id, Role::Session);
+        claude.pid = Some(10);
+        let records = [claude, Record::new(Codex, id, Role::Thread)];
+        let now = SystemTime::now();
+        let apps = |snapshot: &ProcessSnapshot, owned: &[Record]| {
+            let board = build_board_recording(&roots, now, snapshot, false, owned, |_, _| {});
+            let sessions = all(&board);
+            ["claude", "codex"].map(|provider| {
+                sessions
+                    .iter()
+                    .find(|s| s.provider == provider)
+                    .unwrap()
+                    .writer_app
+            })
+        };
+        assert_eq!(apps(&ProcessSnapshot::unreliable(), &records), [None, None]);
+        let mut snapshot = ProcessSnapshot::reliable_empty();
+        for (pid, alive, entrypoint, expected) in [
+            (10, true, "cli", None),
+            (11, false, "cli", None),
+            (11, true, "cli", Some("terminal")),
+            (12, true, "claude-desktop", Some("desktop")),
+        ] {
+            let entry = process::ClaudeSessionPid {
+                pid,
+                session_id: id.into(),
+                status: None,
+                alive,
+                entrypoint: Some(entrypoint.into()),
+            };
+            snapshot.claude_sessions.insert(id.into(), entry);
+            assert_eq!(apps(&snapshot, &records), [expected, None]);
+        }
+        let claude = roots.claude_projects.as_ref().unwrap();
+        let codex = roots.codex_sessions.as_ref().unwrap();
+        write(
+            &claude.join(format!("p/{id}.jsonl")),
+            &claude_rows(id, ""),
+            1,
+        );
+        write(&codex.join("rollout.jsonl"), &codex_rows(id), 1);
+        snapshot.processes.push(process::AgentProcess {
+            pid: 22,
+            kind: LogKind::Codex,
+            cwd: Some("/synthetic/project".into()),
+            start_time: 100,
+            multi_session_host: false,
+        });
+        // A unique cwd suffices for the ordinary external route, never for a second writer.
+        let both = [Some("desktop"), Some("terminal")];
+        assert_eq!(apps(&snapshot, &[]), both);
+        assert_eq!(apps(&snapshot, &records), [Some("desktop"), None]);
+        snapshot.codex_resumes.insert(id.into(), vec![22]);
+        assert_eq!(apps(&snapshot, &records), both);
+        snapshot.codex_resumes.clear();
+        snapshot.interactive_resumes.insert(id.into(), 22);
+        write(&codex.join("rollout-other.jsonl"), &codex_rows("other"), 1);
+        for owned in [&records[..], &[]] {
+            let board = build_board_recording(&roots, now, &snapshot, false, owned, |_, _| {});
+            let session = all(&board)
+                .into_iter()
+                .find(|s| s.provider == "codex" && s.id == id)
+                .unwrap();
+            assert_eq!(session.writer, Writer::Unknown);
+            assert_eq!(
+                session.writer_app,
+                (!owned.is_empty()).then_some("terminal")
+            );
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -3601,6 +4046,7 @@ mod tests {
             (true, Some(77), true)
         );
         assert_eq!(owner.cwd.as_deref(), Some("/synthetic/claude-project"));
+        snapshot.interactive_resumes.insert("codex-old".into(), 201);
         // Two indistinguishable processes must not focus an arbitrary window.
         assert_eq!(
             session_owner_from(&roots, "codex", "codex-new", now, &snapshot).pid,

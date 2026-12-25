@@ -1,4 +1,4 @@
-import type { BoardProvider, PaneRef } from '../types';
+import type { BoardProvider, ChatEvent, PaneRef } from '../types';
 import { sessionKey } from './status';
 
 export interface ConversationLink {
@@ -8,12 +8,13 @@ export interface ConversationLink {
   marker: string;
   pending: boolean;
   started_at: number;
+  /** `to` is a rewind or branch of the session `from` was switched to. */
+  branch?: boolean;
 }
 
 export interface Conversation {
   root: PaneRef;
   head: PaneRef;
-  title: string;
   links: ConversationLink[];
 }
 
@@ -24,27 +25,57 @@ export function handoffTargets(current: BoardProvider, enabled: Partial<Record<B
   return (Object.keys(agentNames) as BoardProvider[]).filter(p => p !== current && enabled[p]);
 }
 
-/** Resolve any historical segment to its chat, including links returned out of order. */
+/** The links from `start` on, one after the other; a damaged list may lead back to itself. */
+function follow(start: PaneRef, links: Map<string, ConversationLink>, side: 'from' | 'to'): ConversationLink[] {
+  const seen = new Set([sessionKey(start)]);
+  const found: ConversationLink[] = [];
+  let link = links.get(sessionKey(start));
+  while (link && !seen.has(sessionKey(link[side]))) {
+    found.push(link);
+    seen.add(sessionKey(link[side]));
+    link = links.get(sessionKey(link[side]));
+  }
+  return found;
+}
+
+/** Resolve any historical segment to its chat, including links returned out of order.
+ * A branch is a chat of its own, after the same earlier segments. */
 export function conversationMap(links: readonly ConversationLink[]): Map<string, Conversation> {
-  const next = new Map(links.filter(link => !link.pending).map(l => [sessionKey(l.from), l]));
-  const targets = new Set([...next.values()].map(l => sessionKey(l.to)));
+  const known = links.filter(link => !link.pending);
+  const next = new Map(known.filter(l => !l.branch).map(l => [sessionKey(l.from), l]));
+  const previous = new Map(known.map(l => [sessionKey(l.to), l]));
+  const chats = new Map<string, Conversation>();
   const result = new Map<string, Conversation>();
-  for (const [key, first] of next) {
-    if (targets.has(key)) continue;
-    const chain: ConversationLink[] = [];
-    const chat: Conversation = { root: first.from, title: first.title, head: first.from, links: chain };
-    let link: ConversationLink | undefined = first;
-    result.set(key, chat);
-    while (link && !result.has(sessionKey(link.to))) {
-      chain.push(link);
-      chat.head = link.to;
-      result.set(sessionKey(link.to), chat);
-      link = next.get(sessionKey(link.to));
+  for (const start of known.flatMap(l => [l.from, l.to])) {
+    const head = follow(start, next, 'to').at(-1)?.to ?? start;
+    let chat = chats.get(sessionKey(head));
+    if (!chat) {
+      const chain = follow(head, previous, 'from').reverse();
+      chat = { root: chain[0]?.from ?? head, head, links: chain };
+      chats.set(sessionKey(head), chat);
     }
+    result.set(sessionKey(start), chat);
   }
   return result;
 }
 
-export function isSeedMessage(text: string, marker?: string): boolean {
-  return Boolean(marker && text.startsWith(`[SeeAgents handoff ${marker}]\n`));
+/** The sessions without the earlier parts of a conversation: only the one it goes on in is listed. */
+export function headsOnly<T extends PaneRef>(sessions: T[], chats: Map<string, Conversation>): T[] {
+  return sessions.filter(s => {
+    const chat = chats.get(sessionKey(s));
+    return !chat || sessionKey(chat.head) === sessionKey(s);
+  });
+}
+
+const MARKER = /^\s*\[SeeAgents handoff ([\w-]+)\]\s*/;
+
+/** The events without the summary the known handoff `marker` started the session with.
+ * Of one whose link is missing only the marker line goes. */
+export function withoutHandoff(events: ChatEvent[], marker?: string): ChatEvent[] {
+  if (!events.some(e => e.kind === 'user' && MARKER.test(e.text))) return events;
+  return events.flatMap(e => {
+    const found = e.kind === 'user' && MARKER.exec(e.text);
+    if (!found) return [e];
+    return found[1] === marker ? [] : [{ ...e, text: e.text.slice(found[0].length) }];
+  });
 }

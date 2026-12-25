@@ -2,14 +2,16 @@ import type { BoardProvider } from '../types';
 import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { RewindDialog, useUndoAvailable } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
-import { useReviewNotes } from '../lib/reviewNotes';
+import { reviewDraft, useReviewNotes } from '../lib/reviewNotes';
 import { carryOver } from '../lib/handoffCarry';
 import { confirmQueued } from '../lib/sessionQueue';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { ConversationHistory } from './ConversationHistory';
-import { isSeedMessage, type Conversation, type ConversationLink } from '../lib/conversations';
+import { withoutHandoff, type Conversation, type ConversationLink } from '../lib/conversations';
 import { api, ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
+import { useFileDrop } from '../lib/attachFiles';
+import { isTextField } from '../lib/textField';
 import { drawerOpen, setDrawerOpen } from '../lib/terminals';
 import { TerminalDrawer } from './TerminalDrawer';
 import { ReturnRecap } from './ReturnRecap';
@@ -18,11 +20,11 @@ import { LimitBanner } from './LimitBanner';
 import { useT } from '../i18n';
 import { folderOf, sessionKey } from '../lib/status';
 import { useSettings, useSessionMeta } from '../state/app';
-import type { BoardSession, PaneRef } from '../types';
+import type { BoardSession, PaneRef, MessageTarget } from '../types';
 import type { OpenAgent } from './AgentsButton';
 import { Transcript } from './Transcript';
 import { useSessionEvents } from './sessionEvents';
-import { readRecoveryRows, writeRecoveryRow } from '../lib/recoveryStorage';
+import { readRecoveryRows } from '../lib/recoveryStorage';
 import { pendingOutbox, type Pending } from '../lib/live';
 import { useDocumentVisible, useFollowLive, useLiveSelect, useLiveStore } from '../lib/useLive';
 import { shallowEqualProps } from '../lib/share';
@@ -54,6 +56,7 @@ export interface PaneProps {
   count: number;
   focused: boolean;
   reading?: boolean;
+  observePane?: React.Ref<HTMLElement>;
   conversation?: Conversation;
   onHandoff?: (link: ConversationLink) => void;
   requestNavigation?: React.ReactNode;
@@ -77,6 +80,9 @@ export interface PaneProps {
   onBack?: () => void;
   /** Open one of the session's running agents from the header's agents badge. */
   onAgent?: OpenAgent;
+  /** The message a search found, in this session or an earlier part of its conversation. */
+  jumpTo?: MessageTarget | null;
+  onJumped?: () => void;
 }
 
 /**
@@ -99,6 +105,7 @@ function PaneView({
   count,
   focused,
   reading = focused,
+  observePane,
   requestNavigation, conversation, onHandoff,
   showClose,
   boardReady,
@@ -115,6 +122,8 @@ function PaneView({
   phoneReady = true,
   onBack,
   onAgent,
+  jumpTo = null,
+  onJumped,
 }: PaneProps) {
   const { t } = useT();
   const [changesOnly, setChangesOnly] = useState(false);
@@ -124,21 +133,43 @@ function PaneView({
     setReview(false);
     setChangesOnly(false);
     setRecapTarget(target);
+    onJumped?.();
   };
+  // They cover the message or leave it out.
+  useEffect(() => {
+    if (!jumpTo) return;
+    setReview(false);
+    setChangesOnly(false);
+  }, [jumpTo]);
+  // Opened while the message is looked for: it is not wanted any more.
+  useEffect(() => { if (review || changesOnly) onJumped?.(); }, [review, changesOnly]);
+  // Nor once something is written, here or elsewhere. A terminal takes its keys without an `input`.
+  useEffect(() => {
+    if (!jumpTo || !onJumped) return;
+    const onInput = () => onJumped();
+    const onKey = (e: KeyboardEvent) => {
+      if (isTextField(e.target) && !e.metaKey && !e.ctrlKey && !/^(Shift|Alt|CapsLock|Tab|Escape)$/.test(e.key)) onJumped();
+    };
+    window.addEventListener('input', onInput, true);
+    window.addEventListener('keydown', onKey, true);
+    return () => { window.removeEventListener('input', onInput, true); window.removeEventListener('keydown', onKey, true); };
+  }, [jumpTo, onJumped]);
+  const jump = review || changesOnly ? null : jumpTo;
+  const jumpHere = jump?.session === sessionKey(paneRef) ? jump.message : null;
   // Line notes outlive closing the review, a restart and a handoff, until they are sent.
   const [reviewNotes, setReviewNotes] = useReviewNotes(sessionKey(paneRef));
+  // What is being written there outlives closing it as well.
+  const draft = useMemo(reviewDraft, [sessionKey(paneRef)]);
   // The folder's terminal folds out under the conversation; open drawers come back after a reload.
   const [terminal, setTerminalState] = useState(() => drawerOpen(sessionKey(paneRef)));
-  const [native, setNative] = useState('');
-  const [nativeAck, setNativeAck] = useState<{ sent: () => void; closed: () => void } | null>(null);
+  const [launchNative, setLaunchNative] = useState(false);
+  const [native, setNative] = useState<{ command: string; sent?: () => void; closed?: () => void } | null>(null);
   useEffect(() => {
-    if (!nativeAck) return;
-    if (!terminal || !native || !session) {
-      nativeAck.closed();
-      setNativeAck(null);
-    }
-    return () => nativeAck.closed();
-  }, [nativeAck, terminal, native, Boolean(session)]);
+    // Collapsing detaches from the CLI. Only an explicit command requests a launch.
+    if (!terminal || !session) setLaunchNative(false);
+    if (!session || (!terminal && native?.sent)) setNative(null);
+  }, [terminal, Boolean(session)]);
+  useEffect(() => native?.closed, [native]);
   const setTerminal = useCallback((open: boolean) => { setTerminalState(open); setDrawerOpen(sessionKey(paneRef), open); }, [paneRef]);
   useEffect(() => {
     if (!focused || !session || phoneMode()) return;
@@ -154,7 +185,7 @@ function PaneView({
   const [rewindTarget, setRewindTarget] = useState<RewindTarget | null | undefined>(undefined);
   const onRewind = useCallback((target: RewindTarget) => setRewindTarget(target), []);
   const toComposer = useCallback(
-    (text: string, mode: ComposerInsert['mode']) => setInsert((cur) => ({ text, mode, seq: (cur?.seq ?? 0) + 1 })),
+    (text: string, mode: ComposerInsert['mode'], fork?: boolean) => setInsert((cur) => ({ text, mode, fork, seq: (cur?.seq ?? 0) + 1 })),
     [],
   );
   const promptActions = useMemo(
@@ -174,7 +205,8 @@ function PaneView({
     let stopped = false;
     const carry = async () => {
       let left = 0;
-      for (const link of conversation.links) left += await carryOver(link.from, conversation.head, cwd);
+      // A branch starts beside the session it left: what waits in the earlier part is that one's.
+      for (const link of conversation.links) if (!link.branch) left += await carryOver(link.from, conversation.head, cwd);
       if (left && !stopped) timer = setTimeout(() => void carry(), 15_000);
     };
     void carry();
@@ -189,14 +221,7 @@ function PaneView({
     if (phoneMode()) pendingOutbox.restore(local);
     else void api.recoveryRows(paneRef.provider, paneRef.id, abort.signal)
       .then(rows => {
-        if (abort.signal.aborted) return;
-        const resolved = new Map(rows.map(row => [row.receipt, row.key]));
-        const hereOrUnknown = local.filter(p => {
-          if (!p.receipt || !resolved.has(p.receipt) || resolved.get(p.receipt) === here) return true;
-          writeRecoveryRow(here, p.receipt);
-          return false;
-        });
-        pendingOutbox.restore([...hereOrUnknown, ...rows]);
+        if (!abort.signal.aborted) pendingOutbox.restore(local, rows);
       }).catch(() => { if (!abort.signal.aborted) pendingOutbox.restore(local); });
     return () => abort.abort();
   }, [here, paneRef.provider, paneRef.id]);
@@ -232,12 +257,27 @@ function PaneView({
   const recovering = followed.current && !session;
   const archive = (phone || boardReady || recovering) && hasTranscript && !session;
   const state = useSessionEvents(paneRef, focused, phoneActive && (!phone || visible) && hasTranscript && (Boolean(session) || archive), session?.status === 'running' || liveRunning, archive && !recovering);
+  // An archived session whose transcript was deleted would stay in the archive for good.
+  // Only the server's own answer counts, and not about an agent that is off: none of its
+  // sessions are found then.
+  const gone = !phone && archive && !recovering && settings.providers[paneRef.provider]
+    && state.error instanceof ApiError && state.error.status === 404 && state.error.message === 'session_not_found';
+  // Its folder may only be out of reach (a drive that is not connected): it stays then.
+  const unreachable = settings.providers[paneRef.provider] && state.error instanceof ApiError && state.error.message === 'session_unreachable';
+  const leaveArchive = gone && meta[here]?.archived === true;
+  const [leftArchive, setLeftArchive] = useState(false);
+  useEffect(() => {
+    if (!leaveArchive) return;
+    setLeftArchive(true);
+    update(here, { archived: false });
+  }, [leaveArchive]);
   const reconnect = useFollowLive(feed, paneRef.provider, paneRef.id,
     followed.current && visible && phoneActive && phoneReady && (!phone || focused && Boolean(session)), state.refresh, focused, visible && Boolean(session || archive));
   const seed = conversation?.links.at(-1)?.marker;
-  const visibleEvents = useMemo(() => seed ? state.events.filter(e => e.kind !== 'user' || !isSeedMessage(e.text, seed)) : state.events, [seed, state.events]);
-  const displayState = useMemo(() => seed ? { ...state, events: visibleEvents } : state, [state, visibleEvents, seed]);
-  const history = conversation && <ConversationHistory chat={conversation} changesOnly={changesOnly} redact={redactApplied ?? settings.privacy.redactSecrets} />;
+  const visibleEvents = useMemo(() => withoutHandoff(state.events, seed), [seed, state.events]);
+  const displayState = useMemo(() => visibleEvents === state.events ? state : { ...state, events: visibleEvents }, [state, visibleEvents]);
+  const history = conversation && <ConversationHistory chat={conversation} changesOnly={changesOnly} redact={redactApplied ?? settings.privacy.redactSecrets}
+    jumpTo={jumpHere ? null : jump} onJumped={onJumped} />;
   const rewindMessages = useMemo(() => visibleEvents.filter((e) => e.kind === 'user').map((e) => ({ offset: e.offset, text: e.text, at: e.timestamp })), [visibleEvents]);
   const userTexts = useMemo(() => visibleEvents.filter((e) => e.kind === 'user').map((e) => e.text), [visibleEvents]);
   const userTextsRef = useRef(userTexts);
@@ -259,10 +299,11 @@ function PaneView({
   const outbox = useMemo<Outbox>(
     () => ({
       discard,
-      add: (text, recordText, receiptId) => {
+      add: (text, recordText, receiptId, fork, auto) => {
+        if (!auto) onJumped?.();
         setChangesOnly(false);
         setSendRevision(n => n + 1);
-        return pendingOutbox.add(here, text, recordText, eventsRef.current, receiptId);
+        return pendingOutbox.add(here, text, recordText, eventsRef.current, receiptId, fork);
       },
       sent: (id, key) => {
         pendingOutbox.sent(id, key);
@@ -276,15 +317,16 @@ function PaneView({
       interrupt: () => pendingOutbox.interrupt(here),
       failed: pendingOutbox.failed,
     }),
-    [here, state.refresh, discard],
+    [here, state.refresh, discard, onJumped],
   );
   const retry = useCallback((id: number) => {
+    onJumped?.();
     setChangesOnly(false);
     setSendRevision(n => n + 1);
     const p = pendingOutbox.get().find(p => p.id === id);
-    if (p?.state === 'unconfirmed') toComposer(p.recordText || p.text, 'append');
+    if (p?.state === 'unconfirmed' || p?.copy) toComposer(p.recordText || p.text, 'append', p.fork && !p.resolved);
     else pendingOutbox.retry(id, eventsRef.current);
-  }, [toComposer]);
+  }, [toComposer, onJumped]);
   // The running turn's clock: the last user message, or when this client saw the turn start.
   const [runningSince, setRunningSince] = useState<number | null>(null);
   const seenStatus = useRef(session?.status);
@@ -311,16 +353,23 @@ function PaneView({
   // Off the board (trashed, or past the board window): a remembered title, never the raw id.
   const title = session ? `${session.title || t('sidebar.untitled')} · ${folderOf(session)}`
     : meta[here]?.title || meta[here]?.archiveTitle || t('sidebar.untitled');
-  const onReviewInsert = useCallback((text: string) => toComposer(text, 'append'), [toComposer]);
+  // A log or comments can arrive after the pane moved on: not for another session's message.
+  const shownHere = useRef(here);
+  shownHere.current = here;
+  const onReviewInsert = useCallback((text: string) => { if (shownHere.current === here) toComposer(text, 'append'); }, [here, toComposer]);
   const focusHere = () => onFocus(index);
   const fileDrop = useRef<{ enabled: boolean; add: (files: File[], directory: boolean) => void }>(null);
-  const [fileOver, setFileOver] = useState(false);
+  const { over: fileOver, handlers: dropHandlers } = useFileDrop(() => Boolean(fileDrop.current?.enabled), (files, directory) => {
+    focusHere();
+    fileDrop.current?.add(files, directory);
+  });
   // A failed Claude sign-in in the transcript offers this folder's terminal to log in again.
   const canTerminal = Boolean(session) && !phone;
   const authHelp = useMemo<AuthHelp>(() => ({
     provider: paneRef.provider,
+    id: phone ? undefined : paneRef.id,
     openTerminal: canTerminal ? () => setTerminal(true) : undefined,
-  }), [paneRef.provider, canTerminal, setTerminal]);
+  }), [paneRef.provider, paneRef.id, phone, canTerminal, setTerminal]);
 
   const childWork = (session?.subagent_counts.running ?? 0) > 0;
   const rootRunning = liveRunning || (session?.root_status ?? session?.status) === 'running';
@@ -346,36 +395,13 @@ function PaneView({
   } : undefined;
   return (
     <AuthHelpContext.Provider value={authHelp}>
-    <section
+    <section ref={observePane}
       className={`pane${focused ? ' focused' : ''}${fileOver ? ' file-over' : ''}`}
-      onDragOver={e => {
-        if (!Array.from(e.dataTransfer.types).includes('Files') || !e.currentTarget.contains(e.target as Node)) return;
-        e.preventDefault();
-        const enabled = Boolean(fileDrop.current?.enabled);
-        e.dataTransfer.dropEffect = enabled ? 'copy' : 'none';
-        if (fileOver !== enabled) setFileOver(enabled);
-      }}
-      onDragLeave={e => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFileOver(false);
-      }}
-      onDrop={e => {
-        if (!Array.from(e.dataTransfer.types).includes('Files') || !e.currentTarget.contains(e.target as Node)) return;
-        e.preventDefault();
-        setFileOver(false);
-        if (!fileDrop.current?.enabled) return;
-        const items = Array.from(e.dataTransfer.items ?? []).filter(item => item.kind === 'file');
-        const files: File[] = [];
-        let directory = false;
-        for (const item of items) {
-          if (item.webkitGetAsEntry?.()?.isDirectory) directory = true;
-          else { const file = item.getAsFile(); if (file) files.push(file); }
-        }
-        focusHere();
-        fileDrop.current.add(files.length || directory ? files : Array.from(e.dataTransfer.files), directory);
-      }}
+      {...dropHandlers}
       aria-label={t('pane.label', { n })}
       aria-current={focused && count > 1 ? 'true' : undefined}
       data-pane={index}
+      data-pane-key={here}
       style={style}
       tabIndex={-1}
       onMouseDownCapture={focused ? undefined : focusHere}
@@ -407,13 +433,14 @@ function PaneView({
             {review && (
               <Suspense fallback={<div className="tx-wrap"><Skeleton lines={3} /></div>}>
                 <ReviewPanel key={here} pane={paneRef} title={title} onInsert={onReviewInsert} session={session} events={state.events} running={liveRunning || session.status === 'running' || session.status === 'needs'}
-                  notes={reviewNotes} onNotes={setReviewNotes} />
+                  notes={reviewNotes} onNotes={setReviewNotes} draft={draft} />
               </Suspense>
             )}
             {/* Kept mounted under the review, so the reader's place survives it. */}
             <div style={{ display: review ? 'none' : 'contents' }}>
             <Transcript
               state={displayState} history={history}
+              jumpTo={jumpHere} onJumped={onJumped}
               reveal={recapTarget}
               live={rootRunning}
               changesOnly={changesOnly}
@@ -439,28 +466,32 @@ function PaneView({
             <PaneAsks asks={hookAsks} onFailure={() => undefined} />
           </div>}
           {requestNavigation}
-          <SessionComposer fileDrop={fileDrop} events={state.events} handoff={handoff} handoffBlocked={handoffBlocked} queueReady={boardReady && !state.error && phoneReady} onPanel={panel => { if (panel === 'review') setReview(true); else { setNative(''); setTerminal(true); } }}
+          <SessionComposer fileDrop={fileDrop} events={state.events} handoff={handoff} handoffBlocked={handoffBlocked} queueReady={boardReady && !state.error && phoneReady} onPanel={panel => { if (panel === 'review') setReview(true); else setTerminal(true); }}
             onNative={(command, queued) => {
-              setNative(command);
+              setLaunchNative(true);
               setTerminal(true);
               if (queued) return new Promise<void>((sent, reject) => {
-                setNativeAck({ sent, closed: () => reject(new Error(t('terminal.closed'))) });
+                setNative({ command, sent, closed: () => reject(new Error(t('terminal.closed'))) });
               });
+              setNative({ command });
             }} onAgent={onAgent} phoneActive={phoneActive} phoneReady={phoneReady} session={session} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
           {terminal && !phoneMode() && (
-            <TerminalDrawer key={native ? "native" : "shell"} native={native} onQueuedNativeSent={nativeAck ? () => {
-              nativeAck.sent();
-              setNativeAck(null);
-            } : undefined} pane={paneRef} onCollapse={() => setTerminal(false)} />
+            <TerminalDrawer key={launchNative ? "native" : "shell"} pane={paneRef} launchNative={launchNative}
+              native={native?.command} queued={Boolean(native?.sent)} onNativeSent={() => { native?.sent?.(); setNative(null); }}
+              onNativeGone={() => {
+                if (native && !native.sent) toComposer(native.command, 'append');
+                setNative(null);
+              }}
+              onCollapse={ended => { if (ended) setNative(null); setTerminal(false); }} />
           )}
         </>
       ) : archive && (recovering || recoveredReply || !(state.error instanceof ApiError && state.error.status === 404)) ? (
-        <Transcript state={displayState} history={history} feed={feed} reconnect={reconnect} live={liveRunning} changesOnly={changesOnly}
+        <Transcript state={displayState} history={history} jumpTo={jumpHere} onJumped={onJumped} feed={feed} reconnect={reconnect} live={liveRunning} changesOnly={changesOnly}
           pending={pendingHere} sendRevision={sendRevision} onRetry={retry} onDiscard={discard} chapters={chapters} onChapter={saveChapter} provider={paneRef.provider} />
       ) : (
         <div className="pane-missing">
           {boardReady || (archive && state.error instanceof ApiError && state.error.status === 404) ? (
-            <StateCard title={t('pane.missingTitle')} body={t(phone && settings.privacy.localSessionsOnly ? 'phoneApp.notShared' : 'pane.missingBody')} action={{ label: t('pane.close', { n }), onClick: () => onClose(index) }} />
+            <StateCard title={t('pane.missingTitle')} body={t(phone && settings.privacy.localSessionsOnly ? 'phoneApp.notShared' : gone && leftArchive ? 'pane.archivedGone' : unreachable ? 'pane.unreachable' : 'pane.missingBody')} action={{ label: t('pane.close', { n }), onClick: () => onClose(index) }} />
           ) : (
             <Loading />
           )}

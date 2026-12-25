@@ -1390,6 +1390,7 @@
 .tx-inner > .tx-error,
 .tx-inner > .tx-note,
 .tx-inner > .tx-cmds,
+.tx-inner > .tx-activity-one,
 .tx-inner > .tx-files {
   content-visibility: auto;
   contain-intrinsic-block-size: auto 120px;
@@ -1559,7 +1560,7 @@
 .tx-web {
   min-width: 0;
 }
-.tx-inner > .tx-web {
+.tx-inner > .tx-activity-one {
   contain-intrinsic-block-size: auto 28px;
 }
 .tx-web-toggle {
@@ -1662,6 +1663,25 @@
   color: var(--text-2);
   font-size: var(--font-size-meta);
 }
+.tx-live:has(.tx-tool-progress + .tx-tool-progress) {
+  height: auto;
+}
+.tx-progress {
+  min-width: 0;
+}
+.tx-tool-progress {
+  display: flex;
+  gap: var(--space-2);
+}
+.tx-tool-progress > span:first-child {
+  flex-shrink: 0;
+  max-width: 45%;
+}
+.tx-tool-progress > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 /* Three dots that rise and fade in turn while the agent works (opacity and
    transform only). */
 .typing {
@@ -1721,6 +1741,7 @@
   box-shadow: var(--shadow-popover);
 }
 html.mask .tx-user,
+html.mask .tx-progress,
 html.mask .queue-message,
 html.mask .temporary-user,
 html.mask .md,
@@ -1733,6 +1754,7 @@ html.mask .needs-ask {
   filter: blur(5px);
 }
 html.mask .tx-user:hover,
+html.mask .tx-progress:hover,
 html.mask .queue-message:hover,
 html.mask .temporary-user:hover,
 html.mask .md:hover,
@@ -4496,6 +4518,48 @@ body.is-tray {
   background: var(--surface-2);
 }
 
+/* Dev servers opened to paired phones. */
+.preview-panel,
+.preview-panel .preview-list li > div {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.preview-panel p { margin: 0; }
+.preview-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+}
+.preview-form input.input { width: 9rem; }
+.preview-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--border);
+}
+.preview-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  padding: var(--space-4) 0;
+  border-bottom: 1px solid var(--border);
+}
+.preview-panel .preview-list li > div { gap: var(--space-1); }
+.preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  margin-top: var(--space-5);
+  padding: var(--space-6);
+}
+.preview-card > h2,
+.preview-card > p { margin: 0; }
+.preview-card > h2 { font-size: var(--font-size-label); }
+
 /* Review changes: the session's diff with line notes. */
 .review {
   flex: 1 1 auto;
@@ -4521,6 +4585,8 @@ body.is-tray {
 .review-files {
   flex: 1 1 auto;
   overflow: auto;
+  /* A reload keeps the line being read in its place itself (see Review). */
+  overflow-anchor: none;
   padding: var(--space-3) var(--space-4) var(--space-6);
 }
 .review-file {
@@ -4791,6 +4857,21 @@ body.is-tray {
   width: min(280px, 40vw);
   height: 28px;
   font-size: var(--font-size-control);
+}
+/* What Git, the server or a hook printed about a refused push. */
+.git-said {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-height: 200px;
+  overflow-y: auto;
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--surface-2);
+  font-family: var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .git-bar .btn {
   display: inline-flex;

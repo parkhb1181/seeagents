@@ -28,7 +28,7 @@ use super::registry::{self, Record, Role};
 use super::{clear_error, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
 use crate::sessions::perm;
-use crate::sessions::{StartFailed, enriched_path, run_tracker};
+use crate::sessions::{StartFailed, run_tracker};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -53,6 +53,11 @@ const STOP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// it: an `idle` of the turn before can be read after it was written, and must not
 /// make a stop skip it.
 const UNCONFIRMED_FOR: Duration = Duration::from_secs(30);
+
+/// How long a background task counts as running when Claude only says that it started
+/// (before 2.1.203 there is no full list): its end may have been missed, and must not
+/// keep the process for good.
+const TASKS_FOR: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// How long output is still read after the process exited: a descendant holding the
 /// pipe open must not keep the session waiting for an end of file.
@@ -192,7 +197,7 @@ fn new_uuid() -> String {
 /// What one stdout line tells us.
 #[derive(Debug, Default, PartialEq)]
 struct Seen {
-    /// The conversation id it names (Antigravity `init` / `result`).
+    /// The conversation id it names (Antigravity init, step update or result).
     id: Option<String>,
     /// A turn ended: `Some(None)` fine, `Some(Some(msg))` failed.
     end: Option<Option<String>>,
@@ -203,6 +208,7 @@ struct Seen {
     /// Claude wrote model output of the main conversation.
     output: bool,
     progress: bool,
+    tools: Vec<live::Ev>,
 }
 
 fn parse_line(cli: Cli, line: &str) -> Seen {
@@ -254,9 +260,15 @@ fn parse_line(cli: Cli, line: &str) -> Seen {
                         ..Seen::default()
                     }
                 }
-                Some("assistant" | "stream_event") => Seen {
+                Some(kind @ ("assistant" | "user" | "stream_event")) => Seen {
                     progress,
-                    output: true,
+                    output: kind != "user",
+                    tools: v["message"]["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(live::claude_tool)
+                        .collect(),
                     ..Seen::default()
                 },
                 _ => Seen {
@@ -270,6 +282,7 @@ fn parse_line(cli: Cli, line: &str) -> Seen {
             let result = v.get("result");
             let id = v
                 .get("conversation_id")
+                .or_else(|| (event == "step_update").then(|| &v["step_update"]["conversation_id"]))
                 .or_else(|| result.and_then(|r| r.get("conversation_id")))
                 .and_then(Value::as_str)
                 .filter(|s| crate::sessions::is_session_id(s))
@@ -460,6 +473,11 @@ struct TurnState {
     /// Counts the times the process went idle, so a stop's timer can tell that the
     /// turn it stopped ended even if another one began since.
     settled: u64,
+    /// Claude's background tasks (a build, a dev server) that go on after a turn, with
+    /// when we heard of them. They end with the process.
+    tasks: HashMap<String, Instant>,
+    /// Claude sends the full set of them (`background_tasks_changed`).
+    tasks_listed: bool,
     /// The last line the process wrote.
     output_at: Instant,
     /// The last message or answer SeeAgents wrote.
@@ -479,9 +497,49 @@ impl TurnState {
             modes: HashMap::new(),
             unconfirmed: Vec::new(),
             settled: 0,
+            tasks: HashMap::new(),
+            tasks_listed: false,
             output_at: Instant::now(),
             used_at: Instant::now(),
         }
+    }
+
+    /// Keeps up with Claude's background tasks; `true` when `v` was about them. An
+    /// `ambient` one does not count: nothing says that anybody waits for it.
+    fn task_frame(&mut self, v: &Value) -> bool {
+        let counts = |task: &Value| task["ambient"] != true && task["is_backgrounded"] != false;
+        let id = |task: &Value| task["task_id"].as_str().map(str::to_owned);
+        match v["subtype"].as_str().filter(|_| v["type"] == "system") {
+            Some("background_tasks_changed") => {
+                let Some(tasks) = v["tasks"].as_array() else {
+                    return false;
+                };
+                self.tasks_listed = true;
+                let live = tasks.iter().filter(|task| counts(task)).filter_map(id);
+                self.tasks = live.map(|id| (id, Instant::now())).collect();
+            }
+            // Only from versions that never send the full set.
+            Some("task_started") if !self.tasks_listed && counts(v) => {
+                if let Some(id) = id(v) {
+                    self.tasks.entry(id).or_insert_with(Instant::now);
+                }
+            }
+            Some("task_notification") if !self.tasks_listed => {
+                if let Some(id) = id(v) {
+                    self.tasks.remove(&id);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// How many background tasks run in the process.
+    fn background(&self) -> usize {
+        self.tasks
+            .values()
+            .filter(|at| self.tasks_listed || at.elapsed() < TASKS_FOR)
+            .count()
     }
 
     /// A message written lately that Claude has not confirmed yet: an `idle` read
@@ -693,6 +751,15 @@ impl Turns {
     fn settled(&self) -> u64 {
         self.with(|t| t.settled)
     }
+    fn background(&self) -> usize {
+        self.with(|t| t.background())
+    }
+}
+
+/// `tasks` background tasks run in the session's process: told to its view and to the cap.
+fn publish_tasks(provider: ProviderKind, id: &str, tasks: usize) {
+    registry::set_held(&key(provider, id), tasks > 0);
+    live::background(provider, id, tasks);
 }
 
 pub(super) static OWNED: LazyLock<tokio::sync::Mutex<HashMap<String, Owned>>> =
@@ -769,7 +836,6 @@ pub(crate) fn can_suggest(bin: &Path) -> bool {
 async fn knows_suggestions(bin: &Path) -> bool {
     let mut cmd = crate::platform::cli_command(bin);
     cmd.arg("--help")
-        .env("PATH", enriched_path())
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -801,9 +867,89 @@ fn stopped_first(why: &str) -> StartFailed {
     }
 }
 
+/// The refusal of a message for a running turn with other settings (see `fits_turn`).
+pub const TURN_SETTINGS: &str = "turn_settings_differ";
+
+/// The refusal of a message that needs a new process while background tasks run in the
+/// session's own, which would end with it (see `How::end_tasks`).
+pub const BACKGROUND: &str = "background_tasks_running";
+
+/// How a message goes out.
+#[derive(Clone, Copy, Default)]
+pub struct How {
+    /// Into a new branch of the conversation (Claude).
+    pub fork: bool,
+    /// With the settings the process has, rather than wait for what runs in it.
+    pub join: bool,
+    /// Into a new process if it needs one, though that ends the background tasks.
+    pub end_tasks: bool,
+}
+
+impl From<bool> for How {
+    fn from(fork: bool) -> How {
+        How {
+            fork,
+            ..How::default()
+        }
+    }
+}
+
+fn denies_artifact(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY)
+}
+
+/// `args` without the flag that is no choice of the message's.
+fn chosen(args: &[String]) -> Vec<String> {
+    let own = args.iter().filter(|arg| *arg != LOCAL_ARTIFACT_DENY);
+    own.cloned().collect()
+}
+
+/// Whether a message with these `args` may join what Claude session `id` does now: it
+/// is idle (its process is then replaced if need be), or its turn runs with the model,
+/// effort, speed and permissions asked for. A permission mode Claude can switch to in
+/// place is no difference.
+pub async fn fits_turn(id: &str, args: &[String]) -> bool {
+    let mut args = args.to_vec();
+    restrict_claude_session(Cli::Claude, &mut args);
+    let k = key(ProviderKind::Claude, id);
+    let owned = OWNED.lock().await;
+    let Some(run) = owned.get(&k).filter(|run| !run.in_turn.retired()) else {
+        return true;
+    };
+    idle(&k, run)
+        || same_choice(&chosen(&run.args), &chosen(&args))
+            && mode_switch(Cli::Claude, run, &args) != Switch::Restart
+            // A turn that may do less than is allowed now takes the message.
+            && (denies_artifact(&run.args) || !denies_artifact(&args))
+}
+
+/// Completes the `model_args` of a message for session `id`: a model, effort or speed the
+/// request does not name (`named`, in that order) stays as the session's process has it.
+pub async fn keep_choice(cli: Cli, id: &str, args: &mut Vec<String>, named: [bool; 3]) {
+    // Antigravity's model can hold the effort: one named decides both.
+    if cli == Cli::Agy && named.contains(&true) {
+        return;
+    }
+    let owned = OWNED.lock().await;
+    let Some(run) = owned.get(&key(cli.provider(), id)) else {
+        return;
+    };
+    let mut kept = Vec::new();
+    // In the order of `model_args`, which `same_choice` compares.
+    for (flag, named) in ["--model", "--effort", "--settings"].iter().zip(named) {
+        let from = if named { &*args } else { &run.args };
+        if let Some(at) = from.iter().position(|arg| arg == flag) {
+            kept.extend(from[at..].iter().take(2).cloned());
+        }
+    }
+    *args = kept;
+}
+
 /// Send `prompt` to session `id`, starting (or, with `fork`, branching into a new id;
 /// Claude only) the long-lived process when it is not running yet. `args`: the
-/// model, effort and fast flags (`model_args`); a different set restarts the process.
+/// model, effort and fast flags (`model_args`); a different set restarts the process, or
+/// is refused (`BACKGROUND`) while that would end background tasks. `how`: a `How`, or
+/// just whether to fork.
 pub async fn send(
     cli: Cli,
     bin: &Path,
@@ -811,11 +957,12 @@ pub async fn send(
     id: &str,
     prompt: &str,
     mut args: Vec<String>,
-    fork: bool,
+    how: impl Into<How>,
 ) -> Result<Sent, StartFailed> {
     restrict_claude_session(cli, &mut args);
     let provider = cli.provider();
-    let fork = fork && cli == Cli::Claude;
+    let how = how.into();
+    let fork = how.fork && cli == Cli::Claude;
     let k = key(provider, id);
     let target = if fork { new_uuid() } else { id.to_owned() };
     let mut profile = None;
@@ -867,16 +1014,32 @@ pub async fn send(
             }
             continue;
         }
+        // Background tasks this message must not end.
+        let tasks = if how.end_tasks {
+            0
+        } else {
+            run.in_turn.background()
+        };
         // Its token expires soon and cannot be renewed in the process: an idle one is
         // replaced by one on the newer login, when there is one by now. A busy one
-        // keeps the message (a rejected login lets it go anyway).
+        // keeps the message (a rejected login lets it go anyway), and so does one with
+        // background tasks for as long as its token works.
+        let early = if tasks > 0 {
+            0
+        } else {
+            crate::provider_login::RENEW_BEFORE
+        };
         if let Some(expires) = run
             .login_expires
-            .filter(|e| *e < chrono::Utc::now().timestamp() + crate::provider_login::RENEW_BEFORE)
+            .filter(|e| *e < chrono::Utc::now().timestamp() + early)
             && idle(&k, run)
         {
             match renew {
                 Some((pid, true)) if pid == run.pid => {
+                    if tasks > 0 && !how.join {
+                        publish_tasks(provider, id, tasks);
+                        return Err(BACKGROUND.into());
+                    }
                     tracing::info!(key = %k, "renewing a process whose login expires soon");
                     end_process(run);
                     continue;
@@ -892,10 +1055,20 @@ pub async fn send(
             }
         }
         // A different model or effort needs a new process; a turn in flight keeps
-        // the old one (the message then runs with the settings it already has).
+        // the old one (a message told to join it runs with the settings it already
+        // has; others were refused before, see `fits_turn`).
         let switch = mode_switch(cli, run, &args);
+        if tasks > 0 && idle(&k, run) {
+            // Nothing else is worth ending them: found folders, suggestions.
+            let must =
+                switch == Switch::Restart || denies_artifact(&args) && !denies_artifact(&run.args);
+            if must || !how.join && !same_choice(&chosen(&run.args), &chosen(&args)) {
+                publish_tasks(provider, id, tasks);
+                return Err(BACKGROUND.into());
+            }
+        }
         // Folders found later (`--add-dir`) never restart a running process.
-        if (!same_choice(&run.args, &args)
+        else if (!same_choice(&run.args, &args)
             || dirs_differ(&run.args, &args)
             || switch == Switch::Restart
             || cli == Cli::Claude
@@ -914,9 +1087,7 @@ pub async fn send(
             end_process(run);
             continue;
         }
-        if args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY)
-            && !run.args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY)
-        {
+        if denies_artifact(&args) && !denies_artifact(&run.args) {
             return Err("Local session mode takes effect after the current turn finishes.".into());
         }
         if switch == Switch::Restart {
@@ -1248,6 +1419,8 @@ fn register(owned: &mut HashMap<String, Owned>, cli: Cli, id: &str, run: Owned) 
     );
     clear_error(provider, id);
     set_busy(provider, id, run.in_turn.busy());
+    // The tasks of the process before it ended with it.
+    live::background(provider, id, 0);
     if let Some(old) = owned.insert(key(provider, id), run) {
         old.in_turn.replace();
     }
@@ -1310,8 +1483,7 @@ async fn spawn(
     for k in stripped_env(cli, env) {
         cmd.env_remove(k);
     }
-    cmd.env("PATH", enriched_path())
-        .env("LANG", "en_US.UTF-8")
+    cmd.env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1498,6 +1670,9 @@ async fn spawn(
             text: prompt.to_owned(),
             at: chrono::Utc::now().timestamp_millis(),
         }),
+        unnamed_turn: unnamed
+            .as_ref()
+            .map(|_| crate::sessions::UnnamedTurn::start()),
         unnamed,
         pending_picks,
         checkpoint,
@@ -1523,6 +1698,11 @@ async fn spawn(
                     () = shutdown.notified(), if status.is_none() => {
                         terminate(pid).await;
                         break;
+                    }
+                    // Each output frame restarts the idle wait, independently of start().
+                    () = tokio::time::sleep(NAMING_WAIT), if reader.unnamed_turn.is_some() => {
+                        reader.unnamed_turn = None;
+                        continue;
                     }
                     // Cancel safe: what was read stays in `buf` for the next call.
                     n = super::read_frame(&mut out, &mut buf) => n,
@@ -1567,6 +1747,7 @@ async fn spawn(
         // A conversation that never named itself is let go with its stdin.
         reader.in_turn.retire();
         drop(reader.unnamed.take());
+        reader.unnamed_turn = None;
         let status = match status {
             Some(s) => s,
             None => match tokio::time::timeout(DRAIN_AFTER_EXIT, child.wait()).await {
@@ -1628,6 +1809,7 @@ async fn spawn(
         // Ended in the middle of a turn: say so even when it printed nothing.
         let in_turn = reader.in_turn.busy();
         live::ended(provider, &id);
+        live::background(provider, &id, 0);
         owned.remove(&key(provider, &id));
         let failed = status.as_ref().is_ok_and(|s| !s.success());
         let err = match &status {
@@ -1705,6 +1887,8 @@ struct Reader {
     watched: Option<String>,
     /// A new Antigravity conversation, held until it names itself.
     unnamed: Option<Owned>,
+    /// Counts its first turn as work until then.
+    unnamed_turn: Option<crate::sessions::UnnamedTurn>,
     /// Initial permission picks, waiting for the CLI to name the session.
     pending_picks: perm::Picks,
     first_message: Option<live::UserMsg>,
@@ -1755,11 +1939,22 @@ impl Reader {
                 checkpoint.finish(provider, &id).await;
             }
             self.watched = Some(id);
+            self.unnamed_turn = None;
             if let Some(named) = self.named.take() {
                 let _ = named.send(Ok(()));
             }
         }
         let Some(id) = self.watched.clone() else {
+            if let Some(end) = seen.end
+                && let Some(run) = self.unnamed.take()
+            {
+                // Older agy can finish without naming a conversation and wait for more input.
+                end_process(&run);
+                self.unnamed_turn = None;
+                if let Some(named) = self.named.take() {
+                    let _ = named.send(end.map_or(Ok(()), Err));
+                }
+            }
             return;
         };
         if let Some(mut ev) = live_event(cli, line) {
@@ -1781,6 +1976,9 @@ impl Reader {
             // Claude resumed on its own (no state events to say so).
             set_busy(provider, &id, true);
             live::apply(provider, &id, live::Ev::Running);
+        }
+        for tool in seen.tools {
+            live::apply(provider, &id, tool);
         }
         if let Some(end) = seen.end {
             self.in_turn.with(|t| t.result(&seen.answered));
@@ -1903,6 +2101,9 @@ impl Reader {
                         .collect();
                 }
             });
+        }
+        if self.in_turn.with(|t| t.task_frame(v)) {
+            publish_tasks(provider, id, self.in_turn.background());
         }
         if let Some(mode) = reported_mode(v) {
             self.claude_mode_changed(id, mode).await;
@@ -2367,8 +2568,11 @@ pub(super) async fn compact(
 }
 
 /// Remove an idle process from the map; admission waits for its actual exit.
-pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) -> Option<u32> {
-    if owned.get(k).is_some_and(|run| idle(k, run))
+/// `end_tasks`: also one in which background tasks run.
+pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str, end_tasks: bool) -> Option<u32> {
+    if owned
+        .get(k)
+        .is_some_and(|run| idle(k, run) && (end_tasks || run.in_turn.background() == 0))
         && let Some(run) = owned.remove(k)
     {
         registry::evicting(k, run.pid);
@@ -2377,12 +2581,17 @@ pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) -> Option<u32
     None
 }
 
-/// Let go of sessions idle past `limit` and not in a turn. Output counts as use, so
-/// background work Claude carries on with never looks idle.
+/// Let go of sessions idle past `limit`, not in a turn and with no background task.
+/// Output counts as use.
 pub(super) async fn sweep(limit: Duration) {
     let owned = OWNED.lock().await;
     for (k, run) in owned.iter() {
-        if run.last_active().elapsed() >= limit && idle(k, run) {
+        let tasks = run.in_turn.background();
+        if let Some(id) = k.strip_prefix("claude:") {
+            // Some may only have expired (`TASKS_FOR`).
+            publish_tasks(ProviderKind::Claude, id, tasks);
+        }
+        if tasks == 0 && run.last_active().elapsed() >= limit && idle(k, run) {
             tracing::info!(key = %k, "letting go of an idle owned session");
             end_process(run);
         }
@@ -2664,6 +2873,11 @@ mod tests {
             Some("4c1eb175-98eb-4c9e-8be6-772032667d98")
         );
         assert_eq!(init.end, None);
+        let step = parse_line(
+            Cli::Agy,
+            r#"{"event":"step_update","step_update":{"conversation_id":"abc-1","step_index":30,"step_type":"agent_response","text_delta":"hello"}}"#,
+        );
+        assert_eq!(step.id.as_deref(), Some("abc-1"));
         let done = parse_line(
             Cli::Agy,
             r#"{"event":"result","result":{"conversation_id":"abc-1","status":"SUCCESS","response":"X"}}"#,
@@ -3341,6 +3555,7 @@ mod tests {
             cwd: None,
             watched: Some(id.to_owned()),
             unnamed: None,
+            unnamed_turn: None,
             pending_picks: perm::Picks::new(),
             first_message: None,
             checkpoint: None,
@@ -3371,6 +3586,38 @@ mod tests {
             reported_mode(&json!({"type":"system","subtype":"status","status":"compacting"})),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn claude_tool_progress_tracks_root_calls_until_result_or_idle() {
+        let id = new_uuid();
+        let mut reader = claude_reader(&id);
+        let p = ProviderKind::Claude;
+        live::sent(p, &id, "hi");
+        let view = live::subscribe(p, &id);
+        reader.line(r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"lookup","id":"a"}}}"#).await;
+        let progress = r#"{"type":"tool_progress","tool_use_id":"a","tool_name":"lookup","elapsed_time_seconds":12.5}"#;
+        reader.line(progress).await;
+        reader.line(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Checking"},{"type":"tool_use","name":"lookup","id":"a"},{"type":"tool_use","name":"lookup","id":"b"}]}}"#).await;
+        reader.line(r#"{"type":"tool_progress","tool_use_id":"a","tool_name":"lookup","parent_tool_use_id":"child","elapsed_time_seconds":99}"#).await;
+        {
+            let snap = view.borrow();
+            assert_eq!(snap.text, "Checking");
+            assert_eq!(snap.running_tools.len(), 2);
+            assert_eq!(snap.running_tools[0].elapsed_seconds, Some(12));
+            assert_eq!(snap.running_tools[1].elapsed_seconds, None);
+        }
+        reader.line(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a"}]}}"#).await;
+        reader.line(progress).await;
+        assert_eq!(view.borrow().running_tools.len(), 1);
+        assert_eq!(view.borrow().running_tools[0].item_id, "b");
+        reader
+            .line(r#"{"type":"system","subtype":"session_state_changed","state":"idle"}"#)
+            .await;
+        reader.line(progress).await;
+        assert!(view.borrow().running_tools.is_empty());
+        assert!(view.borrow().done);
+        run_tracker().lock().unwrap().running.remove(&key(p, &id));
     }
 
     #[tokio::test]

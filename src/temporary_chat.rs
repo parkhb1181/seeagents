@@ -67,11 +67,9 @@ pub(crate) async fn reply(Json(chat): Json<Chat>) -> Response {
     if !settings.provider_enabled(chat.provider) {
         return error(StatusCode::BAD_REQUEST, "temporary_unsupported");
     }
-    let Some(bin) = settings
-        .cli_override(name)
-        .or_else(|| platform::find_cli_binary(name))
-    else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "temporary_cli_missing");
+    let Some(bin) = settings.find_cli(name) else {
+        let missing = format!("cli_missing; cli: {name}");
+        return error(StatusCode::SERVICE_UNAVAILABLE, &missing);
     };
     let Ok(_slot) = ACTIVE.try_acquire() else {
         return error(StatusCode::TOO_MANY_REQUESTS, "temporary_busy");
@@ -112,7 +110,6 @@ pub(crate) async fn reply(Json(chat): Json<Chat>) -> Response {
     };
     let child = cmd
         .current_dir(dir.path())
-        .env("PATH", platform::enriched_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -121,6 +118,7 @@ pub(crate) async fn reply(Json(chat): Json<Chat>) -> Response {
     let Ok(mut child) = child else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "temporary_cli_missing");
     };
+    let _turn = crate::sessions::UnnamedTurn::start();
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     let run = async {
@@ -145,4 +143,35 @@ pub(crate) async fn reply(Json(chat): Json<Chat>) -> Response {
         Err(_) => error(StatusCode::GATEWAY_TIMEOUT, "temporary_timeout"),
         _ => error(StatusCode::BAD_GATEWAY, "temporary_failed"),
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn temporary_chat_counts_until_cancelled() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::keep_awake::run_isolated() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("claude");
+    std::fs::write(&bin, "#!/bin/sh\nexec /bin/sleep 20\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut prefs = settings::Settings::default();
+    prefs.sessions.claude_path = Some(bin.display().to_string());
+    settings::set_current(prefs);
+    let mut run = Box::pin(reply(Json(Chat {
+        provider: ProviderKind::Claude,
+        messages: vec![Message {
+            role: Role::User,
+            text: "test".into(),
+        }],
+    })));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut run)
+            .await
+            .is_err()
+    );
+    assert_eq!(crate::sessions::working_turns(), 1);
+    drop(run);
+    assert_eq!(crate::sessions::working_turns(), 0);
 }

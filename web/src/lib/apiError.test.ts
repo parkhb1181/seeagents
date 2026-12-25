@@ -56,6 +56,33 @@ describe('describeError', () => {
     for (const t of [ko, en]) expect(errorText(t, new ApiError(404, 'not found'))).not.toMatch(/not found$/);
   });
 
+  it.each(['ko', 'en', 'ja', 'zh-CN'] as const)('says where the path of a CLI that was not found goes (%s)', lang => {
+    const t: TFn = (k, p) => translate(lang, k, p);
+    for (const [cli, field] of [['claude', 'set.claudePath'], ['codex', 'set.codexPath']] as const) {
+      const said = errorText(t, new ApiError(500, `cli_missing; cli: ${cli}`));
+      for (const part of [cli, t('set.sessions'), t(field), t('nav.settings')]) expect(said).toContain(part);
+      expect(said).not.toContain('cli_missing');
+    }
+    // It has no field there.
+    expect(errorText(t, new ApiError(500, 'cli_missing; cli: agy'))).toBe(t('apiError.cliMissingAgy'));
+    // A schedule keeps the code of its last error.
+    expect(scheduleError(t, 'cli_missing; cli: agy')).toContain(t('apiError.cliMissingAgy'));
+  });
+
+  it.each([['push_behind', 'git.pushBehind'], ['push_refused', 'git.pushRefused'], ['push_hook', 'git.pushHook']] as const)('explains %s, with what Git said', (code, key) => {
+    const git = '[rejected] (fetch first)';
+    const e = new ApiError(409, `${code}; git: ${git}`);
+    expect(describeError(ko, e)).toEqual({ text: translate('ko', key), said: git, detail: `409 ${e.message}` });
+    expect(errorText(ko, new ApiError(409, `${code}; git: `))).toBe(`${translate('ko', key)}\n—`);
+  });
+
+  it.each([['ko', '보호'], ['en', 'protected'], ['ja', '保護'], ['zh-CN', '保护']] as const)('guesses no reason for a push the remote refused (%s)', (lang, guess) => {
+    const said = '[remote rejected] (push declined due to repository rule violations)\n- Push cannot contain secrets';
+    const { text } = describeError((k, p) => translate(lang, k, p), new ApiError(400, `push_refused; git: ${said}`));
+    expect(text).not.toContain(guess);
+    expect(text).not.toContain('PR');
+  });
+
   it('feeds schedule errors: known codes by name, others localized', () => {
     expect(scheduleError(ko, new ApiError(400, 'too_many'))).toBe(translate('ko', 'library.err.tooMany'));
     expect(scheduleError(ko, new ApiError(404, 'not found'))).toBe(translate('ko', 'common.failed', { msg: translate('ko', 'apiError.notFound') }));
@@ -78,6 +105,47 @@ describe('an account that cannot be removed yet', () => {
 
 it('says that a schedule cannot be changed while its message goes out', () => {
   expect(errorText(ko, new ApiError(400, 'already_starting'))).toBe(translate('ko', 'library.err.starting'));
+});
+
+it.each(['en', 'ko', 'ja', 'zh-CN'] as const)('names the attachments that are gone (%s)', lang => {
+  const id = '20d002a2-e6a8-44c5-b9b1-b57b02ee42fb';
+  const files = [{ name: `${id}--한글 name.xlsx`, index: 1 }, { name: `${id}.png`, index: 3 }];
+  const t: TFn = (k, p) => translate(lang, k, p);
+  const text = errorText(t, new ApiError(400, 'attachment_missing', undefined, { error: 'attachment_missing', files }));
+  expect(text).toContain(`한글 name.xlsx, ${t('composer.imageAlt')} 3`);
+  expect(text).not.toContain(id);
+});
+
+it.each(['en', 'ko', 'ja', 'zh-CN'] as const)('names the folder of a session that is not there any more (%s)', lang => {
+  const t: TFn = (k, p) => translate(lang, k, p);
+  const folder = '/Users/me/옛 폴더; a';
+  const text = t('apiError.folderMissing', { folder });
+  expect(text).toContain(folder);
+  expect(errorText(t, new ApiError(400, `folder_missing; folder: ${folder}`))).toBe(text);
+  // As a schedule or a rewind keeps it: the text alone.
+  expect(errorText(t, `folder_missing; folder: ${folder}`)).toBe(text);
+  expect(errorText(t, new ApiError(400, 'background_tasks_running'))).toBe(t('apiError.backgroundTasks'));
+});
+
+describe.each(['en', 'ko', 'ja', 'zh-CN'] as const)('a refused review operation (%s)', lang => {
+  const t: TFn = (k, p) => translate(lang, k, p);
+  it.each([
+    'hunk_changed', 'file_changed', 'not_changed', 'filtered', 'mode_changed', 'binary', 'non_utf8', 'untracked', 'bad_hunk',
+    'unsupported_discard_path', 'bad_path', 'no_trash', 'bad_trash', 'session_busy', 'git_timeout', 'gh_timeout',
+    'git_output_too_large', 'no_folder', 'nothing_staged', 'staged_outside', 'operation_in_progress', 'bad_message', 'bad_title',
+  ])('%s has a text of its own', code => {
+    const text = errorText(t, new ApiError(400, code));
+    expect(text).not.toContain(code);
+    expect(text).not.toBe(t('apiError.badRequest'));
+    // Discarding stopped half way: where the copies are is still told.
+    const partly = errorText(t, new ApiError(400, `${code}; backups: /tmp/a.discarded`));
+    expect(partly).toBe(`${text} ${t('review.backups', { paths: '/tmp/a.discarded' })}`);
+  });
+});
+
+it.each(['en', 'ko', 'ja', 'zh-CN'] as const)('does not ask to wait only for a session that is open elsewhere (%s)', lang => {
+  const t: TFn = (k, p) => translate(lang, k, p);
+  expect(errorText(t, new ApiError(400, 'session_busy'))).not.toBe(t('rewind.busy'));
 });
 
 describe('isRawMessage', () => {

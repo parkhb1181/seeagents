@@ -231,7 +231,7 @@ pub fn subagent_status(
 
 /// What the head/tail window of a subagent transcript says (all redacted).
 #[derive(Debug, Clone)]
-struct TailView {
+pub(super) struct TailView {
     tail: TailState,
     model: Option<String>,
     now_doing: String,
@@ -239,7 +239,7 @@ struct TailView {
 
 type TailCache = HashMap<PathBuf, (u64, Option<SystemTime>, TailView)>;
 
-fn tail_cache() -> &'static Mutex<TailCache> {
+pub(super) fn tail_cache() -> &'static Mutex<TailCache> {
     static CACHE: OnceLock<Mutex<TailCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -277,8 +277,8 @@ fn tail_view_cached(transcript: &Path, file: &mut File, meta: &Metadata) -> Opti
             .unwrap_or_default(),
     };
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() > 8192 {
-            guard.clear();
+        if guard.len() >= super::MAX_CACHED_FILES && !guard.contains_key(transcript) {
+            return Some(view);
         }
         guard.insert(
             transcript.to_path_buf(),

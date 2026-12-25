@@ -1,5 +1,5 @@
 import type { BurnRecommendation, PublicAccount, QuotaWindow } from '../types';
-import { accountHeadline, isScopedWindow, poolKey } from './quota';
+import { accountHeadline, currentWindows, isExhausted, isScopedWindow, poolKey } from './quota';
 
 export type Lang = 'ko' | 'en' | 'ja' | 'zh-CN';
 
@@ -161,28 +161,49 @@ export function modelName(
   return maskEmails(who && who !== base ? `${base} (${who})` : base, mask);
 }
 
-/** Enabled accounts ordered by the ranking of the advisor, unranked ones last. */
+/** On, and its provider is on in Settings. Older dashboards omit the provider's switch. */
+export function accountInUse(a: PublicAccount): boolean {
+  return a.enabled && a.provider_enabled !== false;
+}
+
+/** Older dashboards omit the advisor's decision. */
+export function quotaEligible(a: PublicAccount): boolean {
+  return accountInUse(a) && (a.quota_eligible ?? !a.last_error);
+}
+
+export function allQuotaFailed(accounts: PublicAccount[]): boolean {
+  return accounts.some(accountInUse) && !accounts.some(quotaEligible);
+}
+
+export function topRecommendation(accounts: PublicAccount[], recs: BurnRecommendation[]): BurnRecommendation | undefined {
+  return recs.find(r => accounts.some(a => a.id === r.account_id && quotaEligible(a)));
+}
+
+/** Keep previous readings visible below the advisor's list. */
+export function displayAccounts(accounts: PublicAccount[], recs: BurnRecommendation[]): PublicAccount[] {
+  return [...rankedAccounts(accounts, recs), ...accounts.filter(a => accountInUse(a) && !quotaEligible(a))];
+}
+
 export function rankedAccounts(accounts: PublicAccount[], recs: BurnRecommendation[]): PublicAccount[] {
   const rank = new Map(recs.map((r) => [r.account_id, r.rank]));
   return accounts
-    .filter((a) => a.enabled)
-    .slice()
+    .filter(quotaEligible)
     .sort((a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999));
 }
 
-/** The window shown where one number stands for an account: the 5-hour one, or
- *  the weekly one when the plan has no 5-hour limit (Codex above $100). */
+/** The window shown where one number stands for an account: the 5-hour one, or the weekly
+ *  one when that is used up (nothing runs then) or the plan has no 5-hour limit (Codex above $100). */
 export function headlineWindow(windows: QuotaWindow[]): { win: QuotaWindow | null; weekly: boolean } {
   const { five, week } = pickWindows(windows);
-  if (five) return { win: five, weekly: false };
+  if (five && !(week && isExhausted(week))) return { win: five, weekly: false };
   return { win: week, weekly: week !== null };
 }
 
-/** Mean headline remaining (5h, or weekly where there is no 5h) across enabled accounts. */
+/** Mean headline remaining (see headlineWindow) across eligible accounts. */
 export function overallQuota(accounts: PublicAccount[]): number | null {
   const values = accounts
-    .filter((a) => a.enabled)
-    .map((a) => headlineWindow(a.windows).win?.remaining_percent)
+    .filter(quotaEligible)
+    .map((a) => headlineWindow(currentWindows(a)).win?.remaining_percent)
     .filter((v): v is number => typeof v === 'number');
   if (values.length === 0) return null;
   return Math.round(values.reduce((s, v) => s + v, 0) / values.length);

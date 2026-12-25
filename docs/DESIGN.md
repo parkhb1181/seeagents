@@ -110,7 +110,7 @@ accept `lang` ∈ {ko,en,ja,zh-CN} and fall back to `en`.
 
 Real buttons/links, visible focus ring (2px ink + 2px accent offset), `aria-current` on selected nav/pane,
 `role="switch"` toggles, live region announcing status changes politely, all icons-only controls have labels,
-keyboard: `Ctrl+K` search, `Ctrl+\` split, `Ctrl+1..9` focus pane, `Ctrl+W` close pane, `Ctrl+Shift+U` next
+keyboard: `Ctrl+K` search, `Ctrl+\` split, `Ctrl+1..9` focus pane, `Ctrl+W` close pane, `Ctrl+Shift+J` (or `U`) next
 needs-input, `Esc` closes overlays. Respect `prefers-reduced-motion`.
 
 ## 6. API contract (backend ↔ web)
@@ -130,12 +130,13 @@ POST /api/sessions/focus       <- { provider, id } -> focuses the owning termina
 Settings shape (camelCase JSON):
 ```
 { language: "system"|"ko"|"en"|"ja"|"zh-CN", theme: "system"|"light"|"dark", launchAtLogin: bool,
-  defaultView: "split"|"single"|"accounts", trayIcon: "faceAndPercent"|"face"|"percent", clock: "24h"|"12h",
+  defaultView: "split"|"single"|"accounts", sendKey: "enter"|"shiftEnter"|"modEnter",
+  trayIcon: "faceAndPercent"|"face"|"percent", clock: "24h"|"12h",
   providers: { codex: bool, claude: bool, antigravity: bool }, credentialVault: bool,
   sessions: { extraClaudeRoots: [str], extraCodexRoots: [str], claudePath: str|null, codexPath: str|null,
               staleMinutes: 30, doneHideMinutes: 0, boardHours: 720, processProbe: bool, restoreLayout: bool },
   layout: { view: "split"|"single", panes: [ {provider, id} ], focus: 0, sidebarOpen: bool },
-  notifications: { needsInput, failed, done, limitLow, bankedExpiry: bool, quietHours: { enabled, start:"22:00", end:"08:00" } },
+  notifications: { needsInput, failed, done, limitLow, bankedExpiry, renewal, codexForecast: bool, quietHours: { enabled, start:"22:00", end:"08:00" } },
   refresh: { quota: "adaptive"|60|120|300|900|1800 },
   privacy: { mask: bool, redactSecrets: bool, telemetry: false },
   updates: { auto: bool, channel: "stable"|"preview" } }

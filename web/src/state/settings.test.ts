@@ -1,20 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { deepMerge } from '../lib/poll';
 import { DEFAULT_SETTINGS } from './defaults';
-import { compactMinuteOptions, diagnostics, legacyPhonePreferences, matchesSetting, observedThemeUpdate, withoutInvalidField } from './settings';
-
-describe('shared theme preference', () => {
-  it('follows explicit and system themes saved by another window', () => {
-    for (const theme of ['light', 'dark', 'system'] as const) {
-      expect(observedThemeUpdate(theme, { clock: '12h' }, null)).toBe(theme);
-    }
-  });
-
-  it('does not overwrite a pending or in-flight theme change', () => {
-    expect(observedThemeUpdate('light', { theme: 'dark' }, null)).toBeUndefined();
-    expect(observedThemeUpdate('dark', null, { theme: 'system' })).toBeUndefined();
-  });
-});
+import { compactMinuteOptions, diagnostics, legacyPhonePreferences, matchesSetting, withoutInvalidField } from './settings';
 
 describe('diagnostics export', () => {
   it('exports only the listed fields even when the server adds new ones', () => {
@@ -85,9 +72,10 @@ it('replays an outstanding window patch and removes it only after acknowledgemen
   vi.stubGlobal('navigator', {});
   try {
     const body = { theme: 'dark' as const, clock: '24h' as const };
-    const key = recordUnconfirmed(null, body)!;
+    const old = { ...body, phoneSessions: ['claude:a'] };
+    const key = recordUnconfirmed(null, old)!;
     await expect(replayUnconfirmed(async () => { throw Error('offline'); })).rejects.toThrow('offline');
-    expect(JSON.parse(data[key])).toEqual(body);
+    expect(JSON.parse(data[key])).toEqual(old);
     const send = vi.fn().mockResolvedValue(undefined);
     await replayUnconfirmed(send);
     expect(send).toHaveBeenCalledWith(body);

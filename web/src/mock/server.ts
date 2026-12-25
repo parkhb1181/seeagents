@@ -7,7 +7,7 @@ import type { ReviewArea } from '../types';
 import { deepMerge } from '../lib/poll';
 import type { LiveSnapshot } from '../lib/live';
 import type { ConversationLink } from '../lib/conversations';
-import type { AccountProfile, ChatEvent, DeepPartial, OAuthSessionView, PairingOffer, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
+import type { AccountProfile, ChatEvent, DeepPartial, OAuthSessionView, PairingOffer, Preview, PreviewOverview, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
 import {
   DEFAULT_SETTINGS,
   META,
@@ -63,6 +63,16 @@ function mockRemote(method: string, seg: string[], body?: unknown): unknown {
   if (seg[1] === 'relay' && method === 'PUT') remote = { ...remote, relay_url: ((body as { url?: string } | undefined)?.url ?? null) || null };
   if (seg[1] === 'devices' && method === 'DELETE') remote = { ...remote, devices: remote.devices.filter((d) => d.id !== seg[2]) };
   return remote;
+}
+
+let previews: Preview[] = [];
+function mockPreviews(method: string, seg: string[], body?: unknown): PreviewOverview {
+  const { port = 0, hours = 1 } = (body ?? {}) as { port?: number; hours?: number };
+  const gone = method === 'DELETE' ? Number(seg[1]) : port;
+  previews = previews.filter(p => p.port !== gone && Date.parse(p.ends_at) > Date.now());
+  if (method === 'POST') previews.push({ port, ends_at: new Date(Date.now() + hours * 3_600_000).toISOString(),
+    addresses: [{ kind: 'tailnet', address: `100.64.0.10:${48100 + port % 100}` }] });
+  return { phone_access: remote.enabled, phones: remote.devices.length, kinds: ['tailnet'], lan_blocked: false, max: 10, previews: [...previews] };
 }
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -182,7 +192,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
 
   const selectionFor = (p: ProviderKind) => ({
     active: selectedAccounts[p] ?? null,
-    eligible: accounts.filter(a => a.enabled && a.provider === p && a.source !== 'manual').map(a => a.id),
+    eligible: accounts.filter(a => a.provider === p && a.source !== 'manual').map(a => a.id),
     customized: !!selectedAccounts[p],
   });
   if (path === '/api/accounts/selections') return { codex: selectionFor('codex'), claude: selectionFor('claude'), antigravity: selectionFor('antigravity') };
@@ -276,9 +286,11 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       if (words.length && !matches.length) return [];
       return [{ provider: s.provider, id: s.id, title: s.title, cwd: s.cwd ?? '', updated_at: s.updated_at,
         role: matches[0]?.kind === 'assistant' ? 'assistant' : 'user', snippet: words.length ? matches[0]?.text.slice(0, 160) ?? '' : '',
-        matches: words.length ? matches.length : 0 }];
+        matches: words.length ? matches.length : 0,
+        message: words.length && matches[0] ? `${matches[0].offset}:${matches[0].index}` : undefined }];
     });
-    return { hits: hits.slice(0, Number(q.get('limit') ?? 40)), partial: false, indexing: false };
+    const limit = Number(q.get('limit') ?? 40);
+    return { hits: hits.slice(0, limit), partial: false, more: hits.length > limit, indexing: false };
   }
   if (seg[0] === 'pick-folder') return { path: '/demo/project' };
   if (seg[0] === 'terminal' && seg[1] === 'ticket' && method === 'POST') {
@@ -325,15 +337,23 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     };
   }
   if (seg[0] === 'remote') return mockRemote(method, seg, data);
+  if (seg[0] === 'previews') return mockPreviews(method, seg, data);
   if (seg[0] === 'settings') {
-    if (method === 'PATCH') settings = deepMerge(settings, body as DeepPartial<Settings>);
+    if (method === 'PATCH') {
+      if (data.phoneSessions && !Array.isArray(data.phoneSessions)) {
+        const [key, shared] = Object.entries(data.phoneSessions)[0];
+        const list = new Set(settings.phoneSessions);
+        if (shared) list.add(key); else list.delete(key);
+        settings = { ...settings, phoneSessions: [...list] };
+      } else settings = deepMerge(settings, body as DeepPartial<Settings>);
+    }
     return settings;
   }
   if (seg[0] === 'dashboard' || seg[0] === 'refresh') return dashboard();
   if (seg[0] === 'discover') {
     const added = accounts.length === 0 ? 4 : 0;
     if (added) accounts = buildAccounts();
-    return { added, updated: added ? 0 : accounts.length, dashboard: dashboard() };
+    return { added, updated: added ? 0 : accounts.length, unsaved: 0, known: 0, skipped: [], dashboard: dashboard() };
   }
   if (seg[0] === 'news') return dashboard().news;
   if (seg[0] === 'update') {
@@ -443,7 +463,9 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       const session = findSession(String(data.provider), String(data.id));
       if (!session) throw notFound();
       SESSIONS.splice(SESSIONS.indexOf(session), 1);
-      return { ok: true, moved: 1 };
+      const at = conversationLinks.findIndex(l => l.to.id === session.session.id);
+      if (at >= 0) conversationLinks.splice(at, 1);
+      return { ok: true, moved: 1, checkpoints_left: false };
     }
     if (seg[1] === 'focus') {
       const m = findSession(String(data.provider), String(data.id));
@@ -521,6 +543,8 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
           { offset: offset + 1, index: 0, kind: 'assistant', text: REPLY, file: '', failed: false, timestamp },
         ];
         SESSIONS.push({ ...m, session: { ...m.session, id, status: 'done', writer: 'absent', managed: false, subagents: [] }, ageSeconds: 0, base, live: undefined, subEvents: {} });
+        const link = conversationLinks.find(l => l.to.id === m.session.id);
+        if (link) conversationLinks.unshift({ ...link, to: { provider: m.session.provider, id }, branch: true });
       }
       return { restored: data.checkpoint ? { undo: 99, written: 2, removed: 1, failed: [] } : null, session_id: id, error: null };
     }

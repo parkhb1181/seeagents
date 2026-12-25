@@ -8,7 +8,7 @@ import { api } from '../api';
 import { useT } from '../i18n';
 import { useSessionMeta, useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
-import { folderOf, sessionKey } from '../lib/status';
+import { folderOf, searchable, sessionKey } from '../lib/status';
 import { folderName, isTerminal, newTerminalRef, type TerminalState } from '../lib/terminals';
 import { isDraftPane } from '../lib/draftPane';
 import { paneKey } from '../lib/layout';
@@ -16,7 +16,7 @@ import { popoverPosition } from '../lib/popover';
 import type { BoardProvider, BoardSession, HistoryItem, LayoutPane, PaneRef, TerminalRef } from '../types';
 import { Dialog, ProviderMark, StatusDot } from './ui';
 import { Menu, MenuItemButton, navigateMenu } from './Menu';
-import { SessionNameInput, sessionMenuItems, openSessionFolder } from './SessionMenu';
+import { SessionNameInput, sessionMenuItems } from './SessionMenu';
 import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
 import type { ArchiveSession } from '../lib/archive';
 import './tabs.css';
@@ -228,7 +228,7 @@ export function TabStrip(props: TabStripProps) {
                 ...sessionMenuItems(t, session, m, {
                   update: change => update(key, change),
                   rename: () => setRenaming(session),
-                  openFolder: phoneMode() ? undefined : () => openSessionFolder(session, setFolderError),
+                  reportLocalError: phoneMode() ? undefined : setFolderError,
                 }),
                 { key: 'close', label: t('tabs.close', { title }), separator: true, onSelect: () => onClose(i) },
               ]} />}
@@ -250,7 +250,7 @@ export function TabStrip(props: TabStripProps) {
       {props.onArrange && props.panes.length > 1 && <IconButton className="tab-arrange" label={t('tabs.arrange')} onClick={props.onArrange}>
         <Grid2X2 size={16} aria-hidden="true" />
       </IconButton>}
-      {folderError && <Dialog title={t('sidebar.openFolder')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
+      {folderError && <Dialog title={t('ev.error')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
     </div>
   );
 }
@@ -332,7 +332,7 @@ export function AddMenu({
 
   const open = useMemo(() => new Set(panes.map(paneKey)), [panes]);
   const matches = useMemo(() => {
-    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const words = searchable(query).split(/\s+/).filter(Boolean);
     const items: (BoardSession | HistoryItem)[] = [...sessions];
     const seen = new Set(sessions.map(sessionKey));
     for (const h of history) if (!seen.has(sessionKey(h))) {
@@ -343,7 +343,7 @@ export function AddMenu({
       .sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? ''))
       .filter((s) => {
         if (!query.trim() && sessionMeta?.[sessionKey(s)]?.archived) return false;
-        const hay = `${('status' in s ? folderOf(s) : s.folder) ?? ''} ${s.title} ${s.cwd ?? ''} ${s.provider} ${s.id}`.toLowerCase();
+        const hay = searchable(`${('status' in s ? folderOf(s) : s.folder) ?? ''} ${s.title} ${s.cwd ?? ''} ${s.provider} ${s.id}`);
         return words.every((w) => hay.includes(w));
       })
       .slice(0, 60);

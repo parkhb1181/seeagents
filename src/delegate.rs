@@ -103,9 +103,13 @@ pub struct DelegateReq {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Usage {
+    /// Everything the model read, `cached_input_tokens` included.
     pub input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    /// These count the whole session so far, not this run: what Codex reports when it
+    /// resumes one.
+    pub session_total: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -239,36 +243,7 @@ fn target_enabled(settings: &Settings, target: Target) -> Result<(), String> {
 }
 
 fn binary(target: Target, settings: &Settings) -> Option<PathBuf> {
-    settings
-        .cli_override(target.bin())
-        .or_else(|| platform::find_cli_binary(target.bin()))
-}
-
-/// Read only the account identifier. If the native credential store is used,
-/// no matching identity is available here and routing reports unknown quota.
-fn codex_identity() -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Login {
-        auth_mode: Option<String>,
-        tokens: Option<Account>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Account {
-        account_id: Option<String>,
-    }
-    let dir = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| Some(dirs::home_dir()?.join(".codex")))?;
-    let file = std::fs::File::open(dir.join("auth.json")).ok()?;
-    let login: Login = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
-    if login
-        .auth_mode
-        .as_deref()
-        .is_some_and(|mode| mode != "chatgpt")
-    {
-        return None;
-    }
-    login.tokens?.account_id.filter(|id| !id.is_empty())
+    settings.find_cli(target.bin())
 }
 
 /// Ask this CLI which login its effective settings select. A saved profile entry
@@ -277,7 +252,6 @@ async fn claude_identity(bin: &Path, cwd: &Path) -> Option<String> {
     const LIMIT: usize = 64 * 1024;
     let mut cmd = platform::cli_command(bin);
     cmd.current_dir(cwd)
-        .env("PATH", platform::enriched_path())
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .args(["auth", "status"])
@@ -316,22 +290,28 @@ async fn claude_identity(bin: &Path, cwd: &Path) -> Option<String> {
     login
 }
 
-fn account_quota(accounts: &[AccountRecord], target: Target, identity: &str) -> Option<f64> {
-    // A separately connected copy of the same login can also have a fresh snapshot.
+/// `saved`: the account whose saved login the run would use (`provider_login`).
+fn account_quota(
+    accounts: &[AccountRecord],
+    target: Target,
+    identity: &str,
+    saved: Option<&str>,
+) -> Option<f64> {
+    // A separately connected copy of the same login can also have a fresh snapshot, one
+    // hidden from the lists included.
     let account = accounts
         .iter()
-        .filter(|a| a.enabled && a.provider == target.provider() && a.last_error.is_none())
+        .filter(|a| {
+            a.provider == target.provider()
+                && crate::advisor::quota_eligible(a, chrono::Utc::now())
+                && !(a.needs_reconnect && saved == Some(a.id.as_str()))
+        })
         .filter(|a| match target {
             Target::Claude => a
                 .email
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case(identity)),
-            Target::Codex => {
-                a.credentials
-                    .as_ref()
-                    .and_then(|c| c.external_account_id.as_deref())
-                    == Some(identity)
-            }
+            Target::Codex => a.id == identity,
             Target::Agy => false,
         })
         .max_by_key(|a| a.last_synced_at)?;
@@ -539,15 +519,16 @@ async fn choose_target(
         let identity = match target {
             Target::Codex if has_quota => {
                 // An unreadable selection only loses the quota hint, not the delegation.
-                crate::gpt_accounts::selected_workspace()
-                    .ok()
-                    .flatten()
-                    .or_else(codex_identity)
+                crate::gpt_accounts::delegation_account_id(&saved.accounts)
             }
             Target::Claude if has_quota => claude_identity(&bin, cwd).await,
             _ => None,
         };
-        let left = identity.and_then(|id| account_quota(&saved.accounts, target, &id));
+        let left = identity.and_then(|id| {
+            use crate::provider_login::{Run, saved_login_of};
+            let login = saved_login_of(Run::Delegation, target.provider());
+            account_quota(&saved.accounts, target, &id, login.as_deref())
+        });
         candidates.push((target, left));
     }
     if candidates.is_empty() {
@@ -598,8 +579,8 @@ fn automatic_targets(caller: Option<Target>, settings: &Settings) -> Vec<Target>
 
 // ── remembered sub-sessions ──
 
-fn memory_path() -> PathBuf {
-    crate::store::default_data_dir().join("delegate-sessions.json")
+fn memory_path(dir: &Path) -> PathBuf {
+    dir.join("delegate-sessions.json")
 }
 
 fn memory_key(cwd: &Path, target: Target) -> String {
@@ -619,9 +600,9 @@ fn load_memory(path: &Path) -> io::Result<HashMap<String, (String, i64)>> {
     }
 }
 
-fn remembered(cwd: &Path, target: Target) -> Option<String> {
+fn remembered(path: &Path, cwd: &Path, target: Target) -> Option<String> {
     let now = chrono::Utc::now().timestamp();
-    load_memory(&memory_path())
+    load_memory(path)
         .ok()?
         .remove(&memory_key(cwd, target))
         .filter(|(_, at)| now.saturating_sub(*at) < RESUME_WINDOW_SECS)
@@ -629,15 +610,44 @@ fn remembered(cwd: &Path, target: Target) -> Option<String> {
 }
 
 fn remember(path: &Path, cwd: &Path, target: Target, id: &str) -> io::Result<()> {
-    update_memory(path, cwd, target, Some(id))
+    update_memory(path, cwd, target, Ok(id))
 }
 
-/// Drop the remembered session, so the next run does not resume into the same failure.
-fn forget(path: &Path, cwd: &Path, target: Target) -> io::Result<()> {
-    update_memory(path, cwd, target, None)
+/// Drop the remembered session `id`, so the next run does not resume into the same
+/// failure. Another session remembered meanwhile stays.
+fn forget(path: &Path, cwd: &Path, target: Target, id: &str) -> io::Result<()> {
+    update_memory(path, cwd, target, Err(id))
 }
 
-fn update_memory(path: &Path, cwd: &Path, target: Target, id: Option<&str>) -> io::Result<()> {
+/// The right to use the session remembered for a folder and target, held while a run
+/// lasts. `None`: another live run holds it. The system frees the lock of a process
+/// that died.
+fn claim_memory(dir: &Path, cwd: &Path, target: Target) -> io::Result<Option<AgentSlot>> {
+    use sha2::{Digest, Sha256};
+    use std::fs::TryLockError;
+    let dir = dir.join("delegate-runs");
+    crate::store::create_private_dir(&dir)?;
+    let name = format!("{:x}.lock", Sha256::digest(memory_key(cwd, target)));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(name))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(AgentSlot(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// `Ok(id)` remembers a session, `Err(id)` drops it if it is the remembered one.
+fn update_memory(
+    path: &Path,
+    cwd: &Path,
+    target: Target,
+    change: Result<&str, &str>,
+) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     crate::store::create_private_dir(dir)?;
     // Lock a stable sibling because the JSON file's inode changes on replacement.
@@ -663,14 +673,15 @@ fn update_memory(path: &Path, cwd: &Path, target: Target, id: Option<&str>) -> i
     let now = chrono::Utc::now().timestamp();
     all.retain(|_, (_, at)| now.saturating_sub(*at) < 7 * 24 * 3600);
     let key = memory_key(cwd, target);
-    match id {
-        Some(id) => {
+    match change {
+        Ok(id) => {
             all.insert(key, (id.to_owned(), now));
         }
-        None => {
-            if all.remove(&key).is_none() {
+        Err(id) => {
+            if all.get(&key).is_none_or(|(kept, _)| kept != id) {
                 return Ok(());
             }
+            all.remove(&key);
         }
     }
     crate::store::write_private(path, &serde_json::to_vec_pretty(&all)?)
@@ -726,6 +737,7 @@ impl Reply {
                         input_tokens: u64_at(v, "/usage/input_tokens"),
                         cached_input_tokens: u64_at(v, "/usage/cached_input_tokens"),
                         output_tokens: u64_at(v, "/usage/output_tokens"),
+                        session_total: false,
                     };
                 }
                 Some("turn.failed") => {
@@ -768,11 +780,19 @@ impl Reply {
         if let Some(id) = result[id_key].as_str() {
             self.id = Some(id.to_owned());
         }
+        // Claude counts what it read from and wrote to the cache beside the input,
+        // Codex within it. Report both as Codex does.
+        let claude_cache = ["cache_read_input_tokens", "cache_creation_input_tokens"]
+            .iter()
+            .filter_map(|key| result["usage"][*key].as_u64())
+            .fold(0, u64::saturating_add);
         self.usage = Usage {
-            input_tokens: u64_at(result, "/usage/input_tokens"),
+            input_tokens: u64_at(result, "/usage/input_tokens")
+                .map(|n| n.saturating_add(claude_cache)),
             cached_input_tokens: u64_at(result, "/usage/cache_read_input_tokens")
                 .or_else(|| u64_at(result, "/usage/cache_read_tokens")),
             output_tokens: u64_at(result, "/usage/output_tokens"),
+            session_total: false,
         };
     }
 }
@@ -1041,6 +1061,7 @@ async fn execute(
     target: Target,
     input: String,
     timeout: Duration,
+    keep_awake: bool,
     on_id: impl FnMut(&str),
 ) -> Result<Reply, String> {
     cmd.stdin(Stdio::piped())
@@ -1065,6 +1086,10 @@ async fn execute(
         child.stderr.take().ok_or("missing sub-agent stderr")?,
     ));
     let mut answered = None;
+    let turn = (
+        crate::sessions::UnnamedTurn::start(),
+        crate::keep_awake::delegation(keep_awake),
+    );
     let wait = async {
         let (sent, reply) = tokio::join!(
             async move { stdin.write_all(input.as_bytes()).await },
@@ -1072,6 +1097,7 @@ async fn execute(
         );
         let finished = reply.as_ref().is_ok_and(|r| r.finished);
         answered = Some((sent, reply));
+        drop(turn);
         if finished {
             // The answer is in; a descendant may still keep the leader or a pipe busy.
             tokio::time::timeout(EXIT_GRACE, child.wait()).await.ok()
@@ -1142,6 +1168,85 @@ async fn execute(
     Ok(reply)
 }
 
+/// Run the prepared CLI on the task, continuing the session remembered in `dir` for this
+/// folder. Returns the reply, its session id and whether that session was resumed.
+async fn run_agent(
+    dir: &Path,
+    mut cmd: tokio::process::Command,
+    target: Target,
+    cwd: &Path,
+    req: &DelegateReq,
+    preference: Option<DelegateModel<'_>>,
+    keep_awake: bool,
+) -> Result<(Reply, Option<String>, bool), String> {
+    let memory = memory_path(dir);
+    // Beside another live run for this folder: a session of its own, and the memory
+    // stays that run's. A lock that cannot be taken at all changes nothing.
+    let lease = claim_memory(dir, cwd, target);
+    let beside = matches!(lease, Ok(None));
+    let keep = |id: &str| {
+        if !beside {
+            let _ = remember(&memory, cwd, target, id);
+        }
+    };
+    let resume = if req.fresh || beside {
+        None
+    } else {
+        remembered(&memory, cwd, target)
+    };
+    let input = delegate_input(
+        &mut cmd,
+        target,
+        resume.as_deref(),
+        req.write,
+        brief(&req.task, req.write, req.max_chars),
+        preference,
+    );
+    // Remember the session as soon as it has an id, not only after success: a caller
+    // whose tool timed out and killed this run can then resume it instead of paying
+    // for the whole context again. Claude only names its session at the end, so a new
+    // one gets its id up front.
+    let mut own = resume.clone();
+    if target == Target::Claude && resume.is_none() {
+        let id = uuid::Uuid::new_v4().to_string();
+        cmd.arg(format!("--session-id={id}"));
+        keep(&id);
+        own = Some(id);
+    }
+    let started = Instant::now();
+    let outcome = execute(cmd, target, input, req.timeout, keep_awake, |id| {
+        keep(id);
+        own = Some(id.to_owned());
+    })
+    .await;
+    let mut reply = match outcome {
+        Ok(reply) => reply,
+        Err(error) => {
+            // A run that failed (rather than ran out of time) leaves nothing worth
+            // resuming; a resume that keeps failing would otherwise fail for 12 hours.
+            if started.elapsed() < req.timeout
+                && let Some(id) = &own
+            {
+                let _ = forget(&memory, cwd, target, id);
+            }
+            return Err(error);
+        }
+    };
+    let session_id = if target == Target::Codex {
+        reply.id.clone().or_else(|| resume.clone())
+    } else {
+        reply.id.clone()
+    };
+    if let Some(id) = &session_id {
+        keep(id);
+    }
+    let resumed = resume.is_some() && session_id == resume;
+    // A resumed Codex session starts counting at zero, but its first update carries
+    // the whole session.
+    reply.usage.session_total = resumed && target == Target::Codex;
+    Ok((reply, session_id, resumed))
+}
+
 fn canonical_cwd(cwd: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(cwd)
         .ok()
@@ -1186,16 +1291,15 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
             target.name()
         ));
     }
-    let bin =
-        binary(target, &settings).ok_or_else(|| format!("`{}` is not installed", target.bin()))?;
-    let resume = if req.fresh {
-        None
-    } else {
-        remembered(&cwd, target)
-    };
+    let bin = binary(target, &settings).ok_or_else(|| {
+        let named = match target {
+            Target::Agy => "",
+            _ => ", or give its path in SeeAgents under Settings → Sessions · agents",
+        };
+        format!("`{}` was not found. Install it{named}.", target.bin())
+    })?;
     let mut cmd = platform::cli_command(&bin);
     cmd.current_dir(&cwd)
-        .env("PATH", platform::enriched_path())
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .env(DEPTH_ENV, (level + 1).to_string())
@@ -1217,50 +1321,17 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
     if target == Target::Codex {
         crate::gpt_accounts::configure_cli(&mut cmd, &saved.accounts)?;
     }
-    let input = delegate_input(
-        &mut cmd,
-        target,
-        resume.as_deref(),
-        req.write,
-        brief(&req.task, req.write, req.max_chars),
-        preference,
-    );
-    // Remember the session as soon as it has an id, not only after success: a caller
-    // whose tool timed out and killed this run can then resume it instead of paying
-    // for the whole context again. Claude only names its session at the end, so a new
-    // one gets its id up front.
-    let memory = memory_path();
-    if target == Target::Claude && resume.is_none() {
-        let id = uuid::Uuid::new_v4().to_string();
-        cmd.arg(format!("--session-id={id}"));
-        let _ = remember(&memory, &cwd, target, &id);
-    }
     let started = Instant::now();
-    let outcome = execute(cmd, target, input, req.timeout, |id| {
-        let _ = remember(&memory, &cwd, target, id);
-    })
-    .await;
-    let Reply {
-        text, id, usage, ..
-    } = match outcome {
-        Ok(reply) => reply,
-        Err(error) => {
-            // A run that failed (rather than ran out of time) leaves nothing worth
-            // resuming; a resume that keeps failing would otherwise fail for 12 hours.
-            if started.elapsed() < req.timeout {
-                let _ = forget(&memory, &cwd, target);
-            }
-            return Err(error);
-        }
-    };
-    let session_id = if target == Target::Codex {
-        id.or_else(|| resume.clone())
-    } else {
-        id
-    };
-    if let Some(id) = &session_id {
-        let _ = remember(&memory_path(), &cwd, target, id);
-    }
+    let (Reply { text, usage, .. }, session_id, resumed) = run_agent(
+        &crate::store::default_data_dir(),
+        cmd,
+        target,
+        &cwd,
+        &req,
+        preference,
+        settings.sessions.keep_awake,
+    )
+    .await?;
     let (reply, truncated) = cap(text.trim(), req.max_chars);
     let full_path = if truncated {
         save_full(
@@ -1274,7 +1345,7 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
     Ok(DelegateResult {
         target,
         reason,
-        resumed: resume.is_some() && session_id == resume,
+        resumed,
         session_id,
         reply,
         truncated,
@@ -1294,7 +1365,12 @@ pub fn format_result(r: &DelegateResult) -> String {
     }
     let tokens = match (r.usage.input_tokens, r.usage.output_tokens) {
         (Some(i), Some(o)) => format!(
-            " · tokens in {i}{} out {o}",
+            " · {}tokens in {i}{} out {o}",
+            if r.usage.session_total {
+                "session total, not this run: "
+            } else {
+                ""
+            },
             r.usage
                 .cached_input_tokens
                 .map(|c| format!(" (cached {c})"))
@@ -1323,6 +1399,153 @@ pub fn format_result(r: &DelegateResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn standalone_delegate_scopes_sleep_hold_to_the_run() {
+        use crate::keep_awake::LAST_HOLD;
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        drop(crate::keep_awake::delegation(false));
+        assert!(LAST_HOLD.get().is_none());
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exec /bin/sleep 20"]);
+        let mut run = Box::pin(crate::cli::interruptible(execute(
+            cmd,
+            Target::Codex,
+            String::new(),
+            Duration::from_secs(10),
+            true,
+            |_| {},
+        )));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut run)
+                .await
+                .is_err()
+        );
+        let pid = LAST_HOLD.get().expect("no sleep hold") as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        // Only this isolated test process receives Ctrl+C.
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        assert!(run.await.is_err_and(|code| code == 130));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::sessions::owned::registry::init(dir.path());
+        LAST_HOLD.set(None);
+        drop(crate::keep_awake::delegation(true));
+        assert!(LAST_HOLD.get().is_none());
+    }
+
+    /// Only the isolated test process receives these signals.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_told_to_end_takes_its_agent_along() {
+        use crate::cli::interruptible;
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        let soon = Duration::from_millis(50);
+        // Started with `nohup`: closing the terminal does not end the run.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        let mut run = Box::pin(interruptible(std::future::pending::<()>()));
+        assert!(tokio::time::timeout(soon, &mut run).await.is_err());
+        unsafe { libc::raise(libc::SIGHUP) };
+        assert!(tokio::time::timeout(soon, &mut run).await.is_err());
+        drop(run);
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+
+        let dir = tempfile::tempdir().unwrap();
+        for (signal, exit) in [(libc::SIGTERM, 143), (libc::SIGHUP, 129)] {
+            let file = dir.path().join(signal.to_string());
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", "/bin/sleep 60 & echo $! > \"$1\"; wait", "sh"])
+                .arg(&file);
+            let mut run = Box::pin(interruptible(execute(
+                cmd,
+                Target::Codex,
+                String::new(),
+                Duration::from_secs(30),
+                false,
+                |_| {},
+            )));
+            let child: libc::pid_t = loop {
+                assert!(tokio::time::timeout(soon, &mut run).await.is_err());
+                if let Ok(text) = std::fs::read_to_string(&file)
+                    && let Ok(pid) = text.trim().parse()
+                {
+                    break pid;
+                }
+            };
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            assert!(run.await.is_err_and(|code| code == exit));
+            let gone = async {
+                while unsafe { libc::kill(child, 0) } == 0 {
+                    tokio::time::sleep(soon).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), gone)
+                .await
+                .expect("the agent's own child still runs");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_beside_another_leaves_its_session_alone() {
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, gate) = (tmp.path(), tmp.path().join("gate"));
+        let memory = memory_path(dir);
+        // A fake `claude`: answers as the session it was given, once `$1` exists.
+        let script = r#"
+            cat >/dev/null
+            gate=$1 result=$2; shift 2
+            for a in "$@"; do case $a in --session-id=*|--resume=*) id=${a#*=};; esac; done
+            while [ ! -e "$gate" ]; do sleep 0.05; done
+            [ "$result" = ok ] || exit 1
+            printf '{"type":"result","is_error":false,"result":"done","session_id":"%s"}\n' "$id"
+        "#;
+        let req = DelegateReq {
+            to: None,
+            task: "fixture".into(),
+            cwd: dir.into(),
+            write: false,
+            fresh: false,
+            max_chars: 1000,
+            timeout: Duration::from_secs(60),
+        };
+        let agent = |gate: &Path, result: &str| {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", script, "claude"]).arg(gate).arg(result);
+            Box::pin(run_agent(dir, cmd, Target::Claude, dir, &req, None, false))
+        };
+        let kept = || remembered(&memory, dir, Target::Claude);
+
+        let mut first = agent(&gate, "ok");
+        let soon = Duration::from_millis(100);
+        assert!(tokio::time::timeout(soon, &mut first).await.is_err());
+        let id = kept();
+        assert!(id.is_some());
+        let (_, other, resumed) = agent(dir, "ok").await.unwrap();
+        assert!(!resumed && other.is_some() && other != id);
+        assert_eq!(kept(), id);
+        assert!(agent(dir, "fail").await.is_err());
+        assert_eq!(kept(), id);
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(first.await.unwrap().1, id);
+
+        // Nobody uses it any more: the next run continues it, also after a run that
+        // was cut off, and drops it when it fails.
+        let mut cut_off = agent(&dir.join("never"), "ok");
+        assert!(tokio::time::timeout(soon, &mut cut_off).await.is_err());
+        drop(cut_off);
+        let (_, next, resumed) = agent(dir, "ok").await.unwrap();
+        assert!(resumed && next == id);
+        assert!(agent(dir, "fail").await.is_err());
+        assert_eq!(kept(), None);
+    }
 
     #[test]
     fn agent_capacity_is_session_scoped_and_released_when_a_run_ends() {
@@ -1451,15 +1674,77 @@ mod tests {
         );
     }
 
+    /// Codex reports the whole session's tokens at the end of a resumed run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_tokens_of_a_resumed_codex_session_are_called_its_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let said = async |target: Target, answer: &str| {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", &format!("cat >/dev/null; printf '%s\\n' '{answer}'")]);
+            let req = DelegateReq {
+                to: Some(target),
+                task: "look".into(),
+                cwd: cwd.to_owned(),
+                write: false,
+                fresh: false,
+                max_chars: 1000,
+                timeout: Duration::from_secs(30),
+            };
+            let (reply, session_id, resumed) = run_agent(cwd, cmd, target, cwd, &req, None, false)
+                .await
+                .unwrap();
+            let result = DelegateResult {
+                target,
+                reason: String::new(),
+                session_id,
+                resumed,
+                reply: reply.text,
+                truncated: false,
+                full_path: None,
+                usage: reply.usage,
+                elapsed_seconds: 1,
+            };
+            let json = serde_json::to_value(&result).unwrap();
+            (format_result(&result), json["usage"].clone())
+        };
+        let codex = "{\"type\":\"thread.started\",\"thread_id\":\"t-1\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"hi\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1200,\"cached_input_tokens\":800,\"output_tokens\":90}}";
+        let (text, usage) = said(Target::Codex, codex).await;
+        assert!(
+            text.ends_with("tokens in 1200 (cached 800) out 90"),
+            "{text}"
+        );
+        assert_eq!(usage["session_total"], false);
+        let (text, usage) = said(Target::Codex, codex).await;
+        assert!(text.contains("resumed session t-1"), "{text}");
+        assert!(
+            text.ends_with("session total, not this run: tokens in 1200 (cached 800) out 90"),
+            "{text}"
+        );
+        assert_eq!(usage["session_total"], true);
+        assert_eq!(usage["input_tokens"], 1200);
+
+        // Claude's result counts the run alone, resumed or not.
+        let claude = r#"{"type":"result","is_error":false,"result":"Done.","session_id":"s-9","usage":{"input_tokens":10,"output_tokens":20}}"#;
+        said(Target::Claude, claude).await;
+        let (text, usage) = said(Target::Claude, claude).await;
+        assert!(text.contains("resumed session s-9"), "{text}");
+        assert!(text.ends_with("s · tokens in 10 out 20"), "{text}");
+        assert_eq!(usage["session_total"], false);
+    }
+
     #[tokio::test]
     async fn parses_claude_json() {
-        let out = r#"{"type":"result","is_error":false,"result":"Done.","session_id":"s-9","usage":{"input_tokens":10,"cache_read_input_tokens":500,"output_tokens":20}}"#;
+        let out = r#"{"type":"result","is_error":false,"result":"Done.","session_id":"s-9","usage":{"input_tokens":10,"cache_creation_input_tokens":3000,"cache_read_input_tokens":500,"output_tokens":20}}"#;
         let Reply {
             text, id, usage, ..
         } = read_reply(out.as_bytes(), Target::Claude, MAX_EVENT_BYTES, |_| {})
             .await
             .unwrap();
         assert_eq!((text.as_str(), id.as_deref()), ("Done.", Some("s-9")));
+        // As Codex counts: what the cache took and gave is part of the input.
+        assert_eq!(usage.input_tokens, Some(3510));
         assert_eq!(usage.cached_input_tokens, Some(500));
         let err = r#"{"type":"result","is_error":true,"result":"Not logged in"}"#;
         assert!(
@@ -1609,6 +1894,7 @@ mod tests {
                 Target::Codex,
                 String::new(),
                 Duration::from_secs(5),
+                false,
                 |_| {}
             )
             .await
@@ -1631,6 +1917,7 @@ mod tests {
                     Target::Agy,
                     String::new(),
                     Duration::from_secs(5),
+                    false,
                     |_| {}
                 )
                 .await
@@ -1666,6 +1953,7 @@ mod tests {
             Target::Claude,
             String::new(),
             Duration::from_secs(40),
+            false,
             |id| ids.push(id.to_owned()),
         )
         .await
@@ -1710,11 +1998,13 @@ mod tests {
         let path = dir.join("sessions.json");
         remember(&path, &dir, Target::Codex, "s-1").unwrap();
         remember(&path, &dir, Target::Claude, "s-2").unwrap();
-        forget(&path, &dir, Target::Codex).unwrap();
+        forget(&path, &dir, Target::Codex, "s-1").unwrap();
+        // Not one that another run remembered meanwhile.
+        forget(&path, &dir, Target::Claude, "s-1").unwrap();
         let memory = load_memory(&path).unwrap();
         assert!(!memory.contains_key(&memory_key(&dir, Target::Codex)));
         assert_eq!(memory[&memory_key(&dir, Target::Claude)].0, "s-2");
-        forget(&path, &dir, Target::Codex).unwrap();
+        forget(&path, &dir, Target::Codex, "s-1").unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1795,9 +2085,74 @@ mod tests {
                 "email":login, "enabled":true, "windows":[{"id":"five_hour", "label":"session", "window_seconds":18000, "remaining_percent":quota}]
             })).unwrap()
         };
-        let accounts = [account("local", 0.0), account("other", 98.0)];
-        assert_eq!(account_quota(&accounts, Target::Claude, "LOCAL"), Some(0.0));
-        assert_eq!(account_quota(&accounts, Target::Claude, "unmeasured"), None);
+        let quota = |accounts: &[AccountRecord], target, id: &str| {
+            account_quota(accounts, target, id, None)
+        };
+        let mut accounts = [account("local", 0.0), account("other", 98.0)];
+        assert_eq!(quota(&accounts, Target::Claude, "LOCAL"), Some(0.0));
+        assert_eq!(quota(&accounts, Target::Claude, "unmeasured"), None);
+
+        for a in &mut accounts {
+            a.provider = ProviderKind::Codex;
+            a.credentials =
+                serde_json::from_value(serde_json::json!({"external_account_id":"team"})).unwrap();
+        }
+        accounts[1].last_synced_at = Some(chrono::Utc::now());
+        assert_eq!(quota(&accounts, Target::Codex, "local"), Some(0.0));
+        assert_eq!(quota(&accounts, Target::Codex, "team"), None);
+        // Unknown, not refused: such a login comes after a measured one.
+        accounts[1].last_error = Some("HTTP 401".into());
+        assert_eq!(quota(&accounts, Target::Codex, "other"), None);
+        accounts[1].last_error = Some("HTTP 429".into());
+        assert_eq!(quota(&accounts, Target::Codex, "other"), Some(98.));
+    }
+
+    #[test]
+    fn a_refused_saved_login_counts_only_when_the_run_would_use_it() {
+        let account = |source: &str, left: f64| -> AccountRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": source, "provider": "claude", "source": source, "label": source,
+                "email": "me@example.org", "enabled": true, "needs_reconnect": source == "o_auth",
+                "windows": [{"id": "five_hour", "label": "Session", "window_seconds": 18000,
+                             "remaining_percent": left}]
+            }))
+            .unwrap()
+        };
+        // Claude is delegated to on the CLI's own login, with which this was read. A
+        // measured login is also what takes ANTHROPIC_API_KEY out of the environment.
+        let claude = |accounts: &[AccountRecord]| {
+            let saved = crate::provider_login::saved_login_of(
+                crate::provider_login::Run::Delegation,
+                ProviderKind::Claude,
+            );
+            assert_eq!(saved, None);
+            account_quota(accounts, Target::Claude, "me@example.org", saved.as_deref())
+        };
+        let mut oauth = account("o_auth", 90.0);
+        assert_eq!(claude(std::slice::from_ref(&oauth)), Some(90.0));
+
+        // Not even read with the CLI's login: that login's own row, hidden, still counts.
+        oauth.last_error = Some("Claude API HTTP 401 Unauthorized".into());
+        oauth.needs_reconnect = false;
+        let accounts = [oauth.clone(), account("local_auto", 70.0)];
+        assert!(!crate::models::listed_login(&accounts[1], &accounts));
+        assert_eq!(claude(&accounts), Some(70.0));
+
+        // Codex runs on the saved login only of the account chosen in Account limits.
+        oauth.last_error = None;
+        oauth.needs_reconnect = true;
+        oauth.provider = ProviderKind::Codex;
+        for (saved, left) in [
+            (None, Some(90.0)),
+            (Some("x"), Some(90.0)),
+            (Some("o_auth"), None),
+        ] {
+            let accounts = std::slice::from_ref(&oauth);
+            assert_eq!(
+                account_quota(accounts, Target::Codex, "o_auth", saved),
+                left
+            );
+        }
     }
 
     #[test]

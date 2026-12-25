@@ -2,14 +2,18 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Bell, CircleHelp, Download, Keyboard, MessagesSquare, Settings as Gear, Shield, SlidersHorizontal, Smartphone, Users, X } from 'lucide-react';
 import { DelegateModelPicker, NewSessionModelPicker } from '../components/DelegateModelPicker';
 import { api } from '../api';
-import { MOD } from '../components/Shortcuts';
+import { downloadBlob } from '../lib/actions';
+import { MOD, nextNeedsKeys } from '../components/Shortcuts';
 import { phoneMode } from '../lib/phone';
+import { SEND_KEYS } from '../lib/sendKey';
 import { PriceEditor, ThresholdEditor } from '../components/QuotaSettings';
 import { AddAccountDialog } from '../components/AccountDialogs';
 import { Switch } from '../components/ui';
+import { PreviewPanel } from '../components/Previews';
 import { LANGS, LANG_NAMES, useT, type TKey } from '../i18n';
 import { compactMinuteOptions, diagnostics, matchesSetting } from '../state/settings';
 import { fmtTime } from '../lib/format';
+import { useFieldDraft } from '../lib/fieldDraft';
 import { pairingError } from '../lib/pairing';
 import { useDashboard, useSettings } from '../state/app';
 import { NOT_APPLIED } from '../state/settings';
@@ -40,10 +44,9 @@ const SECTION_ICONS = { general: SlidersHorizontal, accounts: Users, sessions: M
 
 const splitList = (v: string) => v.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
 
-function TextRow({ row }: { row: Extract<Row, { kind: 'text' }> }) {
-  const [draft, setDraft] = useState(row.value);
-  useEffect(() => setDraft(row.value), [row.value]);
-  const commit = () => draft !== row.value && row.set(draft);
+export function TextRow({ row }: { row: Extract<Row, { kind: 'text' }> }) {
+  const { draft, edit, finish, reset } = useFieldDraft(row.value);
+  const commit = () => { if (finish() && draft !== row.value) row.set(draft); };
   return (
     <input
       className="input"
@@ -51,15 +54,15 @@ function TextRow({ row }: { row: Extract<Row, { kind: 'text' }> }) {
       value={draft}
       placeholder={row.placeholder}
       spellCheck={false}
-      onChange={(e) => setDraft(e.target.value)}
+      onChange={(e) => edit(e.target.value)}
       onBlur={commit}
       onKeyDown={(e) => {
-        if (e.nativeEvent.isComposing) return;
+        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
         if (e.key === 'Enter') commit();
         if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
-          setDraft(row.value);
+          reset();
         }
       }}
     />
@@ -150,7 +153,7 @@ export function Settings() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) location.hash = '#/';
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) location.hash = '#/';
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -187,12 +190,7 @@ export function Settings() {
   const exportDiagnostics = async () => {
     const responsiveness = await api.getResponsiveness().catch(() => undefined);
     const body = { ...diagnostics(s, meta, saveError !== null), responsiveness };
-    const url = URL.createObjectURL(new Blob([JSON.stringify(body, null, 2)], { type: 'application/json' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'seeagents-diagnostics.json';
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([JSON.stringify(body, null, 2)], { type: 'application/json' }), 'seeagents-diagnostics.json');
   };
 
   const errorText = (e: unknown) => pairingError(t, e);
@@ -341,6 +339,14 @@ export function Settings() {
         },
         {
           kind: 'select',
+          label: t('set.sendKey'),
+          desc: t('set.sendKeyDesc'),
+          value: s.sendKey,
+          options: Object.entries(SEND_KEYS).map(([value, keys]) => ({ value, label: keys.join(' + ') })),
+          set: (v) => patch({ sendKey: v as SettingsShape['sendKey'] }),
+        },
+        {
+          kind: 'select',
           label: t('set.tray'),
           desc: t('set.trayDesc'),
           value: s.trayIcon,
@@ -416,6 +422,7 @@ export function Settings() {
         { kind: 'text', label: t('set.codexPath'), desc: t('set.pathDesc'), value: s.sessions.codexPath ?? '', placeholder: t('set.auto'), set: (v) => patch({ sessions: { codexPath: v.trim() || null } }) },
         { kind: 'select', label: t('set.stale'), desc: t('set.staleDesc'), value: String(s.sessions.staleMinutes), options: minutes([15, 30, 60]), set: (v) => patch({ sessions: { staleMinutes: Number(v) } }) },
         { kind: 'toggle', label: t('set.probe'), desc: t('set.probeDesc'), value: s.sessions.processProbe, set: (v) => patch({ sessions: { processProbe: v } }) },
+        { kind: 'toggle', label: t('set.keepAwake'), desc: t('set.keepAwakeDesc'), value: s.sessions.keepAwake, set: (v) => patch({ sessions: { keepAwake: v } }) },
         { kind: 'toggle', label: t('set.suggest'), desc: t('set.suggestDesc'), value: s.sessions.promptSuggestions !== false, set: (v) => patch({ sessions: { promptSuggestions: v } }) },
         { kind: 'toggle', label: t('profile.auto'), desc: t('profile.autoDesc'), value: s.sessions.autoContinueOtherAccount === true, set: (v) => patch({ sessions: { autoContinueOtherAccount: v } }) },
         { kind: 'toggle', label: t('set.restore'), desc: t('set.restoreDesc'), value: s.sessions.restoreLayout, set: (v) => patch({ sessions: { restoreLayout: v } }) },
@@ -443,7 +450,7 @@ export function Settings() {
       desc: t('set.notifyDesc'),
       extra: {
         searchText: [t('quota.threshold'), t('quota.thresholdHelp')].join(' '),
-        content: <ThresholdEditor key={s.notifications.limitLowLevels.join(',')} levels={s.notifications.limitLowLevels} save={(limitLowLevels) => patch({ notifications: { limitLowLevels } })} />,
+        content: <ThresholdEditor levels={s.notifications.limitLowLevels} save={(limitLowLevels) => patch({ notifications: { limitLowLevels } })} />,
       },
       rows: [
         { kind: 'toggle', label: t('status.needs'), desc: t('set.nNeedsDesc'), value: s.notifications.needsInput, set: (v) => patch({ notifications: { needsInput: v } }) },
@@ -451,6 +458,8 @@ export function Settings() {
         { kind: 'toggle', label: t('status.done'), desc: t('set.nDoneDesc'), value: s.notifications.done, set: (v) => patch({ notifications: { done: v } }) },
         { kind: 'toggle', label: t('set.nLimit'), desc: s.notifications.limitLowLevels.length ? t('set.nLimitDesc', { levels: s.notifications.limitLowLevels.map(n => n + '%').join(', ') }) : t('set.nLimitEmpty'), value: s.notifications.limitLow, set: (v) => patch({ notifications: { limitLow: v } }) },
         { kind: 'toggle', label: t('set.nBank'), desc: t('set.nBankDesc'), value: s.notifications.bankedExpiry, set: (v) => patch({ notifications: { bankedExpiry: v } }) },
+        { kind: 'toggle', label: t('set.nRenewal'), desc: t('set.nRenewalDesc'), value: s.notifications.renewal, set: (v) => patch({ notifications: { renewal: v } }) },
+        { kind: 'toggle', label: t('set.nForecast'), desc: t('set.nForecastDesc'), value: s.notifications.codexForecast, set: (v) => patch({ notifications: { codexForecast: v } }) },
         { kind: 'toggle', label: t('set.nReset'), desc: t('set.nResetDesc'), value: s.notifications.resetCountdown, set: (v) => patch({ notifications: { resetCountdown: v } }) },
         { kind: 'toggle', label: t('set.nEvaporate'), desc: t('set.nEvaporateDesc'), value: s.notifications.quotaEvaporation, set: (v) => patch({ notifications: { quotaEvaporation: v } }) },
         { kind: 'toggle', label: t('set.quiet'), desc: t('set.quietDesc'), value: s.notifications.quietHours.enabled, set: (v) => patch({ notifications: { quietHours: { enabled: v } } }) },
@@ -472,7 +481,17 @@ export function Settings() {
       rows: s.privacy.localSessionsOnly
         ? [{ kind: 'info', label: t('set.localSessionsOnly'), value: `${t('set.localPhonePaused')} · ${t('set.localPhoneShared', { n: s.phoneSessions?.length ?? 0 })}` }, ...phoneRows]
         : phoneRows,
-      extra: offer ? { searchText: [t('phone.qrAlt'), t('phone.linkHint'), t('phone.pair'), t('phone.pairDesc')].join(' '), content: phoneQr } : undefined,
+      extra: {
+        searchText: [t('preview.title'), t('preview.settingsDesc'), t('preview.port'), 'localhost', ...offer ? [t('phone.qrAlt'), t('phone.linkHint'), t('phone.pair'), t('phone.pairDesc')] : []].join(' '),
+        content: <>
+          {phoneQr}
+          <div className="card settings-card preview-card">
+            <h2>{t('preview.title')}</h2>
+            <p className="muted small">{t('preview.settingsDesc')}</p>
+            <PreviewPanel />
+          </div>
+        </>,
+      },
     },
     privacy: {
       id: 'privacy',
@@ -483,7 +502,6 @@ export function Settings() {
         { kind: 'toggle', label: t('set.localSessionsOnly'), desc: t('set.localSessionsDesc'), value: s.privacy.localSessionsOnly, set: (v) => patch({ privacy: { localSessionsOnly: v } }) },
         { kind: 'toggle', label: t('set.mask'), desc: t('set.maskDesc'), value: s.privacy.mask, set: (v) => patch({ privacy: { mask: v } }) },
         { kind: 'toggle', label: t('set.redact'), desc: t('set.redactDesc'), value: s.privacy.redactSecrets, set: (v) => patch({ privacy: { redactSecrets: v } }) },
-        { kind: 'toggle', label: t('set.telemetry'), desc: t('set.telemetryDesc'), value: s.privacy.telemetry, set: (v) => patch({ privacy: { telemetry: v } }) },
         { kind: 'button', label: t('set.dataDir'), desc: meta?.dataDir ?? t('set.dataDirDesc'), action: copied ? t('set.copied') : t('set.copyPath'), onClick: copyDataDir },
       ],
     },
@@ -495,7 +513,7 @@ export function Settings() {
         { kind: 'info', mono: true, label: t('set.scSearch'), value: `${MOD} + K` },
         { kind: 'info', mono: true, label: t('palette.title'), value: `${MOD} + Shift + P` },
         { kind: 'info', mono: true, label: t('set.scSplit'), value: `${MOD} + \\` },
-        { kind: 'info', mono: true, label: t('set.scNeeds'), value: `${MOD} + Shift + U` },
+        { kind: 'info', mono: true, label: t('set.scNeeds'), value: `${nextNeedsKeys.join(' + ')} (${MOD} + Shift + U)` },
         { kind: 'info', mono: true, label: t('set.scFocus'), value: `${MOD} + 1 – 9` },
         { kind: 'info', mono: true, label: t('set.scClose'), value: `${MOD} + W` },
         { kind: 'info', mono: true, label: t('set.scEsc'), value: 'Esc' },
@@ -527,7 +545,7 @@ export function Settings() {
   // in the phone UI while never reaching the desktop.
   const sectionIds: readonly SectionId[] = phone ? ['general', 'privacy', 'shortcuts', 'about'] : SECTION_IDS;
   if (phone) {
-    const localGeneral = new Set([t('set.language'), t('set.theme'), t('set.clock')]);
+    const localGeneral = new Set([t('set.language'), t('set.theme'), t('set.sendKey'), t('set.clock')]);
     sections.general.rows = sections.general.rows.filter(row => localGeneral.has(row.label));
     sections.privacy.rows = sections.privacy.rows.filter(row => row.label === t('set.mask'));
     sections.privacy.note = undefined;

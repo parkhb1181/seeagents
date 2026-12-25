@@ -412,6 +412,11 @@ impl OAuthManager {
         };
         let result = match account {
             Ok(mut account) => {
+                // A rate limit is remembered by id: it must not hit a workspace colleague.
+                if account.provider == ProviderKind::Codex {
+                    let saved = store.snapshot().await.accounts;
+                    providers::codex::resolve_account_id(&mut account, &saved);
+                }
                 providers::sync_account(http, &mut account).await;
                 self.save_account(store, account, explicit_label, http)
                     .await
@@ -501,6 +506,8 @@ impl OAuthManager {
             profile_stats: None,
             last_synced_at: None,
             last_error: None,
+            failed_sync_started_at: None,
+            needs_reconnect: false,
             enabled: true,
             credentials: Some(AccountCredentials {
                 access_token: Some(access_token),
@@ -586,6 +593,8 @@ impl OAuthManager {
             profile_stats: None,
             last_synced_at: None,
             last_error: None,
+            failed_sync_started_at: None,
+            needs_reconnect: false,
             enabled: true,
             credentials: Some(AccountCredentials {
                 access_token: Some(tokens.access_token),
@@ -681,6 +690,8 @@ impl OAuthManager {
             profile_stats: None,
             last_synced_at: None,
             last_error: None,
+            failed_sync_started_at: None,
+            needs_reconnect: false,
             enabled: true,
             credentials: Some(AccountCredentials {
                 access_token: Some(tokens.access_token),
@@ -705,7 +716,9 @@ impl OAuthManager {
         // Serialize first-time inserts from concurrent sign-ins. Existing accounts are
         // merged under the store's write lock, including edits made during exchange.
         let _saving = self.save_lock.lock().await;
-        if account.provider == ProviderKind::Antigravity {
+        if account.provider == ProviderKind::Codex {
+            providers::codex::resolve_account_id(&mut account, &store.snapshot().await.accounts);
+        } else if account.provider == ProviderKind::Antigravity {
             let snapshot = store.snapshot().await;
             let google_id = account
                 .credentials
@@ -844,8 +857,16 @@ fn merge_reconnected(existing: &mut AccountRecord, new: &AccountRecord, explicit
     if existing.plan.is_none() {
         existing.plan.clone_from(&new.plan);
     }
-    if !new.windows.is_empty() {
+    // Any saved failure, even a later one, belongs to the login that was just replaced.
+    existing.last_error.clone_from(&new.last_error);
+    existing.failed_sync_started_at = new.failed_sync_started_at;
+    existing.needs_reconnect = new.needs_reconnect;
+    if new.last_synced_at.is_some() && new.last_synced_at < existing.last_synced_at {
+        return;
+    }
+    if new.last_synced_at.is_some() && new.last_error.is_none() {
         existing.windows.clone_from(&new.windows);
+        existing.last_synced_at = new.last_synced_at;
     }
     if !new.api_banked_resets.is_empty() {
         existing
@@ -858,8 +879,6 @@ fn merge_reconnected(existing: &mut AccountRecord, new: &AccountRecord, explicit
     if new.profile_stats.is_some() {
         existing.profile_stats.clone_from(&new.profile_stats);
     }
-    existing.last_synced_at = new.last_synced_at;
-    existing.last_error.clone_from(&new.last_error);
 }
 
 #[derive(Deserialize)]
@@ -1114,6 +1133,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_reconnect_keeps_workspace_members_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load_from(dir.path());
+        let mgr = OAuthManager::new();
+        let http = Client::new();
+        let alice: AccountRecord = serde_json::from_value(json!({
+            "id":"codex-oauth-team", "provider":"codex", "source":"o_auth", "enabled":true,
+            "label":"Alice", "email":"alice@example.org", "billing":{"monthly_cost":10.0},
+            "last_synced_at":"2026-12-09T10:00:00Z",
+            "windows":[{"id":"w","label":"Weekly","remaining_percent":40.0}],
+            "credentials":{"external_account_id":"team","refresh_token":"alice"}
+        }))
+        .unwrap();
+        store.upsert_account(alice.clone()).await.unwrap();
+        let mut bob: AccountRecord = serde_json::from_value(json!({
+            "id":"codex-oauth-team", "provider":"codex", "source":"o_auth", "enabled":true,
+            "label":"Bob", "email":"bob@example.org", "last_error":"HTTP 500",
+            "credentials":{"external_account_id":"team","access_token":"bob"}
+        }))
+        .unwrap();
+        let saved = mgr
+            .save_account(&store, bob.clone(), false, &http)
+            .await
+            .unwrap();
+        assert_ne!(saved.id, alice.id);
+        assert!(!saved.id.contains('@'));
+        assert_eq!(saved.label, "Bob");
+        assert!(saved.billing.monthly_cost.is_none());
+        assert!(saved.windows.is_empty() && saved.last_synced_at.is_none());
+        assert!(saved.credentials.unwrap().refresh_token.is_none());
+        bob.email = Some("BOB@example.org".into());
+        let again = mgr.save_account(&store, bob, false, &http).await.unwrap();
+        assert_eq!(again.id, saved.id);
+        let accounts = store.snapshot().await.accounts;
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(json!(accounts[0]), json!(alice));
+    }
+
+    #[tokio::test]
+    async fn codex_reconnect_prefers_user_id_and_preserves_legacy_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load_from(dir.path());
+        let mgr = OAuthManager::new();
+        let http = Client::new();
+        let login = |id: &str, email: Option<&str>| -> AccountRecord {
+            let claims = json!({"email":email, "https://api.openai.com/auth":{
+                "chatgpt_account_id":"team", "chatgpt_user_id":id
+            }});
+            let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+            serde_json::from_value(json!({
+                "id":"codex-oauth-team", "provider":"codex", "source":"o_auth", "enabled":true,
+                "label":"member", "email":email,
+                "credentials":{"external_account_id":"team","id_token":format!("a.{payload}.b")}
+            }))
+            .unwrap()
+        };
+        let save = async |account| {
+            mgr.save_account(&store, account, false, &http)
+                .await
+                .unwrap()
+                .id
+        };
+        let shared = Some("shared@example.org");
+        let alice = save(login("a", shared)).await;
+        let bob = save(login("b", shared)).await;
+        assert_ne!(alice, bob);
+        assert_eq!(save(login("b", Some("renamed@example.org"))).await, bob);
+        assert_eq!(save(login("a", None)).await, alice);
+        assert_eq!(save(login("", None)).await, alice);
+        assert_eq!(save(login("b", Some("renamed@example.org"))).await, bob);
+        assert_eq!(store.snapshot().await.accounts.len(), 2);
+    }
+
+    #[tokio::test]
     async fn google_reconnect_matches_subject_and_preserves_unverified_legacy_row() {
         let dir = std::env::temp_dir().join(format!("seeagents-oauth-{}", uuid::Uuid::new_v4()));
         let store = Store::load_from(&dir);
@@ -1155,10 +1248,40 @@ mod tests {
     }
 
     #[test]
+    fn quota_reading_reconnect_distinguishes_missing_from_cleared_limits() {
+        let mut old: AccountRecord = serde_json::from_value(json!({
+            "id":"test", "provider":"codex", "source":"o_auth", "label":"test", "enabled":true,
+            "last_synced_at":"2026-12-09T10:00:00Z",
+            "windows":[{"id":"w", "label":"Weekly", "remaining_percent":40.0}]
+        }))
+        .unwrap();
+        let previous = old.last_synced_at;
+        let mut new = old.clone();
+        new.windows.clear();
+        new.last_synced_at = None;
+        new.extra_credits_balance = Some(5.0);
+        old.last_error = Some("sign in again".into());
+        old.failed_sync_started_at = previous.map(|at| at + chrono::Duration::days(1));
+        old.needs_reconnect = true;
+        merge_reconnected(&mut old, &new, false);
+        assert!(old.last_error.is_none() && old.failed_sync_started_at.is_none());
+        assert!(!old.needs_reconnect);
+        assert_eq!(old.windows.len(), 1);
+        assert_eq!(old.last_synced_at, previous);
+        assert_eq!(old.extra_credits_balance, Some(5.0));
+        new.last_synced_at = Some(previous.unwrap() + chrono::Duration::hours(1));
+        merge_reconnected(&mut old, &new, false);
+        assert!(old.windows.is_empty());
+        assert_eq!(old.last_synced_at, new.last_synced_at);
+    }
+
+    #[test]
     fn reconnect_preserves_custom_fields_and_refresh_credential() {
         let mut old: AccountRecord = serde_json::from_value(json!({
             "id": "test", "provider": "codex", "source": "o_auth", "label": "custom",
             "enabled": false, "plan": "custom-plan", "task_tags": ["custom-tag"],
+            "last_synced_at": "2026-12-09T10:00:00Z",
+            "windows": [{"id": "w", "label": "Weekly", "remaining_percent": 40.0}],
             "billing": {"monthly_cost": 10.0},
             "manual_banked_resets": [{"id":"m", "source":"manual", "label":"saved"}],
             "credentials": {"access_token":"before", "refresh_token":"keep"},
@@ -1167,9 +1290,14 @@ mod tests {
         let new: AccountRecord = serde_json::from_value(json!({
             "id": "test", "provider": "codex", "source": "o_auth", "label": "supplied",
             "enabled": true, "credentials": {"access_token":"after"},
+            "last_error": "HTTP 500",
         }))
         .unwrap();
+        let previous = old.last_synced_at;
         merge_reconnected(&mut old, &new, false);
+        assert_eq!(old.last_synced_at, previous);
+        assert_eq!(old.windows.len(), 1);
+        assert_eq!(old.last_error, new.last_error);
         assert_eq!(old.label, "custom");
         assert_eq!(old.plan.as_deref(), Some("custom-plan"));
         assert_eq!(old.task_tags, ["custom-tag"]);

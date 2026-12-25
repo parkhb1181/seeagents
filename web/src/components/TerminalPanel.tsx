@@ -1,4 +1,4 @@
-import { Button } from './common';
+import { Button, InlineError } from './common';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -12,6 +12,8 @@ import { REPLAY_MARK, replayGate } from '../lib/terminalReplay';
 
 /** The server's close code for a page that fell behind the output (`terminal::LAGGED_CLOSE`). */
 const LAGGED_CLOSE = 4000;
+/** Its close code when as many terminals run as may (`terminal::FULL_CLOSE`). */
+const FULL_CLOSE = 4001;
 /** Session ids are plain tokens; anything else is never typed into a shell. */
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -22,19 +24,20 @@ const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 export function TerminalPanel({
   connect,
   connKey,
-  resume, nativeCommand, onQueuedNativeSent,
+  resume, nativeCommand, queued, onNativeSent,
   actions,
   label,
   onState,
 }: {
   /** A single-use ticket for the terminal's WebSocket. */
-  connect: () => Promise<{ ticket: string }>;
+  connect: (reopen: boolean) => Promise<{ ticket: string }>;
   /** Attach again when this changes. */
   connKey: string;
   /** The session whose CLI "Resume here" types in. */
   resume?: PaneRef;
   nativeCommand?: string;
-  onQueuedNativeSent?: () => void;
+  queued?: boolean;
+  onNativeSent?: () => void;
   /** Extra header buttons (collapse, close). */
   actions?: ReactNode;
   /** Shown before the connection state. */
@@ -51,7 +54,8 @@ export function TerminalPanel({
   const connectRef = useRef(connect);
   connectRef.current = connect;
   const [state, setState] = useState<TerminalState>('connecting');
-  const [attempt, setAttempt] = useState(0);
+  const [full, setFull] = useState(false);
+  const [attempt, setAttempt] = useState({ reopen: false });
   useEffect(() => onState?.(state), [state, onState]);
 
   useEffect(() => {
@@ -88,6 +92,7 @@ export function TerminalPanel({
     let ws: WebSocket | null = null;
     let live = true;
     setState('connecting');
+    setFull(false);
     const send = (msg: object) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(msg));
     let lastSize = '';
     const resize = () => {
@@ -107,7 +112,7 @@ export function TerminalPanel({
       typed = term.onData((d) => term.write(d === '\r' ? '\r\n$ ' : d));
     } else {
       const gate = replayGate((d) => send({ t: 'in', d }));
-      connectRef.current().then(
+      connectRef.current(attempt.reopen).then(
         ({ ticket }) => {
           if (!live) return;
           const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -137,9 +142,10 @@ export function TerminalPanel({
           };
           ws.onclose = (e) => {
             if (!live) return;
+            setFull(e.code === FULL_CLOSE);
             // Fell behind a burst of output: the shell is still running, attach again
             // and get its scrollback instead of showing "closed".
-            if (e.code === LAGGED_CLOSE) setAttempt((n) => n + 1);
+            if (e.code === LAGGED_CLOSE) setAttempt({ reopen: false });
             else setState(cur => cur === 'error' ? cur : 'closed');
           };
           ws.onerror = () => live && setState('error');
@@ -200,8 +206,8 @@ export function TerminalPanel({
           // A line break would run half of it: the command goes in as one line.
           const line = nativeCommand.replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
           if (!/^\/[a-z0-9:_-]+(?: [^\x00-\x1f\x7f]*)?$/i.test(line) || sock.current?.readyState !== WebSocket.OPEN) return;
-          sock.current.send(JSON.stringify({ t: 'in', d: line + (onQueuedNativeSent ? '\r' : '') }));
-          onQueuedNativeSent?.();
+          sock.current.send(JSON.stringify({ t: 'in', d: line + (queued ? '\r' : '') }));
+          onNativeSent?.();
           terminal.current?.focus();
         }}>{nativeCommand}</Button>}
         {resume && (
@@ -210,12 +216,13 @@ export function TerminalPanel({
           </Button>
         )}
         {(state === 'closed' || state === 'error') && (
-          <Button type="button" small variant="primary" onClick={() => setAttempt((n) => n + 1)}>
+          <Button type="button" small variant="primary" onClick={() => setAttempt({ reopen: true })}>
             {t('terminal.reopen')}
           </Button>
         )}
         {actions}
       </header>
+      {full && <InlineError>{t('terminal.tooMany')}</InlineError>}
       <div ref={host} className="terminal-host" />
     </section>
   );

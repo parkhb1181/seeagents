@@ -390,8 +390,8 @@ pub fn open_session(app: &AppHandle, key: &str) {
     show_main(app, Some(&format!("#/?open={encoded}")));
 }
 
-/// Read visible pane indices only when a notification is due. Hidden workspace
-/// panes (library, narrow layouts) and pages without panes contribute no keys.
+/// Suppress completion notices only for the session being read. The saved
+/// layout may lag behind a pane switch or belong to another window.
 pub async fn visible_sessions(app: &AppHandle) -> Vec<String> {
     let Some(window) = app.webview_windows().into_values().find(|w| {
         (w.label() == MAIN || w.label().starts_with("session-"))
@@ -402,17 +402,15 @@ pub async fn visible_sessions(app: &AppHandle) -> Vec<String> {
         return Vec::new();
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let script = r#"({
-        solo: new URLSearchParams(location.hash.split('?')[1]).get('solo'),
-        indices: [...document.querySelectorAll('.panes [data-pane]')]
+    let script = r#"document.hidden || !document.hasFocus() ? [] :
+        [...document.querySelectorAll('.panes-wrap:not([inert]) .panes .focused[data-pane-key]')]
             .filter(p => {
                 const r = p.getBoundingClientRect();
                 const view = p.closest('.panes').getBoundingClientRect();
                 return Math.min(r.right, view.right, innerWidth) > Math.max(r.left, view.left, 0)
                     && Math.min(r.bottom, view.bottom, innerHeight) > Math.max(r.top, view.top, 0);
             })
-            .map(p => Number(p.dataset.pane))
-    })"#;
+            .map(p => p.dataset.paneKey)"#;
     if window
         .eval_with_callback(script, move |json| {
             let _ = tx.try_send(json);
@@ -421,27 +419,10 @@ pub async fn visible_sessions(app: &AppHandle) -> Vec<String> {
     {
         return Vec::new();
     }
-    #[derive(serde::Deserialize)]
-    struct Visible {
-        solo: Option<String>,
-        indices: Vec<usize>,
-    }
     let Ok(Some(json)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await else {
         return Vec::new();
     };
-    let Ok(visible) = serde_json::from_str::<Visible>(&json) else {
-        return Vec::new();
-    };
-    let keys = if let Some(solo) = visible.solo {
-        vec![solo]
-    } else {
-        seeagents::desktop::open_panes()
-    };
-    visible
-        .indices
-        .into_iter()
-        .filter_map(|i| keys.get(i).cloned())
-        .collect()
+    serde_json::from_str(&json).unwrap_or_default()
 }
 
 /// Closing the main window keeps the app in the tray; say so once.

@@ -23,10 +23,10 @@
 use super::registry::{self, CODEX_SERVER, Record, Role};
 use super::{clear_error, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
-use crate::sessions::{StartFailed, enriched_path, run_tracker};
+use crate::sessions::{StartFailed, run_tracker};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -40,6 +40,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const ENDED_KEPT: usize = 16;
 /// How long a stop waits for a turn being started to be named.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long a message waits for the user's Codex config (`learn_workspace`).
+const CONFIG_TIMEOUT: Duration = Duration::from_millis(700);
 
 /// Model, effort, service tier and permission policy for a turn (already checked by
 /// `clean_choice` / `perm::clean`).
@@ -47,6 +49,8 @@ const STOP_WAIT: Duration = Duration::from_secs(5);
 pub struct Choice {
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Empty: standard speed. `None`: none was chosen and the thread's stays, or, of a
+    /// thread (`applied`), its speed is not known.
     pub service_tier: Option<String>,
     /// `approvalPolicy`: `untrusted` / `on-request` / `never`.
     pub approval: Option<String>,
@@ -306,6 +310,14 @@ struct Waiter {
 /// Late replies kept track of per server: `turn/start` requests that timed out.
 const LATE_KEPT: usize = 64;
 
+/// How Codex says that a summary is done: with a `contextCompaction` item inside the turn,
+/// or `thread/compacted` (deprecated; no longer sent to v2 clients).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SummaryNotice {
+    Item,
+    Thread,
+}
+
 struct Thread {
     turn: Option<String>,
     last_used: Instant,
@@ -326,10 +338,18 @@ struct Thread {
     /// A `turn/start` went unanswered: a turn may run that we have
     /// not seen yet.
     unsure: bool,
+    /// We asked for a summary: kept until the turn it runs in has ended.
     compacting: bool,
+    /// Which notice told last of a finished summary: Codex can send both for one.
+    summary: Option<SummaryNotice>,
     goal_active: bool,
-    /// Model / effort / tier the thread's turns run with, as far as we set them.
+    /// Model / effort / tier the thread's turns run with, as far as we set them or Codex
+    /// said so when it opened the thread.
     applied: Choice,
+    /// The workspace-write policy Codex said the thread opened with, or the one of the
+    /// user's config (`learn_workspace`): the mode plus what the config adds (network,
+    /// extra folders, the temporary folders).
+    workspace: Option<Value>,
     /// Messages whose choice differs from the running turn's: started in order once
     /// it ends.
     queued: VecDeque<Queued>,
@@ -347,9 +367,32 @@ impl Thread {
             starting: 0,
             unsure: false,
             compacting: false,
+            summary: None,
             goal_active: false,
             applied: Choice::default(),
+            workspace: None,
             queued: VecDeque::new(),
+        }
+    }
+
+    /// Leaves out of a `turn/start` what the thread already runs with and Codex would
+    /// take for a change, and completes the workspace-write policy.
+    fn trim_params(&self, choice: &Choice, params: &mut Value) {
+        let Some(p) = params.as_object_mut() else {
+            return;
+        };
+        if choice.service_tier.as_deref() == Some("")
+            && self.applied.service_tier == choice.service_tier
+        {
+            p.remove("serviceTier");
+        }
+        if choice.sandbox.as_deref() == Some(WORKSPACE_WRITE) {
+            // A bare policy is narrower than the mode with the user's config.
+            if self.applied.sandbox == choice.sandbox {
+                p.remove("sandboxPolicy");
+            } else if let Some(own) = &self.workspace {
+                p.insert("sandboxPolicy".into(), own.clone());
+            }
         }
     }
 
@@ -946,7 +989,8 @@ fn turn_params(thread: &str, prompt: &str, choice: &Choice) -> Value {
         p["effort"] = json!(e);
     }
     if let Some(t) = &choice.service_tier {
-        p["serviceTier"] = json!(t);
+        // `null` clears the speed of the turns before.
+        p["serviceTier"] = if t.is_empty() { Value::Null } else { json!(t) };
     }
     // Codex keeps these for the turns after this one too.
     if let Some(a) = &choice.approval {
@@ -961,11 +1005,13 @@ fn turn_params(thread: &str, prompt: &str, choice: &Choice) -> Value {
     p
 }
 
+const WORKSPACE_WRITE: &str = "workspace-write";
+
 /// `turn/start`'s `sandboxPolicy` for a sandbox mode (`thread/*` take the mode name).
 fn sandbox_policy(mode: &str) -> Option<Value> {
     Some(match mode {
         "read-only" => json!({ "type": "readOnly" }),
-        "workspace-write" => json!({ "type": "workspaceWrite" }),
+        WORKSPACE_WRITE => json!({ "type": "workspaceWrite" }),
         "danger-full-access" => json!({ "type": "dangerFullAccess" }),
         _ => return None,
     })
@@ -993,6 +1039,73 @@ fn confirmed_account<'a>(
     Err(CallError::Rpc(
         "Codex did not confirm the selected account. Reconnect it and try again.".into(),
     ))
+}
+
+fn initialize_params() -> Value {
+    json!({ "capabilities": {"experimentalApi": true}, "clientInfo": {
+        "name": "seeagents",
+        "title": "SeeAgents",
+        "version": env!("CARGO_PKG_VERSION"),
+    }})
+}
+
+/// Read only the native login's limits. Never attach this process to the
+/// session registry, and discard stderr and RPC error bodies.
+pub(crate) async fn local_limits(home: &Path) -> Option<Value> {
+    use std::process::Stdio;
+    let bin = crate::sessions::find_cli_binary("codex")?;
+    let mut cmd = crate::platform::cli_command(&bin);
+    crate::gpt_accounts::configure_auth(&mut cmd, home, false);
+    crate::sessions::prepare_process_tree(&mut cmd);
+    cmd.current_dir(home)
+        .arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id()?;
+    let stdin = child.stdin.take()?;
+    let mut out = BufReader::new(child.stdout.take()?);
+    // The writer, and with it the child's stdin, goes with this future.
+    let read = async {
+        let tx = super::writer(stdin);
+        let mut buf = Vec::new();
+        tx.send(request_line(1, "initialize", &initialize_params()))
+            .ok()?;
+        let mut id = 1;
+        loop {
+            buf.clear();
+            if super::read_frame(&mut out, &mut buf).await.ok()? == 0 {
+                return None;
+            }
+            let Frame::Response { id: reply, result } = classify(std::str::from_utf8(&buf).ok()?)
+            else {
+                continue;
+            };
+            if reply != id {
+                continue;
+            }
+            let result = result.ok()?;
+            if id == 2 {
+                return result.get("rateLimits").cloned();
+            }
+            tx.send(notification_line("initialized")).ok()?;
+            id = 2;
+            tx.send(request_line(id, "account/rateLimits/read", &json!({})))
+                .ok()?;
+        }
+    };
+    let limit = if cfg!(test) { 5 } else { 30 };
+    let result = tokio::time::timeout(Duration::from_secs(limit), read).await;
+    // It may be saving a login it just renewed: let it end by itself first.
+    if tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .is_err()
+    {
+        crate::sessions::kill_process_tree(pid).await;
+        let _ = child.kill().await;
+    }
+    result.ok().flatten()
 }
 
 /// Start the shared app-server when it is not running.
@@ -1030,8 +1143,7 @@ async fn ensure(bin: &Path) -> Result<(), String> {
         Some(q) => Some(q.tokens(None, false).await?),
         None => None,
     };
-    cmd.env("PATH", enriched_path())
-        .env("LANG", "en_US.UTF-8")
+    cmd.env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .arg("app-server")
         .stdin(std::process::Stdio::piped())
@@ -1078,11 +1190,7 @@ async fn ensure(bin: &Path) -> Result<(), String> {
     );
 
     // Nothing else is sent before the handshake: the lock is held until it is done.
-    let client = json!({ "capabilities": {"experimentalApi": true}, "clientInfo": {
-        "name": "seeagents",
-        "title": "SeeAgents",
-        "version": env!("CARGO_PKG_VERSION"),
-    }});
+    let client = initialize_params();
     let init = call(&tx, "initialize", client, None, Duration::from_secs(30)).await;
     // `close` gave up on the handshake meanwhile (the app quits): this server is
     // being ended, never kept.
@@ -1547,42 +1655,12 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                 {
                     t.goal_active = str_at(&params, "/goal/status") == Some("active");
                 }
-                if method == "thread/compacted"
+                if let Some(ev @ (live::Ev::Compacting | live::Ev::Compacted { .. })) =
+                    live::codex_event(&method, &params)
                     && let Some(thread) = thread_of(&params)
                 {
-                    let (compacted, next, active) = {
-                        let mut st = state();
-                        st.threads
-                            .get_mut(&thread)
-                            .map_or((false, None, false), |t| {
-                                let compacted = std::mem::replace(&mut t.compacting, false);
-                                if compacted {
-                                    t.settlements += 1;
-                                }
-                                t.last_used = Instant::now();
-                                let next = if compacted
-                                    && t.turn.is_none()
-                                    && t.starting == 0
-                                    && !t.unsure
-                                {
-                                    t.take_next()
-                                } else {
-                                    None
-                                };
-                                (compacted, next, t.active())
-                            })
-                    };
-                    if compacted {
-                        if let Some(ev) = live::codex_event(&method, &params) {
-                            live::apply(CODEX, &thread, ev);
-                        }
-                        if next.is_some() || !active {
-                            live::apply(CODEX, &thread, live::Ev::End);
-                        }
-                        set_busy(CODEX, &thread, active);
-                        start_queued(&thread, next);
-                        return None;
-                    }
+                    summary_event(&thread, &method, str_at(&params, "/turnId"), ev);
+                    return None;
                 }
                 if let Some((item, text)) = file_change_of(&method, &params) {
                     let mut st = state();
@@ -1591,7 +1669,7 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                     }
                     st.files.insert(item, text);
                 }
-                if (method.starts_with("item/") || method == "thread/compacted")
+                if method.starts_with("item/")
                     && let Some(thread) = thread_of(&params)
                 {
                     let current = str_at(&params, "/turnId").is_none_or(|turn| {
@@ -1616,6 +1694,7 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                         return None;
                     }
                     t.opened = Some(turn.clone());
+                    t.summary = None;
                 }
                 live::apply(CODEX, &thread, live::Ev::Turn(turn));
                 registry::touch(CODEX_SERVER);
@@ -1699,6 +1778,62 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
         Frame::Other => {}
     }
     response
+}
+
+/// A summary began or is done (`ev`), in turn `turn` when Codex names it. What we asked for
+/// is over with its turn (`Thread::settle`); only a notice without any turn ends it here.
+fn summary_event(thread: &str, method: &str, turn: Option<&str>, ev: live::Ev) {
+    let done = matches!(ev, live::Ev::Compacted { .. });
+    let (released, next, active) = {
+        let mut st = state();
+        match st.threads.get_mut(thread) {
+            None => (false, None, false),
+            Some(t) => {
+                if turn.is_some_and(|turn| !t.accepts_live(turn, done)) {
+                    return;
+                }
+                t.last_used = Instant::now();
+                if done {
+                    let by = if method == "thread/compacted" {
+                        SummaryNotice::Thread
+                    } else {
+                        SummaryNotice::Item
+                    };
+                    // The other notice of the same summary.
+                    if t.summary.is_some_and(|told| told != by) {
+                        t.summary = None;
+                        return;
+                    }
+                    t.summary = Some(by);
+                } else {
+                    t.summary = None;
+                }
+                if t.compacting
+                    && t.turn.is_none()
+                    && let Some(turn) = turn
+                {
+                    t.running(turn);
+                }
+                let released = done && t.compacting && t.turn.is_none();
+                if released {
+                    t.compacting = false;
+                    t.settlements += 1;
+                }
+                let next = (released && t.starting == 0 && !t.unsure)
+                    .then(|| t.take_next())
+                    .flatten();
+                (released, next, t.active())
+            }
+        }
+    };
+    live::apply(CODEX, thread, ev);
+    if released {
+        if next.is_some() || !active {
+            live::apply(CODEX, thread, live::Ev::End);
+        }
+        set_busy(CODEX, thread, active);
+        start_queued(thread, next);
+    }
 }
 
 /// Whether the thread going idle (or into a system error) ends what runs in it.
@@ -1934,8 +2069,8 @@ pub async fn goal(
         )
     {
         let picks = crate::sessions::perm::get(CODEX, thread);
-        let dir = resume(thread, cwd, &queued_choice(&Choice::default(), &picks)).await?;
-        hold_with_cwd(thread, dir.as_deref().or(cwd));
+        let opened = resume(thread, cwd, &queued_choice(&Choice::default(), &picks)).await?;
+        hold_opened(thread, &opened, cwd);
     }
     request_goal(thread, command).await.map_err(String::from)
 }
@@ -1997,8 +2132,8 @@ pub(crate) fn active(thread: &str) -> bool {
     state().threads.get(thread).is_some_and(Thread::active)
 }
 
-/// Ask Codex to summarise a held thread (`thread/compact/start`); `thread/compacted`
-/// reports the end.
+/// Ask Codex to summarise a held thread (`thread/compact/start`). It runs as a turn;
+/// `summary_event` reads what tells of it.
 pub(super) async fn compact(
     thread: &str,
     auto: bool,
@@ -2185,6 +2320,76 @@ fn hold_with_cwd(thread: &str, cwd: Option<&Path>) {
     registry::touch(CODEX_SERVER);
 }
 
+/// Hold a thread just opened, as Codex's answer describes it. Only what the answer says
+/// counts: a thread the server still had open may keep another policy than was asked for.
+fn hold_opened(thread: &str, opened: &Value, cwd: Option<&Path>) {
+    hold_with_cwd(thread, str_at(opened, "/thread/cwd").map(Path::new).or(cwd));
+    let mut st = state();
+    let Some(t) = st.threads.get_mut(thread) else {
+        return;
+    };
+    if str_at(opened, "/sandbox/type") == Some("workspaceWrite") {
+        t.workspace = opened.get("sandbox").cloned();
+        t.applied.sandbox = Some(WORKSPACE_WRITE.into());
+    }
+    // `null` is standard speed; an older Codex leaves the field out.
+    t.applied.service_tier = match opened.get("serviceTier") {
+        Some(Value::Null) => Some(String::new()),
+        Some(Value::String(tier)) => Some(tier.clone()),
+        _ => None,
+    };
+}
+
+/// The workspace-write policy of a `config/read` answer: only what the config says.
+fn config_workspace(answer: &Value) -> Option<Value> {
+    let own = answer
+        .pointer("/config/sandbox_workspace_write")?
+        .as_object()?;
+    let mut policy = json!({ "type": "workspaceWrite" });
+    for (name, key) in [
+        ("networkAccess", "network_access"),
+        ("excludeTmpdirEnvVar", "exclude_tmpdir_env_var"),
+        ("excludeSlashTmp", "exclude_slash_tmp"),
+    ] {
+        if let Some(value) = own.get(key).filter(|v| v.is_boolean()) {
+            policy[name] = value.clone();
+        }
+    }
+    if let Some(roots) = own.get("writable_roots").and_then(Value::as_array) {
+        // Codex refuses a turn with a folder that is not absolute.
+        policy["writableRoots"] = roots
+            .iter()
+            .filter(|r| r.as_str().is_some_and(|r| Path::new(r).is_absolute()))
+            .cloned()
+            .collect();
+    }
+    Some(policy)
+}
+
+/// Before a turn switches `thread` to workspace-write: what the user's config adds to it
+/// in the thread's folder, unless known. Without an answer the narrow policy goes out.
+async fn learn_workspace(thread: &str, sandbox: Option<&str>, cwd: Option<&str>) {
+    let Some(cwd) = cwd.filter(|_| sandbox == Some(WORKSPACE_WRITE)) else {
+        return;
+    };
+    let unknown = state()
+        .threads
+        .get(thread)
+        .is_some_and(|t| t.workspace.is_none() && t.applied.sandbox.as_deref() != sandbox);
+    if !unknown {
+        return;
+    }
+    let params = json!({ "cwd": cwd, "includeLayers": false, "excludeOrigins": true });
+    match request("config/read", params, None, CONFIG_TIMEOUT).await {
+        Ok(answer) => {
+            if let Some(t) = state().threads.get_mut(thread) {
+                t.workspace = config_workspace(&answer);
+            }
+        }
+        Err(e) => tracing::debug!(thread, error = ?e, "codex config not read"),
+    }
+}
+
 #[cfg(test)]
 fn hold(thread: &str) {
     hold_with_cwd(thread, None);
@@ -2195,11 +2400,7 @@ fn holds(thread: &str) -> bool {
 }
 
 /// `thread/resume`, unarchiving first when Codex says the thread is archived.
-async fn resume(
-    thread: &str,
-    cwd: Option<&Path>,
-    choice: &Choice,
-) -> Result<Option<PathBuf>, String> {
+async fn resume(thread: &str, cwd: Option<&Path>, choice: &Choice) -> Result<Value, String> {
     let params = open_params(Some(thread), cwd, choice);
     let opened = match request("thread/resume", params.clone(), None, OPEN_TIMEOUT).await {
         Err(CallError::Rpc(e)) if e.contains("is archived") => {
@@ -2215,7 +2416,7 @@ async fn resume(
         other => other?,
     };
     match str_at(&opened, "/thread/id") {
-        Some(id) if id == thread => Ok(str_at(&opened, "/thread/cwd").map(PathBuf::from)),
+        Some(id) if id == thread => Ok(opened),
         Some(id) => Err(format!("codex app-server resumed {id} instead of {thread}")),
         None => Err("codex app-server did not name the thread it opened".into()),
     }
@@ -2263,7 +2464,6 @@ fn plan(t: &Thread, choice: &Choice) -> Plan {
 /// Start a turn, join the running one with `turn/steer`, or queue the message
 /// behind it. A failure tells a refused message from one Codex may still have taken.
 async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), StartFailed> {
-    clear_error(CODEX, thread);
     let plan = {
         let mut st = state();
         match st.threads.get_mut(thread) {
@@ -2294,6 +2494,7 @@ async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), Sta
         }
         Plan::Steer(id) => id,
     };
+    clear_error(CODEX, thread);
     live::sent(CODEX, thread, prompt);
     match request(
         "turn/steer",
@@ -2357,6 +2558,13 @@ async fn start_turn(
     // A held thread records the actual app-server cwd when it opens. Without
     // it, decline a snapshot instead of guessing or scanning unrelated logs.
     let checkpoint = crate::checkpoint::begin(cwd.as_deref().map(Path::new), prompt).await;
+    let sandbox = if reserved {
+        queued_choice(choice, &crate::sessions::perm::get(CODEX, thread)).sandbox
+    } else {
+        choice.sandbox.clone()
+    };
+    learn_workspace(thread, sandbox.as_deref(), cwd.as_deref()).await;
+    // Read again: the permissions may have changed while Codex was asked.
     let refreshed;
     let choice = if reserved {
         refreshed = queued_choice(choice, &crate::sessions::perm::get(CODEX, thread));
@@ -2375,13 +2583,12 @@ async fn start_turn(
             "Not sent: the schedule of this message was deleted, turned off or changed.".into(),
         ))
     } else {
-        request(
-            "turn/start",
-            turn_params(thread, prompt, choice),
-            Some(thread),
-            REQUEST_TIMEOUT,
-        )
-        .await
+        clear_error(CODEX, thread);
+        let mut params = turn_params(thread, prompt, choice);
+        if let Some(t) = state().threads.get(thread) {
+            t.trim_params(choice, &mut params);
+        }
+        request("turn/start", params, Some(thread), REQUEST_TIMEOUT).await
     };
     if matches!(r, Ok(_) | Err(CallError::Timeout(_)))
         && let Some(t) = state().threads.get_mut(thread)
@@ -2427,7 +2634,9 @@ async fn start_turn(
                 set_busy(CODEX, thread, false);
                 live::ended(CODEX, thread);
             }
-            set_error(CODEX, thread, &e);
+            if !forgotten || !reserved {
+                set_error(CODEX, thread, &e);
+            }
             start_queued(thread, next);
             Err(StartFailed {
                 message: e,
@@ -2457,7 +2666,7 @@ pub async fn send(
 ) -> Result<String, StartFailed> {
     let _ops = OPS.read().await;
     ensure(bin).await?;
-    let mut actual_cwd = None;
+    let mut opened = None;
     let target = if fork {
         let r = request(
             "thread/fork",
@@ -2467,20 +2676,24 @@ pub async fn send(
         )
         .await
         .map_err(not_sent)?;
-        actual_cwd = str_at(&r, "/thread/cwd").map(PathBuf::from);
-        str_at(&r, "/thread/id")
+        let id = str_at(&r, "/thread/id")
             .ok_or("codex app-server did not name the fork")?
-            .to_owned()
+            .to_owned();
+        opened = Some(r);
+        id
     } else {
         if !holds(thread) {
-            actual_cwd = resume(thread, cwd, choice).await?;
+            opened = Some(resume(thread, cwd, choice).await?);
         }
         thread.to_owned()
     };
     if fork && target == thread {
         return Err("Codex did not return a new thread for the fork".into());
     }
-    hold_with_cwd(&target, actual_cwd.as_deref().or(cwd));
+    match &opened {
+        Some(opened) => hold_opened(&target, opened, cwd),
+        None => hold_with_cwd(&target, cwd),
+    }
     // Resuming took a while: the schedule may have been deleted.
     crate::sessions::check_wanted()?;
     try_turn(&target, prompt, choice).await?;
@@ -2510,7 +2723,7 @@ pub async fn send_fork_at(
     if target == thread {
         return Err("Codex did not return a new thread for the fork".into());
     }
-    hold_with_cwd(&target, str_at(&r, "/thread/cwd").map(Path::new).or(cwd));
+    hold_opened(&target, &r, cwd);
     try_turn(&target, prompt, choice).await?;
     Ok(target)
 }
@@ -2549,7 +2762,7 @@ pub(crate) async fn start_bound(
         .to_owned();
     crate::sessions::perm::initialize(CODEX, &id, picks).await?;
     bind(&id)?;
-    hold_with_cwd(&id, Some(cwd));
+    hold_opened(&id, &r, Some(cwd));
     // Opening the thread took a while: the schedule may have been deleted.
     crate::sessions::check_wanted()?;
     if let Some(command) = crate::sessions::GoalCommand::for_new_session(prompt)? {
@@ -2572,14 +2785,14 @@ async fn stop(thread: &str) -> bool {
 
 pub(super) async fn stop_result(thread: &str) -> super::StopResult {
     use super::StopResult::*;
-    // A turn being started has no id yet (its `turn/start` reply or `turn/started`
-    // names it): wait a little for it rather than refuse the stop.
+    // A turn being started, also that of a summary, has no id yet (its `turn/start` reply
+    // or `turn/started` names it): wait a little for it rather than refuse the stop.
     let deadline = Instant::now() + STOP_WAIT;
     loop {
         let waiting = state()
             .threads
             .get(thread)
-            .is_some_and(|t| t.turn.is_none() && !t.compacting && t.starting > 0);
+            .is_some_and(|t| t.turn.is_none() && (t.compacting || t.starting > 0));
         if !waiting || Instant::now() >= deadline {
             break;
         }

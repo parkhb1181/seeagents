@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 mod approval;
 mod auth;
+mod background;
 mod interrupt;
 mod restart;
 mod robustness;
@@ -127,6 +128,105 @@ async fn wait_for(description: &str, mut ready: impl FnMut() -> bool) {
     })
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
+}
+
+#[tokio::test]
+async fn a_scheduled_session_keeps_the_choice_it_was_started_with() {
+    if crate::keep_awake::run_isolated() {
+        return;
+    }
+    let fake =
+        FakeClaude::new("IFS= read -r first\necho '{\"type\":\"result\",\"is_error\":false}'");
+    let mut settings = crate::Settings::default();
+    settings.sessions.claude_path = Some(fake.dir.join("claude").display().to_string());
+    crate::settings::set_current(settings);
+    let started = async |model: Value| {
+        let schedule = serde_json::from_value(json!({
+            "id": "s", "name": "S", "provider": "claude", "cwd": fake.dir, "prompt": "go",
+            "model": model, "when": {"kind": "interval", "hours": 1}, "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = kept.clone();
+        let keep: crate::schedules::Keep = Arc::new(move |patch| seen.lock().unwrap().push(patch));
+        crate::schedules::launch(&schedule, &keep).await.unwrap();
+        std::mem::take(&mut *kept.lock().unwrap())
+    };
+    let patches = started(json!("haiku")).await;
+    let sessions = patches[0]["sessionMeta"].as_object().unwrap();
+    let (session, choice) = sessions.iter().next().unwrap();
+    assert!(session.starts_with("claude:"));
+    assert_eq!(choice, &json!({"model": "haiku"}));
+    // It ran with the defaults: nothing was chosen.
+    assert!(started(Value::Null).await.is_empty());
+    wait_for("both processes to end", || {
+        run_tracker().lock().unwrap().pids.is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_scheduled_message_runs_with_the_speed_chosen_for_its_session() {
+    if crate::keep_awake::run_isolated() {
+        return;
+    }
+    let fake = FakeClaude::new(
+        r#"
+printf '%s\n' "$@" > args
+while IFS= read -r line; do echo '{"type":"result","is_error":false}'; done
+"#,
+    );
+    fake.start("first").await;
+    wait_for("the first turn to end", || {
+        crate::sessions::owned::owned_idle(ProviderKind::Claude, &fake.id)
+    })
+    .await;
+    let args = fake.dir.join("args");
+    let limit = "Continue where you left off before the usage limit stopped you.";
+    // What is chosen for the session now, the schedule's own values, and what it runs with.
+    let named = json!({"model": "haiku", "effort": "high", "fast": "fast"});
+    let session = json!({"model": "sonnet", "effort": "low", "fast": ""});
+    let by_hand = json!({"model": "opus"});
+    for (prompt, chosen, own, model, effort, fast) in [
+        ("go on", json!({}), &named, "haiku", "high", true),
+        // Chosen in the composer after the banner scheduled it.
+        (limit, session.clone(), &json!({}), "sonnet", "low", false),
+        (limit, named.clone(), &json!({}), "haiku", "high", true),
+        // Set by hand in Schedules, or saved in it by an earlier version.
+        (limit, session.clone(), &by_hand, "opus", "low", false),
+        (limit, session, &named, "haiku", "high", true),
+    ] {
+        let mut settings = crate::Settings::default();
+        settings.sessions.claude_path = Some(fake.dir.join("claude").display().to_string());
+        let meta = json!({ key(ProviderKind::Claude, &fake.id): chosen });
+        settings.extra.insert("sessionMeta".into(), meta);
+        crate::settings::set_current(settings);
+        fs::remove_file(&args).unwrap();
+        let mut schedule = json!({
+            "id": "s", "name": "S", "provider": "claude", "cwd": fake.dir, "prompt": prompt,
+            "resume": {"session_id": fake.id},
+            "when": {"kind": "once", "at": "2026-01-01T00:00:00Z"}, "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z"
+        });
+        let values = own.as_object().unwrap().clone();
+        schedule.as_object_mut().unwrap().extend(values);
+        let schedule = serde_json::from_value(schedule).unwrap();
+        let keep: crate::schedules::Keep = Arc::new(|_| {});
+        crate::schedules::launch(&schedule, &keep).await.unwrap();
+        wait_for("the process of the scheduled message", || {
+            fs::read_to_string(&args).is_ok_and(|args| args.ends_with('\n'))
+        })
+        .await;
+        wait_for("its turn to end", || {
+            crate::sessions::owned::owned_idle(ProviderKind::Claude, &fake.id)
+        })
+        .await;
+        let args = fs::read_to_string(&args).unwrap();
+        let named = format!("--model\n{model}\n--effort\n{effort}\n");
+        assert!(args.contains(&named), "{prompt} {own}: {args}");
+        assert_eq!(args.contains(r#"{"fastMode":true}"#), fast, "{args}");
+    }
 }
 
 #[tokio::test]

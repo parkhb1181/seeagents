@@ -25,16 +25,29 @@ import { groupPins } from '../lib/pinGroups';
 import { usePinnedDrag } from './usePinnedDrag';
 
 import { PinGroupDialog, type PinGroupAction } from './PinGroupDialog';
+import { agentNames, type Conversation } from '../lib/conversations';
 import { errorText } from '../lib/apiError';
 
 const SUBS_OPEN_KEY = 'seeagents.sidebar.subsOpen';
 
-function readSubsOpen(): Set<string> {
+const CLOSED_KEY = 'seeagents.sidebar.closed';
+/** Folded projects remembered, the latest ones: folders that are gone drop out in time. */
+const CLOSED_MAX = 200;
+
+function readKeys(name: string): Set<string> {
   try {
-    const raw = JSON.parse(localStorage.getItem(SUBS_OPEN_KEY) ?? '[]') as unknown;
+    const raw = JSON.parse(localStorage.getItem(name) ?? '[]') as unknown;
     return new Set(Array.isArray(raw) ? raw.filter((k): k is string => typeof k === 'string') : []);
   } catch {
     return new Set();
+  }
+}
+
+function saveKeys(name: string, keys: Set<string>) {
+  try {
+    localStorage.setItem(name, JSON.stringify([...keys]));
+  } catch {
+    /* Storage may be unavailable; the choice still holds for this page. */
   }
 }
 
@@ -66,6 +79,7 @@ export const Sidebar = memo(function Sidebar({
   onRequest,
   onLibrary,
   onTrashed,
+  conversations,
 }: {
   open: boolean;
   narrow: boolean;
@@ -96,6 +110,8 @@ export const Sidebar = memo(function Sidebar({
   onLibrary: (view: LibraryView) => void;
   /** A session was moved to the trash: close the pane showing it. */
   onTrashed?: (ref: PaneRef) => void;
+  /** Switched conversations, by the key of each of their sessions. */
+  conversations?: Map<string, Conversation>;
 }) {
   const { t } = useT();
   const [pinDialog, setPinDialog] = useState<PinGroupAction | null>(null);
@@ -128,18 +144,21 @@ export const Sidebar = memo(function Sidebar({
   const searching = deferredQuery.trim() !== '';
   const runLimit = (key: string) => limits[key] ?? (searching ? ROW_PAGE : 0);
 
-  const [closed, setClosed] = useState<Set<string>>(() => new Set());
+  const [closed, setClosed] = useState<Set<string>>(() => readKeys(CLOSED_KEY));
   const [showArchived, setShowArchived] = useState(false);
   const archiveToggleRef = useRef<HTMLButtonElement>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [trashing, setTrashing] = useState<BoardSession | null>(null);
+  const [checkpointsLeft, setCheckpointsLeft] = useState<BoardSession | null>(null);
   const [trashError, setTrashError] = useState<string | null>(null);
-  const [subsOpen, setSubsOpen] = useState<Set<string>>(readSubsOpen);
+  const [subsOpen, setSubsOpen] = useState<Set<string>>(() => readKeys(SUBS_OPEN_KEY));
   const toggleGroup = (key: string) =>
     setClosed((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      const keys = new Set(prev);
+      if (keys.has(key)) keys.delete(key);
+      else keys.add(key);
+      const next = new Set([...keys].slice(-CLOSED_MAX));
+      saveKeys(CLOSED_KEY, next);
       return next;
     });
   // One request at a time; its outcome only shows in the dialog it was asked from.
@@ -157,7 +176,8 @@ export const Sidebar = memo(function Sidebar({
     trashLock.current = true;
     setTrashBusy(true);
     api.trashSession(target.provider, target.id).then(
-      () => {
+      (done) => {
+        if (done.checkpoints_left) setCheckpointsLeft(target);
         update(sessionKey(target), { archived: false, pinned: false, archiveRestoredAt: '', archiveTitle: '' });
         if (trashingNow.current === target) openTrash(null);
         onTrashed?.({ provider: target.provider, id: target.id });
@@ -166,6 +186,14 @@ export const Sidebar = memo(function Sidebar({
       (e: unknown) => { if (trashingNow.current === target) setTrashError(errorText(t, e)); },
     ).finally(() => { trashLock.current = false; setTrashBusy(false); });
   };
+  const trashTitle = (s: BoardSession) => meta[sessionKey(s)]?.title?.trim() || s.title || t('sidebar.untitled');
+  // What becomes of the part before a switch. A branch leaves it with the session it came from.
+  const trashedLink = trashing && conversations?.get(sessionKey(trashing))?.links.at(-1);
+  const trashedPart = trashedLink && !trashedLink.branch ? {
+    name: agentNames[trashedLink.from.provider],
+    key: [...conversations!.values()].some(chat => chat.links.some(l => l.branch && sessionKey(l.from) === sessionKey(trashedLink.from)))
+      ? 'sidebar.trashEarlierBranch' as const : 'sidebar.trashEarlier' as const,
+  } : null;
   const boardKeys = useMemo(() => new Set(sessions.map(sessionKey)), [sessions]);
   const archivedHistoryKeys = useMemo(() => Object.keys(meta).filter(key => meta[key]?.archived && /^(claude|codex|antigravity):.+$/.test(key) && !boardKeys.has(key)), [meta, boardKeys]);
   const olderByFolder = useMemo(() => {
@@ -279,7 +307,7 @@ export const Sidebar = memo(function Sidebar({
   const actions = useMemo<RowActions>(
     () => ({
       open: (ref) => {
-        update(`${ref.provider}:${ref.id}`, { unread: false, seenAt: new Date().toISOString() });
+        if (onPhone) update(`${ref.provider}:${ref.id}`, { unread: false, seenAt: new Date().toISOString() });
         onOpen(ref);
       },
       openNew: onOpenNew,
@@ -307,11 +335,7 @@ export const Sidebar = memo(function Sidebar({
           const next = new Set(prev);
           if (next.has(key)) next.delete(key);
           else next.add(key);
-          try {
-            localStorage.setItem(SUBS_OPEN_KEY, JSON.stringify([...next]));
-          } catch {
-            /* Storage may be unavailable; the choice still holds for this page. */
-          }
+          saveKeys(SUBS_OPEN_KEY, next);
           return next;
         }),
     }),
@@ -560,13 +584,17 @@ export const Sidebar = memo(function Sidebar({
       </div>
       {foot}
       {pinDialog && <PinGroupDialog action={pinDialog} onClose={() => setPinDialog(null)} />}
-      {folderError && <Dialog title={t(folderError === t('composer.focusFail') ? 'composer.goWindow' : 'sidebar.openFolder')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
+      {folderError && <Dialog title={t(folderError === t('composer.focusFail') ? 'composer.goWindow' : 'ev.error')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
       {worktreeCwd && <WorktreesDialog cwd={worktreeCwd} sessions={sessions} onOpen={onOpen} onClose={() => setWorktreeCwd(null)} />}
+      {checkpointsLeft && <Dialog title={t('sidebar.checkpointsLeftTitle')} onClose={() => setCheckpointsLeft(null)}>
+        <p>{t('sidebar.checkpointsLeft', { title: trashTitle(checkpointsLeft), ref: `refs/seeagents/checkpoints/${checkpointsLeft.provider}/${checkpointsLeft.id}` })}</p>
+      </Dialog>}
       {trashing && (
         <ConfirmDialog title={t('sidebar.trashTitle')} onClose={() => openTrash(null)}
           confirmLabel={t('sidebar.trashConfirm')} onConfirm={confirmTrash}
           busy={trashBusy} busyLabel={t('sidebar.trashMoving')}>
-          <p>{t(trashing.provider === 'antigravity' ? 'sidebar.trashAntigravityBody' : trashing.provider === 'claude' ? 'sidebar.trashClaudeBody' : 'sidebar.trashBody', { title: meta[sessionKey(trashing)]?.title?.trim() || trashing.title || t('sidebar.untitled') })}</p>
+          <p>{t(trashing.provider === 'antigravity' ? 'sidebar.trashAntigravityBody' : trashing.provider === 'claude' ? 'sidebar.trashClaudeBody' : 'sidebar.trashBody', { title: trashTitle(trashing) })}</p>
+          {trashedPart && <p>{t(trashedPart.key, { name: trashedPart.name })}</p>}
           {trashError && (
             <InlineError>
               {t('common.failed', { msg: trashError })}

@@ -15,7 +15,10 @@
 //! The pairing secret travels only in the QR; device keys live in `remote.json`
 //! (mode 0600) next to the rest of SeeAgents' data.
 
-use crate::phone_crypto::{self as pc, Envelope, Key};
+use crate::{
+    phone_crypto::{self as pc, Envelope, Key},
+    previews::{self, Previews},
+};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -109,6 +112,8 @@ const FILE_NAME: &str = "remote.json";
 const RELAY_SILENCE: Duration = Duration::from_secs(75);
 /// How often the LAN address is looked at again (network change, boot offline).
 const LAN_CHECK: Duration = Duration::from_secs(30);
+/// The same while there is no address to listen on.
+const LAN_RETRY: Duration = Duration::from_secs(5);
 /// Phone RPCs from the relay running at once.
 const MAX_RELAY_RPCS: usize = 16;
 
@@ -152,6 +157,13 @@ struct SavedDevice {
     /// on (a key from a plain-http LAN page is never good on the internet).
     #[serde(default)]
     via: String,
+    /// This computer's address a `lan` phone last reached it on: the phone keeps its key
+    /// under that origin. Text, so that a bad value never makes the file unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan_ip: Option<String>,
+    /// The port of that address. Missing: noted by an earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan_port: Option<u16>,
 }
 
 /// Which path a phone request came in on.
@@ -207,6 +219,17 @@ impl Saved {
     }
 }
 
+/// The service worker shows a push older than this without its text (`web/public/sw.js`).
+const PUSH_FRESH: chrono::Duration = chrono::Duration::minutes(15);
+/// Bound the retry list even if approvals arrive continuously while offline.
+const MAX_APPROVAL_PUSHES: usize = 256;
+/// relay/src/push.rs allows 3000 bytes for {"n":"…","c":"…"} including the
+/// 32-character nonce, unpadded base64 ciphertext and 16-byte secretbox tag.
+const PUSH_PLAIN_LIMIT: usize = (3000 - r#"{"n":"","c":""}"#.len() - 32) * 3 / 4 - 16;
+/// Leave a margin past the relay's ten-second per-device coalescing window.
+const PUSH_SPACING: Duration = Duration::from_secs(11);
+const MAX_ORDINARY_PUSHES: usize = 3;
+
 /// One event for paired phones (sealed per device before it leaves).
 #[derive(Debug, Clone, Serialize)]
 pub struct PhoneEvent {
@@ -226,6 +249,169 @@ impl PhoneEvent {
     fn for_device(&self, device: &str) -> bool {
         self.device.as_deref().is_none_or(|d| d == device)
     }
+
+    async fn send_to(
+        &self,
+        remote: &Remote,
+        device: &str,
+        kind: &str,
+        tx: &mut (impl futures_util::Sink<tokio_tungstenite::tungstenite::Message> + Unpin),
+    ) -> Result<(), ()> {
+        use futures_util::SinkExt;
+        let Some(key) = remote.device_key_on(device, Via::Relay) else {
+            return Ok(());
+        };
+        let Some((payload, approvals)) = self.relay_payload(
+            device,
+            kind == "push",
+            remote.scope().as_deref(),
+            &crate::settings::current(),
+        ) else {
+            return Ok(());
+        };
+        let env = pc::seal_json(&key, &payload);
+        let frame = json!({ "type": kind, "device": device, "env": env });
+        tokio::time::timeout(Duration::from_secs(10), tx.send(frame.to_string().into()))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if kind == "push"
+            && let Some(batch) = self.data["push"].as_array()
+        {
+            remote.push_sent(device, &approvals, batch);
+        }
+        Ok(())
+    }
+
+    /// The receiver survives disconnects. Recheck each frame, including after
+    /// the event send has yielded and before minting any lock-screen ticket.
+    fn relay_payload(
+        &self,
+        device: &str,
+        push: bool,
+        scope: Option<&HashSet<String>>,
+        settings: &crate::settings::Settings,
+    ) -> Option<(Value, Vec<String>)> {
+        use crate::notices::{Kind, Notice, push_allowed, quiet_now};
+
+        if !self.for_device(device) || (push && !self.push) {
+            return None;
+        }
+        if self.kind == "live"
+            && let Some(scope) = scope
+            && !shared(
+                scope,
+                self.data["provider"].as_str()?,
+                self.data["id"].as_str()?,
+            )
+        {
+            return None;
+        }
+        if self.kind != "notice" {
+            let mut frame = json!({ "ts": Utc::now().timestamp_millis(), "type": self.kind, "data": self.data });
+            if self.kind == "live" {
+                crate::phone_live::protect_frame(&mut frame["data"], settings.privacy);
+            }
+            return Some((frame, Vec::new()));
+        }
+        let in_scope =
+            |n: &Notice| scope.is_none_or(|s| n.key.as_ref().is_some_and(|key| s.contains(key)));
+        let read = |field: &str| -> Vec<Notice> {
+            self.data[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| Notice::deserialize(n).ok())
+                .filter(in_scope)
+                .collect()
+        };
+
+        // Never expand the original push selection (away status and cooldown).
+        let now = Utc::now();
+        let mut wanted = read("push");
+        if quiet_now(settings) {
+            wanted.clear();
+        }
+        wanted.retain(|n| push_allowed(n, &settings.phone_notify));
+        if !wanted.is_empty() {
+            let pending = crate::approvals::pending();
+            wanted.retain(|n| {
+                if n.kind != Kind::Approval {
+                    return now - n.at < PUSH_FRESH;
+                }
+                pending.iter().any(|a| {
+                    Some(&a.id) == n.approval.as_ref()
+                        && n.key.as_deref() == Some(&format!("{}:{}", a.provider, a.session_id))
+                })
+            });
+        }
+        // Compare muted projects before masking their display names.
+        for n in &mut wanted {
+            n.protect_text(settings.privacy);
+        }
+        if !push {
+            // An open phone page lists every notice of a shared session, pushed or not.
+            let mut notices = read("notices");
+            for n in &mut notices {
+                n.protect_text(settings.privacy);
+            }
+            if notices.is_empty() {
+                return None;
+            }
+            return Some((
+                json!({
+                    "ts": now.timestamp_millis(), "type": "notice",
+                    "data": { "notices": notices, "push": wanted },
+                }),
+                Vec::new(),
+            ));
+        }
+        // A request that still waits is current however long ago it was asked.
+        let approvals = wanted.iter().any(|n| n.kind == Kind::Approval);
+        if approvals {
+            wanted.retain(|n| n.kind == Kind::Approval);
+        }
+        let ts = if approvals { now } else { wanted.first()?.at }.timestamp_millis();
+        let mut payload = json!({ "type": "push", "notices": [], "ts": ts });
+        let mut remaining = PUSH_PLAIN_LIMIT - payload.to_string().len();
+        let shown = payload["notices"].as_array_mut()?;
+        let mut ids = Vec::new();
+        for n in wanted {
+            if !approvals && shown.len() == MAX_ORDINARY_PUSHES {
+                break;
+            }
+            let mut item = json!({
+                "kind": n.kind, "key": n.key, "project": n.project, "title": n.title,
+            });
+            let mut bytes = item.to_string().len() + usize::from(!shown.is_empty());
+            if bytes > remaining {
+                if !shown.is_empty() {
+                    break;
+                }
+                // An unusually long project or session name must not block the queue.
+                item = json!({"kind": n.kind, "title": n.title});
+                bytes = item.to_string().len();
+                if bytes > remaining {
+                    return None;
+                }
+            }
+            remaining -= bytes;
+            shown.push(item);
+            if let Some(id) = n.approval {
+                ids.push(id);
+            }
+        }
+        // The worker shows the first notice and a count. Only singles have actions.
+        if shown.len() == 1
+            && let Some(id) = ids.first()
+        {
+            lock_screen_answer(&mut shown[0], id, device);
+            if payload.to_string().len() > PUSH_PLAIN_LIMIT {
+                payload["notices"][0].as_object_mut()?.remove("approval");
+            }
+        }
+        Some((payload, ids))
+    }
 }
 
 type Dispatch = (Router, SocketAddr);
@@ -242,6 +428,8 @@ pub struct Remote {
     board_fixture: Arc<crate::server::BoardAccess>,
     /// Open LAN event streams, counted and per phone.
     lan_streams: Arc<Mutex<LanStreams>>,
+    /// Dev servers opened to paired phones. In memory only.
+    pub(crate) previews: Previews,
 }
 
 /// One open LAN event stream of a phone: its id, the signal that ends it and the
@@ -297,7 +485,18 @@ impl Drop for StreamSlot {
     }
 }
 
+/// Only approvals originally selected for push. A successful write removes one
+/// recipient. Keep the ID until the approval closes to ignore repeat announcements.
+struct ApprovalPush {
+    notice: Value,
+    devices: HashSet<String>,
+}
+
 struct Inner {
+    approval_pushes: VecDeque<ApprovalPush>,
+    ordinary_pushes: HashMap<String, VecDeque<Value>>,
+    // The relay coalesces across reconnects and relay task restarts, too.
+    next_push: HashMap<String, tokio::time::Instant>,
     seen: HashMap<String, DeviceReplay>,
     saved: Saved,
     dispatch: Option<Dispatch>,
@@ -324,6 +523,14 @@ impl Inner {
             .flatten()
         {
             task.abort();
+        }
+    }
+
+    /// Close the LAN listener, and the pairing offer that names its address.
+    fn close_lan(&mut self) {
+        self.lan = None;
+        if self.offer.as_ref().is_some_and(|o| o.via == Via::Lan) {
+            self.offer = None;
         }
     }
 
@@ -516,6 +723,10 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
         ("POST", ["api", "history"]) => true,
         // A fixed read-only snapshot; no caller-supplied subroutes.
         ("GET", ["api", "phone", "board"]) => query.is_none(),
+        // Dev servers the computer opened to phones, and a ticket for one. A phone never
+        // opens a port itself (`/api/previews`).
+        ("GET", ["api", "phone", "previews"]) => query.is_none(),
+        ("POST", ["api", "phone", "previews", "ticket"]) => true,
         // The worktree list of a board folder (checked in `dispatch`); no changes.
         ("GET", ["api", "worktrees"]) => true,
         // The reply as it is written, on the phone's event channel (`phone_live`).
@@ -611,7 +822,10 @@ fn scope_refusal(
     let parts: Vec<&str> = route.split('/').collect();
     let pick = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("");
     let ok = match parts.as_slice() {
-        ["", "api", "history"] | ["", "api", "worktrees"] | ["", "api", "sessions", "new"] => false,
+        ["", "api", "history"] | ["", "api", "worktrees"] => false,
+        ["", "api", "sessions", "new"] => {
+            return Some((403, json!({"error": "local_session_creation"})));
+        }
         ["", "api", "sessions", "send" | "stop"] => {
             shared(scope, pick("provider"), pick("session_id"))
         }
@@ -785,14 +999,53 @@ impl Remote {
     }
 
     #[cfg(test)]
-    fn in_memory() -> Arc<Self> {
+    pub(crate) fn in_memory() -> Arc<Self> {
         Self::build(Saved::fresh(), None, false)
+    }
+
+    /// Pair a phone without the QR (tests of other modules).
+    #[cfg(test)]
+    pub(crate) fn add_phone(&self, id: &str, lan: Option<SocketAddr>) {
+        self.lock().saved.devices.push(SavedDevice {
+            id: id.to_owned(),
+            name: "phone".into(),
+            key: pc::b64(&pc::random_bytes::<32>()),
+            paired_at: Utc::now(),
+            last_seen: None,
+            via: lan.map_or(Via::Relay, |_| Via::Lan).as_str().to_owned(),
+            lan_ip: lan.map(|addr| addr.ip().to_string()),
+            lan_port: lan.map(|addr| addr.port()),
+        });
+    }
+
+    /// The API's address, without what [`attach`](Self::attach) starts.
+    #[cfg(test)]
+    pub(crate) fn set_api(&self, addr: SocketAddr) {
+        self.lock().dispatch = Some((Router::new(), addr));
+    }
+
+    /// A phone request after decryption (tests of other modules).
+    #[cfg(test)]
+    pub(crate) async fn phone_call(
+        &self,
+        device: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (u16, Value) {
+        if !phone_may_call(method, path) {
+            return (403, json!({ "error": "not_allowed" }));
+        }
+        self.dispatch_phone(device, method, path, body, "r1").await
     }
 
     fn build(saved: Saved, file: Option<PathBuf>, storage_failed: bool) -> Arc<Self> {
         let (events, _) = broadcast::channel(64);
         Arc::new(Self {
             inner: Mutex::new(Inner {
+                approval_pushes: VecDeque::new(),
+                ordinary_pushes: HashMap::new(),
+                next_push: HashMap::new(),
                 seen: HashMap::new(),
                 saved,
                 dispatch: None,
@@ -812,6 +1065,7 @@ impl Remote {
             #[cfg(test)]
             board_fixture: Arc::default(),
             lan_streams: Arc::default(),
+            previews: Previews::new(),
         })
     }
 
@@ -961,17 +1215,17 @@ impl Remote {
     }
 
     async fn enable_at(self: &Arc<Self>, revision: u64) -> Result<(), RemoteError> {
-        let (lan_on, needs_listener) = {
+        let ip = {
             let inner = self.lock();
-            (inner.saved.lan_http(), inner.lan.is_none())
+            if inner.saved.lan_http() && inner.lan.is_none() {
+                pick_lan(&inner.saved.devices, None, lan_address(), has_address)
+            } else {
+                None
+            }
         };
-        let lan = if lan_on
-            && needs_listener
-            && let Some(ip) = lan_address()
-        {
-            Some(self.listen(ip).await?)
-        } else {
-            None
+        let lan = match ip {
+            Some(ip) => Some(self.listen(ip).await?),
+            None => None,
         };
         {
             let mut inner = self.lock();
@@ -1011,6 +1265,8 @@ impl Remote {
 
     /// Start (if needed) and make a new pairing QR. Any earlier, unused QR stops working.
     pub async fn start_pairing(self: &Arc<Self>) -> Result<PairingOffer, RemoteError> {
+        // The network may have changed since the last check.
+        self.refresh_lan(lan_address()).await;
         self.enable().await?;
         self.make_offer()
     }
@@ -1116,15 +1372,14 @@ impl Remote {
             self.update_saved(&mut inner, |s| s.lan_http = Some(on))?;
             inner.lan_revision += 1;
             if !on {
-                inner.lan = None;
-                if inner.offer.as_ref().is_some_and(|o| o.via == Via::Lan) {
-                    inner.offer = None;
-                }
+                inner.close_lan();
+                self.previews.close_lan();
             }
             (inner.saved.enabled, inner.lan_revision)
         };
         if on && enabled {
             self.enable_at(revision).await?;
+            previews::refresh(self).await;
         }
         Ok(())
     }
@@ -1135,13 +1390,52 @@ impl Remote {
         inner.closed = true;
         inner.dispatch.take();
         inner.stop_transports();
+        self.previews.close_all();
     }
 
     pub fn disable(&self) -> Result<(), RemoteError> {
         let mut inner = self.lock();
         self.update_saved(&mut inner, |s| s.enabled = false)?;
         inner.stop_transports();
+        self.previews.close_all();
         Ok(())
+    }
+
+    /// Phone access is on, so previews may be served.
+    pub(crate) fn previews_on(&self) -> bool {
+        let inner = self.lock();
+        !inner.closed && inner.saved.enabled
+    }
+
+    pub(crate) fn preview_basis(&self) -> previews::Basis {
+        let inner = self.lock();
+        previews::Basis {
+            enabled: !inner.closed && inner.saved.enabled,
+            phones: inner.saved.devices.len(),
+            lan: inner
+                .lan
+                .as_ref()
+                .filter(|_| inner.active(Via::Lan))
+                .map(|lan| lan.addr.ip()),
+            kept: kept_addresses(&inner.saved.devices, cfg!(target_os = "linux")),
+        }
+    }
+
+    /// Whether a browser of this phone may still be served over `kind`.
+    pub(crate) fn preview_device(&self, device: &str, kind: previews::Kind) -> bool {
+        let inner = self.lock();
+        !inner.closed
+            && inner.saved.enabled
+            && (kind != previews::Kind::Lan || inner.saved.lan_http())
+            && inner.saved.devices.iter().any(|d| d.id == device)
+    }
+
+    /// The ports SeeAgents listens on itself: the API, and the phone listener.
+    pub(crate) fn own_ports(&self) -> Vec<u16> {
+        let inner = self.lock();
+        let api = inner.dispatch.as_ref().map(|(_, addr)| addr.port());
+        let phone = inner.lan.as_ref().map(|lan| lan.addr.port());
+        [Some(LAN_PORT), api, phone].into_iter().flatten().collect()
     }
 
     /// Success is reported only after the key is removed from disk.
@@ -1155,6 +1449,9 @@ impl Remote {
         }
         self.update_saved(&mut inner, |s| s.devices.retain(|d| d.id != id))?;
         inner.seen.remove(id);
+        inner.ordinary_pushes.remove(id);
+        inner.next_push.remove(id);
+        self.previews.drop_device(id);
         crate::phone_live::stop(id);
         self.notify(PhoneEvent {
             kind: "board",
@@ -1205,6 +1502,12 @@ impl Remote {
             }
             let key: Key = pc::random_bytes();
             let id = hex_id("p_");
+            // A LAN offer ends with its listener, so this is the address in the QR.
+            let lan = inner
+                .lan
+                .as_ref()
+                .filter(|_| via == Via::Lan)
+                .map(|lan| lan.addr);
             self.update_saved(&mut inner, |s| {
                 s.devices.push(SavedDevice {
                     id: id.clone(),
@@ -1213,6 +1516,8 @@ impl Remote {
                     paired_at: Utc::now(),
                     last_seen: None,
                     via: via.as_str().to_owned(),
+                    lan_ip: lan.map(|addr| addr.ip().to_string()),
+                    lan_port: lan.map(|addr| addr.port()),
                 })
             })?;
             inner.offer = None;
@@ -1271,14 +1576,23 @@ impl Remote {
             .collect()
     }
 
-    fn touch(&self, device: &str) {
+    /// Note an accepted request, and on the LAN the address it came in on (`lan`).
+    /// Saved once a minute, or when that address changed.
+    fn touch(&self, device: &str, lan: Option<SocketAddr>) {
+        let lan = lan.map(|addr| (addr.ip().to_string(), addr.port()));
         let mut inner = self.lock();
         if let Some(d) = inner.saved.devices.iter_mut().find(|d| d.id == device) {
             let stale = d
                 .last_seen
                 .is_none_or(|t| (Utc::now() - t).num_seconds() > 60);
-            if stale {
+            let moved = lan.as_ref().is_some_and(|(ip, port)| {
+                d.lan_ip.as_ref() != Some(ip) || d.lan_port != Some(*port)
+            });
+            if stale || moved {
                 d.last_seen = Some(Utc::now());
+                if let Some((ip, port)) = lan {
+                    (d.lan_ip, d.lan_port) = (Some(ip), Some(port));
+                }
                 if let Some(file) = &self.file {
                     let _ = Self::write_file(file, &inner.saved);
                 }
@@ -1440,6 +1754,18 @@ impl Remote {
         env: &Envelope,
         via: Via,
     ) -> Result<Envelope, StatusCode> {
+        self.handle_rpc_at(device, env, via, None).await
+    }
+
+    /// [`handle_rpc`](Self::handle_rpc) for a request that came in on the LAN address
+    /// `lan`.
+    async fn handle_rpc_at(
+        self: &Arc<Self>,
+        device: &str,
+        env: &Envelope,
+        via: Via,
+        lan: Option<SocketAddr>,
+    ) -> Result<Envelope, StatusCode> {
         let remote = Arc::clone(self);
         let device_id = device.to_owned();
         let env = env.clone();
@@ -1465,7 +1791,7 @@ impl Remote {
                 &req.rid,
                 (allowed && req.method != "GET").then_some(req.ts),
             )?;
-            remote.touch(&device_id);
+            remote.touch(&device_id, lan);
             Ok((key, req, Some(allowed)))
         })
         .await
@@ -1500,7 +1826,7 @@ impl Remote {
         device: &str,
         method: &str,
         path: &str,
-        body: Value,
+        mut body: Value,
         rid: &str,
     ) -> (u16, Value) {
         let Some(scope) = self.scope() else {
@@ -1511,6 +1837,16 @@ impl Remote {
         if let Some(refused) = scope_refusal(&scope, method, path, &body) {
             return refused;
         }
+        if split_query(path).0 == "/api/sessions/send" {
+            if body["fork"] == true
+                || !body["resume_at"].is_null()
+                || (!body["resume_id"].is_null() && body["resume_id"] != body["session_id"])
+            {
+                return (403, json!({"error": "local_session_creation"}));
+            }
+            // verified_resume must also reject a recording that resolves to another ID.
+            body["resume_id"] = body["session_id"].clone();
+        }
         let (status, mut value) = self
             .dispatch_phone_all(device, method, path, body, rid)
             .await;
@@ -1520,8 +1856,8 @@ impl Remote {
         (status, value)
     }
 
-    /// Routes answered here rather than by the API router: the live feed watch and
-    /// lock-screen answers. Everything else goes to [`Self::dispatch`].
+    /// Routes answered here rather than by the API router: the live feed watch, previews
+    /// and lock-screen answers. Everything else goes to [`Self::dispatch`].
     async fn dispatch_phone_all(
         &self,
         device: &str,
@@ -1545,6 +1881,22 @@ impl Remote {
                     "approvals": if approval_status == 200 { approvals } else { Value::Null }
                 }),
             );
+        }
+        if method == "GET" && route == "/api/phone/previews" {
+            return (200, json!({ "previews": self.previews.views() }));
+        }
+        if method == "POST" && route == "/api/phone/previews/ticket" {
+            let Some(port) = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+                return (400, json!({ "error": "bad_request" }));
+            };
+            return match self.previews.ticket(device, port) {
+                Ok((ticket, preview)) => {
+                    let mut out = json!(preview);
+                    out["ticket"] = json!(ticket);
+                    (200, out)
+                }
+                Err(e) => (e.status().as_u16(), json!({ "error": e.code() })),
+            };
         }
         if method == "GET"
             && let ["", "api", "sessions", provider, id, "live"] = parts.as_slice()
@@ -1786,6 +2138,11 @@ impl Remote {
         };
         let value = serde_json::from_slice::<Value>(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        if route == "/api/board" && status == 200 {
+            let mut value = value;
+            crate::desktop::mark_unlisted(&mut value, self.scope().as_deref());
+            return (status, value);
+        }
         if route == "/api/settings" && status == 200 {
             // Unknown desktop settings can contain credentials. The phone fills its
             // defaults for fields that do not apply to its UI.
@@ -1795,6 +2152,7 @@ impl Remote {
                 "theme",
                 "clock",
                 "defaultView",
+                "sendKey",
                 "providers",
                 "layout",
                 "notifications",
@@ -1844,7 +2202,107 @@ impl Remote {
 
     /// Tell paired phones something changed.
     pub fn notify(&self, event: PhoneEvent) {
+        // Live frames can evict a notice from the broadcast ring while offline.
+        if event.push
+            && let Some(list) = event.data["push"].as_array()
+        {
+            let mut inner = self.lock();
+            let devices: HashSet<_> = inner
+                .saved
+                .devices
+                .iter()
+                .filter(|d| d.via == Via::Relay.as_str() && event.for_device(&d.id))
+                .map(|d| d.id.clone())
+                .collect();
+            // A list has its newest first, as the queue does: the phone shows the first.
+            for notice in list.iter().rev().filter(|n| n["kind"] != "approval") {
+                for device in &devices {
+                    let recent = inner.ordinary_pushes.entry(device.clone()).or_default();
+                    recent.push_front(notice.clone());
+                    recent.truncate(MAX_ORDINARY_PUSHES);
+                }
+            }
+            for notice in list.iter().filter(|n| n["kind"] == "approval") {
+                if inner
+                    .approval_pushes
+                    .iter()
+                    .any(|p| p.notice["approval"] == notice["approval"])
+                {
+                    continue;
+                }
+                if inner.approval_pushes.len() >= MAX_APPROVAL_PUSHES {
+                    inner.approval_pushes.pop_front();
+                }
+                inner.approval_pushes.push_back(ApprovalPush {
+                    notice: notice.clone(),
+                    devices: devices.clone(),
+                });
+            }
+        }
         let _ = self.events.send(event);
+    }
+
+    fn ready_phones(&self) -> Vec<String> {
+        let mut inner = self.lock();
+        let now = tokio::time::Instant::now();
+        inner.next_push.retain(|_, at| *at > now);
+        inner.approval_pushes.retain(|p| {
+            p.notice["approval"]
+                .as_str()
+                .is_some_and(crate::approvals::is_pending)
+        });
+        inner
+            .saved
+            .devices
+            .iter()
+            .filter(|d| !inner.next_push.contains_key(&d.id))
+            .filter(|d| {
+                inner.ordinary_pushes.contains_key(&d.id)
+                    || inner
+                        .approval_pushes
+                        .iter()
+                        .any(|p| p.devices.contains(&d.id))
+            })
+            .map(|d| d.id.clone())
+            .collect()
+    }
+
+    // Take the snapshot after the activity check and any writes to other phones.
+    fn pending_pushes(&self, device: &str) -> Vec<Value> {
+        let inner = self.lock();
+        inner
+            .approval_pushes
+            .iter()
+            .filter(|p| p.devices.contains(device))
+            .map(|p| &p.notice)
+            .chain(inner.ordinary_pushes.get(device).into_iter().flatten())
+            .cloned()
+            .collect()
+    }
+
+    fn push_sent(&self, device: &str, approvals: &[String], batch: &[Value]) {
+        let mut inner = self.lock();
+        if approvals.is_empty() {
+            // New notices may have arrived while writing this ordinary batch.
+            if let Some(recent) = inner.ordinary_pushes.get_mut(device) {
+                recent.retain(|n| !batch.contains(n));
+                if recent.is_empty() {
+                    inner.ordinary_pushes.remove(device);
+                }
+            }
+        } else {
+            for p in &mut inner.approval_pushes {
+                if approvals.iter().any(|id| p.notice["approval"] == *id) {
+                    p.devices.remove(device);
+                }
+            }
+        }
+        if inner.saved.devices.iter().any(|d| d.id == device) {
+            inner.next_push.insert(
+                device.to_owned(),
+                tokio::time::Instant::now() + PUSH_SPACING,
+            );
+        }
     }
 
     /// Watch the board and approvals; tell phones when something changes, and wake
@@ -1873,6 +2331,11 @@ impl Remote {
                         let Some(me) = weak.upgrade() else { return };
                         let ip = tokio::task::spawn_blocking(lan_address).await.ok().flatten();
                         me.refresh_lan(ip).await;
+                        previews::refresh(&me).await;
+                        if me.awaits_lan() || me.previews.awaits_address() {
+                            // Wi-Fi is often back within seconds (waking up, say).
+                            lan_check.reset_after(LAN_RETRY);
+                        }
                         continue;
                     }
                 };
@@ -1946,39 +2409,58 @@ impl Remote {
         )));
     }
 
-    /// Follow this computer's LAN address: listen on `ip` when there is no listener
-    /// yet (started offline) or the address changed (new network, DHCP). Without an
-    /// address the current listener stays (the same address usually comes back).
-    async fn refresh_lan(self: &Arc<Self>, ip: Option<IpAddr>) {
-        let Some(ip) = ip else { return };
-        let revision = {
-            let inner = self.lock();
+    /// Listen on the address [`pick_lan`] names; `route` is the default route's. Once the
+    /// address in use is gone (new network, DHCP), its listener closes in any case.
+    async fn refresh_lan(self: &Arc<Self>, route: Option<IpAddr>) {
+        let (revision, before, ip) = {
+            let mut inner = self.lock();
             if inner.closed || !inner.saved.enabled || !inner.saved.lan_http() {
                 return;
             }
-            if inner.lan.as_ref().is_some_and(|lan| lan.addr.ip() == ip) {
+            let current = inner.lan.as_ref().map(|lan| lan.addr.ip());
+            let ip = pick_lan(&inner.saved.devices, current, route, has_address);
+            if ip == current {
                 return;
             }
-            inner.lan_revision
+            if current.is_some_and(|ip| !has_address(ip)) {
+                inner.close_lan();
+            }
+            let before = inner.lan.as_ref().map(|lan| lan.addr);
+            (inner.lan_revision, before, ip)
         };
+        let Some(ip) = ip else { return };
+        // An address still in use stays open until the new listener is there.
         let Ok(lan) = self.listen(ip).await else {
             return;
         };
-        let old = {
+        {
             let mut inner = self.lock();
+            let current = inner.lan.as_ref().map(|lan| lan.addr);
             if inner.closed
                 || revision != inner.lan_revision
                 || !inner.saved.enabled
                 || !inner.saved.lan_http()
+                || current != before
+                // A phone may have paired on the old address meanwhile.
+                || pick_lan(
+                    &inner.saved.devices,
+                    current.map(|addr| addr.ip()),
+                    route,
+                    has_address,
+                ) != Some(ip)
             {
                 return;
             }
-            inner.lan.replace(lan)
-        };
-        tracing::info!(
-            moved = old.is_some(),
-            "phone listener follows the LAN address"
-        );
+            inner.close_lan();
+            inner.lan = Some(lan);
+        }
+        tracing::info!("phone listener moved to another LAN address");
+    }
+
+    /// Phone access on the local network is on, but there is no address to listen on.
+    fn awaits_lan(&self) -> bool {
+        let inner = self.lock();
+        inner.saved.enabled && inner.saved.lan_http() && inner.lan.is_none()
     }
 
     fn set_relay_connected(&self, up: bool) {
@@ -1986,12 +2468,9 @@ impl Remote {
     }
 
     async fn listen(self: &Arc<Self>, ip: IpAddr) -> Result<Lan, RemoteError> {
-        let listener = match TcpListener::bind((ip, LAN_PORT)).await {
-            Ok(l) => l,
-            Err(_) => TcpListener::bind((ip, 0))
-                .await
-                .map_err(|_| RemoteError::Bind)?,
-        };
+        let listener = bind_app(|port| TcpListener::bind((ip, port)))
+            .await
+            .map_err(|_| RemoteError::Bind)?;
         let addr = listener.local_addr().map_err(|_| RemoteError::Bind)?;
         let web = self.web_dist.get().cloned().flatten();
         let (lifetime, closed) = tokio::sync::watch::channel(());
@@ -2017,7 +2496,7 @@ impl Remote {
                 tracing::warn!(kind = ?error.kind(), "phone listener ended with an error");
             }
         });
-        tracing::info!(address = %addr, "phone listener started on the local network");
+        tracing::info!("phone listener started on the local network");
         Ok(Lan {
             addr,
             shutdown: Some(tx),
@@ -2039,6 +2518,41 @@ impl Drop for Remote {
             }
         }
     }
+}
+
+/// The phone listener: [`LAN_PORT`], or a free port. Never one of the previews: the phone
+/// keeps its key for this address, and a page of a dev server could be served there later.
+async fn bind_app<F>(mut bind: impl FnMut(u16) -> F) -> std::io::Result<TcpListener>
+where
+    F: Future<Output = std::io::Result<TcpListener>>,
+{
+    if let Ok(listener) = bind(LAN_PORT).await {
+        return Ok(listener);
+    }
+    // Held meanwhile, so that the system does not offer the same port again.
+    let mut held = Vec::new();
+    for _ in previews::PORTS {
+        let listener = bind(0).await?;
+        if !previews::PORTS.contains(&listener.local_addr()?.port()) {
+            return Ok(listener);
+        }
+        held.push(listener);
+    }
+    Err(std::io::ErrorKind::AddrInUse.into())
+}
+
+/// Where paired phones keep their key: no preview listens there. An earlier version did
+/// not note the port. It was [`LAN_PORT`] or one the system gave out, which only
+/// where that range is `wide` (Linux) can be a port of the previews.
+fn kept_addresses(devices: &[SavedDevice], wide: bool) -> Vec<previews::Kept> {
+    devices
+        .iter()
+        .filter(|d| d.via == Via::Lan.as_str() && (d.lan_port.is_some() || wide))
+        .map(|d| previews::Kept {
+            ip: d.lan_ip.as_deref().and_then(|ip| ip.parse().ok()),
+            port: d.lan_port,
+        })
+        .collect()
 }
 
 fn urlencode(s: &str) -> String {
@@ -2093,16 +2607,41 @@ pub(crate) async fn board_cwd(provider: &str, id: &str) -> Option<String> {
 // ── relay client ──
 
 async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secret: String) {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let ws_url = format!(
         "{}/v1/desktop/{desktop_id}",
         url.replacen("https://", "wss://", 1)
             .replacen("http://", "ws://", 1)
     );
+    relay_loop_with(remote, url, crate::notices::user_away, || async {
+        let mut request = ws_url.as_str().into_client_request().ok()?;
+        let auth = HeaderValue::from_str(&format!("Bearer {secret}")).ok()?;
+        request.headers_mut().insert(header::AUTHORIZATION, auth);
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        .ok()?
+        .ok()
+        .map(|(ws, _)| ws)
+    })
+    .await;
+}
+
+async fn relay_loop_with<S, F>(
+    remote: Weak<Remote>,
+    url: String,
+    user_away: impl AsyncFn() -> bool,
+    connect: impl Fn() -> F,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Future<Output = Option<tokio_tungstenite::WebSocketStream<S>>>,
+{
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
     let mut backoff = 2u64;
-    // Subscribed once: what happens while the relay is unreachable (an approval
-    // request's push, say) is sent after reconnecting instead of being lost.
+    // Keep recent page events across reconnects. Pushes have their own queues.
     let Some(me) = remote.upgrade() else { return };
     let mut events = me.events.subscribe();
     drop(me);
@@ -2116,22 +2655,7 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
         if remote.strong_count() == 0 {
             return;
         }
-        let request = ws_url.as_str().into_client_request().map(|mut r| {
-            if let Ok(v) = HeaderValue::from_str(&format!("Bearer {secret}")) {
-                r.headers_mut().insert(header::AUTHORIZATION, v);
-            }
-            r
-        });
-        let connected = match request {
-            Ok(r) => {
-                tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(r))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-            }
-            Err(_) => None,
-        };
-        let Some((ws, _)) = connected else {
+        let Some(ws) = connect().await else {
             tokio::time::sleep(Duration::from_secs(backoff)).await;
             backoff = (backoff * 2).min(60);
             continue;
@@ -2168,7 +2692,28 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
         }
         // Do not allow an unresponsive peer or a slow local API request to
         // starve event delivery and heartbeats indefinitely.
-        loop {
+        let mut check_pushes = true;
+        'connected: while announced.is_some() {
+            if check_pushes {
+                check_pushes = false;
+                let Some(me) = remote.upgrade() else { return };
+                let phones = me.ready_phones();
+                if !phones.is_empty()
+                    && (crate::settings::current().phone_notify.when_active || user_away().await)
+                {
+                    for device in phones {
+                        let event = PhoneEvent {
+                            kind: "notice",
+                            push: true,
+                            device: None,
+                            data: json!({"push":me.pending_pushes(&device)}),
+                        };
+                        if event.send_to(&me, &device, "push", &mut tx).await.is_err() {
+                            break 'connected;
+                        }
+                    }
+                }
+            }
             let reply = tokio::select! {
                 frame = rx.next() => {
                     let Some(Ok(frame)) = frame else { break };
@@ -2202,6 +2747,7 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                     reply
                 }
                 event = events.recv() => {
+                    check_pushes = event.as_ref().map_or(true, |event| event.push);
                     let event = match event {
                         Ok(event) => event,
                         // Events were missed (a burst, or a long time offline). Keep
@@ -2217,35 +2763,9 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                         Err(broadcast::error::RecvError::Closed) => return,
                     };
                     let Some(me) = remote.upgrade() else { return };
-                    let devices = me.devices_on(Via::Relay);
-                    drop(me);
-                    let mut broken = false;
-                    for (device, key) in devices {
-                        if !event.for_device(&device) {
-                            continue;
-                        }
-                        let env = pc::seal_json(&key, &json!({ "ts": Utc::now().timestamp_millis(), "type": event.kind, "data": event.data }));
-                        let frame = json!({ "type": "event", "device": device, "env": env });
-                        if !matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(frame.to_string().into()))).await, Ok(Ok(()))) { broken = true; break; }
-                        if event.push {
-                            // What the notification says, sealed for this phone only.
-                            let shown: Vec<Value> = event.data["push"]
-                                .as_array()
-                                .map(|l| l.iter().take(3).map(|n| json!({
-                                    "kind": n["kind"], "key": n["key"], "project": n["project"], "title": n["title"],
-                                })).collect())
-                                .unwrap_or_default();
-                            let mut shown = shown;
-                            // Allow / Deny on the lock screen for a safe request (`phone_act`).
-                            if shown.len() == 1 && let Some(first) = shown.first_mut() {
-                                lock_screen_answer(first, &event.data["push"][0], &device);
-                            }
-                            let env = pc::seal_json(&key, &json!({ "type": "push", "notices": shown, "ts": Utc::now().timestamp_millis() }));
-                            let push = json!({ "type": "push", "device": device, "env": env });
-                            if !matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(push.to_string().into()))).await, Ok(Ok(()))) { broken = true; break; }
-                        }
+                    for (device, _) in me.devices_on(Via::Relay) {
+                        if event.send_to(&me, &device, "event", &mut tx).await.is_err() { break 'connected; }
                     }
-                    if broken { break; }
                     continue;
                 }
                 _ = ping.tick() => {
@@ -2258,7 +2778,9 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                 }
                 // Fires at once after connecting, then every 3 s.
                 _ = check_devices.tick() => {
+                    let now = tokio::time::Instant::now();
                     let Some(me) = remote.upgrade() else { return };
+                    check_pushes = me.lock().next_push.values().any(|at| *at <= now);
                     let ids = me.relay_devices();
                     drop(me);
                     if announced.as_ref() != Some(&ids) {
@@ -2307,10 +2829,7 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
 
 /// Add a one-time Allow / Deny ticket to a pushed approval notice, when that request
 /// is still waiting and safe to answer without opening the app.
-fn lock_screen_answer(shown: &mut Value, notice: &Value, device: &str) {
-    let Some(id) = notice.get("approval").and_then(Value::as_str) else {
-        return;
-    };
+fn lock_screen_answer(shown: &mut Value, id: &str, device: &str) {
     let pending = crate::approvals::pending();
     let Some(a) = pending.iter().find(|a| a.id == id) else {
         return;
@@ -2441,9 +2960,53 @@ pub fn lan_address() -> Option<IpAddr> {
             ("2001:db8::1".parse::<Ipv6Addr>().ok()?, 9).into(), // documentation prefix
         )
     };
-    v4.into_iter()
-        .chain(v6())
-        .find(|ip| peer_allowed(*ip) && !ip.is_loopback() && !ip.is_unspecified())
+    v4.into_iter().chain(v6()).find(|ip| lan_allowed(*ip))
+}
+
+/// May the phone listener open on this address? Private, and never loopback.
+fn lan_allowed(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    peer_allowed(ip) && !ip.is_loopback() && !ip.is_unspecified()
+}
+
+/// The address for the phone listener. A phone keeps its key under the address it paired
+/// on and cannot follow to another one, so: the one in use (`current`) while a phone uses
+/// it, else that of the phone seen last, else the one in use, else the default route's
+/// (`route`). Only addresses this computer `has` now.
+fn pick_lan(
+    devices: &[SavedDevice],
+    current: Option<IpAddr>,
+    route: Option<IpAddr>,
+    has: impl Fn(IpAddr) -> bool,
+) -> Option<IpAddr> {
+    let current = current.filter(|ip| has(*ip));
+    // From a file: held to the same rule as the default route's (tests use loopback).
+    let mut phones: Vec<(DateTime<Utc>, IpAddr)> = devices
+        .iter()
+        .filter(|d| d.via == Via::Lan.as_str())
+        .filter_map(|d| {
+            let ip: IpAddr = d.lan_ip.as_deref()?.parse().ok()?;
+            let allowed = lan_allowed(ip) || (cfg!(test) && ip.is_loopback());
+            allowed.then_some((d.last_seen.unwrap_or(d.paired_at), ip))
+        })
+        .collect();
+    if current.is_some_and(|ip| phones.iter().any(|(_, used)| *used == ip)) {
+        return current;
+    }
+    phones.sort_by_key(|(seen, _)| std::cmp::Reverse(*seen));
+    phones
+        .into_iter()
+        .map(|(_, ip)| ip)
+        .find(|ip| has(*ip))
+        .or(current)
+        .or(route)
+}
+
+/// Whether `ip` is still an address of this computer. Any other failure to bind (no
+/// free port or file left) does not say that it is gone.
+fn has_address(ip: IpAddr) -> bool {
+    !matches!(std::net::UdpSocket::bind((ip, 0)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable)
 }
 
 /// Why the phone listener refused a request (testable without sockets).
@@ -2617,7 +3180,10 @@ async fn lan_rpc(State(state): State<LanState>, body: Bytes) -> Response {
         )
             .into_response();
     };
-    match remote.handle_rpc(&req.device, &req.env, Via::Lan).await {
+    match remote
+        .handle_rpc_at(&req.device, &req.env, Via::Lan, Some(state.advertised))
+        .await
+    {
         Ok(env) => Json(json!({ "env": env })).into_response(),
         Err(status) => (status, Json(json!({ "error": "unauthorized" }))).into_response(),
     }
@@ -2683,16 +3249,17 @@ async fn lan_events(
                         Ok(event) if !event.for_device(&device) => continue,
                         Ok(event) => {
                             // A phone removed on the computer stops hearing anything at once.
-                            let still_paired = weak
-                                .upgrade()
-                                .is_some_and(|r| r.device_key_on(&device, Via::Lan).is_some());
-                            if !still_paired {
-                                return None;
-                            }
-                            let env = pc::seal_json(
-                                &key,
-                                &json!({ "ts": Utc::now().timestamp_millis(), "type": event.kind, "data": event.data }),
-                            );
+                            let remote = weak.upgrade()?;
+                            remote.device_key_on(&device, Via::Lan)?;
+                            let Some((payload, _)) = event.relay_payload(
+                                &device,
+                                false,
+                                remote.scope().as_deref(),
+                                &crate::settings::current(),
+                            ) else {
+                                continue;
+                            };
+                            let env = pc::seal_json(&key, &payload);
                             let data = serde_json::to_string(&env).unwrap_or_default();
                             return Some((
                                 Ok::<Event, Infallible>(Event::default().data(data)),
@@ -2820,6 +3387,8 @@ mod tests {
         for (m, p) in [
             ("GET", "/api/board"),
             ("GET", "/api/phone/board"),
+            ("GET", "/api/phone/previews"),
+            ("POST", "/api/phone/previews/ticket"),
             ("GET", "/api/dashboard"),
             ("GET", "/api/sessions/claude/abc-1/events"),
             ("GET", "/api/sessions/codex/abc/subagents/a_1"),
@@ -2854,6 +3423,15 @@ mod tests {
         }
         for (m, p) in [
             ("POST", "/api/phone/board"),
+            // A phone never opens, ends or prolongs a dev server.
+            ("GET", "/api/previews"),
+            ("POST", "/api/previews"),
+            ("DELETE", "/api/previews/4801"),
+            ("POST", "/api/phone/previews"),
+            ("DELETE", "/api/phone/previews/4801"),
+            ("GET", "/api/phone/previews?port=4801"),
+            ("GET", "/api/phone/previews/ticket"),
+            ("POST", "/api/phone/previews/ticket?port=4801"),
             ("GET", "/api/phone/board?path=/api/settings"),
             ("POST", "/api/sessions/shell"),
             ("POST", "/api/sessions/trash"),
@@ -2866,6 +3444,7 @@ mod tests {
             ("GET", "/api/sessions/claude/../x/events"),
             ("GET", "/api/sessions/claude/a b/events"),
             ("GET", "/api/sessions/gemini/x/diff"),
+            ("GET", "/api/sessions/codex/x/image?path=out.png"),
             ("GET", "/m/api/board"),
             ("GET", "api/board"),
             ("POST", "/api/approvals/request"),
@@ -2886,6 +3465,7 @@ mod tests {
             ("POST", "/api/sessions/claude/abc/git/commit"),
             ("POST", "/api/sessions/claude/abc/git/push"),
             ("POST", "/api/sessions/claude/abc/terminal"),
+            ("POST", "/api/sessions/claude/abc/native-terminal"),
             ("POST", "/api/terminal/ticket"),
             ("DELETE", "/api/terminal/term-1"),
             ("POST", "/api/attachments?x=1"),
@@ -2894,11 +3474,13 @@ mod tests {
             ("PUT", "/api/sessions/claude/abc/permission-mode"),
             ("POST", "/api/sessions/gemini/abc/permission-mode"),
             ("POST", "/api/permission-modes"),
+            ("GET", "/api/sessions/claude/abc/login"),
             ("POST", "/api/worktrees"),
             ("POST", "/api/worktrees/remove"),
             ("POST", "/api/worktrees/prune"),
             ("POST", "/api/worktrees/setup"),
             ("GET", "/api/worktrees/setup/abc"),
+            ("GET", "/api/worktrees/pending/abc"),
             ("POST", "/api/sessions/claude/abc/live"),
             ("GET", "/api/sessions/gemini/abc/live"),
             ("GET", "/api/sessions/claude/a b/live"),
@@ -3146,7 +3728,8 @@ mod tests {
             )
             .route(
                 "/api/sessions/send",
-                post(move || {
+                post(move |Json(body): Json<Value>| {
+                    assert_eq!(body["resume_id"], "abc");
                     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     async { Json(json!({ "ok": true })) }
                 }),
@@ -3206,6 +3789,27 @@ mod tests {
             call("s2", "POST", "/api/sessions/stop", to("xyz")).await["status"],
             403
         );
+        for (rid, path) in [
+            ("handoff", "/api/sessions/handoff"),
+            ("rewind", "/api/sessions/claude/abc/rewind"),
+            ("fork", "/api/sessions/claude/abc/fork"),
+        ] {
+            assert_eq!(call(rid, "POST", path, to("abc")).await["status"], 403);
+        }
+        for (rid, extra) in [
+            ("resume", json!({"resume_id": "xyz"})),
+            ("branch", json!({"fork": true})),
+            ("at", json!({"fork": true, "resume_at": "turn"})),
+            ("point", json!({"resume_at": "turn"})),
+        ] {
+            let mut body = to("abc");
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let reply = call(rid, "POST", "/api/sessions/send", body).await;
+            assert_eq!(reply["status"], 403, "{rid}");
+            assert_eq!(reply["body"]["error"], "local_session_creation");
+        }
         assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(
             call("s3", "POST", "/api/sessions/send", to("abc")).await["status"],
@@ -3667,6 +4271,8 @@ mod tests {
             paired_at: Utc::now(),
             last_seen: None,
             via: "lan".into(),
+            lan_ip: None,
+            lan_port: None,
         });
         std::fs::write(dir.join(FILE_NAME), serde_json::to_vec(&old).unwrap()).unwrap();
         assert!(Remote::new(&dir).status().lan_http);
@@ -3689,6 +4295,438 @@ mod tests {
             !remote.status().enabled && remote.lock().lan.is_none(),
             "no plain-http listener was opened"
         );
+    }
+
+    #[test]
+    fn retained_text_uses_delivery_privacy() {
+        let raw = "person@example.org sk-abcdefghijklmnop";
+        let list = json!([{"seq": 1, "at": Utc::now(), "kind": "failed",
+            "key": "codex:fixture", "title": raw, "project": raw}]);
+        let notice = PhoneEvent {
+            kind: "notice",
+            data: json!({"notices": list, "push": list}),
+            push: true,
+            device: None,
+        };
+        let live = PhoneEvent {
+            kind: "live",
+            data: json!({"id":"fixture", "provider":"codex", "snap":{
+                "user":{"text":raw}, "text":raw, "suggestion":raw,
+                "running_tools":[{"name":raw, "message":raw}],
+                "approvals":[{"id":"a", "tool":raw, "detail":raw, "project":raw,
+                    "questions":[{"question":raw, "header":raw, "multiSelect":false, "other":false, "options":[{"label":raw,"description":raw}]}]}]
+            }}),
+            push: false,
+            device: None,
+        };
+        let mut settings = crate::settings::Settings::default();
+        for (redact, mask, expected) in [
+            (false, false, raw),
+            (true, false, "[REDACTED] [REDACTED]"),
+            (false, true, "[REDACTED] sk-abcdefghijklmnop"),
+        ] {
+            settings.privacy.redact_secrets = redact;
+            settings.privacy.mask = mask;
+            let (page, _) = notice.relay_payload("p", false, None, &settings).unwrap();
+            let (push, _) = notice.relay_payload("p", true, None, &settings).unwrap();
+            for n in [
+                &page["data"]["notices"][0],
+                &page["data"]["push"][0],
+                &push["notices"][0],
+            ] {
+                assert_eq!(n["title"], expected);
+                assert_eq!(n["project"], expected);
+                assert_eq!(n["key"], "codex:fixture");
+            }
+            let (frame, _) = live.relay_payload("p", false, None, &settings).unwrap();
+            let snap = &frame["data"]["snap"];
+            assert_eq!(snap["text"], expected);
+            assert_eq!(snap["approvals"][0]["id"], "a");
+            if redact || mask {
+                assert!(!snap.to_string().contains("person@"));
+            }
+        }
+    }
+
+    fn waiting_approval(session_id: &str) -> String {
+        crate::approvals::open_owned(
+            crate::approvals::Ask {
+                // Not Codex: a test of its shared server ends every Codex request at once.
+                provider: "antigravity",
+                session_id,
+                tool: "Read",
+                detail: None,
+                input: &Value::Null,
+                questions: None,
+                allow_always: false,
+                cwd: None,
+            },
+            Box::new(|_| Box::pin(async { true })),
+        )
+    }
+
+    #[tokio::test]
+    async fn retained_relay_events_respect_current_scope_and_preferences() {
+        let remote = Remote::in_memory();
+        let mut events = remote.events.subscribe();
+        let device = "fixture".to_owned();
+        // Only the still-pending approval should survive the disconnection.
+        let approval = waiting_approval("waiting");
+        let at = Utc::now() - chrono::Duration::minutes(2);
+        let notices = json!([
+            {"seq":1, "at":at, "kind":"failed", "key":"codex:removed", "title":"fixture"},
+            {"seq":2, "at":at, "kind":"done", "key":"antigravity:waiting", "title":"fixture"},
+            {"seq":3, "at":at, "kind":"approval", "key":"antigravity:waiting", "approval":"answered", "title":"fixture"},
+            {"seq":4, "at":at, "kind":"approval", "key":"antigravity:waiting", "project":"muted", "approval":approval, "title":"fixture"}
+        ]);
+        remote.notify(PhoneEvent {
+            kind: "live",
+            data: json!({"provider":"codex","id":"removed"}),
+            push: false,
+            device: Some(device.clone()),
+        });
+        remote.notify(PhoneEvent {
+            kind: "notice",
+            data: json!({ "notices": notices, "push": notices }),
+            push: true,
+            device: None,
+        });
+        remote.set_scope(Some(HashSet::from(["antigravity:waiting".into()])));
+        let prefs = crate::settings::Settings::default();
+        let payload = |event: &PhoneEvent, push, settings: &crate::settings::Settings| {
+            event
+                .relay_payload(&device, push, remote.scope().as_deref(), settings)
+                .map(|(payload, _)| payload)
+        };
+        let live = events.recv().await.unwrap();
+        let notice = events.recv().await.unwrap();
+        let event = payload(&notice, false, &prefs).unwrap();
+        // The open page lists all notices of a shared session, and none of another.
+        let listed = event["data"]["notices"].as_array().unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().all(|n| n["key"] == "antigravity:waiting"));
+        let list = event["data"]["push"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["approval"], approval);
+        let push = payload(&notice, true, &prefs).unwrap();
+        // Still waiting, so current.
+        assert!(push["ts"].as_i64().unwrap() > at.timestamp_millis());
+        assert_eq!(push["notices"].as_array().unwrap().len(), 1);
+        assert_eq!(push["notices"][0]["kind"], "approval");
+
+        assert!(payload(&live, false, &prefs).is_none());
+        let mut muted = prefs.clone();
+        muted.phone_notify.muted_projects.push("Muted".into());
+        assert!(payload(&notice, true, &muted).is_none());
+        let mut quiet = prefs.clone();
+        let hours = &mut quiet.notifications.quiet_hours;
+        hours.enabled = true;
+        let now = chrono::Local::now();
+        hours.start = (now - chrono::Duration::hours(1))
+            .format("%H:%M")
+            .to_string();
+        hours.end = (now + chrono::Duration::hours(1))
+            .format("%H:%M")
+            .to_string();
+        assert!(payload(&notice, true, &quiet).is_none());
+        let event = payload(&notice, false, &quiet).unwrap();
+        assert_eq!(event["data"]["notices"].as_array().unwrap().len(), 3);
+        assert!(event["data"]["push"].as_array().unwrap().is_empty());
+        crate::approvals::close_owned(&approval);
+        assert!(payload(&notice, true, &prefs).is_none());
+
+        // What happened keeps its time, and is not pushed once the phone would hide it.
+        let failed = |minutes| {
+            let at = Utc::now() - chrono::Duration::minutes(minutes);
+            let list = json!([{"seq":5, "at":at, "kind":"failed", "key":"antigravity:waiting", "title":"fixture"}]);
+            let event = PhoneEvent {
+                kind: "notice",
+                data: json!({ "notices": list, "push": list }),
+                push: true,
+                device: None,
+            };
+            (at, event)
+        };
+        let (at, event) = failed(10);
+        let push = payload(&event, true, &prefs).unwrap();
+        assert_eq!(push["ts"], at.timestamp_millis());
+        assert!(payload(&failed(20).1, true, &prefs).is_none());
+        remote.set_scope(Some(HashSet::new()));
+        assert!(payload(&event, false, &prefs).is_none());
+    }
+
+    fn test_relay(
+        remote: &Arc<Remote>,
+        away: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (
+        JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>>,
+    ) {
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(relay_loop_with(
+            Arc::downgrade(remote),
+            "https://relay.example".into(),
+            async move || away.load(std::sync::atomic::Ordering::Relaxed),
+            move || {
+                let tx = tx.clone();
+                async move {
+                    // Less than one push: dropping the reader fails the next write.
+                    let (client, server) = tokio::io::duplex(64);
+                    tx.send(WebSocketStream::from_raw_socket(server, Role::Server, None).await)
+                        .await
+                        .ok()?;
+                    Some(WebSocketStream::from_raw_socket(client, Role::Client, None).await)
+                }
+            },
+        ));
+        (task, rx)
+    }
+
+    #[test]
+    fn the_newest_of_several_notices_stays_first() {
+        let remote = Remote::in_memory();
+        let (device, _) = pair(&remote, &offer_secret(&remote));
+        let notify = |titles: &[&str]| {
+            let list: Vec<_> = titles
+                .iter()
+                .map(|t| json!({"kind":"failed", "title":t}))
+                .collect();
+            remote.notify(PhoneEvent {
+                kind: "notice",
+                data: json!({ "push": list }),
+                push: true,
+                device: None,
+            });
+        };
+        let waiting = || -> Vec<String> {
+            let list = remote.pending_pushes(&device);
+            list.iter()
+                .map(|n| n["title"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        notify(&["4", "3", "2", "1"]);
+        assert_eq!(waiting(), ["4", "3", "2"]);
+        notify(&["6", "5"]);
+        assert_eq!(waiting(), ["6", "5", "4"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_pushes_share_the_approval_window_but_page_events_do_not() {
+        use futures_util::StreamExt;
+        use tokio::time::{Instant, advance, timeout};
+        let remote = Remote::in_memory();
+        let (device, key) = pair(&remote, &offer_secret(&remote));
+        let (task, mut connections) = test_relay(&remote, Arc::new(true.into()));
+        let mut ws = connections.recv().await.unwrap();
+        // Finish the initial device announcement before the first live notice.
+        ws.next().await.unwrap().unwrap();
+        tokio::task::yield_now().await;
+        let approval = waiting_approval("request");
+        let notify = |seq: u64, kind: &str, session: &str| {
+            let list = json!([{"seq":seq, "kind":kind, "at":Utc::now(), "title":session,
+                "key":format!("antigravity:{session}"), "approval":(kind == "approval").then_some(&approval)}]);
+            remote.notify(PhoneEvent {
+                kind: "notice",
+                data: json!({"notices":list, "push":list}),
+                push: true,
+                device: None,
+            });
+        };
+        let mut next = async || loop {
+            let msg = timeout(Duration::from_secs(15), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            if frame["type"] == "push" || frame["type"] == "event" {
+                assert_eq!(frame["device"], device);
+                let env = serde_json::from_value(frame["env"].clone()).unwrap();
+                break pc::open_json::<Value>(&key, &env).unwrap();
+            }
+        };
+        let start = Instant::now();
+        notify(1, "failed", "first");
+        assert_eq!(next().await["type"], "notice");
+        assert_eq!(next().await["notices"][0]["title"], "first");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        advance(Duration::from_secs(2)).await;
+        notify(2, "approval", "request");
+        assert_eq!(next().await["type"], "notice");
+        advance(Duration::from_secs(2)).await;
+        notify(3, "needs", "other");
+        assert_eq!(next().await["type"], "notice");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let push = next().await;
+        assert_eq!(push["notices"][0]["title"], "request");
+        assert_eq!(push["notices"].as_array().unwrap().len(), 1);
+        assert!(start.elapsed() > Duration::from_secs(10));
+        let second = Instant::now();
+        assert_eq!(next().await["notices"][0]["title"], "other");
+        assert!(second.elapsed() > Duration::from_secs(10));
+        for (i, session) in ["oldest", "older", "newest", "private"].iter().enumerate() {
+            notify(4 + i as u64, "failed", session);
+            assert_eq!(next().await["type"], "notice");
+        }
+        assert_eq!(remote.pending_pushes(&device).len(), 3);
+        remote.set_scope(Some(HashSet::from([
+            "antigravity:older".into(),
+            "antigravity:newest".into(),
+        ])));
+        assert_eq!(next().await["type"], "board");
+        let push = next().await;
+        assert_eq!(push["notices"].as_array().unwrap().len(), 2);
+        assert_eq!(push["notices"][0]["title"], "newest");
+        assert_eq!(push["notices"][1]["title"], "older");
+        task.abort();
+        crate::approvals::close_owned(&approval);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approval_pushes_fit_one_envelope_per_phone_per_window() {
+        use futures_util::StreamExt;
+        let remote = Remote::in_memory();
+        let (device, key) = pair(&remote, &offer_secret(&remote));
+        let mut ids = vec![waiting_approval("private")];
+        ids.extend((0..5).map(|_| waiting_approval("batch")));
+        for (i, id) in ids.iter().enumerate() {
+            let session = if i == 0 { "private" } else { "batch" };
+            let notice = json!({"seq":i, "at":Utc::now(), "kind":"approval",
+                "key":format!("antigravity:{session}"), "approval":id, "project":"project",
+                "title":format!("{i}{}", "한".repeat(119))});
+            remote.notify(PhoneEvent {
+                kind: "notice",
+                data: json!({"push":[notice]}),
+                push: true,
+                device: None,
+            });
+        }
+        remote.set_scope(Some(HashSet::from(["antigravity:batch".into()])));
+        let (task, mut connections) = test_relay(&remote, Arc::new(true.into()));
+        let mut ws = connections.recv().await.unwrap();
+        let start = tokio::time::Instant::now();
+        for expected in [1..5, 5..6] {
+            let frame = loop {
+                let msg = tokio::time::timeout(Duration::from_secs(15), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                if frame["type"] == "push" {
+                    break frame;
+                }
+            };
+            assert_eq!(frame["device"], device);
+            assert!(frame["env"].to_string().len() <= 3000);
+            let env = serde_json::from_value(frame["env"].clone()).unwrap();
+            let data: Value = pc::open_json(&key, &env).unwrap();
+            let notices = data["notices"].as_array().unwrap();
+            assert_eq!(notices.len(), expected.len());
+            if expected.start == 1 {
+                assert!(notices.iter().all(|n| n.get("approval").is_none()));
+                // Reconnecting must not let the next batch bypass the relay window.
+                drop(ws);
+                ws = connections.recv().await.unwrap();
+            } else {
+                assert!(start.elapsed() > Duration::from_secs(10));
+            }
+            for (n, i) in notices.iter().zip(expected) {
+                assert!(n["title"].as_str().unwrap().starts_with(&i.to_string()));
+            }
+        }
+        tokio::task::yield_now().await;
+        let pending = remote.pending_pushes(&device);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["approval"], ids[0]);
+        task.abort();
+        for id in ids {
+            crate::approvals::close_owned(&id);
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_survives_live_overflow_once_per_phone() {
+        use futures_util::StreamExt;
+        let remote = Remote::in_memory();
+        let phones = [
+            pair(&remote, &offer_secret(&remote)),
+            pair(&remote, &offer_secret(&remote)),
+        ];
+        let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (task, mut connections) = test_relay(&remote, away.clone());
+        drop(connections.recv().await.unwrap());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let approval = waiting_approval("overflow");
+        let list = json!([{"seq":1,"at":Utc::now(),"kind":"approval","key":"antigravity:overflow",
+            "approval":approval,"title":"Read file"}]);
+        remote.notify(PhoneEvent {
+            kind: "notice",
+            data: json!({"notices":list, "push":list}),
+            push: true,
+            device: None,
+        });
+        for _ in 0..65 {
+            remote.notify(PhoneEvent {
+                kind: "live",
+                data: Value::Null,
+                push: false,
+                device: Some("another-phone".into()),
+            });
+        }
+        let mut pushed = HashSet::new();
+        // First reconnect while active. Next, lose the connection after one push.
+        // Only the other phone should get a push on the following connection.
+        for expected in [0, 1, 2] {
+            away.store(expected > 0, std::sync::atomic::Ordering::Relaxed);
+            let mut ws = tokio::time::timeout(Duration::from_secs(8), connections.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let msg = ws.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap()["type"],
+                "devices"
+            );
+            // A marker behind the backlog.
+            remote.notify(PhoneEvent {
+                kind: "board",
+                data: json!("end"),
+                push: false,
+                device: Some(phones[0].0.clone()),
+            });
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                if frame["type"] == "ping" {
+                    continue;
+                }
+                let (device, key) = phones
+                    .iter()
+                    .find(|(id, _)| frame["device"] == *id)
+                    .unwrap();
+                let env = serde_json::from_value(frame["env"].clone()).unwrap();
+                let data: Value = pc::open_json(key, &env).unwrap();
+                if data["data"] == "end" {
+                    break;
+                }
+                if frame["type"] == "push" {
+                    assert_eq!(data["notices"][0]["title"], "Read file");
+                    assert!(pushed.insert(device));
+                    if expected == 1 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(pushed.len(), expected);
+        }
+        task.abort();
+        crate::approvals::close_owned(&approval);
     }
 
     #[tokio::test]
@@ -3718,7 +4756,7 @@ mod tests {
         // Something happens while the desktop waits to reconnect.
         remote.notify(PhoneEvent {
             kind: "notice",
-            data: json!({ "notices": [], "push": [] }),
+            data: json!({ "notices": [{"seq":1,"at":Utc::now(),"kind":"failed","key":"codex:fixture","title":"fixture"}], "push": [] }),
             push: false,
             device: None,
         });
@@ -3773,13 +4811,264 @@ mod tests {
         remote.refresh_lan(Some(loopback)).await;
         remote.refresh_lan(None).await;
         assert_eq!(remote.lock().lan.as_ref().map(|lan| lan.addr), first);
-        // A different address: the listener moves.
+        // The default route moved (a dock, a VPN), but the address is still this
+        // computer's: the phones on it stay connected.
         let other = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        remote.refresh_lan(Some(other)).await;
+        assert_eq!(remote.lock().lan.as_ref().map(|lan| lan.addr), first);
+        // The address is gone (another network, DHCP): the listener moves, and a QR
+        // that names the old address stops counting.
+        let leave = || {
+            let mut inner = remote.lock();
+            // TEST-NET-1: never an address of this computer.
+            inner.lan.as_mut().unwrap().addr = "192.0.2.1:4748".parse().unwrap();
+        };
+        remote.make_offer().unwrap();
+        leave();
         remote.refresh_lan(Some(other)).await;
         assert_eq!(
             remote.lock().lan.as_ref().map(|lan| lan.addr.ip()),
             Some(other)
         );
+        assert!(remote.lock().offer.is_none());
+        // Gone with no other to use: nothing stays open on it.
+        leave();
+        remote.refresh_lan(None).await;
+        assert!(remote.lock().lan.is_none());
+        remote.shutdown();
+    }
+
+    /// A phone paired on the LAN, last seen `minutes` ago on `ip`.
+    fn lan_phone(ip: Option<&str>, minutes: i64) -> SavedDevice {
+        SavedDevice {
+            id: hex_id("p_"),
+            name: "phone".into(),
+            key: pc::b64(&pc::random_bytes::<32>()),
+            paired_at: Utc::now() - chrono::Duration::days(1),
+            last_seen: Some(Utc::now() - chrono::Duration::minutes(minutes)),
+            via: "lan".into(),
+            lan_ip: ip.map(str::to_owned),
+            lan_port: None,
+        }
+    }
+
+    fn lan_remote(devices: Vec<SavedDevice>) -> Arc<Remote> {
+        let remote = Remote::in_memory();
+        let mut inner = remote.lock();
+        inner.saved.enabled = true;
+        inner.saved.lan_http = Some(true);
+        inner.saved.devices = devices;
+        // Stands in for the real watcher, which would look at the board.
+        inner.watcher = Some(tokio::spawn(std::future::pending()));
+        drop(inner);
+        remote
+    }
+
+    fn listening_on(remote: &Remote) -> Option<IpAddr> {
+        remote.lock().lan.as_ref().map(|lan| lan.addr.ip())
+    }
+
+    #[tokio::test]
+    async fn the_phone_listener_never_takes_a_port_of_the_previews() {
+        // LAN_PORT is taken, and the system offers ports of the previews first.
+        let mut offered = previews::PORTS.rev();
+        let mut asked = Vec::new();
+        let listener = bind_app(|port| {
+            asked.push(port);
+            let mut next = Vec::new();
+            if port == 0 && asked.len() < 5 {
+                next.extend(offered.by_ref().take(20));
+            }
+            async move {
+                if port != 0 {
+                    return Err(std::io::ErrorKind::AddrInUse.into());
+                }
+                for at in next {
+                    if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, at)).await {
+                        return Ok(listener);
+                    }
+                }
+                loop {
+                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+                    if !previews::PORTS.contains(&listener.local_addr()?.port()) {
+                        return Ok(listener);
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(!previews::PORTS.contains(&port), "{port}");
+        assert_eq!(asked, [LAN_PORT, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn addresses_of_paired_phones_are_kept_from_previews() {
+        let mut noted = lan_phone(Some("192.168.0.10"), 1);
+        noted.lan_port = Some(50001);
+        let mut relay = lan_phone(None, 1);
+        relay.via = "relay".into();
+        let phones = [noted, relay, lan_phone(Some("10.0.0.5"), 1)];
+        let ip = |s: &str| s.parse::<IpAddr>().ok();
+        let known = previews::Kept {
+            ip: ip("192.168.0.10"),
+            port: Some(50001),
+        };
+        assert_eq!(kept_addresses(&phones, false), [known]);
+        // Where the system gives out ports of the previews, an unnoted one could be any.
+        let unknown = previews::Kept {
+            ip: ip("10.0.0.5"),
+            port: None,
+        };
+        assert_eq!(kept_addresses(&phones, true), [known, unknown]);
+    }
+
+    #[test]
+    fn the_listening_address_is_picked_for_the_paired_phones() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (wired, wifi, vpn) = ("10.0.0.5", "192.168.0.10", "10.8.0.2");
+        let pick = |phones: &[SavedDevice], current: Option<&str>, here: &[&str]| {
+            pick_lan(phones, current.map(ip), here.first().map(|s| ip(s)), |a| {
+                here.iter().any(|s| ip(s) == a)
+            })
+            .map(|a| a.to_string())
+        };
+        let on = |a: &str| Some(a.to_owned());
+        // No phone, or one from an earlier version: the address in use, then the route's.
+        for phones in [vec![], vec![lan_phone(None, 1)]] {
+            assert_eq!(pick(&phones, Some(wifi), &[wired, wifi]), on(wifi));
+            assert_eq!(pick(&phones, Some(wifi), &[wired]), on(wired));
+            assert_eq!(pick(&phones, None, &[wired, wifi]), on(wired));
+            assert_eq!(pick(&phones, Some(wifi), &[]), None);
+        }
+        // Two phones on two addresses: the one seen last at the start, no move later.
+        let two = [lan_phone(Some(wired), 9), lan_phone(Some(wifi), 1)];
+        assert_eq!(pick(&two, None, &[vpn, wired, wifi]), on(wifi));
+        assert_eq!(pick(&two, Some(wired), &[vpn, wired, wifi]), on(wired));
+        assert_eq!(pick(&two, Some(vpn), &[vpn, wired, wifi]), on(wifi));
+        assert_eq!(pick(&two, Some(wifi), &[vpn, wired]), on(wired));
+        assert_eq!(pick(&two, None, &[vpn]), on(vpn));
+        // A phone that was never seen again counts from its pairing.
+        let mut new = lan_phone(Some(wired), 0);
+        (new.paired_at, new.last_seen) = (Utc::now(), None);
+        assert_eq!(
+            pick(&[two[1].clone(), new], None, &[wifi, wired]),
+            on(wired)
+        );
+        // What the file names is not listened on unless it is a private LAN address.
+        for bad in ["8.8.8.8", "0.0.0.0", "not an address"] {
+            assert_eq!(
+                pick(
+                    &[lan_phone(Some(bad), 1)],
+                    None,
+                    &[wifi, "8.8.8.8", "0.0.0.0"]
+                ),
+                on(wifi)
+            );
+        }
+        for bad in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "::", "8.8.8.8"] {
+            assert!(!lan_allowed(ip(bad)), "{bad}");
+        }
+        assert!(lan_allowed(ip(wifi)) && lan_allowed(ip("fd12:3456::1")));
+        let mut relay = lan_phone(Some(wired), 1);
+        relay.via = "relay".into();
+        assert_eq!(pick(&[relay], None, &[wifi, wired]), on(wifi));
+    }
+
+    #[test]
+    fn a_phones_address_is_saved_only_when_it_changed() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join(FILE_NAME);
+        // Written by an earlier version, and with a field only a later one knows.
+        let mut old = Saved::fresh();
+        old.devices.push(lan_phone(None, 0));
+        let id = old.devices[0].id.clone();
+        let mut old = serde_json::to_value(&old).unwrap();
+        assert!(old["devices"][0].get("lan_ip").is_none());
+        old["devices"][0]["later"] = json!("x");
+        std::fs::write(&file, old.to_string()).unwrap();
+
+        let remote = Remote::new(&dir);
+        let saved = || Remote::new(&dir).lock().saved.devices[0].lan_ip.clone();
+        let ip = |s: &str| Some(SocketAddr::new(s.parse().unwrap(), LAN_PORT));
+        remote.touch(&id, ip("192.168.0.10"));
+        assert_eq!(saved().as_deref(), Some("192.168.0.10"));
+        std::fs::write(&file, b"untouched").unwrap();
+        remote.touch(&id, ip("192.168.0.10"));
+        remote.touch(&id, None);
+        assert_eq!(std::fs::read(&file).unwrap(), b"untouched");
+        remote.touch(&id, ip("10.0.0.5"));
+        assert_eq!(saved().as_deref(), Some("10.0.0.5"));
+        remote.touch(&id, Some("10.0.0.5:50001".parse().unwrap()));
+        assert_eq!(
+            Remote::new(&dir).lock().saved.devices[0].lan_port,
+            Some(50001)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_listener_returns_to_the_address_a_phone_uses() {
+        let dock = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let wifi = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let remote = lan_remote(Vec::new());
+        // Undocked: on the Wi-Fi address. Then the dock, where the phone paired, is back.
+        remote.refresh_lan(Some(wifi)).await;
+        remote.make_offer().unwrap();
+        remote.lock().saved.devices = vec![lan_phone(Some("127.0.0.1"), 5)];
+        remote.refresh_lan(Some(dock)).await;
+        assert_eq!(listening_on(&remote), Some(dock));
+        assert!(
+            remote.lock().offer.is_none(),
+            "its QR named the old address"
+        );
+
+        // A second phone on the other address: both are present, so nothing moves and an
+        // open QR stays, whichever holds the default route.
+        let addr = remote.lock().lan.as_ref().map(|lan| lan.addr);
+        remote.make_offer().unwrap();
+        remote.lock().saved.devices.push(lan_phone(Some("::1"), 0));
+        for route in [Some(wifi), Some(dock), None] {
+            remote.refresh_lan(route).await;
+            assert_eq!(remote.lock().lan.as_ref().map(|lan| lan.addr), addr);
+        }
+        assert!(remote.lock().offer.is_some());
+
+        // The phone here is removed: the other one is served.
+        remote.lock().saved.devices.remove(0);
+        remote.refresh_lan(Some(dock)).await;
+        assert_eq!(listening_on(&remote), Some(wifi));
+        remote.shutdown();
+    }
+
+    #[tokio::test]
+    async fn phone_access_resumes_on_the_address_a_phone_uses() {
+        let remote = lan_remote(vec![lan_phone(Some("::1"), 5)]);
+        remote.enable().await.unwrap();
+        assert_eq!(
+            listening_on(&remote),
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            "not the default route's"
+        );
+        remote.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_pairing_offer_never_names_an_address_that_is_gone() {
+        let remote = Remote::in_memory();
+        remote
+            .start_pairing_on(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .unwrap();
+        let gone: SocketAddr = "192.0.2.1:4748".parse().unwrap();
+        remote.lock().lan.as_mut().unwrap().addr = gone;
+        // With or without a network on the computer that runs this test.
+        match remote.start_pairing().await {
+            Ok(offer) => assert_ne!(offer.address, gone.to_string()),
+            Err(e) => assert_eq!(e, RemoteError::NoLanAddress),
+        }
         remote.shutdown();
     }
 
@@ -3914,13 +5203,17 @@ mod tests {
     async fn settings_only_return_phone_preferences() {
         let remote = Remote::in_memory();
         remote.lock().dispatch = Some((Router::new().route("/api/settings", get(|| async {
-            Json(json!({"language":"ko", "theme":"dark", "externalNotify":{"url":"fixture"}, "unknown":"private"}))
+            Json(json!({"language":"ko", "theme":"dark", "privacy":{"localSessionsOnly":true},
+                "phoneSessions":["claude:private"], "externalNotify":{"url":"fixture"}, "unknown":"private"}))
         })), "127.0.0.1:4747".parse().unwrap()));
         let (code, prefs) = remote
             .dispatch("GET", "/api/settings?x=1", Value::Null)
             .await;
         assert_eq!(code, 200);
-        assert_eq!(prefs, json!({"language":"ko", "theme":"dark"}));
+        assert_eq!(
+            prefs,
+            json!({"language":"ko", "theme":"dark", "privacy":{"localSessionsOnly":true}})
+        );
     }
 
     #[tokio::test]
@@ -4046,6 +5339,9 @@ mod tests {
         let boxed: Envelope = serde_json::from_value(v["box"].clone()).unwrap();
         let k: Value = pc::open_json(&pc::pair_wrap(&secret), &boxed).unwrap();
         let key = pc::key_from_b64(k["device_key"].as_str().unwrap()).unwrap();
+        // Pairing notes the address; a phone from before that gets it with a request.
+        let noted = remote.lock().saved.devices[0].lan_ip.take();
+        assert_eq!(noted.as_deref(), Some("127.0.0.1"));
 
         let env = rpc(
             &key,
@@ -4067,6 +5363,7 @@ mod tests {
             pc::open_json(&key, &serde_json::from_value(v["env"].clone()).unwrap()).unwrap();
         assert_eq!(out["status"], 200);
         assert!(out["body"]["groups"].is_object());
+        assert_eq!(remote.lock().saved.devices[0].lan_ip, noted);
 
         // Event streams need a fresh proof sealed with the device key.
         let proof = |rid: &str, purpose: &str| {

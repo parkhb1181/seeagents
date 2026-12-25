@@ -188,6 +188,23 @@ export async function forgetCreds() {
   localStorage.setItem(HOSTS, JSON.stringify({ active, hosts }));
   pageCreds = null;
   keyCache = null;
+  // Over the local network its notices end with the connection.
+  if (old && old.via !== 'lan') await endPush();
+}
+
+/**
+ * The relay sends to the subscription of this phone until the computer removes the phone,
+ * so the subscription itself ends here. The computers that stay get a new one when the app
+ * opens next (`enablePush`). Best effort: without it the computer is forgotten all the same.
+ */
+async function endPush() {
+  const end = async () => {
+    // One being registered would come back.
+    await pushInflight?.catch(() => {});
+    const reg = await navigator.serviceWorker?.getRegistration();
+    await (await reg?.pushManager?.getSubscription())?.unsubscribe();
+  };
+  await Promise.race([end().catch(() => {}), new Promise((done) => setTimeout(done, 5000))]);
 }
 
 /** Give the service worker the host list, never just the currently selected key. */
@@ -489,6 +506,18 @@ export function subscribe(onEvent: (e: PhoneEvent) => void, onOpen?: () => void,
  * Replace a possibly stale subscription once, then retry failed relay registrations.
  */
 let pushInflight: Promise<boolean> | null = null;
+
+/** The relay the notices come through: also when the computer shown is on the local network. */
+function pushRelay(): string | null {
+  const creds = loadCreds();
+  if (!creds) return null;
+  return creds.via !== 'lan' ? creds.via : readHosts().hosts.find((h) => h.via !== 'lan')?.via ?? null;
+}
+
+/** Notices are allowed on this phone, and a computer sends them through the relay. */
+export const pushWanted = (): boolean =>
+  typeof Notification !== 'undefined' && Notification.permission === 'granted' && pushRelay() !== null;
+
 export function enablePush(): Promise<boolean> {
   pushInflight ??= renewPush().finally(() => { pushInflight = null; });
   return pushInflight;
@@ -502,16 +531,17 @@ let pendingPush: PushRetry | null = null;
 
 async function renewPush(): Promise<boolean> {
   const creds = loadCreds();
-  if (!creds || creds.via === 'lan' || !('serviceWorker' in navigator) || !('PushManager' in window)) return false;
+  const via = pushRelay();
+  if (!creds || !via || !('serviceWorker' in navigator) || !('PushManager' in window)) return false;
   if ((await Notification.requestPermission()) !== 'granted') return false;
   const reg = await navigator.serviceWorker.ready;
-  const vapid = await fetch(`${creds.via}/v1/vapid`);
+  const vapid = await fetch(`${via}/v1/vapid`);
   if (!vapid.ok) return false;
   const { public_key } = (await vapid.json()) as { public_key: string };
   const serverKey = unb64(public_key);
   const existing = await reg.pushManager.getSubscription();
   // Keep the replacement subscription across retries, including a page reload.
-  const retryKey = `seeagents.push-retry.${creds.via}`;
+  const retryKey = `seeagents.push-retry.${via}`;
   let retry = pendingPush;
   try { retry ??= JSON.parse(localStorage.getItem(retryKey) ?? 'null'); } catch { /* memory fallback */ }
   const retrying = Boolean(existing && retry && existing.endpoint === retry.endpoint && Array.isArray(retry.registered));
@@ -523,7 +553,7 @@ async function renewPush(): Promise<boolean> {
   if (existing && !reuse) await existing.unsubscribe();
   const sub = reuse ? existing! : await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: serverKey });
   const registered = new Set<string>(retrying ? retry!.registered : []);
-  const hosts = readHosts().hosts.filter((h) => h.via === creds.via);
+  const hosts = readHosts().hosts.filter((h) => h.via === via);
   const results = await Promise.all(hosts.map(async (h) => {
     if (registered.has(h.device + '/' + h.desktop)) return true;
     try {
@@ -538,7 +568,7 @@ async function renewPush(): Promise<boolean> {
       return false;
     }
   }));
-  const complete = hosts.some(h => h.desktop === creds.desktop) && results.every(Boolean);
+  const complete = (creds.via === 'lan' || hosts.some(h => h.desktop === creds.desktop)) && results.every(Boolean);
   pendingPush = complete ? null : { endpoint: sub.endpoint, registered: [...registered] };
   try {
     if (pendingPush) localStorage.setItem(retryKey, JSON.stringify(pendingPush));

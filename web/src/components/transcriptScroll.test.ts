@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { captureEarlierAnchor, restoreEarlierAnchor, shouldLoadEarlier, EARLIER_THRESHOLD } from './transcriptScroll';
+import type { Block } from '../lib/blocks';
+import { captureEarlierAnchor, newlyGrouped, restoreEarlierAnchor, shouldLoadEarlier, EARLIER_THRESHOLD } from './transcriptScroll';
 
 describe('automatic earlier history', () => {
   const idle = { hasOlder: true, synced: true, loading: false, older: 'idle' };
@@ -55,5 +56,26 @@ describe('earlier page viewport anchor', () => {
     box.scrollTop += 800;
     restoreEarlierAnchor(box, inner, snapshot);
     expect(box.scrollTop).toBe(900);
+  });
+  it('keeps an open command still when a group heading appears above it', () => {
+    const box = { clientHeight: 300, scrollHeight: 1000, scrollTop: 100, getBoundingClientRect: () => ({ top: 20 }) };
+    let heading = 0;
+    const element = (dataset: object, offset: () => number, height: number, items: object[] = []) => ({
+      dataset, querySelectorAll: () => items,
+      getBoundingClientRect: () => ({ top: 20 + offset() - box.scrollTop, bottom: 20 + offset() - box.scrollTop + height }),
+    });
+    const items = [0, 1].map(i => element({ recapItem: `${i}:0` }, () => 60 + i * 100 + heading, 100));
+    const row = element({ blockKey: '0:0' }, () => 30, 230, items);
+    const inner = { querySelectorAll: () => [row] } as unknown as HTMLElement;
+    const view = box as unknown as HTMLElement;
+    const command = { kind: 'commands', key: '0:0', items: [] } as Block;
+    const file = { kind: 'files', key: '9:0', items: [] } as Block;
+    const grouped = newlyGrouped([[command]], [[command, file]]);
+    expect(grouped).toBe('0:0');
+    expect(newlyGrouped([[command, file]], [[command, file, file]])).toBeUndefined();
+    const snapshot = captureEarlierAnchor(view, inner, grouped)!;
+    heading = 34;
+    restoreEarlierAnchor(view, inner, snapshot);
+    expect(box.scrollTop).toBe(134);
   });
 });

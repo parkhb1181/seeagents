@@ -2,7 +2,7 @@ import { SegmentButton, SegmentedControl, IconButton, InlineError, Button } from
 import { useEffect, useRef, useState } from 'react';
 import { Pencil, Play, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import { SCHEDULES_CHANGED, scheduleError, scheduleInput } from '../lib/schedule';
+import { CONTINUE, SCHEDULES_CHANGED, scheduleError, scheduleInput } from '../lib/schedule';
 import { useT } from '../i18n';
 import type { BoardProvider, Schedule, ScheduleWhen } from '../types';
 import { Dialog, ProviderMark, Skeleton, StateCard, Switch, ConfirmDialog } from './ui';
@@ -112,7 +112,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
                 <span className="muted small">{whenText(s.when, t, fmt)}</span>
                 <span className="grow" />
                 <Switch checked={s.enabled} label={`${t('library.enabled')} · ${s.name}`} onChange={(on) => toggle(s, on)} />
-                <IconButton label={`${t('library.runNow')} · ${s.name}`} title={t('library.runNow')} disabled={running.has(s.id)} onClick={() => void run(s.id)}>
+                <IconButton label={`${t('library.runNow')} · ${s.name}`} title={t('library.runNow')} disabled={running.has(s.id) || !!s.claimed_at} onClick={() => void run(s.id)}>
                   <Play size={14} aria-hidden="true" />
                 </IconButton>
                 {running.has(s.id) && <small role="status">{t('library.starting')}</small>}
@@ -124,11 +124,12 @@ export function ScheduledView({ folders }: { folders: string[] }) {
                 </IconButton>
               </span>
               <span className="muted small">
-                {folderName(s.cwd)} · {s.next_run ? t('library.nextRun', { at: fmt.format(new Date(s.next_run)) }) : t('library.noNextRun')}
+                {folderName(s.cwd)} · {s.claimed_at ? <span role="status">{t('library.awaitingDelivery')}</span>
+                  : s.next_run ? t('library.nextRun', { at: fmt.format(new Date(s.next_run)) }) : t('library.noNextRun')}
                 {s.last_run && ` · ${t('library.lastRun', { at: fmt.format(new Date(s.last_run)) })}`}
               </span>
               <span className="library-snippet">{s.prompt}</span>
-              {s.last_error && <InlineError as="span" className="small" announce={false}>{t('common.failed', { msg: s.last_error })}</InlineError>}
+              {s.last_error && <InlineError as="span" className="small" announce={false}>{scheduleError(t, s.last_error)}</InlineError>}
             </li>
           ))}
         </ul>
@@ -200,8 +201,15 @@ export function ScheduleForm({
   const [prompt, setPrompt] = useState(initial?.prompt ?? '');
   const [model, setModel] = useState(initial?.model ?? '');
   const [effort, setEffort] = useState(initial?.effort ?? '');
+  // Only a continuation from the limit banner has one.
+  const [fast, setFast] = useState(initial?.fast ?? undefined);
+  // An empty one there is the default, chosen for its session.
+  const chosen = (value: string | undefined, saved: string | null | undefined) => value || (saved === '' ? '' : null);
   const w = initial?.when;
   const [kind, setKind] = useState<ScheduleWhen['kind']>(w?.kind ?? 'daily');
+  // The server takes what a limit continuation leaves open from its session.
+  const asSession = initial?.resume && kind === 'once' && prompt.trim() === CONTINUE
+    && (chosen(model, initial.model) === null || chosen(effort, initial.effort) === null);
   const [time, setTime] = useState(w && 'time' in w ? w.time : '09:00');
   const [days, setDays] = useState<number[]>(w?.kind === 'weekly' ? w.days : [0, 1, 2, 3, 4]);
   const [hours, setHours] = useState(w?.kind === 'interval' ? w.hours : 6);
@@ -225,8 +233,9 @@ export function ScheduleForm({
     provider,
     cwd,
     prompt,
-    model: model || null,
-    effort: effort || null,
+    model: chosen(model, initial?.model),
+    effort: chosen(effort, initial?.effort),
+    ...(fast === undefined ? {} : { fast }),
     when: when(),
     enabled: true,
   }, initial);
@@ -240,7 +249,9 @@ export function ScheduleForm({
     setBusy(true);
     const rescheduled = initial?.when.kind === 'once' && input.when.kind === 'once'
       && Date.parse(initial.when.at) !== Date.parse(input.when.at)
-      && (initial.last_run || initial.last_error);
+      && (initial.last_run || initial.last_error)
+      // Its work goes on elsewhere: it stays off, as switching it on is refused.
+      && initial.last_error !== 'already_continued';
     const payload = rescheduled ? { ...input, enabled: true } : input;
     (initial ? api.updateSchedule(initial.id, payload) : api.createSchedule(payload)).then(() => onSaved(open.current), (e) => {
       setError(errText(e) === 'past_time' ? t('library.err.future') : scheduleError(t, e));
@@ -254,14 +265,15 @@ export function ScheduleForm({
           <span>{t('library.name')}</span>
           <input className="input" value={name} placeholder={t('library.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
         </label>
-        <ProviderField options={providers} value={provider} onChange={(p) => { if (p !== provider) { setProvider(p); setModel(''); setEffort(''); } }} />
+        <ProviderField options={providers} value={provider} onChange={(p) => { if (p !== provider) { setProvider(p); setModel(''); setEffort(''); setFast(undefined); } }} />
         {initial?.resume ? <div className="field"><span>{t('library.folder')}</span><span className="muted">{cwd}</span></div>
           : <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />}
         <label className="field">
           <span>{t('library.prompt')}</span>
           <textarea className="input" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
         </label>
-        <ModelFields models={models} provider={provider} model={model} effort={effort} onChange={(n) => { if (n.model !== undefined) setModel(n.model); if (n.effort !== undefined) setEffort(n.effort); }} />
+        <ModelFields models={models} provider={provider} model={model} effort={effort} fast={fast} onChange={(n) => { if (n.model !== undefined) setModel(n.model); if (n.effort !== undefined) setEffort(n.effort); if (n.fast !== undefined && fast !== undefined) setFast(n.fast); }} />
+        {asSession && <p className="muted small">{t('library.asSession')}</p>}
         <SegmentedControl label={t('library.repeat')} value={kind} onChange={setKind}
           options={(['once', 'daily', 'weekly', 'interval'] as const).map(k => ({ value: k, label: t(`library.kindOf.${k}`) }))} />
         {kind === 'once' && (

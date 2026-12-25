@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub const CLAUDE_ENV: &str = "CLAUDE_CONFIG_DIR";
+pub const VAULT_DISABLED: &str = "credential_vault_disabled";
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -41,6 +42,10 @@ struct Index {
 struct Bound {
     account: Option<String>,
     email: Option<String>,
+    /// The account chosen in Account limits at the last launch, whose saved login the
+    /// session then ran on. Only a note of that: it chooses no login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Continuation {
@@ -107,8 +112,11 @@ fn profile_dir(id: &str) -> PathBuf {
 }
 /// Scan isolated transcripts as well as the default CLI's transcripts.
 pub fn homes() -> Vec<PathBuf> {
+    known_homes().unwrap_or_default()
+}
+/// `Err`: which there are could not be read.
+pub fn known_homes() -> Result<Vec<PathBuf>, String> {
     index(|i| Ok((i.profiles.keys().map(|id| profile_dir(id)).collect(), false)))
-        .unwrap_or_default()
 }
 pub fn project_roots() -> Vec<PathBuf> {
     homes()
@@ -132,12 +140,15 @@ fn default_claude_email() -> Option<String> {
     let home = dirs::home_dir()?;
     claude_login_email(&home).or_else(|| claude_login_email(&home.join(".claude")))
 }
-pub(crate) fn has_claude_login(dir: &Path) -> bool {
+fn has_claude_login(dir: &Path) -> Result<bool, &'static str> {
     let has_file = dir.join(".credentials.json").is_file();
+    if cfg!(target_os = "macos") && !has_file && !crate::settings::current().credential_vault {
+        return Err(VAULT_DISABLED);
+    }
     #[cfg(all(target_os = "macos", not(test)))]
     if !has_file {
         let hash = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
-        return std::process::Command::new("/usr/bin/security")
+        return Ok(std::process::Command::new("/usr/bin/security")
             .args([
                 "find-generic-password",
                 "-s",
@@ -147,19 +158,26 @@ pub(crate) fn has_claude_login(dir: &Path) -> bool {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .is_ok_and(|s| s.success());
+            .is_ok_and(|s| s.success()));
     }
-    has_file
+    Ok(has_file)
 }
+/// The command for a terminal that runs Claude Code in the CLI home `dir`: the one named
+/// in Settings, else the `claude` that terminal finds.
 pub(crate) fn command(dir: &Path, args: &str) -> String {
-    let d = dir.display().to_string();
+    let quoted = |path: &Path| {
+        let inside = if cfg!(windows) { "''" } else { r"'\''" };
+        format!("'{}'", path.display().to_string().replace('\'', inside))
+    };
+    let dir = quoted(dir);
+    let named = crate::settings::current().cli_override("claude");
+    let named = named.as_deref().map(quoted);
     if cfg!(windows) {
-        format!(
-            "$env:{CLAUDE_ENV}='{}'; claude {args}",
-            d.replace('\'', "''")
-        )
+        let claude = named.map_or_else(|| "claude".into(), |path| format!("& {path}"));
+        format!("$env:{CLAUDE_ENV}={dir}; {claude} {args}")
     } else {
-        format!("{CLAUDE_ENV}='{}' claude {args}", d.replace('\'', r"'\''"))
+        let claude = named.as_deref().unwrap_or("claude");
+        format!("{CLAUDE_ENV}={dir} {claude} {args}")
     }
 }
 /// A sign-in folder made by "Add a Claude account": the user signs in with Claude
@@ -193,8 +211,11 @@ pub fn login_dir(id: &str) -> Option<PathBuf> {
 pub fn drop_login(id: &str) {
     let Some(dir) = login_dir(id) else { return };
     // Signed in now or before (then signed out): it may hold conversations.
-    if has_claude_login(&dir)
-        || claude_login_email(&dir).is_some()
+    if claude_login_email(&dir).is_some()
+        // Without Keychain access only a completely empty home is safe to discard.
+        || has_claude_login(&dir).unwrap_or_else(|_| {
+            !std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none())
+        })
         || std::fs::read_dir(dir.join("projects")).is_ok_and(|mut d| d.next().is_some())
     {
         return;
@@ -207,10 +228,11 @@ pub fn drop_login(id: &str) {
 }
 
 /// The email a CLI home is signed in to, when it has a login.
-pub fn login_email(dir: &Path) -> Option<String> {
-    has_claude_login(dir)
-        .then(|| claude_login_email(dir))
-        .flatten()
+pub fn login_email(dir: &Path) -> Result<Option<String>, &'static str> {
+    let Some(email) = claude_login_email(dir) else {
+        return Ok(None);
+    };
+    Ok(has_claude_login(dir)?.then_some(email))
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct ProfileView {
@@ -221,19 +243,21 @@ pub struct ProfileView {
     pub login_command: Option<String>,
     pub logout_command: Option<String>,
     pub login_email: Option<String>,
+    /// A session on this profile would run on the account's saved login instead of the
+    /// profile's own (`provider_login::saved_login_of`).
+    pub uses_saved_login: bool,
 }
 fn state(dir: &Path, expected: Option<&str>) -> &'static str {
     if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
         return "needs_login";
     }
     match (claude_login_email(dir), expected) {
-        (Some(email), Some(expected)) if has_claude_login(dir) => {
-            if email.eq_ignore_ascii_case(expected.trim()) {
-                "ready"
-            } else {
-                "mismatch"
-            }
-        }
+        (Some(email), Some(expected)) => match has_claude_login(dir) {
+            Ok(false) => "needs_login",
+            _ if !email.eq_ignore_ascii_case(expected.trim()) => "mismatch",
+            Err(code) => code,
+            Ok(true) => "ready",
+        },
         _ => "needs_login",
     }
 }
@@ -255,10 +279,14 @@ fn view(account: &AccountRecord, exists: bool) -> ProfileView {
         login_command: None,
         logout_command: None,
         login_email: None,
+        uses_saved_login: false,
     };
     if v.state == "unsupported" || !exists {
         return v;
     }
+    use crate::provider_login::{Run, saved_login_of};
+    v.uses_saved_login =
+        saved_login_of(Run::Session, account.provider).as_ref() == Some(&account.id);
     let dir = profile_dir(&account.id);
     v.state = state(&dir, account.email.as_deref());
     v.login_email = claude_login_email(&dir);
@@ -279,7 +307,7 @@ pub fn views(
                 .get(&a.id)
                 .is_some_and(|folder| *folder == folder_name(&a.id));
             let mut v = view(a, linked && ids.contains_key(&a.id));
-            if v.state == "ready"
+            if matches!(v.state, "ready" | VAULT_DISABLED)
                 && !ids.get(&a.id).is_some_and(|expected| {
                     v.login_email
                         .as_deref()
@@ -290,13 +318,6 @@ pub fn views(
             }
             v
         })
-        .collect()
-}
-pub fn ready_ids(accounts: &[AccountRecord], registered: &BTreeMap<String, String>) -> Vec<String> {
-    views(accounts, registered)
-        .into_iter()
-        .filter(|v| v.state == "ready")
-        .map(|v| v.account_id)
         .collect()
 }
 pub fn create(account: &AccountRecord) -> Result<ProfileView, String> {
@@ -319,16 +340,21 @@ pub fn create(account: &AccountRecord) -> Result<ProfileView, String> {
     })?;
     Ok(view(account, true))
 }
+/// The profile of an account asked for by name, tracked or not. Nothing is picked here:
+/// automatic choices go by the recommendations, which hold tracked accounts only.
 pub fn ready_dir(
     account: &AccountRecord,
     registered: &BTreeMap<String, String>,
 ) -> Result<PathBuf, String> {
-    if !account.enabled || !supported(account.provider) {
+    if !supported(account.provider) {
         return Err("Account is not available".into());
     }
     let v = views(std::slice::from_ref(account), registered)
         .pop()
         .ok_or("Unknown profile")?;
+    if v.state == VAULT_DISABLED {
+        return Err(v.state.into());
+    }
     if v.state != "ready" {
         return Err("Sign in to this account's profile in Accounts first".into());
     }
@@ -345,6 +371,7 @@ pub fn bind(provider: ProviderKind, session: &str, account: &str) -> Result<(), 
             Bound {
                 account: Some(account.to_owned()),
                 email: Some(email),
+                saved: None,
             },
         );
         Ok(((), true))
@@ -377,13 +404,97 @@ pub fn account_of(provider: ProviderKind, session: &str) -> Result<Option<String
     Ok(binding(provider, session)?.and_then(|b| b.account))
 }
 
+/// The login the next turn of a session runs on, for help after it was refused. Never a
+/// token.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "login", rename_all = "lowercase")]
+pub enum SessionLogin {
+    /// The CLI's own.
+    Default,
+    /// That of a profile or sign-in folder, with the command that signs in to it.
+    Profile { login_command: String },
+    /// The account chosen in Account limits, read from a login on this computer that is
+    /// not there any more.
+    Local,
+    /// The account chosen in Account limits, whose login SeeAgents keeps itself. Signing in
+    /// to the same account again renews it (`Store::merge_signed_in_account`).
+    Saved,
+}
+
+/// Where the login of the account chosen in Account limits comes from.
+fn chosen_login(account: Option<&AccountRecord>) -> SessionLogin {
+    use crate::models::AccountSource;
+    let Some(account) = account
+        .filter(|a| a.provider == ProviderKind::Claude && a.source == AccountSource::LocalAuto)
+    else {
+        return SessionLogin::Saved;
+    };
+    let is_its = |email: Option<String>| {
+        let own = account.email.as_deref().map(str::trim);
+        email.is_some_and(|email| own.is_some_and(|own| own.eq_ignore_ascii_case(&email)))
+    };
+    // In the order in which it is read (`claude::reread_local`).
+    if is_its(default_claude_email()) {
+        return SessionLogin::Default;
+    }
+    match homes().into_iter().find(|h| is_its(claude_login_email(h))) {
+        Some(home) => SessionLogin::Profile {
+            login_command: command(&home, "auth login"),
+        },
+        None => SessionLogin::Local,
+    }
+}
+
+/// `saved`: the account chosen in Account limits (`provider_login::saved_login_of`),
+/// whose login is used instead of a profile's own.
+pub fn login_of(
+    provider: ProviderKind,
+    session: &str,
+    saved: Option<&str>,
+    accounts: &[AccountRecord],
+) -> Result<SessionLogin, String> {
+    if let Some(saved) = saved {
+        let account = accounts
+            .iter()
+            .find(|a| a.provider == provider && a.id == saved);
+        return Ok(chosen_login(account));
+    }
+    Ok(match account_of(provider, session)? {
+        Some(account) => SessionLogin::Profile {
+            login_command: command(&profile_dir(&account), "auth login"),
+        },
+        None => SessionLogin::Default,
+    })
+}
+
+/// The account and email the session last ran on, as far as they are known.
 pub fn session_login(
     provider: ProviderKind,
     session: &str,
 ) -> Result<(Option<String>, Option<String>), String> {
     Ok(binding(provider, session)?
-        .map(|b| (b.account, b.email))
+        .map(Bound::ran_on)
         .unwrap_or_default())
+}
+
+impl Bound {
+    fn ran_on(self) -> (Option<String>, Option<String>) {
+        // The email is that of the profile or of the CLI's own login.
+        if self.saved.is_some() && self.saved != self.account {
+            (self.saved, None)
+        } else {
+            (self.account, self.email)
+        }
+    }
+}
+
+fn note_saved(i: &mut Index, session: &str, saved: Option<String>) -> bool {
+    let Some(bound) = i.sessions.get_mut(session) else {
+        return false;
+    };
+    let changed = bound.saved != saved;
+    bound.saved = saved;
+    changed
 }
 
 // Remember the login at managed process launch. A resumed default session that
@@ -395,6 +506,7 @@ fn observe_default(i: &mut Index, session: &str, email: Option<String>) -> bool 
             entry.insert(Bound {
                 account: None,
                 email,
+                saved: None,
             });
             true
         }
@@ -424,24 +536,26 @@ pub fn launch_env(
     if !supported(provider) {
         return Ok(None);
     }
+    // An unreadable choice is reported by the launch itself.
+    let saved = crate::provider_login::selection(provider).ok().flatten();
     let bound = index(|i| {
-        if let Some(bound) = i.sessions.get(session)
-            && bound.account.is_some()
-        {
-            return Ok((Some(bound.clone()), false));
-        }
-        let changed = observe_default(i, session, default_claude_email());
-        Ok((None, changed))
+        let bound = i.sessions.get(session).filter(|b| b.account.is_some());
+        let bound = bound.cloned();
+        let observed = bound.is_none() && observe_default(i, session, default_claude_email());
+        let noted = note_saved(i, session, saved);
+        Ok((bound, observed || noted))
     })?;
     let Some(Bound {
         account: Some(account),
         email,
+        ..
     }) = bound
     else {
         return Ok(None);
     };
     let dir = profile_dir(&account);
-    if state(&dir, email.as_deref()) != "ready" {
+    // A bound session can let Claude use its own login when the saved email still matches.
+    if !matches!(state(&dir, email.as_deref()), "ready" | VAULT_DISABLED) {
         return Err("Sign in to the original account profile before resuming".into());
     }
     Ok(Some((CLAUDE_ENV, dir)))
@@ -462,10 +576,108 @@ mod tests {
     }
 
     #[test]
+    fn a_session_is_known_by_the_saved_login_it_ran_on() {
+        let mut index = Index::default();
+        observe_default(&mut index, "s", Some("cli@x.org".into()));
+        let ran_on = |index: &Index| index.sessions["s"].clone().ran_on();
+        assert_eq!(ran_on(&index), (None, Some("cli@x.org".into())));
+        assert!(note_saved(&mut index, "s", Some("chosen".into())));
+        assert!(!note_saved(&mut index, "s", Some("chosen".into())));
+        assert_eq!(ran_on(&index), (Some("chosen".into()), None));
+        // On its profile: the email is that account's own.
+        index.sessions.get_mut("s").unwrap().account = Some("chosen".into());
+        let own = (Some("chosen".into()), Some("cli@x.org".into()));
+        assert_eq!(ran_on(&index), own);
+        assert!(note_saved(&mut index, "s", None));
+        assert_eq!(ran_on(&index), own);
+        // Written by an earlier version.
+        let old: Bound = serde_json::from_str(r#"{"account":null,"email":"a"}"#).unwrap();
+        assert_eq!(old.ran_on(), (None, Some("a".into())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_session_is_told_the_login_it_runs_on() {
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let of = |id: &str, source: &str| -> AccountRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "email": "a@x.org", "provider": "claude", "source": source,
+                "label": "a", "enabled": true, "windows": [],
+            }))
+            .unwrap()
+        };
+        let account = of("acc", "o_auth");
+        let accounts = [account.clone(), of("local", "local_auto")];
+        let card = create(&account).unwrap().login_command.unwrap();
+        bind(ProviderKind::Claude, "s", "acc").unwrap();
+        let login = |session, saved: Option<&str>| {
+            login_of(ProviderKind::Claude, session, saved, &accounts).unwrap()
+        };
+        let own = SessionLogin::Profile {
+            login_command: card,
+        };
+        assert_eq!(login("s", None), own);
+        assert_eq!(login("other", None), SessionLogin::Default);
+        // The choice in Account limits comes before the profile's own login.
+        assert_eq!(login("s", Some("acc")), SessionLogin::Saved);
+        assert_eq!(login("other", Some("acc")), SessionLogin::Saved);
+        assert_eq!(login("other", Some("removed")), SessionLogin::Saved);
+        // A login of this computer: where it is read from is where to sign in again.
+        let sign_in = |dir: &Path, email: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let text = serde_json::json!({"oauthAccount": {"emailAddress": email}});
+            std::fs::write(dir.join(".claude.json"), text.to_string()).unwrap();
+        };
+        assert_eq!(login("s", Some("local")), SessionLogin::Local);
+        let (_, dir) = start_login().unwrap();
+        sign_in(&dir, "A@x.org");
+        let there = SessionLogin::Profile {
+            login_command: command(&dir, "auth login"),
+        };
+        assert_eq!(login("s", Some("local")), there);
+        let cli = PathBuf::from(std::env::var_os(CLAUDE_ENV).unwrap());
+        sign_in(&cli, "b@x.org");
+        assert_eq!(login("s", Some("local")), there);
+        sign_in(&cli, "a@x.org");
+        assert_eq!(login("s", Some("local")), SessionLogin::Default);
+    }
+
+    #[test]
     fn folder_names_are_safe_and_distinct() {
         assert!(!folder_name("../a/b").contains('/'));
         assert_ne!(folder_name("a b"), folder_name("a-b"));
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disabled_vault_blocks_only_a_login_without_a_credentials_file() {
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        crate::settings::set_current(crate::Settings {
+            credential_vault: false,
+            ..Default::default()
+        });
+        let (empty, _) = start_login().unwrap();
+        drop_login(&empty);
+        assert_eq!(login_dir(&empty), None);
+        let (id, dir) = start_login().unwrap();
+        assert_eq!(login_email(&dir), Ok(None));
+        std::fs::write(
+            dir.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"a@b.c"}}"#,
+        )
+        .unwrap();
+        assert_eq!(login_email(&dir), Err("credential_vault_disabled"));
+        drop_login(&id);
+        assert_eq!(login_dir(&id), Some(dir.clone()));
+        std::fs::write(dir.join(".credentials.json"), "{}").unwrap();
+        assert_eq!(login_email(&dir), Ok(Some("a@b.c".into())));
+        assert!(!crate::settings::current().credential_vault);
+        std::fs::remove_dir_all(root()).unwrap();
+    }
+
     #[test]
     fn login_requires_matching_email_and_credentials() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

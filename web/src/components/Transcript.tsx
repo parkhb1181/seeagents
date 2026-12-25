@@ -1,23 +1,29 @@
 import { InlineError, LoadingMessage, Button, IconButton } from './common';
 import type { RewindTarget } from '../lib/checkpoints';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { createContext, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ArrowDown, Bookmark, X, ChevronDown, Pencil } from 'lucide-react';
 import { useT, type TKey } from '../i18n';
 import { commandKind } from '../lib/commandSummary';
-import { buildBlocksIncremental, type Block } from '../lib/blocks';
+import { buildBlocksIncremental, firstLine, type Block } from '../lib/blocks';
+import { fmtDuration } from '../lib/format';
 import { projectPending, type Pending } from '../lib/live';
 import { NO_STORE, useLiveSelect, type LiveStore } from '../lib/useLive';
 import { ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
+import { isTextField } from '../lib/textField';
 import type { ChatEvent, ProviderKind } from '../types';
-import { Skeleton } from './ui';
+import { RichText, Skeleton } from './ui';
+import { MaskedContent } from './MaskedContent';
 import type { RecapTarget } from '../lib/returnSummary';
-import { RecapTargetContext, ActivityGroup, transcriptRows, BlockView, TranscriptProviderContext, type PromptActions } from './TranscriptBlocks';
+import { RecapTargetContext, OpenActivities, OpenActivitiesContext, ActivityGroup, transcriptRows, BlockView, TranscriptProviderContext, type PromptActions } from './TranscriptBlocks';
 import type { SessionEventsState } from './sessionEvents';
 import { LiveTail } from './LiveTail';
 import { followsScroll, nearBottom, readScrollGeometry, scrollLayoutChanged, scrollToEnd } from '../lib/transcriptScroll';
 import { EarlierScrollAnchor, shouldLoadEarlier } from './transcriptScroll';
 import './provider-transcript.css';
+
+/** Scrolls to a message on the page: for the earlier parts shown above a session. */
+export const ShowMessageContext = createContext<(message: HTMLElement) => void>(() => {});
 
 const noop = () => {};
 const NO_PENDING: Pending[] = [];
@@ -34,6 +40,33 @@ function activityLabel(block: Block | undefined, event: ChatEvent | undefined, r
   }
   if (block?.kind === 'tool' && event?.kind === 'tool') return 'tx.activity.tool';
   return replying ? 'tx.replying' : 'tx.activity.thinking';
+}
+
+function WorkingLabel({ feed, events, children }: {
+  feed: LiveStore | null; events: ChatEvent[]; children: string;
+}) {
+  const { t, lang } = useT();
+  const tools = useLiveSelect(feed, snap => snap?.running && !snap.done ? snap.running_tools : undefined);
+  const progress = tools?.flatMap(tool => {
+    const detail = tool.message || (tool.elapsed_seconds != null && t('tx.toolElapsed', {
+      time: fmtDuration(tool.elapsed_seconds, lang),
+    }));
+    if (!detail) return [];
+    // The transcript can lag behind a start or beat the live feed to a result.
+    let label = tool.name;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      if (event.tool_use_id !== tool.item_id) continue;
+      if (event.kind === 'result' || event.web && event.web.status !== 'running') return [];
+      if (event.kind === 'command' || event.kind === 'tool') label = firstLine(event.text, 48) || label;
+      break;
+    }
+    return <span key={tool.item_id} className="tx-tool-progress">
+      <span><RichText text={label} /></span> · <span><RichText text={detail} /></span>
+    </span>;
+  });
+  return progress?.length ? <MaskedContent><span className="tx-progress">{progress}</span></MaskedContent>
+    : children ? <span>{children}</span> : null;
 }
 
 function ConnectionStatus({ feed, state, reconnect, waiting }: {
@@ -86,6 +119,8 @@ export const Transcript = memo(function Transcript({
   live,
   changesOnly,
   reveal = null, history,
+  jumpTo = null,
+  onJumped = noop,
   pending: outbox = NO_PENDING,
   sendRevision = 0,
   feed = null,
@@ -105,6 +140,10 @@ export const Transcript = memo(function Transcript({
   changesOnly: boolean;
   reveal?: RecapTarget | null;
   history?: React.ReactNode;
+  /** The message to open at (its key), found by a search. One that is gone leaves the view as it is. */
+  jumpTo?: string | null;
+  /** It is shown, gone, or not wanted any more: the reader scrolled. */
+  onJumped?: () => void;
   /** This session's sent messages the transcript does not show yet. */
   pending?: Pending[];
   /** A local send or retry explicitly returns the reader to the latest message. */
@@ -125,7 +164,11 @@ export const Transcript = memo(function Transcript({
 }) {
   const { t, lang } = useT();
   const health = useLiveSelect(feed, snap => snap?.turn_health);
-  const hasQuestion = useLiveSelect(feed, snap => snap?.approvals?.some(a => a.questions?.length) ?? false);
+  const question = useLiveSelect(feed, snap => {
+    const asks = snap?.approvals?.filter(a => a.questions?.length);
+    if (!asks?.length) return null;
+    return asks.some(a => a.tool !== 'request_user_input_async') ? 'blocking' : 'async';
+  });
   const box = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -153,6 +196,7 @@ export const Transcript = memo(function Transcript({
   );
 
   const rows = useMemo(() => changesOnly ? blocks : transcriptRows(blocks), [blocks, changesOnly]);
+  const [openActivities] = useState(() => new OpenActivities());
 
   const pin = useCallback(() => {
     const el = box.current;
@@ -254,20 +298,42 @@ export const Transcript = memo(function Transcript({
   const [chapterDraft, setChapterDraft] = useState('');
   const [jump, setJump] = useState<string | null>(null);
   const [jumpFailed, setJumpFailed] = useState(false);
+  const wanted = jump ?? jumpTo;
+  const showMessage = useCallback((message: HTMLElement) => {
+    stick.current = false;
+    setFollowing(false);
+    // Not away from what is being written, nor from another pane.
+    const at = document.activeElement;
+    const pane = at?.closest('.pane');
+    if (!isTextField(at) && (!pane || pane === box.current?.closest('.pane'))) message.focus({ preventScroll: true });
+    message.scrollIntoView({ block: 'start' });
+    // A library page may still cover this: its place is restored when that closes.
+    recordScroll();
+  }, [recordScroll]);
+  // The reader scrolls: they are not taken away from there any more. Told by what they use for
+  // it, as loading earlier parts causes scroll events too.
+  const endJump = () => { setJump(null); onJumped(); };
+  const scrollInput = {
+    onWheel: (e: React.WheelEvent) => { if (e.deltaY && !e.ctrlKey) endJump(); },
+    onTouchMove: endJump,
+    // On the scrollbar, which may lie over the content.
+    onMouseDown: (e: React.MouseEvent) => { if (e.target === e.currentTarget && e.clientX > e.currentTarget.getBoundingClientRect().right - 18) endJump(); },
+    onKeyDown: (e: React.KeyboardEvent) => { if (/^(Arrow(Up|Down)|Page(Up|Down)|Home|End| )$/.test(e.key)) endJump(); },
+  };
   // Check on scroll, resize, and each committed cursor (including empty pages
   // and a short transcript that doesn't have a scrollbar). On phones, pace
   // automatic scans through sparse history to leave room for relay polling.
   const autoTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const checkEarlier = useCallback(() => {
     const el = box.current;
-    if (!el || working && stick.current && blocks.length > 0 || !shouldLoadEarlier(el, state, Boolean(jump && !changesOnly))) return;
+    if (!el || working && stick.current && blocks.length > 0 || !shouldLoadEarlier(el, state, Boolean(wanted && !changesOnly))) return;
     if (autoTimer.current !== undefined) return;
     const delay = phoneMode() ? Math.max(0, 2000 - (Date.now() - lastEarlier.current)) : 0;
     autoTimer.current = setTimeout(() => {
       autoTimer.current = undefined;
-      if (box.current && !(working && stick.current && blocks.length > 0) && shouldLoadEarlier(box.current, state, Boolean(jump && !changesOnly))) loadEarlier();
+      if (box.current && !(working && stick.current && blocks.length > 0) && shouldLoadEarlier(box.current, state, Boolean(wanted && !changesOnly))) loadEarlier();
     }, delay);
-  }, [state, jump, changesOnly, loadEarlier, working, blocks.length]);
+  }, [state, wanted, changesOnly, loadEarlier, working, blocks.length]);
   const checkEarlierRef = useRef(checkEarlier);
   checkEarlierRef.current = checkEarlier;
   useEffect(() => {
@@ -280,15 +346,16 @@ export const Transcript = memo(function Transcript({
   const chapterEntries = Object.entries(chapters ?? {}).filter((entry): entry is [string, string] => Boolean(entry[1]))
     .sort(([a], [b]) => Number(a.split(':')[0]) - Number(b.split(':')[0]) || Number(a.split(':')[1]) - Number(b.split(':')[1]));
   useLayoutEffect(() => {
-    if (!jump || changesOnly || !state.synced || state.loading) return;
-    const el = box.current;
-    const target = ownElement(inner.current, `[data-message-key="${CSS.escape(jump)}"]`);
-    if (target && el) {
-      stick.current = false;
-      setFollowing(false);
-      target.focus({ preventScroll: true });
-      target.scrollIntoView({ block: 'start' });
-      setJump(null);
+    if (!wanted || changesOnly || !state.synced || state.loading) return;
+    const target = ownElement(inner.current, `[data-message-key="${CSS.escape(wanted)}"]`);
+    if (target && box.current) {
+      showMessage(target);
+      if (jump) setJump(null);
+      else onJumped();
+    } else if (!jump) {
+      // The log may have changed since the search read it: once the place it was at is loaded, it is gone.
+      if (state.older === 'error' || !state.hasOlder || (state.nextBefore ?? Infinity) <= Number(wanted.split(':')[0])) onJumped();
+      else if (state.older === 'idle') state.loadEarlier();
     } else if (state.older === 'error' || !state.hasOlder) {
       chapterToggle.current?.focus();
       setJumpFailed(true);
@@ -297,11 +364,11 @@ export const Transcript = memo(function Transcript({
       stick.current = false;
       state.loadEarlier();
     }
-  }, [jump, blocks, changesOnly, state.older, state.hasOlder, state.loadEarlier, state.synced, state.loading]);
+  }, [jump, wanted, showMessage, onJumped, blocks, changesOnly, state.older, state.hasOlder, state.nextBefore, state.loadEarlier, state.synced, state.loading]);
 
   useLayoutEffect(() => {
     if (!reveal || changesOnly) return;
-    const group = ownElement(inner.current, `[data-block-key="${CSS.escape(reveal.block)}"]:not(.tx-activity)`);
+    const group = ownElement(inner.current, `[data-block-key="${CSS.escape(reveal.block)}"]:not(.tx-activity, .tx-activity-one)`);
     if (!group) return;
     const target = (reveal.item ? group.querySelector<HTMLElement>(`[data-recap-item="${CSS.escape(reveal.item)}"]`) :
       reveal.file ? group.querySelector<HTMLElement>(`[data-recap-file="${CSS.escape(reveal.file)}"]`) : null) ?? group;
@@ -327,22 +394,22 @@ export const Transcript = memo(function Transcript({
         {chapterOpen && <ul className="chapter-list">
           {chapterEntries.map(([key, name]) => <li key={key}>
             {editingChapter === key ? <form onSubmit={e => { e.preventDefault(); if (chapterDraft.trim()) onChapter?.(key, chapterDraft.trim()); setEditingChapter(null); }}>
-              <input aria-label={t('chapter.rename')} value={chapterDraft} onChange={e => setChapterDraft(e.target.value)} autoFocus onKeyDown={e => { if (e.key === 'Escape') setEditingChapter(null); }} />
+              <input aria-label={t('chapter.rename')} value={chapterDraft} onChange={e => setChapterDraft(e.target.value)} autoFocus onKeyDown={e => { if (e.key === 'Escape' && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) setEditingChapter(null); }} />
               <Button type="submit" small disabled={!chapterDraft.trim()}>{t('common.save')}</Button>
             </form> : <>
-              <button type="button" className="chapter-link" title={name} onClick={() => { setChapterOpen(false); setJumpFailed(false); setJump(key); }}>{name}</button>
+              <button type="button" className="chapter-link" title={name} onClick={() => { setChapterOpen(false); setJumpFailed(false); endJump(); setJump(key); }}>{name}</button>
               <IconButton className="icon-sm" label={`${t('chapter.rename')} · ${name}`} title={t('chapter.rename')} onClick={() => { setChapterDraft(name); setEditingChapter(key); }}><Pencil size={13} aria-hidden="true" /></IconButton>
               <IconButton className="icon-sm" label={`${t('chapter.remove')} · ${name}`} title={t('chapter.remove')} onClick={() => onChapter?.(key, null)}><X size={14} aria-hidden="true" /></IconButton>
             </>}
           </li>)}
         </ul>}
       </div>}
-      {jump && !changesOnly && <LoadingMessage className="small muted chapter-status" />}
+      {wanted && !changesOnly && <LoadingMessage className="small muted chapter-status" />}
       {jumpFailed && !changesOnly && <p className="small inline-error chapter-status" role="alert">{t('chapter.missing')}</p>}
-      <EarlierScrollAnchor box={box} inner={inner} stick={stick} revision={state.earlierRevision} onRestored={recordScroll}>
-      <div ref={box} className="tx" data-following={following} onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
+      <EarlierScrollAnchor box={box} inner={inner} stick={stick} revision={state.earlierRevision} rows={rows} onRestored={recordScroll}>
+      <div ref={box} className="tx" data-following={following} onScroll={onScroll} {...scrollInput} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
         <div ref={inner} className="tx-inner">
-          {history}
+          <ShowMessageContext.Provider value={showMessage}>{history}</ShowMessageContext.Provider>
           {state.hasOlder && (
             <Button type="button" small className="tx-earlier" disabled={state.older === 'loading'} aria-busy={state.older === 'loading'} aria-live="polite" onClick={loadEarlier}>
               {state.older === 'loading' ? t('common.loading') : t('tx.loadEarlier')}
@@ -365,7 +432,7 @@ export const Transcript = memo(function Transcript({
           )}
           {empty && !history && !state.error && (changesOnly || !state.hasOlder) && <p className="muted">{changesOnly ? t(state.hasOlder ? 'tx.noLoadedChanges' : 'tx.noChanges') : t(onChapter ? 'tx.emptyBookmark' : 'tx.empty')}</p>}
           {/* No longer shared with this phone: a reply it was following goes too. */}
-          {!state.notShared && <RecapTargetContext.Provider value={reveal}>
+          {!state.notShared && <RecapTargetContext.Provider value={reveal}><OpenActivitiesContext.Provider value={openActivities}>
             <LiveTail
               feed={feed}
               blocks={allBlocks}
@@ -382,10 +449,10 @@ export const Transcript = memo(function Transcript({
               {rows.map(b => Array.isArray(b) ? (
                 <ActivityGroup key={b[0].key} blocks={b} active={live || state.activeRun} />
               ) : (
-                <BlockView key={b.key} block={b} readMore={state.readMore} actions={b === blocks[lastUser] ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} webActive={b.kind === 'web' && (live || state.activeRun)} />
+                <BlockView key={b.key} block={b} readMore={state.readMore} actions={b === blocks[lastUser] ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} />
               ))}
             </LiveTail>
-          </RecapTargetContext.Provider>}
+          </OpenActivitiesContext.Provider></RecapTargetContext.Provider>}
           {/* Always laid out (hidden when idle), so a turn starting or stopping does not
               move the conversation. */}
           {!changesOnly && (working ? (
@@ -395,17 +462,20 @@ export const Transcript = memo(function Transcript({
                 <span />
                 <span />
               </span>
-              <span>{hasQuestion ? t('approvals.asks') : health ? t(health.provider_active ? 'tx.quietActive' : 'tx.quietUnverified', {
-                time: new Date(health.last_progress_at).toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit' }),
-              }) : t(pending.some(p => p.state === 'sending' || p.state === 'sent') ? 'tx.activity.thinking'
-                : activityLabel(blocks.at(-1), state.events.at(-1), showing && !waiting))}</span>
+              {question && <span>{t('approvals.asks')}</span>}
+              <WorkingLabel feed={state.notShared || question === 'blocking' || health ? null : feed} events={state.events}>
+                {question ? '' : health ? t(health.provider_active ? 'tx.quietActive' : 'tx.quietUnverified', {
+                  time: new Date(health.last_progress_at).toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit' }),
+                }) : t(pending.some(p => p.state === 'sending' || p.state === 'sent') ? 'tx.activity.thinking'
+                  : activityLabel(blocks.at(-1), state.events.at(-1), showing && !waiting))}
+              </WorkingLabel>
             </span>
           ) : <span className="tx-live-idle" aria-hidden="true" />)}
         </div>
       </div>
       </EarlierScrollAnchor>
       {!following && (blocks.length > 0 || pending.length > 0 || showing || working) && (
-        <button type="button" className="tx-new" onClick={toBottom}>
+        <button type="button" className="tx-new" onClick={() => { endJump(); toBottom(); }}>
           <ArrowDown size={14} aria-hidden="true" />
           {unseen > 0 ? t('tx.newCount', { n: unseen }) : t('tx.toBottom')}
         </button>

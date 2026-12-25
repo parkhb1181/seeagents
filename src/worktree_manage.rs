@@ -5,17 +5,18 @@
 //! Linked sessions are matched by the page from the board (it already has it).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::sync::watch;
 
-use crate::worktree::{git, git_raw, valid_base};
+use crate::worktree::{CHECKOUT_LIMIT, git, git_long, git_raw, valid_base};
 use crate::worktree_setup;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -146,7 +147,7 @@ fn mtime_ms(p: &Path) -> Option<i64> {
 }
 
 /// The worktree's own git folder (`.git` file → `gitdir:`), for its index / HEAD.
-fn gitdir(path: &Path) -> Option<PathBuf> {
+pub(crate) fn gitdir(path: &Path) -> Option<PathBuf> {
     let dot = path.join(".git");
     if dot.is_dir() {
         return Some(dot);
@@ -351,6 +352,11 @@ async fn find(cwd: &Path, path: &Path) -> Result<(PathBuf, Entry), String> {
     Ok((root, e))
 }
 
+/// Whether Git has a worktree at `path`; also when that cannot be found out.
+pub(crate) async fn registered(root: &Path, path: &Path) -> bool {
+    !matches!(find(root, path).await, Err(e) if e == "not_a_worktree")
+}
+
 #[derive(Debug, PartialEq)]
 pub enum RemoveError {
     /// Uncommitted changes or commits nowhere else: removal needs `force`.
@@ -359,6 +365,9 @@ pub enum RemoveError {
         unpushed: u32,
         /// Ignored files and folders found only here (at most `IGNORED_SHOWN`).
         ignored: Vec<String>,
+        /// It has submodules: Git removes it only by force, and the commits made in
+        /// them go with it.
+        submodules: bool,
     },
     Other(String),
 }
@@ -424,12 +433,14 @@ pub async fn remove(
             .await
             .map_err(|_| "worktree_unknown_status".to_owned())?;
             let changed = changed.saturating_add(u32::try_from(ignored.len()).unwrap_or(u32::MAX));
-            if changed > 0 || unpushed > 0 {
+            let submodules = has_submodules(&dir).await;
+            if changed > 0 || unpushed > 0 || submodules {
                 ignored.truncate(IGNORED_SHOWN);
                 return Err(RemoveError::Unsafe {
                     changed,
                     unpushed,
                     ignored,
+                    submodules,
                 });
             }
         }
@@ -441,7 +452,7 @@ pub async fn remove(
             }
         }
         args.push(&e.path);
-        git(&root, &args).await?;
+        git_long(&root, &args, CHECKOUT_LIMIT).await?;
     } else {
         return Err(RemoveError::Other("worktree_missing".into()));
     }
@@ -457,6 +468,23 @@ pub async fn remove(
         }
     }
     Ok(out)
+}
+
+/// Submodules filled in at the worktree `dir`, by the rule Git refuses to remove it with.
+async fn has_submodules(dir: &Path) -> bool {
+    const MAX_LIST: usize = 128 * 1024 * 1024;
+    if gitdir(dir).is_some_and(|g| g.join("modules").is_dir()) {
+        return true;
+    }
+    // One that kept its repository in its own folder.
+    let args = ["ls-files", "--stage", "-z"];
+    let (list, _) = crate::review::git_capped(dir, &args, MAX_LIST)
+        .await
+        .unwrap_or_default();
+    list.split(|b| *b == 0)
+        .filter(|line| line.starts_with(b"160000 "))
+        .filter_map(|line| std::str::from_utf8(line).ok()?.split_once('\t'))
+        .any(|(_, path)| dir.join(path).join(".git").exists())
 }
 
 const IGNORED_SHOWN: usize = 20;
@@ -559,19 +587,87 @@ pub async fn prune(cwd: &Path) -> Result<Vec<String>, String> {
 
 // ── HTTP ──────────────────────────────────────────────────────────────────────
 
+type Answer = (StatusCode, Value);
+
+/// A request takes at most this long: a WebView gives up on one that stays silent for
+/// a minute. Longer work is asked about again with `GET /api/worktrees/pending/{id}`.
+const ANSWER_WITHIN: Duration = Duration::from_secs(20);
+const MAX_PENDING: usize = 32;
+
+type Pending = watch::Receiver<Option<Answer>>;
+
+fn pending() -> &'static Mutex<Vec<(String, Pending)>> {
+    static P: Mutex<Vec<(String, Pending)>> = Mutex::new(Vec::new());
+    &P
+}
+
+/// Run `work` on its own, so a client that goes away does not stop it halfway, and
+/// answer with its result, or with 202 `{pending: id}` when that takes too long.
+async fn detached(
+    work: impl Future<Output = Answer> + Send + 'static,
+    within: Duration,
+) -> Response {
+    let (tx, rx) = watch::channel(None);
+    tokio::spawn(async move { tx.send(Some(work.await)) });
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let answer = answer(&id, rx.clone(), within).await;
+    if answer.status() == StatusCode::ACCEPTED
+        && let Ok(mut list) = pending().lock()
+    {
+        // The oldest that ended goes first; work still under way is never forgotten.
+        while list.len() >= MAX_PENDING
+            && let Some(i) = list.iter().position(|(_, rx)| rx.borrow().is_some())
+        {
+            list.remove(i);
+        }
+        list.push((id, rx));
+    }
+    answer
+}
+
+async fn answer(id: &str, mut rx: Pending, within: Duration) -> Response {
+    let result = tokio::time::timeout(within, rx.wait_for(Option::is_some)).await;
+    let (status, body) = match result.map(|r| r.ok().and_then(|a| a.clone())) {
+        Ok(Some(answer)) => answer,
+        Ok(None) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": "failed" }),
+        ),
+        Err(_) => (StatusCode::ACCEPTED, json!({ "pending": id })),
+    };
+    (status, Json(body)).into_response()
+}
+
+/// `GET /api/worktrees/pending/{id}`: the answer of a request that took long, or 202
+/// again.
+pub async fn get_pending(UrlPath(id): UrlPath<String>) -> Response {
+    let rx = pending().lock().ok().and_then(|list| {
+        let (_, rx) = list.iter().find(|(i, _)| *i == id)?;
+        Some(rx.clone())
+    });
+    match rx {
+        Some(rx) => answer(&id, rx, ANSWER_WITHIN).await,
+        None => err(StatusCode::NOT_FOUND, "not_found"),
+    }
+}
+
 fn err(status: StatusCode, code: &str) -> Response {
     (status, Json(json!({ "error": code }))).into_response()
 }
 
 fn bad(e: String) -> Response {
+    let (status, body) = refusal(e);
+    (status, Json(body)).into_response()
+}
+
+fn refusal(e: String) -> Answer {
     let status = match e.as_str() {
         "not_a_repo" | "not_a_worktree" => StatusCode::NOT_FOUND,
-        "main_worktree" | "worktree_locked" | "worktree_exists" | "setup_not_approved" => {
-            StatusCode::CONFLICT
-        }
+        "main_worktree" | "worktree_locked" | "worktree_exists" | "branch_exists"
+        | "setup_not_approved" => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
     };
-    err(status, &e)
+    (status, json!({ "error": e }))
 }
 
 fn folder(cwd: &str) -> Result<PathBuf, String> {
@@ -607,17 +703,32 @@ pub struct CreateReq {
     name: String,
     #[serde(default)]
     base: Option<String>,
+    /// The name was made up by the app: a taken one gets a number behind it.
+    #[serde(default)]
+    auto: bool,
 }
 
-/// `POST /api/worktrees` `{cwd, name, base?}`: the new worktree, what was copied
-/// into it, and the setup plan (commands are started separately).
+/// `POST /api/worktrees` `{cwd, name, base?, auto?}`: the new worktree, the folder in it
+/// to start in, what was copied into it, and the setup plan (commands are started
+/// separately).
 pub async fn post_create(Json(r): Json<CreateReq>) -> Response {
     let dir = match folder(&r.cwd) {
         Ok(d) => d,
         Err(r) => return bad(r),
     };
-    match crate::worktree::create_with(&dir, r.name.trim(), r.base.as_deref()).await {
+    detached(async move { created(&dir, r).await }, ANSWER_WITHIN).await
+}
+
+async fn created(dir: &Path, r: CreateReq) -> Answer {
+    let (name, base) = (r.name.trim(), r.base.as_deref());
+    let made = if r.auto {
+        crate::worktree::create_numbered(dir, name, base).await
+    } else {
+        crate::worktree::create_with(dir, name, base).await
+    };
+    match made {
         Ok(c) => {
+            let (cwd, folder_missing) = crate::worktree::start_folder(dir, &c.path).await;
             let root = c.root.clone();
             let mut setup = tokio::task::spawn_blocking(move || worktree_setup::plan(&root))
                 .await
@@ -630,17 +741,19 @@ pub async fn post_create(Json(r): Json<CreateReq>) -> Response {
             } else {
                 None
             };
-            Json(json!({
+            let body = json!({
                 "setup_job": setup_job,
                 "path": c.path,
+                "cwd": cwd,
+                "folder_missing": folder_missing,
                 "branch": c.branch,
                 "copied": c.copied,
                 "skipped": c.skipped,
                 "setup": setup,
-            }))
-            .into_response()
+            });
+            (StatusCode::OK, body)
         }
-        Err(e) => bad(e),
+        Err(e) => refusal(e),
     }
 }
 
@@ -661,19 +774,28 @@ pub async fn post_remove(Json(r): Json<RemoveReq>) -> Response {
         Ok(d) => d,
         Err(r) => return bad(r),
     };
-    match remove(&dir, Path::new(&r.path), r.force, r.delete_branch).await {
-        Ok(out) => Json(out).into_response(),
-        Err(RemoveError::Unsafe {
-            changed,
-            unpushed,
-            ignored,
-        }) => (
-            StatusCode::CONFLICT,
-            Json(json!({ "error": "worktree_unsafe", "changed": changed, "unpushed": unpushed, "ignored": ignored })),
-        )
-            .into_response(),
-        Err(RemoveError::Other(e)) => bad(e),
-    }
+    let work = async move {
+        match remove(&dir, Path::new(&r.path), r.force, r.delete_branch).await {
+            Ok(out) => (StatusCode::OK, json!(out)),
+            Err(RemoveError::Unsafe {
+                changed,
+                unpushed,
+                ignored,
+                submodules,
+            }) => (
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "worktree_unsafe",
+                    "changed": changed,
+                    "unpushed": unpushed,
+                    "ignored": ignored,
+                    "submodules": submodules,
+                }),
+            ),
+            Err(RemoveError::Other(e)) => refusal(e),
+        }
+    };
+    detached(work, ANSWER_WITHIN).await
 }
 
 #[derive(Deserialize)]
@@ -755,6 +877,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_worktree_starts_in_the_chosen_folder_under_a_free_name() {
+        use crate::worktree::own_git;
+        if own_git::ran_apart() {
+            return;
+        }
+        let (_temp, repo) = own_git::repo(&[("a.txt", "a")]);
+        let web = repo.join("packages/web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("b.txt"), "b").unwrap();
+        own_git::sh(&repo, &["add", "."]);
+        own_git::sh(&repo, &["commit", "-q", "-m", "web"]);
+        let new = repo.join("packages/new");
+        std::fs::create_dir(&new).unwrap();
+        let make = async |from: &Path, name: &str, auto: bool| {
+            let request = json!({ "cwd": from, "name": name, "auto": auto });
+            created(from, serde_json::from_value(request).unwrap()).await
+        };
+        let trees = repo.with_file_name("app.worktrees");
+
+        // As a path: Git and Windows write the separators differently.
+        let at = |value: &Value| PathBuf::from(value.as_str().unwrap());
+
+        // Where it was asked for, inside the new checkout.
+        let (status, body) = make(&web, "one", false).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(at(&body["path"]), trees.join("one"));
+        assert_eq!(at(&body["cwd"]), trees.join("one/packages/web"));
+        assert_eq!(body["folder_missing"], json!(null));
+        // Never committed, so it is not in there: the top, and it says so.
+        let (_, body) = make(&new, "two", false).await;
+        assert_eq!(at(&body["cwd"]), trees.join("two"));
+        assert_eq!(body["folder_missing"], "packages/new");
+        let (_, body) = make(&repo, "three", false).await;
+        assert_eq!(at(&body["cwd"]), trees.join("three"));
+        assert_eq!(body["folder_missing"], json!(null));
+
+        // Only the folder is gone: the branch still has the name.
+        for branch in ["one", "seeagents/readme"] {
+            own_git::sh(&repo, &["branch", "--force", "kept"]);
+            if branch != "one" {
+                own_git::sh(&repo, &["branch", branch]);
+            }
+        }
+        remove(&repo, &trees.join("one"), true, false)
+            .await
+            .unwrap();
+        // Typed: refused in words the app knows, and nothing else is made.
+        // A name inside a taken one, or around it, cannot be a branch either.
+        for taken in ["one", "one/more", "seeagents"] {
+            let refused = make(&repo, taken, false).await;
+            let said = json!({ "error": "branch_exists" });
+            assert_eq!(refused, (StatusCode::CONFLICT, said), "{taken}");
+        }
+        assert!(!trees.join("one").exists());
+        // Made up from the message: the next free one.
+        for free in ["seeagents/readme-2", "seeagents/readme-3"] {
+            let (status, body) = make(&repo, "seeagents/readme", true).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["branch"], free);
+        }
+        let (_, body) = make(&repo, "not a name", true).await;
+        assert_eq!(body["error"], "bad_worktree_name");
+    }
+
+    #[tokio::test]
     async fn work_in_an_ignored_folder_is_named_before_it_is_deleted() {
         let parent = std::env::temp_dir().join(format!("seeagents-ign-{}", uuid::Uuid::new_v4()));
         let repo = parent.join("app");
@@ -789,7 +976,8 @@ mod tests {
             RemoveError::Unsafe {
                 changed: 1,
                 unpushed: 0,
-                ignored: vec!["data/".into()]
+                ignored: vec!["data/".into()],
+                submodules: false,
             }
         );
         assert!(tree.join("data/mine.csv").is_file());
@@ -798,6 +986,102 @@ mod tests {
         remove(&repo, &tree, false, false).await.unwrap();
         assert!(!tree.exists());
         std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_worktree_with_submodules_is_removed_only_by_force() {
+        use crate::worktree::own_git;
+        if own_git::ran_apart() {
+            return;
+        }
+        let (_lib_temp, lib) = own_git::repo(&[("lib.txt", "lib")]);
+        let (_temp, repo) = own_git::repo(&[("a.txt", "a")]);
+        own_git::sh(
+            &repo,
+            &["submodule", "add", "-q", lib.to_str().unwrap(), "lib"],
+        );
+        own_git::sh(&repo, &["commit", "-q", "-m", "lib"]);
+        let make = async |name| {
+            crate::worktree::create_with(&repo, name, None)
+                .await
+                .unwrap()
+                .path
+        };
+        // Not filled in: Git removes it like any other.
+        let empty = make("empty").await;
+        remove(&repo, &empty, false, false).await.unwrap();
+
+        let tree = make("work").await;
+        own_git::sh(&tree, &["submodule", "--quiet", "update", "--init"]);
+        let refused = |changed| RemoveError::Unsafe {
+            changed,
+            unpushed: 0,
+            ignored: vec![],
+            submodules: true,
+        };
+        assert_eq!(
+            remove(&repo, &tree, false, false).await.unwrap_err(),
+            refused(0)
+        );
+        // Said also when something else is in the way already.
+        std::fs::write(tree.join("new.txt"), "new").unwrap();
+        assert_eq!(
+            remove(&repo, &tree, false, false).await.unwrap_err(),
+            refused(1)
+        );
+        assert!(tree.join("lib/lib.txt").is_file());
+        remove(&repo, &tree, true, false).await.unwrap();
+        assert!(!tree.exists());
+
+        // A repository of its own inside the worktree.
+        let tree = make("own").await;
+        own_git::sh(
+            &tree,
+            &[
+                "clone",
+                "-q",
+                lib.to_str().unwrap(),
+                tree.join("lib").to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            remove(&repo, &tree, false, false).await.unwrap_err(),
+            refused(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn long_work_goes_on_and_its_answer_is_asked_for_again() {
+        async fn read(r: Response) -> (StatusCode, Value) {
+            let status = r.status();
+            let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+            (status, serde_json::from_slice(&body).unwrap())
+        }
+        let refused = || (StatusCode::CONFLICT, json!({ "error": "worktree_unsafe" }));
+        let quick = detached(async move { refused() }, ANSWER_WITHIN).await;
+        assert_eq!(read(quick).await, refused());
+
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let work = async move {
+            wait.await.unwrap();
+            refused()
+        };
+        let (status, body) = read(detached(work, Duration::from_millis(20)).await).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = body["pending"].as_str().unwrap().to_owned();
+        // A client that goes away while it asks loses nothing.
+        drop(
+            tokio::time::timeout(Duration::from_millis(20), get_pending(UrlPath(id.clone()))).await,
+        );
+        go.send(()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                read(get_pending(UrlPath(id.clone())).await).await,
+                refused()
+            );
+        }
+        let unknown = read(get_pending(UrlPath("other".into())).await).await;
+        assert_eq!(unknown.0, StatusCode::NOT_FOUND);
     }
 
     #[test]
@@ -974,7 +1258,8 @@ mod tests {
             RemoveError::Unsafe {
                 changed: 0,
                 unpushed: 1,
-                ignored: vec![]
+                ignored: vec![],
+                submodules: false,
             }
         );
         std::fs::write(c.path.join("dirty.txt"), "x").unwrap();
@@ -983,7 +1268,8 @@ mod tests {
             RemoveError::Unsafe {
                 changed: 1,
                 unpushed: 0,
-                ignored: vec![]
+                ignored: vec![],
+                submodules: false,
             }
         );
         assert_eq!(

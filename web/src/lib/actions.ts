@@ -1,5 +1,12 @@
 // Small pure helpers behind the chat's convenience buttons (copy, resume, recall).
 
+export function downloadBlob(blob: Blob, filename: string) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  try { a.click(); } finally { URL.revokeObjectURL(a.href); }
+}
+
 /** Quote a path for a POSIX shell (single quotes, inner quotes escaped). */
 export function shellQuote(s: string): string {
   return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;

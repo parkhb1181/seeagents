@@ -34,7 +34,7 @@ pub(super) fn mark(k: &str) {
     }
 }
 
-fn done(k: &str) -> bool {
+pub(super) fn done(k: &str) -> bool {
     DONE.lock().map(|d| d.contains(k)).unwrap_or(false)
 }
 

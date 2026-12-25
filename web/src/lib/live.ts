@@ -18,6 +18,7 @@ export interface LiveSnapshot {
   end_reason?: 'completed' | 'interrupted';
   cut?: boolean;
   running: boolean;
+  running_tools?: { item_id: string; name: string; message?: string; elapsed_seconds?: number }[];
   turn_health?: { last_progress_at: number; provider_active: boolean };
   user: { text: string; at: number } | null;
   /** The reply message streaming now (or the last one, with `done`). */
@@ -34,6 +35,8 @@ export interface LiveSnapshot {
   /** What the agent thinks the user may say next (Claude), after a turn. */
   suggestion?: string;
   compacted?: { at: number; auto: boolean; before: number | null; after: number | null } | null;
+  /** Claude's background tasks (a build, a dev server) running in the session's process. */
+  background_tasks?: number;
 }
 
 export function isLiveSnapshot(value: unknown): value is LiveSnapshot {
@@ -100,6 +103,9 @@ export function after(event: EventCursor, cursor: EventCursor): boolean {
 
 export interface Pending {
   receipt?: string;
+  fork?: boolean;
+  /** The server recorded a fork destination for this receipt. */
+  resolved?: boolean;
   id: number;
   /** Session key (`provider:id`) the message went to. */
   key: string;
@@ -111,6 +117,8 @@ export interface Pending {
   /** Last event observed before this send. */
   cursor?: EventCursor;
   error?: string;
+  /** Failed, and the same again would fail too: offered for the composer instead of Retry. */
+  copy?: boolean;
 }
 
 /** Timestamp tolerance for associating a reply with its send, not an outbox expiry. */
@@ -227,6 +235,9 @@ export function addPending(list: Pending[], p: Pending, displayed: ChatEvent[]):
   return [...list, { ...p, cursor }];
 }
 
+// Claude records these runs as tool cards (sessions::split_shell_runs).
+const SHELL_RUN = /<bash-input>.*?<\/bash-input>(?:\s*<bash-stdout>.*?<\/bash-stdout>)?(?:\s*<bash-stderr>.*?<\/bash-stderr>)?(?:\s*\(exit code [^)]*\))?/gs;
+
 /** A loose substring/prefix match is fine for locating a live reply's turn,
  * but not for permanently acknowledging a user send. Compare the full body,
  * allowing only actual clipping/redaction and known composer context. */
@@ -234,7 +245,13 @@ function pendingMatches(event: ChatEvent, p: Pending): boolean {
   const have = normalize(event.text);
   if (!have) return false;
   const clipped = event.truncated && have.endsWith('…');
-  for (const text of [p.recordText ?? p.text, p.text]) {
+  const candidates = [p.text];
+  if (p.recordText) {
+    candidates.push(p.recordText);
+    if (p.key.startsWith('claude:') && p.recordText.startsWith('<bash-input>'))
+      candidates.push(p.recordText.replace(SHELL_RUN, ''));
+  }
+  for (const text of candidates) {
     const want = normalize(text);
     if (!want) continue;
     if (have === want || clipped && want.startsWith(have.slice(0, -1).trimEnd())) return true;
@@ -351,20 +368,35 @@ export function createPendingOutbox(durable = false) {
   };
   return {
     get: () => list,
-    restore(items: Pending[]) {
+    restore(local: Pending[], server: Pending[] = []) {
       const added: Pending[] = [];
-      const known = new Set(list.map(p => p.receipt));
-      for (const p of items) {
-        if (!p.receipt || known.has(p.receipt)) continue;
+      const known = new Map(list.map(p => [p.receipt, p.key]));
+      // Only server receipts can correct a fork whose response was lost.
+      const resolved = new Map(server.filter(p => p.resolved).map(p => [p.receipt, p.key]));
+      const current = list.map(p => {
+        const key = p.receipt && resolved.get(p.receipt);
+        return key && key !== p.key && p.state === 'unconfirmed' ? { ...p, key, resolved: true, cursor: undefined } : p;
+      });
+      for (const p of [...local, ...server]) {
+        if (!p.receipt) continue;
+        const target = resolved.get(p.receipt);
+        if (target && target !== p.key) {
+          // commit handles the saved copy of any entry still in memory.
+          if (durable && known.get(p.receipt) !== p.key) writeRecoveryRow(p.key, p.receipt);
+          continue;
+        }
+        if (known.has(p.receipt)) continue;
         if (forgotten.get(p.receipt)) {
           // Discarded here, but the server did not hear of it: it would be back after a restart.
           void api.acknowledgeReceipt(p.receipt).catch(() => {});
           continue;
         }
-        known.add(p.receipt);
-        added.push({ ...p, id: ++seq, state: 'unconfirmed', cursor: p.cursor ?? undefined });
+        known.set(p.receipt, p.key);
+        // One that failed for certain stays so; its Retry went with the window.
+        added.push({ ...p, id: ++seq, ...(p.state === 'failed' ? { copy: true } : { state: 'unconfirmed' }), cursor: p.cursor ?? undefined });
       }
-      if (added.length) commit([...list,...added].sort((a,b) => a.at - b.at));
+      if (added.length) commit([...current, ...added].sort((a, b) => a.at - b.at));
+      else if (current.some((p, i) => p !== list[i])) commit(current);
     },
     interrupt(key: string) {
       if (list.some(p => p.key === key && p.state === 'sent'))
@@ -375,23 +407,24 @@ export function createPendingOutbox(durable = false) {
       subs.add(fn);
       return () => { subs.delete(fn); };
     },
-    add(key: string, text: string, recordText: string, displayed: ChatEvent[], receiptId?: string) {
+    add(key: string, text: string, recordText: string, displayed: ChatEvent[], receiptId?: string, fork?: boolean) {
       const previous = receiptId && list.find(p => p.receipt === receiptId && p.key === key);
       if (previous) return previous.id;
       const id = ++seq;
-      commit(addPending(list, { id, key, text, recordText, ...(durable ? { receipt: receiptId ?? newReceiptId() } : {}), at: Date.now(), state: 'sending' }, displayed));
+      commit(addPending(list, { id, key, text, recordText, fork, ...(durable ? { receipt: receiptId ?? newReceiptId() } : {}), at: Date.now(), state: 'sending' }, displayed));
       return id;
     },
     sent(id: number, key: string) {
       retries.delete(id);
-      update(id, p => ({ ...p, key, state: 'sent', error: undefined,
+      update(id, p => ({ ...p, key, state: 'sent', error: undefined, fork: undefined,
         // A fork has its own transcript positions, not the source's cursor.
         cursor: p.key === key ? p.cursor : undefined }));
     },
-    failed(id: number, error: string, retry: () => void) {
+    failed(id: number, error: string, retry?: () => void) {
       if (!list.some(p => p.id === id)) return;
-      retries.set(id, retry);
-      update(id, p => ({ ...p, state: 'failed', error }));
+      if (retry) retries.set(id, retry);
+      else retries.delete(id);
+      update(id, p => ({ ...p, state: 'failed', error, copy: !retry }));
     },
     retry(id: number, displayed: ChatEvent[]) {
       const again = retries.get(id);

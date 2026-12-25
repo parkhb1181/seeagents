@@ -3,20 +3,21 @@ import { MaskedContent } from './MaskedContent';
 import { IconButton, InlineError } from './common';
 import { RewindAction } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
-import { createContext, memo, useContext, useMemo, useState, type ReactNode } from 'react';
+import { createContext, memo, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
 import type { RecapTarget } from '../lib/returnSummary';
 import { AuthHelpContext, AuthNotice } from './AuthNotice';
 import { isAuthFailure } from '../lib/authFailure';
 import { Bookmark, Check, GitFork, ChevronDown, ChevronRight, ExternalLink, Globe, LoaderCircle, Monitor, Pencil, RotateCcw, TriangleAlert } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
-import { api } from '../api';
+import { openWebLink } from '../lib/recentPrs';
 import { useT } from '../i18n';
 import { firstLine, sameBlock, type Block, type CommandItem, type WebItem } from '../lib/blocks';
-import { findLinks } from '../lib/links';
+import { findLinks, type FoundLink } from '../lib/links';
 import { dateFormat, fmtMessageTime } from '../lib/format';
 import { useClock } from '../state/app';
 import { CopyButton, RichText } from './ui';
 import { Markdown } from './Markdown';
+import { PhonePreviewDialog } from './Previews';
 import { commandCounts, summaryStyle } from '../lib/commandSummary';
 import type { ProviderKind } from '../types';
 
@@ -25,28 +26,57 @@ export const TranscriptProviderContext = createContext<ProviderKind | undefined>
 
 export const RecapTargetContext = createContext<RecapTarget | null>(null);
 
+/** What is open in one transcript. A row that earlier activities join gets another key
+ * and is mounted again, so its state is also kept here, by the keys of its events. */
+export class OpenActivities {
+  readonly keys = new Set<string>();
+  /** The jump whose destination the reader closed again. */
+  dismissed: RecapTarget | null = null;
+}
+export const OpenActivitiesContext = createContext<OpenActivities | null>(null);
+
+/** From the inside out: one command, one block of commands or searches, a group of blocks. */
+const LEVELS = ['item', 'block', 'group'] as const;
+
+const activityKeys = (block: Block) =>
+  block.kind === 'commands' || block.kind === 'web' ? block.items.map(i => i.key) : [block.key];
+
 /** Open for each requested destination, preserving a subsequent manual collapse. */
-function useReveal(wanted: RecapTarget | null) {
+function useReveal(wanted: RecapTarget | null, level: typeof LEVELS[number], keys: () => string[]) {
+  const saved = useContext(OpenActivitiesContext);
   const [handled, setHandled] = useState(wanted);
-  const [open, setOpen] = useState(Boolean(wanted));
+  const isSaved = (at: string) => Boolean(saved?.keys.size) && keys().some(key => saved!.keys.has(`${at}:${key}`));
+  const [open, setOpen] = useState(() => isSaved(level) || Boolean(wanted) && saved?.dismissed !== wanted);
   if (handled !== wanted) {
     setHandled(wanted);
-    if (wanted) setOpen(true);
+    if (wanted && saved?.dismissed !== wanted) setOpen(true);
   }
-  return [open, setOpen] as const;
+  useLayoutEffect(() => {
+    if (open) for (const key of keys()) saved?.keys.add(`${level}:${key}`);
+    // Only what opened it: the keys that join later are found through the first ones.
+  }, [open]);
+  const toggle = () => {
+    if (open && saved) {
+      // Closing also forgets what was open inside.
+      for (const inner of LEVELS.slice(0, LEVELS.indexOf(level) + 1)) for (const key of keys()) saved.keys.delete(`${inner}:${key}`);
+      saved.dismissed = wanted ?? saved.dismissed;
+    }
+    setOpen(!open);
+  };
+  return { open, setOpen, toggle, isSaved };
 }
 
 /** One command in an expanded group: status shape, first line, and the full command and output on demand. */
 function CommandRow({ item }: { item: CommandItem }) {
   const { t } = useT();
   const target = useContext(RecapTargetContext);
-  const [open, setOpen] = useReveal(target?.item === item.key ? target : null);
+  const { open, toggle } = useReveal(target?.item === item.key ? target : null, 'item', () => [item.key]);
   const shape = item.stopped ? '■' : item.result === null ? '…' : item.failed ? '▲' : '✓';
   const state = item.stopped ? t('tx.cmdStopped') : item.result === null ? t('tx.cmdRunning') : item.failed ? t('status.failed') : t('tx.cmdOk');
   return (
     <li data-recap-item={item.key} className={item.failed ? 'ev-failed' : item.stopped ? 'ev-stopped' : undefined}>
       <div className="tx-cmd-line">
-        <button type="button" className="tx-cmd-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <button type="button" className="tx-cmd-toggle" aria-expanded={open} onClick={toggle}>
           {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
           <span className="tx-cmd-shape" aria-hidden="true">
             {shape}
@@ -82,7 +112,7 @@ function CommandRow({ item }: { item: CommandItem }) {
 const CommandGroup = memo(function CommandGroup({ block, expanded = false }: { block: Extract<Block, { kind: 'commands' }>; expanded?: boolean }) {
   const { t } = useT();
   const target = useContext(RecapTargetContext);
-  const [open, setOpen] = useReveal(target?.block === block.key ? target : null);
+  const { open, toggle } = useReveal(target?.block === block.key ? target : null, 'block', () => activityKeys(block));
   const failed = block.items.some((i) => i.failed);
   const stopped = !failed && block.items.some((i) => i.stopped);
   const style = summaryStyle(useContext(TranscriptProviderContext));
@@ -95,7 +125,7 @@ const CommandGroup = memo(function CommandGroup({ block, expanded = false }: { b
       : t('tx.ranCommands', { n: block.items.length });
   return (
     <div className="tx-cmds" data-block-key={block.key}>
-      {!expanded && <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+      {!expanded && <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={toggle}>
         {label}
         {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>}
         {stopped && <span className="st-stopped"> ■ {t('tx.cmdStopped')}</span>} <span aria-hidden="true">{open ? '⌄' : '›'}</span>
@@ -124,7 +154,7 @@ function WebStatus({ status }: { status: WebItem['status'] }) {
 const WebGroup = memo(function WebGroup({ block, active, expanded = false }: { block: Extract<Block, { kind: 'web' }>; active: boolean; expanded?: boolean }) {
   const { t } = useT();
   const target = useContext(RecapTargetContext);
-  const [open, setOpen] = useReveal(target?.block === block.key ? target : null);
+  const { open, toggle } = useReveal(target?.block === block.key ? target : null, 'block', () => activityKeys(block));
   const searches = block.items.filter(item => item.kind === 'search').length;
   const pages = block.items.length - searches;
   const label = [
@@ -135,7 +165,7 @@ const WebGroup = memo(function WebGroup({ block, active, expanded = false }: { b
   const status = block.items.some(item => statusOf(item) === 'running') ? 'running' :
     block.items.some(item => item.status === 'failed') ? 'failed' : 'done';
   return <div className="tx-cmds tx-web" data-block-key={block.key}>
-    {!expanded && <button type="button" className="tx-cmds-toggle tx-web-toggle" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+    {!expanded && <button type="button" className="tx-cmds-toggle tx-web-toggle" aria-expanded={open} onClick={toggle}>
       {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
       <Globe size={14} aria-hidden="true" />
       <span className="tx-web-label">{label}</span>
@@ -153,12 +183,13 @@ const WebGroup = memo(function WebGroup({ block, active, expanded = false }: { b
   </div>;
 });
 
-/** Keep message and error boundaries visible while folding consecutive activity rows. */
+/** Keep message and error boundaries visible while folding consecutive activity rows.
+ * A single activity is a list too, so that it stays the same row when others join it. */
 export function transcriptRows(blocks: Block[]): (Block | Block[])[] {
   const rows: (Block | Block[])[] = [];
   let activity: Block[] = [];
   const flush = () => {
-    if (activity.length) rows.push(activity.length === 1 ? activity[0] : activity);
+    if (activity.length) rows.push(activity);
     activity = [];
   };
   for (const block of blocks) {
@@ -171,10 +202,19 @@ export function transcriptRows(blocks: Block[]): (Block | Block[])[] {
   return rows;
 }
 
-export function ActivityGroup({ blocks, active }: { blocks: Block[]; active: boolean }) {
+/** Consecutive activities: one is shown as it is, more are folded under a heading. */
+export const ActivityGroup = memo(function ActivityGroup({ blocks, active }: { blocks: Block[]; active: boolean }) {
   const { t } = useT();
   const target = useContext(RecapTargetContext);
-  const [open, setOpen] = useReveal(target && blocks.some(b => b.key === target.block) ? target : null);
+  const grouped = blocks.length > 1;
+  const { open, setOpen, toggle, isSaved } = useReveal(grouped && target && blocks.some(b => b.key === target.block) ? target : null,
+    'group', () => blocks.flatMap(activityKeys));
+  const [wasGrouped, setWasGrouped] = useState(false);
+  if (grouped !== wasGrouped) {
+    setWasGrouped(grouped);
+    // An activity that was open on its own stays open under the new heading.
+    if (grouped && !open && isSaved('block')) setOpen(true);
+  }
   const count = blocks.reduce((n, b) => n + ('items' in b ? b.items.length : b.kind === 'delegated' ? b.count : 1), 0);
   const details = useMemo(() => {
     const rows: { block: Block; count: number }[] = [];
@@ -188,20 +228,20 @@ export function ActivityGroup({ blocks, active }: { blocks: Block[]; active: boo
   const failed = blocks.some(b => b.kind === 'commands' && b.items.some(i => i.failed) ||
     b.kind === 'web' && b.items.some(i => i.status === 'failed'));
   const stopped = !failed && blocks.some(b => b.kind === 'commands' && b.items.some(i => i.stopped));
-  return <div className="tx-cmds tx-activity" data-block-key={blocks[0].key}>
-    <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+  return <div className={grouped ? 'tx-cmds tx-activity' : 'tx-activity-one'} data-block-key={blocks[0].key}>
+    {grouped && <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={toggle}>
       {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
       {t('tx.activityCount', { n: count })}
       {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>}
       {stopped && <span className="st-stopped"> ■ {t('tx.cmdStopped')}</span>}
-    </button>
-    {open && <div className="tx-activity-items">{details.map(({ block: b, count }) =>
-      b.kind === 'commands' ? <CommandGroup key={b.key} block={b} /> :
-      b.kind === 'web' ? <WebGroup key={b.key} block={b} active={active} /> :
+    </button>}
+    {(open || !grouped) && <div className={grouped ? 'tx-activity-items' : undefined}>{details.map(({ block: b, count }) =>
       b.kind === 'tool' && count > 1 ? <p key={b.key} className="muted small tx-tool"><RichText text={b.text} /> × {count}</p> :
-      <BlockView key={b.key} block={b} />)}</div>}
+      <BlockView key={b.key} block={b} webActive={b.kind === 'web' && active} />)}</div>}
   </div>;
-}
+  // Rows are listed anew on each read; only searches look different while a turn runs.
+}, (a, b) => a.blocks.length === b.blocks.length && a.blocks.every((x, i) => sameBlock(x, b.blocks[i])) &&
+  (a.active === b.active || !a.blocks.some(x => x.kind === 'web')));
 
 const FULL_DATE: Intl.DateTimeFormatOptions = { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' };
 
@@ -284,17 +324,18 @@ export function shortPath(path: string, keep = 3): string {
 export function LinkButtons({ text }: { text: string }) {
   const { t } = useT();
   const onPhone = phoneMode();
-  // A phone cannot reach this computer's localhost.
-  const links = useMemo(() => findLinks(text).filter((l) => !(onPhone && l.local)), [text, onPhone]);
+  const links = useMemo(() => findLinks(text), [text]);
+  const [preview, setPreview] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   if (links.length === 0) return null;
-  const open = (url: string) => {
+  const open = ({ url, local }: FoundLink) => {
     setFailed(null);
+    if (onPhone && local) return setPreview(url);
     if (onPhone) {
       window.open(url, '_blank', 'noopener,noreferrer');
       return;
     }
-    api.openUrl(url).catch(() => {
+    openWebLink(url).catch(() => {
       // Plain browsers can still open it themselves.
       if (!window.open(url, '_blank', 'noopener,noreferrer')) setFailed(url);
     });
@@ -302,7 +343,7 @@ export function LinkButtons({ text }: { text: string }) {
   return (
     <div className="link-buttons">
       {links.map((l) => (
-        <button key={l.url} type="button" className="link-card" title={l.url} onClick={() => open(l.url)}>
+        <button key={l.url} type="button" className="link-card" title={l.url} onClick={() => open(l)}>
           {l.local ? <Monitor size={14} aria-hidden="true" /> : <Globe size={14} aria-hidden="true" />}
           <span className="link-card-label">{l.label}</span>
           <span className="link-card-open">
@@ -312,6 +353,7 @@ export function LinkButtons({ text }: { text: string }) {
         </button>
       ))}
       {failed && <InlineError as="span" className="small" announce={false}>{t('tx.openLinkFailed')}</InlineError>}
+      {preview && <PhonePreviewDialog url={preview} onClose={() => setPreview(null)} />}
     </div>
   );
 }
@@ -335,7 +377,7 @@ export const BlockView = memo(function BlockView({ block, readMore, actions, rew
       }
       return (
         <div className="tx-msg" tabIndex={-1} data-message-key={block.key} data-block-key={block.key}>
-          <MaskedContent><Markdown text={block.text} /></MaskedContent>
+          <MaskedContent><Markdown text={block.text} blockKey={block.key} /></MaskedContent>
           {block.truncated && block.body_hash && readMore && <button type="button" className="link-btn small" onClick={() => readMore(block.key)}>{t('tx.readMore')}</button>}
           <LinkButtons text={block.text} />
           <MsgActions text={block.text} at={block.at}>

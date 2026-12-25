@@ -72,7 +72,7 @@ html.mask .mask-reveal[data-revealed='true'] + .tx-stream .md { filter: none; }
 
 @media (hover: none) {
   /* A touch-generated hover can persist after the user hides the text again. */
-  html.mask .mask-reveal[data-revealed='false'] + :is(.tx-user, .md, .tx-cmd-list, .sub-log, .needs-ask) {
+  html.mask .mask-reveal[data-revealed='false'] + :is(.tx-user, .md, .tx-cmd-list, .tx-progress, .sub-log, .needs-ask) {
     filter: blur(5px);
   }
 }

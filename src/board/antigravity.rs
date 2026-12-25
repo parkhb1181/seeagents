@@ -218,6 +218,8 @@ struct Scan {
     has_user: bool,
     model: String,
     first_ts: String,
+    /// `created_at` of the last USER_INPUT.
+    turn_at: Option<chrono::DateTime<chrono::Utc>>,
     input: u64,
     output: u64,
     cache_read: u64,
@@ -319,6 +321,10 @@ impl Scan {
                     self.request_lines = request_lines(&visible);
                 }
                 self.question = None;
+                self.turn_at = record["created_at"]
+                    .as_str()
+                    .and_then(|at| at.parse().ok())
+                    .or(self.turn_at);
             }
             "PLANNER_RESPONSE" => {
                 if let Some(model) = record.get("model").and_then(Value::as_str)
@@ -573,8 +579,8 @@ fn scan(path: &Path) -> Option<Arc<Scan>> {
     state.lines.reverse();
     let state = Arc::new(state);
     if let Ok(mut guard) = scan_cache().lock() {
-        if guard.len() > 1024 {
-            guard.clear();
+        if guard.len() >= super::MAX_CACHED_FILES && !guard.contains_key(path) {
+            return Some(state);
         }
         guard.insert(
             path.to_path_buf(),
@@ -618,10 +624,10 @@ fn git_root(path: &Path) -> Option<PathBuf> {
         }
     }
     if let Ok(mut guard) = git_root_cache().lock() {
-        if guard.len() > 8192 {
-            guard.clear();
-        }
         for dir in visited {
+            if guard.len() >= 8192 {
+                guard.extract_if(|_, _| true).next();
+            }
             guard.insert(dir, found.clone());
         }
     }
@@ -815,9 +821,7 @@ pub(super) fn board_sessions(
     roots: &Roots,
     now: SystemTime,
 ) -> (Vec<(BoardSession, Vec<String>)>, usize) {
-    if roots.antigravity.is_empty() {
-        return (Vec::new(), 0);
-    }
+    let mut scanned = HashSet::new();
     let thresholds = roots.thresholds;
     // App and CLI conversations together; ids are unique UUIDs, the first copy wins.
     let mut top = Vec::new();
@@ -835,6 +839,7 @@ pub(super) fn board_sessions(
             }
         }
     }
+    let kept_titles = crate::conversations::kept_titles(PROVIDER);
     let mut out = Vec::new();
     let mut total_children = 0;
     for conversation in top {
@@ -849,6 +854,7 @@ pub(super) fn board_sessions(
         if seconds_between(now, last) > thresholds.expire_seconds && !kept {
             continue;
         }
+        scanned.insert(conversation.path.clone());
         let Some(scan) = scan(&conversation.path) else {
             continue;
         };
@@ -864,6 +870,7 @@ pub(super) fn board_sessions(
             if seconds_between(now, activity(child)) > thresholds.expire_seconds {
                 continue;
             }
+            scanned.insert(child.path.clone());
             let busy = is_busy(child, now, thresholds.stale_seconds);
             if let Some(child_scan) = self::scan(&child.path).filter(|s| !s.last_kind.is_empty()) {
                 let status = classify(child, &child_scan, busy);
@@ -932,13 +939,17 @@ pub(super) fn board_sessions(
             .or_else(|| owned_cwd(&conversation.id))
             .or_else(|| infer_cwd(&scan.paths))
             .unwrap_or_default();
-        let named = super::renamed_title(roots, PROVIDER, &conversation.id).or_else(|| {
-            conversation
-                .summary
-                .as_ref()
-                .map(|s| super::format_title(&s.title))
-                .filter(|s| !s.is_empty())
-        });
+        // The database does not say whether the user or the agent made its title.
+        let named = super::renamed_title(roots, PROVIDER, &conversation.id)
+            .or_else(|| kept_titles.get(&conversation.id).cloned())
+            .or_else(|| super::handed_title(&scan.request))
+            .or_else(|| {
+                conversation
+                    .summary
+                    .as_ref()
+                    .map(|s| super::format_title(&s.title))
+                    .filter(|s| !s.is_empty())
+            });
         let prompt_lines = if named.is_some() {
             Vec::new()
         } else {
@@ -974,6 +985,8 @@ pub(super) fn board_sessions(
             root_status,
             actively_running: root_status == Status::Running,
             writer: Writer::Unknown,
+            writer_app: None,
+            queue_unavailable: false,
             reported_status: conversation
                 .summary
                 .as_ref()
@@ -986,6 +999,7 @@ pub(super) fn board_sessions(
             events: lines,
             started_at: started.map(iso),
             updated_at: iso(last),
+            turn_at: scan.turn_at.filter(|_| scan.last_kind != "USER_INPUT"),
             age_seconds: age as u64,
             elapsed_seconds: seconds_between(end, started.unwrap_or(last)) as u64,
             tool_calls: subagents.iter().fold(scan.tool_calls, |sum, child| {
@@ -1006,6 +1020,7 @@ pub(super) fn board_sessions(
         };
         out.push((session, prompt_lines));
     }
+    super::retain_scanned(scan_cache(), &scanned);
     (out, total_children)
 }
 
@@ -1027,6 +1042,44 @@ pub(crate) fn native_title(path: &Path, id: &str) -> Option<String> {
         .into_iter()
         .map(|s| super::format_title(&s.title))
         .find(|s| !s.is_empty())
+}
+
+/// Id and title of the conversation a child agent's transcript belongs to: its own when
+/// it is no child agent's.
+pub(crate) fn main_conversation(path: &Path, id: &str) -> (String, String) {
+    let db = path
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "brain"))
+        .and_then(Path::parent)
+        .map(|root| root.join("conversation_summaries.db"));
+    let row = |id: &str| {
+        read_summaries(db.as_ref()?, &|| false, Some(id))?
+            .into_iter()
+            .next()
+    };
+    let (mut id, mut title) = (id.to_owned(), String::new());
+    let mut next = row(&id);
+    // Bounded: a damaged database could name a circle of parents.
+    for _ in 0..8 {
+        let Some(summary) = next else { break };
+        title = super::format_title(&summary.title);
+        id = summary.id;
+        next = (!summary.parent.is_empty())
+            .then(|| row(&summary.parent))
+            .flatten();
+    }
+    (id, title)
+}
+
+pub(super) fn export_metadata(roots: &Roots, path: &Path, id: &str) -> Option<super::Parsed> {
+    let scan = scan(path)?;
+    Some(super::Parsed {
+        request: scan.request.clone(),
+        model: scan.model.clone(),
+        timestamp: scan.first_ts.clone(),
+        cwd: conversation_cwd(roots, id).unwrap_or_default(),
+        ..Default::default()
+    })
 }
 
 /// Working folder of a conversation (`Some("")` = known conversation, folder unknown).
@@ -1057,7 +1110,8 @@ pub(crate) struct IndexEntry {
     pub written: SystemTime,
     /// Last activity (database row or transcript).
     pub updated: SystemTime,
-    /// The app's title; empty when the database has none.
+    /// The title kept when the conversation was switched to this one, else the app's;
+    /// empty when there is neither.
     pub title: String,
     /// The workspace folder from the database; empty when unknown.
     pub cwd: String,
@@ -1068,6 +1122,7 @@ pub(crate) struct IndexEntry {
 /// are part of their parent's run and are not listed).
 pub(crate) fn index_entries(root: &Path, stop: &dyn Fn() -> bool) -> Vec<IndexEntry> {
     let (top, _) = conversations(root, stop);
+    let mut kept = crate::conversations::kept_titles(PROVIDER);
     top.into_iter()
         .take_while(|_| !stop())
         .map(|c| {
@@ -1077,11 +1132,14 @@ pub(crate) fn index_entries(root: &Path, stop: &dyn Fn() -> bool) -> Vec<IndexEn
                 .as_ref()
                 .map(|s| {
                     (
-                        s.title.clone(),
+                        Some(s.title.clone())
+                            .filter(|t| !t.trim_start().starts_with(crate::conversations::MARKER))
+                            .unwrap_or_default(),
                         workspace_dir(&s.workspace_uris).unwrap_or_default(),
                     )
                 })
                 .unwrap_or_default();
+            let title = kept.remove(&c.id).unwrap_or(title);
             IndexEntry {
                 id: c.id,
                 transcript: c.path,
@@ -1093,6 +1151,13 @@ pub(crate) fn index_entries(root: &Path, stop: &dyn Fn() -> bool) -> Vec<IndexEn
             }
         })
         .collect()
+}
+
+/// The title of a conversation that starts with the summary of a switched one.
+pub(crate) fn switched_title(transcript: &Path) -> Option<String> {
+    let request = &scan(transcript)?.request;
+    crate::conversations::handed_over(request)?;
+    Some(super::prompt_title(request))
 }
 
 /// History uses the same database title and fallback as the board. A database
@@ -1401,6 +1466,31 @@ mod tests {
                 rusqlite::params![id, title, now, status, parent, killed],
             )
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_child_agent_belongs_to_the_conversation_that_started_it() {
+        let dir = tempfile::tempdir().unwrap();
+        create_db(
+            dir.path(),
+            &[
+                ("top", "Build it", "", "", false),
+                ("mid", "Part", "", "top", false),
+                ("leaf", "Detail", "", "mid", false),
+                ("lost", "Orphan", "", "gone", false),
+                ("loop", "Circle", "", "loop", false),
+            ],
+        );
+        let of = |id: &str| main_conversation(&transcript_path(dir.path(), id), id);
+        for (id, main, title) in [
+            ("top", "top", "Build it"),
+            ("leaf", "top", "Build it"),
+            ("lost", "lost", "Orphan"),
+            ("loop", "loop", "Circle"),
+            ("unknown", "unknown", ""),
+        ] {
+            assert_eq!(of(id), (main.to_owned(), title.to_owned()));
         }
     }
 

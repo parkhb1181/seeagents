@@ -50,13 +50,18 @@ export function mockWorktrees(method: string, seg: string[], q: URLSearchParams,
     setTimeout(() => jobs.set(job.id, { ...job, done: true, ok: true, output: '$ npm ci\nInstalled dependencies.\n' }), 1500);
     return job;
   }
-  const name = String(data.name ?? '');
+  let name = String(data.name ?? '');
   if (!name || !/^[a-z0-9][a-z0-9._/-]*$/i.test(name)) throw new ApiError(400, 'bad_worktree_name');
-  if (listing.branches.includes(name)) throw new ApiError(409, 'worktree_exists');
+  if (listing.branches.includes(name)) {
+    if (!data.auto) throw new ApiError(409, 'branch_exists');
+    let n = 2;
+    while (listing.branches.includes(`${name}-${n}`)) n++;
+    name += `-${n}`;
+  }
   const path = listing.root + '.worktrees/' + name.replaceAll('/', '+');
   listing.worktrees.push(entry(path, name));
   listing.branches.push(name);
-  const created: WorktreeCreated = { path, branch: name, copied: ['.env'], skipped: [], setup: listing.setup };
+  const created: WorktreeCreated = { path, cwd: path, folder_missing: null, branch: name, copied: ['.env'], skipped: [], setup: listing.setup };
   if (listing.setup.trusted) created.setup_job = mockWorktrees('POST', ['worktrees', 'setup'], q, { cwd, path, approve: false }) as WorktreeSetupJob;
   return created;
 }

@@ -1,14 +1,16 @@
-import { Thumbnail } from './MessageImages';
+import { DraftAttachments } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
-import { CornerDownLeft, FileText, Plus, Sparkles, Square, SquareArrowOutUpRight, X } from 'lucide-react';
-import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, watchQueue, type QueueEntry } from '../lib/sessionQueue';
+import { CornerDownLeft, Plus, Sparkles, Square, SquareArrowOutUpRight, X } from 'lucide-react';
+import { bindQueuedFork, canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, waitsForTasks, watchQueue, type Dispatched, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
 import { VoiceInput } from './VoiceInput';
 import { phoneMode } from '../lib/phone';
-import { attachedFilename, imageForUpload, attachmentLines, MAX_FILE_BYTES, PHONE_MAX_BYTES } from '../lib/attach';
+import { handleMessageEnter, SEND_KEYS } from '../lib/sendKey';
+import { attachmentLines } from '../lib/attach';
+import { attachFiles, MAX_ATTACHMENTS, nextId } from '../lib/attachFiles';
 import { useT, type TKey } from '../i18n';
 import { sessionKey } from '../lib/status';
 import { useSessionMeta, useSettings } from '../state/app';
@@ -32,31 +34,33 @@ import { hasRecoveryRow, isUnsaved, onRecoveryKey, prepareRecovery, savedValue, 
 import type { DraftPicks } from '../lib/perm';
 import { useUnsaved } from '../lib/useUnsaved';
 import { startSession } from '../lib/startSession';
-import { freshInsert, readDraft, saveDraft, type DraftImage, joinMoved, watchDraft } from '../lib/composerDraft';
+import { freshInsert, readDraft, sameDraft, saveDraft, type ComposerDraft, type DraftImage, joinMoved, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
-import { errorText } from '../lib/apiError';
+import { cliMissingText, errorText, isAttachmentMissing, isBackgroundTasks, isRefusedSend, isTurnSettings } from '../lib/apiError';
 
 /** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
 export interface ComposerInsert {
   text: string;
   seq: number;
+  fork?: boolean;
   /** append (default): add below the draft · replace: put in place of it · send: send it now. */
   mode?: 'append' | 'replace' | 'send';
 }
 
 /** Messages shown in the transcript from the moment Enter is pressed. */
 export interface Outbox {
-  /** Show `text` as being sent; returns its id. */
-  add: (text: string, recordText: string, receiptId?: string) => number;
+  /** Show `text` as being sent; returns its id. `auto`: the queue sends it by itself. */
+  add: (text: string, recordText: string, receiptId?: string, fork?: boolean, auto?: boolean) => number;
   /** It went through, to session `key` (a new branch has its own). */
   sent: (id: number, key: string) => void;
   receipt?: (id: number) => NonNullable<Parameters<typeof api.sendPrompt>[0]['receipt']> | undefined;
   uncertain?: (id: number) => void;
   interrupt?: () => void;
   discard: (id: number) => void;
-  /** It did not: keep it on screen, marked, with `retry` behind the Retry button. */
-  failed: (id: number, msg: string, retry: () => void) => void;
+  /** It did not: keep it on screen, marked, with `retry` behind the Retry button. Without
+   * one it can be copied to the composer instead. */
+  failed: (id: number, msg: string, retry?: () => void) => void;
 }
 
 function writerLabelKey(app: string | null | undefined): TKey | null {
@@ -75,17 +79,13 @@ export function phoneNotice(wasShared: boolean, localSessionsOnly: boolean): TKe
   return localSessionsOnly ? 'composer.phoneShared' : 'composer.phoneSharedOpen';
 }
 
-/** `/phone`: saves the new share list; says what it did only once the desktop has it, and a failed save puts the old list back. */
-export function sharePhone({ list, key, shared, localSessionsOnly, save, patch, done, failed }: {
-  list: string[]; key: string; shared: boolean; localSessionsOnly: boolean;
-  save: (partial: { phoneSessions: string[] }) => Promise<void>;
-  patch: (partial: { phoneSessions: string[] }) => void;
+/** Announce the change only once the desktop confirms it. */
+export function sharePhone({ key, shared, save, done, failed }: {
+  key: string; shared: boolean;
+  save: (key: string, shared: boolean) => Promise<boolean>;
   done: (text: TKey) => void; failed: (e: unknown) => void;
 }) {
-  return save({ phoneSessions: shared ? list.filter(k => k !== key) : [...list, key] }).then(
-    () => done(phoneNotice(shared, localSessionsOnly)),
-    (e: unknown) => { patch({ phoneSessions: list }); failed(e); },
-  );
+  return save(key, !shared).then(local => done(phoneNotice(shared, local)), failed);
 }
 
 /** One `!command` run, kept above the composer and sent along with the next message. */
@@ -138,6 +138,9 @@ const QUEUE_SHOW_AFTER = 700;
 /** Tallest the message box grows before it scrolls. */
 const COMPOSER_MAX = 132;
 
+// A retained draft can be reopened before the delivery that owns it finishes.
+const delivering = new Map<string, ComposerDraft & { done: Promise<void> }>();
+
 export const SessionComposer = memo(function SessionComposer({
   session,
   fileDrop, queueReady = true, activeRun, onPanel, onNative, events, handoff, handoffBlocked,
@@ -187,7 +190,7 @@ export const SessionComposer = memo(function SessionComposer({
   // The unsent draft survives showing another session in this pane (see `saveDraft`).
   const [restored] = useState(() => readDraft(sessionKey(session)));
   const [text, setText] = useState(restored?.text ?? '');
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(() => delivering.has(sessionKey(session)));
   const sendLock = useRef(false);
   const stopLock = useRef(false);
   const compactLock = useRef(false);
@@ -196,7 +199,6 @@ export const SessionComposer = memo(function SessionComposer({
   const [notice, setNotice] = useState<Notice>(null);
   const [runs, setRuns] = useState<ShellRun[]>([]);
   const imageSlots = useRef<DraftImage[]>(restored?.images ?? []);
-  const imageSeq = useRef(Math.max(0, ...imageSlots.current.map((image) => image.id)));
   const [images, showImages] = useState<DraftImage[]>(imageSlots.current);
   const setImages = (update: (list: DraftImage[]) => DraftImage[]) => {
     imageSlots.current = update(imageSlots.current);
@@ -223,6 +225,10 @@ export const SessionComposer = memo(function SessionComposer({
     if (!insert || !freshInsert(insert.seq, handledInsert.current)) return;
     handledInsert.current = insert.seq;
     recall.current = -1;
+    if (insert.fork && !text && !images.length && !runs.length) {
+      setNewNext(false);
+      setForkNext(true);
+    }
     if (insert.mode === 'send') {
       if (sendLock.current || busy || locked) {
         setNotice({ tone: 'ok', text: t('composer.resendDraft') });
@@ -241,6 +247,17 @@ export const SessionComposer = memo(function SessionComposer({
   const [slashAt, setSlashAt] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const key = sessionKey(session);
+  useLayoutEffect(() => {
+    const pending = delivering.get(key);
+    if (!pending) return;
+    void pending.done.then(() => {
+      setBusy(false);
+      if (!readDraft(key)) {
+        setText(current => current === pending.text ? '' : current);
+        setImages(current => current.filter(image => !pending.images.includes(image)));
+      }
+    });
+  }, [key]);
   const [queue, setQueue] = useState(() => queueEntries(key));
   useEffect(() => {
     const refresh = () => setQueue(queueEntries(key));
@@ -260,7 +277,7 @@ export const SessionComposer = memo(function SessionComposer({
       setNewNext(added.mode === 'new');
       setForkNext(added.mode === 'fork');
     }
-    if (added.images.length) setImages(list => [...list, ...added.images.map(image => ({ ...image, id: ++imageSeq.current }))]);
+    if (added.images.length) setImages(list => [...list, ...added.images.map(image => ({ ...image, id: nextId(list) }))]);
   }), [key, session.provider]);
   // While a command is typed over the draft (+ menu), the draft itself is what to keep.
   useEffect(() => { saveDraft(key, menuDraft.current?.text ?? text, images); }, [key, text, images]);
@@ -344,21 +361,16 @@ export const SessionComposer = memo(function SessionComposer({
   }, [text]);
 
   // Refresh when opening the picker: an ACP session may advertise commands later.
-  const { settings: appSettings, patch: patchSettings, save: saveSettings } = useSettings();
+  const { settings: appSettings, setPhoneShared } = useSettings();
   const localSessionsOnly = appSettings.privacy.localSessionsOnly;
   const phoneKey = `${session.provider}:${session.id}`;
   const phoneShared = (appSettings.phoneSessions ?? []).includes(phoneKey);
   /** `/phone`: share this session with a paired phone (local session mode), or stop. */
   const togglePhone = () => {
-    const list = appSettings.phoneSessions ?? [];
-    // The desktop keeps at most 50 shared sessions and only plain ids (settings.rs).
-    if (!phoneShared && (list.length >= 50 || !/^[A-Za-z0-9_-]{1,128}$/.test(session.id))) {
-      setNotice({ tone: 'error', text: t('composer.phoneLimit') });
-      return;
-    }
-    void sharePhone({ list, key: phoneKey, shared: phoneShared, localSessionsOnly, save: saveSettings, patch: patchSettings,
+    void sharePhone({ key: phoneKey, shared: phoneShared, save: setPhoneShared,
       done: (text) => setNotice({ tone: 'ok', text: t(text) }),
-      failed: (e) => setNotice({ tone: 'error', text: t('set.saveError', { msg: errorText(t, e) }) }) });
+      failed: (e) => setNotice({ tone: 'error', text: e instanceof ApiError && e.field === 'phoneSessions'
+        ? t('composer.phoneLimit') : t('set.saveError', { msg: errorText(t, e) }) }) });
   };
   const wantCommands = text.startsWith('/');
   useEffect(() => {
@@ -390,12 +402,15 @@ export const SessionComposer = memo(function SessionComposer({
   const localCommands: SlashCommand[] = appNames.map(name => ({ name, kind: 'app', scope: 'app', description: '', insert: '' }));
   const catalog = [...localCommands, ...(commands ?? []).filter(c => !appNames.includes(c.name) &&
     c.kind !== 'app' && (!onPhone || c.kind !== 'native'))];
+  // The name typed in full, then those that begin with it: Enter picks the first one.
+  const slashRank = (name: string, query: string) => name === query ? 0 : name.startsWith(query) ? 1 : 2;
   const shown =
     slashQuery === null
       ? []
       : catalog
           // `/handoff` still runs when typed; the footer's agent marks are the visible way.
-          .filter((c) => c.name !== 'handoff' && c.name.toLowerCase().includes(slashQuery));
+          .filter((c) => c.name !== 'handoff' && c.name.toLowerCase().includes(slashQuery))
+          .sort((a, b) => slashRank(a.name.toLowerCase(), slashQuery) - slashRank(b.name.toLowerCase(), slashQuery));
   const activeSlash = Math.min(slashAt, shown.length - 1);
   useEffect(() => setSlashAt(0), [slashQuery]);
   useEffect(() => {
@@ -439,40 +454,19 @@ export const SessionComposer = memo(function SessionComposer({
   };
   const addFiles = (files: File[], directory = false) => {
     if (locked) return;
-    const accepted = files.slice(0, 6 - imageSlots.current.length);
-    if (accepted.length < files.length) {
-      setNotice({ tone: 'error', text: t('composer.imagesSkipped', { n: files.length - accepted.length }) });
-    } else if (directory) setNotice({ tone: 'error', text: t('composer.folderDrop') });
-    for (const file of accepted) {
-      const picture = /^(?:image\/(?:png|jpeg|gif|webp|bmp|avif))$/i.test(file.type)
-        || /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(file.name) || onPhone && file.type.startsWith('image/');
-      if (!picture && (onPhone || file.size > MAX_FILE_BYTES)) {
-        setNotice({ tone: 'error', text: t(onPhone ? 'composer.phoneImages' : 'composer.fileTooLarge', { name: file.name }) });
-        continue;
-      }
-      const id = ++imageSeq.current;
-      setImages(list => [...list, { id, path: '', preview: '' }]);
-      const upload = picture
-        ? imageForUpload(file, onPhone ? PHONE_MAX_BYTES : 8 * 1024 * 1024)
-          .catch(() => Promise.reject(new Error(t('composer.imageUnreadable'))))
-          .then(async preview => ({ path: (await api.attachImage(preview)).path, preview }))
-        : api.attachFile(file).then(({ path }) => ({ path, preview: '' }));
-      upload.then(
-        result => setImages(list => list.map(item => item.id === id ? { id, ...result } : item)),
-        (e: unknown) => {
-          setImages(list => list.filter(item => item.id !== id));
-          setNotice({ tone: 'error', text: t('composer.attachFailed', { msg: errorText(t, e) }) });
-        },
-      );
-    }
+    attachFiles(files, { directory, onPhone, current: () => imageSlots.current, update: setImages,
+      fail: text => setNotice({ tone: 'error', text }), t });
   };
   useImperativeHandle(fileDrop, () => ({ enabled: !locked, add: addFiles }));
-  const choice = { model: m.model || undefined, effort: m.effort || undefined, fast: m.fast || undefined };
+  // An empty one was chosen too (default, standard speed): the session keeps what it runs
+  // with until told.
+  const choice = { model: m.model ?? undefined, effort: m.effort ?? undefined, fast: m.fast ?? undefined };
   const shellBusy = runs.some((r) => !r.result && r.error === null);
 
   const waitingForTurn = Boolean(handoffBlocked || running || (!session.managed && activeRun) || session.status === 'running' || compacting || requestCompact);
-  const saveToQueue = (work: Parameters<typeof enqueue>[1]) => {
-    if (enqueue(key, work, MOCK)) return true;
+  /** `at`: when it was written, for one that comes to the queue later than that. */
+  const saveToQueue = (work: Parameters<typeof enqueue>[1], at?: number) => {
+    if (enqueue(key, work, MOCK, { at })) return true;
     void prepareRecovery();
     setNotice({ tone: 'error', text: t('composer.queueUnsaved') });
     return false;
@@ -482,11 +476,16 @@ export const SessionComposer = memo(function SessionComposer({
   const autoFollowUp = acceptsTurnInput && !text.trimStart().startsWith('/') && !bash;
   const queueAction = queue.length > 0 || (!autoFollowUp && (waitingForTurn || busy));
   const shouldQueue = () => waitingForTurn || busy || sendLock.current || queueEntries(key).length > 0;
+  const alreadySending = () => {
+    const pending = delivering.get(key);
+    return pending && sameDraft(pending, { text, images });
+  };
   const send = (override?: string, queued?: Extract<QueueEntry, { kind: 'message' }>, mode: 'auto' | 'now' = 'auto') => {
+    if (override === undefined && alreadySending()) return;
     const immediate = mode === 'now';
     // A queued message follows a `/fork` or `/new` queued before it, never a mode the
     // draft has switched on since (that would send it to another session).
-    const queuedMode = queued && !immediate ? queuedMessageMode({ fork: forkNext, fresh: newNext, fromQueue: modeFromQueue }) : null;
+    const queuedMode = override === undefined ? sharedQueueMode(key, queueMode) : queued && !immediate ? queueMode : null;
     const raw = (override ?? text).trim();
     if ((!raw && (override !== undefined || images.length === 0)) || locked || (override === undefined && attaching > 0)) return;
     if (override === undefined && bash) {
@@ -507,15 +506,22 @@ export const SessionComposer = memo(function SessionComposer({
         if (!commands) return;
       }
     }
-    if (newNext && (queued ? queuedMode === 'new' : override === undefined)) return startNew(queued);
+    const draftFork = draftMode === 'fork' || (queuedMode === 'fork' && !queueEntries(key).some(row => row.kind === 'message'));
     const payload: Parameters<typeof api.sendPrompt>[0] = queued ? { ...queued.payload, ...(queuedMode === 'fork' ? { fork: true, route: undefined } : {}) } : {
       provider: session.provider,
       session_id: session.id,
       cwd: session.cwd,
       prompt: override === undefined ? withContext(raw) : raw,
       ...choice,
-      ...((override === undefined && forkNext) || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
+      ...((override === undefined && draftFork) || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
     };
+    const starting = newNext && (queued ? queuedMode === 'new' : override === undefined);
+    if (!canNew && (starting || payload.fork)) {
+      const error = new ApiError(403, 'local_session_creation');
+      if (queued) throw error;
+      return fail(error);
+    }
+    if (starting) return startNew(queued);
     // A follow-up to a running Codex / Claude turn the queue would only join at once:
     // send it straight away instead of flashing it through the queue.
     const joinDirectly = !immediate && !queued && autoFollowUp && running && queueReady && !handoffBlocked
@@ -532,8 +538,16 @@ export const SessionComposer = memo(function SessionComposer({
       }
       return;
     }
+    // "Join now" is the user's word: the running turn's settings are fine. So is "End tasks
+    // and send" for what runs in the background.
+    if (immediate && session.provider === 'claude') {
+      if (waitingForTurn) payload.join = true;
+      else if (waitsForTasks(queued)) payload.end_tasks = true;
+    }
+    // Ahead of anything queued while it is on its way, also in the same millisecond.
+    const sentAt = Date.now() - 1;
     // On screen at once; the composer is free for the next message.
-    const pendingId = outbox.add(raw || payload.prompt, payload.prompt, queued?.id);
+    const pendingId = outbox.add(raw || payload.prompt, payload.prompt, queued?.id, payload.fork, Boolean(queued) && !immediate);
     if (raw) sentHere.current = [...sentHere.current, raw].slice(-50);
     recall.current = -1;
     // Antigravity can hand the prompt to the clipboard. Keep the original draft
@@ -558,10 +572,14 @@ export const SessionComposer = memo(function SessionComposer({
       setImages((current) => (current.length ? current : images));
     };
     if (!holdDraft) clearSubmitted();
+    if (override === undefined && draftMode === 'fork') saveDraftMode(key, null);
     if (override === undefined || queuedMode === 'fork') setForkNext(false);
     if (queuedMode === 'fork') { setModeFromQueue(false); shareQueueMode(null); }
     setNotice(null);
     let manualPaste = false;
+    // Still held by its queue entry (not by a Retry after that).
+    let held = Boolean(queued);
+    let waits: Dispatched;
     const deliver = () => {
       if (sendLock.current) {
         outbox.failed(pendingId, t('composer.resendDraft'), deliver);
@@ -579,7 +597,8 @@ export const SessionComposer = memo(function SessionComposer({
             // Any agent can end up handed to its app (no CLI found): give the cleared draft back.
             if (override === undefined && !holdDraft) restoreSubmitted();
             if (queued) { manualPaste = true; return; }
-            setNotice({ tone: 'ok', text: t('composer.manualPaste') });
+            const cli = session.provider === 'antigravity' ? 'agy' : session.provider;
+            setNotice({ tone: 'ok', text: `${t('composer.manualPaste')} ${cliMissingText(t, cli)}` });
             return;
           }
           if (holdDraft) clearSubmitted();
@@ -587,6 +606,9 @@ export const SessionComposer = memo(function SessionComposer({
           // can unmount and the target must show it from its very first render.
           outbox.sent(pendingId, sessionKey(target));
           if (target.id !== session.id) {
+            // As for a new session: the branch goes on with what it was started with.
+            const chosen = startChoice({ model: payload.model, effort: payload.effort, fast: payload.fast });
+            if (chosen) update(sessionKey(target), chosen);
             onSwitch(target);
           }
           const done =
@@ -610,16 +632,47 @@ export const SessionComposer = memo(function SessionComposer({
             if (queued) throw e;
             return;
           }
-          fail(e);
+          // The running turn has other settings, or cannot take what was told to join it:
+          // the message starts the next turn. Or it would end background tasks: it waits
+          // for them, or until the user says so.
+          const tasks = isBackgroundTasks(e);
+          const differs = tasks || isTurnSettings(e);
+          if (!differs) fail(e);
+          if (held && (differs || (immediate && dispatch.current.waitingForTurn && isRefusedSend(e)))) {
+            outbox.discard(pendingId);
+            waits = tasks ? 'tasks' : 'wait';
+            return;
+          }
+          if (differs) {
+            if (saveToQueue({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: false, ...(tasks ? { tasks } : {}) }, sentAt)) {
+              if (holdDraft) clearSubmitted();
+              outbox.discard(pendingId);
+            } else outbox.failed(pendingId, t('composer.queueUnsaved'), deliver);
+            return;
+          }
+          // Nothing went out: the draft comes back, unless another one was begun meanwhile.
+          if (isAttachmentMissing(e) && override === undefined && mounted.current
+            && ['', text].includes(input.current?.value ?? '') && imageSlots.current.every(image => images.includes(image))) {
+            restoreSubmitted();
+            if (draftFork) setForkNext(true);
+            outbox.discard(pendingId);
+            return;
+          }
           // The failed message (with Retry) holds it now, as for the other agents.
           if (holdDraft && !localCopyMissing) clearSubmitted();
-          if (receipt && outbox.uncertain) outbox.uncertain(pendingId);
+          if (isAttachmentMissing(e)) outbox.failed(pendingId, errorText(t, e));
+          else if (isRefusedSend(e)) outbox.failed(pendingId, errorText(t, e), deliver);
+          else if (receipt && outbox.uncertain) outbox.uncertain(pendingId);
           else outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
         })
-        .finally(() => { sendLock.current = false; setBusy(false); });
+        .finally(() => { held = false; sendLock.current = false; setBusy(false); });
     };
-    return Promise.resolve(deliver()).then(() => {
+    const done = Promise.resolve(deliver());
+    if (holdDraft && override === undefined) delivering.set(key, { text, images, done });
+    return done.then((): Dispatched => {
+      if (delivering.get(key)?.done === done) delivering.delete(key);
       if (manualPaste) throw new Error(t('composer.manualPaste'));
+      return waits;
     });
   };
 
@@ -777,6 +830,7 @@ export const SessionComposer = memo(function SessionComposer({
       else if (c.name === 'new') beginNew(deferred);
       else if (c.name === 'stop') stop();
       else if (c.name === 'fork') {
+        if (deferred && bindQueuedFork(key)) return;
         setNewNext(false);
         setForkNext(true);
         setModeFromQueue(deferred);
@@ -796,7 +850,9 @@ export const SessionComposer = memo(function SessionComposer({
       finishMenu();
       return;
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && slashQuery !== null && !commands && !appNames.includes(slashQuery)) {
+    const menuEnter = e.key === 'Enter' && !e.shiftKey && !e.altKey
+      && (appSettings.sendKey === 'enter' || (!e.ctrlKey && !e.metaKey));
+    if (menuEnter && slashQuery !== null && !commands && !appNames.includes(slashQuery)) {
       e.preventDefault();
       return;
     }
@@ -807,7 +863,7 @@ export const SessionComposer = memo(function SessionComposer({
         setSlashAt((i) => (i + step + shown.length) % shown.length);
         return;
       }
-      if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.nativeEvent.isComposing) {
+      if (menuEnter || (e.key === 'Tab' && !e.shiftKey)) {
         e.preventDefault();
         pick(shown[activeSlash]);
         return;
@@ -844,11 +900,7 @@ export const SessionComposer = memo(function SessionComposer({
       finishMenu();
       return;
     }
-    // Never send while an IME composition (Korean/Japanese/Chinese) is in progress.
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      send();
-    }
+    handleMessageEnter(e, bash ? 'enter' : appSettings.sendKey, send);
   };
 
   // A likely next message, offered while the box is empty; it is only filled in, never sent.
@@ -879,7 +931,8 @@ export const SessionComposer = memo(function SessionComposer({
     setRequestCompact(true);
     setNotice(null);
     return api.compactSession(session.provider, session.id).then(
-      () => setNotice({ tone: 'ok', text: t('ctx.started') }),
+      // What the session reports (summarising, done) says the rest; a notice would hide it.
+      () => undefined,
       (e: unknown) => {
         const msg = e instanceof Error ? e.message : String(e);
         setNotice({ tone: 'error', text: msg === 'not_compacted' ? t('ctx.notCompacted') : errorText(t, e) });
@@ -888,7 +941,7 @@ export const SessionComposer = memo(function SessionComposer({
     ).finally(() => { compactLock.current = false; setRequestCompact(false); });
   };
   const plusItems: MenuItem[] = [
-    { key: 'attach', label: t('composer.attach'), shortcut: 'i', disabled: locked || images.length >= 6, onSelect: () => fileInput.current?.click() },
+    { key: 'attach', label: t('composer.attach'), shortcut: 'i', disabled: locked || images.length >= MAX_ATTACHMENTS, onSelect: () => fileInput.current?.click() },
     { key: 'slash', label: t('composer.plusCommands'), shortcut: '/', disabled: locked, onSelect: () => prefill('/') },
     ...(onPhone ? [] : [{ key: 'bash', label: t('composer.plusShell'), shortcut: '!', disabled: locked, onSelect: () => prefill('!') }]),
     ...(list ? [{ key: 'model', label: t('composer.plusModel'), shortcut: 'm', onSelect: () => setCardOpen((n) => n + 1) }] : []),
@@ -956,6 +1009,11 @@ export const SessionComposer = memo(function SessionComposer({
   const syncMode = useRef(syncQueueMode);
   syncMode.current = syncQueueMode;
   useEffect(() => {
+    if (savedQueueMode(key) !== 'fork' || !bindQueuedFork(key)) return;
+    saveQueueMode(key, null);
+    syncMode.current();
+  }, [key, queue, queueMode]);
+  useEffect(() => {
     const changed = (e: StorageEvent) => {
       if (!e.key || e.key === savedValueKey('queue-mode:' + key) || e.key === savedValueKey('draft-permission:' + key)) syncMode.current();
     };
@@ -975,9 +1033,8 @@ export const SessionComposer = memo(function SessionComposer({
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const sendWaitingMessage = (id: string) =>
-    sendQueuedNow(key, id, () => mounted.current && dispatch.current.canSendNow && !sendLock.current, async entry => {
-      await dispatch.current.send(entry.text, entry, 'now');
-    }).catch(fail);
+    sendQueuedNow(key, id, () => mounted.current && dispatch.current.canSendNow && !sendLock.current,
+      async entry => dispatch.current.send(entry.text, entry, 'now')).catch(fail);
   // What the queue waits for, and what "send now" does for an item, in words.
   const headWait = head ? queueWait({
     head, executing: queueExecuting(head.id), joinNow: joinHead && running, ready: queueReady, locked, running,
@@ -985,7 +1042,8 @@ export const SessionComposer = memo(function SessionComposer({
     waitingForTurn: waitingForTurn || busy || shellBusy,
   }) : 'next';
   const sendNowText = (entry: Extract<QueueEntry, { kind: 'message' }>) =>
-    !waitingForTurn ? { label: t('composer.sendNow'), title: t('composer.sendNowTip') }
+    !waitingForTurn ? waitsForTasks(entry) ? { label: t('composer.queueEndTasks'), title: t('composer.queueEndTasksTip') }
+      : { label: t('composer.sendNow'), title: t('composer.sendNowTip') }
       : session.provider === 'antigravity' ? { label: t('composer.sendNow'), title: t('composer.sendNowAgyTip') }
         : session.managed && canJoinRunningTurn({ ...entry, joinTurn: true })
           ? { label: t('composer.queueJoinNow'), title: t('composer.queueJoinNowTip') }
@@ -1004,6 +1062,7 @@ export const SessionComposer = memo(function SessionComposer({
           try {
             const snap = await api.liveSnapshot(session.provider, session.id, abort.signal);
             if (snap.compacting || snap.approvals?.length) return false;
+            if (snap.background_tasks && waitsForTasks(queueEntries(key)[0])) return false;
             if (snap.running ? !dispatch.current.joinHead : dispatch.current.waitingForTurn) return false;
           } catch (error) {
             if (dispatch.current.waitingForTurn || !(error instanceof ApiError && error.status === 404)) return false;
@@ -1014,7 +1073,7 @@ export const SessionComposer = memo(function SessionComposer({
           if (entry.kind === 'command' && entry.command.name === 'handoff' && !entry.agreed) throw new Error(t('composer.handoffNotAgreed'));
           if (entry.unasked) throw new Error(t('composer.unaskedMessage'));
           if (entry.kind === 'command') await dispatch.current.pick(entry.command, entry.args, true);
-          else await dispatch.current.send(entry.text, entry);
+          else return dispatch.current.send(entry.text, entry);
         });
       } catch (e) { if (!abort.signal.aborted || queueEntries(key)[0]?.id === head.id) fail(e); }
       finally { checking = false; }
@@ -1043,6 +1102,13 @@ export const SessionComposer = memo(function SessionComposer({
             <IconButton label={t('composer.queueRemove')} disabled={queueExecuting(entry.id)} onClick={() => void changeQueued(key, entry.id)}><X size={12} /></IconButton>
           </li>)}</ol>
         </div>}
+        {session.managed && session.writer_app && (
+          <p className="takeover-note">{t('composer.sharedWriterNote', { app })}</p>
+        )}
+        {external && session.provider === 'codex' && !localSessionsOnly && !session.queue_unavailable
+          && queueReady && !locked && !needs && !newNext && !forkNext && !bash && (
+          <p className="takeover-note">{t('composer.codexQueueNote', { app })}</p>
+        )}
         {external && session.provider === 'claude' && !needs && (
           <p className="takeover-note">
             {toApp ? t('composer.toAppNote', { app }) : t('composer.takeoverNote', { app })}{' '}
@@ -1116,25 +1182,7 @@ export const SessionComposer = memo(function SessionComposer({
             {!onPhone && <kbd>Tab</kbd>}
           </button>
         )}
-        {(images.length > 0 || attaching > 0) && (
-          <ul className="attach-strip" aria-label={t('composer.attach')}>
-            {images.map((img) => !img.path ? <li key={img.id} className="attach-pending" aria-busy="true" /> : (
-              <li key={img.id} className={attachedFilename(img.path) ? 'attach-file' : undefined}>
-                {attachedFilename(img.path) ? <span title={attachedFilename(img.path)}><FileText size={16} />{attachedFilename(img.path)}</span> : img.preview ? <img src={img.preview} alt={t('composer.imageAlt')} /> :
-                  <Thumbnail name={img.path.split(/[\\/]/).at(-1)!} index={images.indexOf(img)} />}
-                <button
-                  type="button"
-                  className="attach-remove"
-                  aria-label={t('composer.removeImage')}
-                  title={t('composer.removeImage')}
-                  onClick={() => setImages((l) => l.filter((x) => x.id !== img.id))}
-                >
-                  <X size={12} aria-hidden="true" />
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
+        {images.length > 0 && <DraftAttachments images={images} remove={id => setImages(list => list.filter(i => i.id !== id))} />}
       </div>
       <div className={`composer-box${locked ? ' locked' : ''}${bash ? ' bash' : ''}`}>
         {shown.length > 0 && (
@@ -1185,7 +1233,9 @@ export const SessionComposer = memo(function SessionComposer({
           title={locked && phoneReady ? lockedReason : undefined}
           aria-label={t('composer.label', { title })}
           placeholder={
-            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? lockedReason : queueAction ? t('composer.phQueue') : autoFollowUp && running ? t('composer.phJoin') : t('composer.phIdle')
+            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? lockedReason
+              : queueAction ? t('composer.phQueue', { key: SEND_KEYS[appSettings.sendKey].join('+') })
+              : autoFollowUp && running ? t('composer.phJoin') : t('composer.phIdle')
           }
           onChange={(e) => {
             recall.current = -1;
@@ -1236,7 +1286,7 @@ export const SessionComposer = memo(function SessionComposer({
           <IconButton
             className="icon-act btn-send"
             label={queueAction && !locked ? t('composer.queueSend') : t('composer.send')}
-            disabled={locked || (busy && (newNext || bash)) || (newNext && !draftPermission.ready) || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
+            disabled={locked || alreadySending() || (busy && (newNext || bash)) || (newNext && !draftPermission.ready) || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
             onClick={() => send()}
           >
             <CornerDownLeft size={18} aria-hidden="true" />

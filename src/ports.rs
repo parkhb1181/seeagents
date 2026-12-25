@@ -2,14 +2,15 @@
 //! the listening process runs in, so a session can show `localhost:5173` for its project.
 //!
 //! macOS / Linux ask `lsof`, Windows `netstat -ano`; the process folder comes from
-//! `sysinfo`. Loopback only (not on the phone allow-list: a phone cannot reach them).
+//! `sysinfo`. Loopback only (not on the phone allow-list: a phone opens only the ports
+//! allowed on this computer, `crate::previews`).
 
 use serde::Serialize;
 /// The cached listing and when it was taken.
-type Cached = Mutex<Option<(Instant, Vec<Listening>)>>;
+type Cached<T> = Mutex<Option<(Instant, T)>>;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -87,7 +88,15 @@ fn loopback(addr: &str) -> bool {
     a.starts_with("127.") || a == "::1" || a == "localhost"
 }
 
-fn probe() -> Vec<Listening> {
+/// One look at the listening ports.
+#[derive(Clone, Default)]
+struct Probe {
+    listed: Vec<Listening>,
+    /// Ports of SeeAgents (this one or another) and of the agents.
+    agents: HashSet<u16>,
+}
+
+fn probe() -> Probe {
     let mut rows: Vec<(u32, String, String, u16)> = Vec::new();
     #[cfg(not(windows))]
     {
@@ -103,7 +112,8 @@ fn probe() -> Vec<Listening> {
         use crate::platform::Hidden;
         let out = std::process::Command::new("netstat")
             .hidden()
-            .args(["-ano", "-p", "TCP"])
+            // `-p TCP` would leave out IPv6, where Vite listens by default.
+            .arg("-ano")
             .output();
         if let Ok(o) = out {
             rows = parse_netstat(&String::from_utf8_lossy(&o.stdout))
@@ -121,10 +131,12 @@ fn probe() -> Vec<Listening> {
         sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always),
     );
     let mut by_port: HashMap<(u32, u16), Listening> = HashMap::new();
+    let mut agents = HashSet::new();
     for (pid, cmd, addr, port) in rows {
         // Not dev servers: our own sockets, the agents' own (IDE bridges, MCP), and
         // ephemeral ports the system hands out.
-        if pid == me || port >= 49152 {
+        if pid == me {
+            agents.insert(port);
             continue;
         }
         let proc_ = sys.process(sysinfo::Pid::from_u32(pid));
@@ -140,6 +152,10 @@ fn probe() -> Vec<Listening> {
             cmd
         };
         if is_agent(&command) {
+            agents.insert(port);
+            continue;
+        }
+        if port >= 49152 {
             continue;
         }
         let e = by_port.entry((pid, port)).or_insert(Listening {
@@ -154,17 +170,36 @@ fn probe() -> Vec<Listening> {
     }
     let mut list: Vec<Listening> = by_port.into_values().collect();
     list.sort_by_key(|l| (l.port, l.pid));
-    list
+    Probe {
+        listed: list,
+        agents,
+    }
 }
 
-/// Listening ports, cached for a few seconds.
-pub fn listening() -> Vec<Listening> {
-    static CACHE: OnceLock<Cached> = OnceLock::new();
+fn cached_probe() -> Probe {
+    static CACHE: OnceLock<Cached<Probe>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     cached_listening(lock, probe)
 }
 
-fn cached_listening(cache: &Cached, probe: impl FnOnce() -> Vec<Listening>) -> Vec<Listening> {
+/// Listening ports, cached for a few seconds.
+pub fn listening() -> Vec<Listening> {
+    cached_probe().listed
+}
+
+/// Whether SeeAgents or an agent listens on `port`, cached for a few seconds. `None` when
+/// that cannot be told, e.g. on Linux without `lsof`.
+#[cfg_attr(test, allow(dead_code))]
+pub fn is_agent_port(port: u16) -> Option<bool> {
+    agent_port(&cached_probe(), port)
+}
+
+/// The server that asks listens itself: a look that did not find it saw nothing.
+fn agent_port(probe: &Probe, port: u16) -> Option<bool> {
+    (!probe.agents.is_empty()).then(|| probe.agents.contains(&port))
+}
+
+fn cached_listening<T: Clone>(cache: &Cached<T>, probe: impl FnOnce() -> T) -> T {
     let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
     if let Some((at, list)) = guard.as_ref()
         && at.elapsed() < Duration::from_secs(4)
@@ -181,8 +216,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_port_is_not_taken_for_free_when_nothing_could_be_seen() {
+        assert_eq!(agent_port(&Probe::default(), 4801), None);
+        let seen = Probe {
+            agents: HashSet::from([4747]),
+            ..Probe::default()
+        };
+        assert_eq!(agent_port(&seen, 4747), Some(true));
+        assert_eq!(agent_port(&seen, 4801), Some(false));
+    }
+
+    #[test]
     fn concurrent_requests_share_one_probe() {
-        let cache = Cached::default();
+        let cache = Cached::<Vec<Listening>>::default();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let start = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
@@ -252,8 +298,15 @@ mod tests {
             let _ = child.kill();
             return; // no working python3 on this machine
         };
-        let found = probe();
+        let Probe {
+            listed: found,
+            agents,
+        } = probe();
         let _ = child.kill();
+        assert!(
+            found.is_empty() || agents.contains(&port) && !agents.contains(&child_port),
+            "a preview never opens our own ports"
+        );
         assert!(
             found.iter().all(|l| l.port != port),
             "own ports are not listed"

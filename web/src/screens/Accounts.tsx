@@ -5,11 +5,11 @@ import { BarChart3, Check, ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus,
 import { api, type AccountSelection } from '../api';
 import { phoneMode } from '../lib/phone';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
-import { QuotaDetails } from '../components/QuotaDetails';
+import { QuotaDetails, syncErrorText, syncTimeText } from '../components/QuotaDetails';
 import { ProfileSection } from '../components/AccountProfile';
 import { ProviderMark, Skeleton, StateCard } from '../components/ui';
 import { useT, type TFn, type TKey } from '../i18n';
-import { accountName, fmtDate, fmtPercent, fmtRelative, maskEmail, maskEmails, rankedAccounts } from '../lib/format';
+import { accountInUse, accountName, fmtDate, fmtPercent, fmtRelative, maskEmail, maskEmails, displayAccounts, allQuotaFailed, quotaEligible } from '../lib/format';
 import { useDashboard, useSettings } from '../state/app';
 import type { BurnRecommendation, ProviderKind, PublicAccount, TimelineEvent } from '../types';
 
@@ -47,10 +47,12 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
   const rankText = rank ? t('acct.rank', { n: rank }) : '';
   const syncError = error ?? account.last_error;
   const activeToken = selection?.active === account.id;
-  const eligible = account.enabled && (!selection || selection.eligible.includes(account.id));
+  const eligible = !selection || selection.eligible.includes(account.id);
+  // Switching the account on would change nothing while its service is off.
+  const serviceOff = account.provider_enabled === false;
   const detailsLabel = t(!phoneMode() && account.provider === 'claude' ? 'acct.profileDetails' : 'acct.details');
   const detailsId = `acct-more-${account.id}`;
-  const synced = t('acct.synced', { when: fmtRelative(account.last_synced_at, lang) });
+  const synced = syncTimeText(account, t, lang);
 
   const refresh = () => {
     setBusy(true);
@@ -68,7 +70,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
   };
 
   return (
-    <li className={`acct-row prov-tone-${account.provider}${account.enabled ? '' : ' disabled'}${open ? ' open' : ''}${rank ? ' ranked' : ''}`}>
+    <li className={`acct-row prov-tone-${account.provider}${accountInUse(account) ? '' : ' disabled'}${open ? ' open' : ''}${rank ? ' ranked' : ''}`}>
       {rank && (
         <span
           className={`acct-sticker rank-${Math.min(rank, 4)}`}
@@ -87,7 +89,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
           </span>
           <span className="acct-provider">{account.provider_name}</span>
           {plan && <span className="acct-plan">{plan}</span>}
-          {!account.enabled && (
+          {!account.enabled && !serviceOff && (
             <span className="acct-paused" role="img" aria-label={t('acct.disabled')} title={`${t('acct.disabled')} · ${t('edit.enabledHelp')}`}>
               <Power size={13} aria-hidden="true" />
             </span>
@@ -113,6 +115,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
           </button>
         </div>
       </div>
+      {serviceOff && <p className="acct-paused"><Power size={13} aria-hidden="true" />{t('acct.serviceOff')}</p>}
       <QuotaDetails account={account} clock={settings.clock} compact />
       {banked > 0 && (
         <p className="quota-chips">
@@ -126,9 +129,10 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
       )}
       {syncError && (
         <p className="acct-error" role="alert">
-          {t('acct.syncError', { msg: syncError })}
+          {t('acct.syncError', { msg: syncErrorText(syncError, t, settings.privacy.mask) })} · {synced}
         </p>
       )}
+      {account.needs_reconnect && <p className="acct-error">{t('gpt.reconnect')}</p>}
       {open && (
         <div className="acct-more" id={detailsId}>
           <p>{[account.plan, email, synced].filter(Boolean).join(' · ')}</p>
@@ -144,8 +148,8 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
       )}
       {!phoneMode() && account.source !== 'manual' && (
         <button type="button" className="acct-token-action" aria-pressed={activeToken}
-          title={t(eligible ? 'gpt.scope' : 'gpt.unavailable')}
-          disabled={!!switching || activeToken || !eligible} onClick={() => choose(account.id)}>
+          title={t(serviceOff ? 'acct.serviceOff' : eligible ? 'gpt.scope' : 'gpt.unavailable')}
+          disabled={!!switching || activeToken || !eligible || serviceOff} onClick={() => choose(account.id)}>
           {activeToken && <Check size={13} aria-hidden="true" />}
           {t(switching === account.id ? 'gpt.switching' : activeToken ? 'gpt.active' : 'gpt.use')}
         </button>
@@ -198,7 +202,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
   const [switchError, setSwitchError] = useState('');
   const version = useRef(0);
   const onPhone = phoneMode();
-  const accountKeys = JSON.stringify(data?.accounts.map(a => [a.id, a.enabled, a.last_synced_at]));
+  const accountKeys = JSON.stringify(data?.accounts.map(a => [a.id, a.enabled, a.last_synced_at, a.last_error]));
   useEffect(() => {
     // Without accounts nothing is asked: the answer would look into the login files.
     if (onPhone || !accountKeys || accountKeys === '[]') return;
@@ -245,7 +249,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
   };
 
   // Already in the advisor's order, so the list itself is the recommendation.
-  const accounts = data ? [...rankedAccounts(data.accounts, data.recommendations), ...data.accounts.filter((a) => !a.enabled)] : [];
+  const accounts = data ? [...displayAccounts(data.accounts, data.recommendations), ...data.accounts.filter((a) => !accountInUse(a))] : [];
   const recs = new Map((data?.recommendations ?? []).map((r) => [r.account_id, r]));
   const editingAccount = accounts.find((a) => a.id === editing);
   const forecast = data?.news.codex_forecast?.prob_24h;
@@ -308,6 +312,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
           <StateCard title={t('acct.emptyTitle')} body={t(phoneMode() ? 'acct.emptyPhone' : 'acct.emptyBody')} action={phoneMode() ? undefined : { label: t('acct.add'), onClick: () => setAdding(true) }} />
         )}
 
+        {allQuotaFailed(accounts) && <p className="muted" role="status">{t('acct.allFailed')}</p>}
         {accounts.length > 0 && (
           <>
           {/* Rough edge for the rank stickers' torn paper. */}
@@ -319,7 +324,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
           </svg>
           <ul className="acct-list" aria-label={t('acct.title')}>
             {accounts.map((a) => (
-              <AccountRow key={a.id} account={a} rec={recs.get(a.id)} onEdit={() => setEditing(a.id)}
+              <AccountRow key={a.id} account={a} rec={quotaEligible(a) ? recs.get(a.id) : undefined} onEdit={() => setEditing(a.id)}
                 selection={selection?.[a.provider]} switching={switching} choose={id => void choose(a.provider, id)} />
             ))}
           </ul>

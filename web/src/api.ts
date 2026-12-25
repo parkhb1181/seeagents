@@ -14,7 +14,7 @@ import type {
   PrComment, PushTarget,
   Listening,
   NoticesPage,
-  Artifact,
+  ArtifactPage,
   Extension,
   Schedule,
   ScheduleInput,
@@ -30,6 +30,7 @@ import type {
   ModelsResp,
   ShellResp,
   AccountProfile,
+  SessionLogin,
   HandoffResp,
   SlashCommand,
   Meta,
@@ -39,6 +40,8 @@ import type {
   ClaudeLoginState,
   PairingOffer,
   ProviderKind,
+  PreviewOverview,
+  PreviewTicket,
   RemoteStatus,
   Approval,
   SendSessionPromptResp,
@@ -237,9 +240,40 @@ async function followLive(provider: BoardProvider, id: string, onSnap: (s: LiveS
 }
 const post = <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body });
 
+/** Work that can take minutes. A WebView gives up on a silent request after one, so the
+ * server answers `{pending}` before that and is asked again until the work has ended. */
+async function postLong<T>(path: string, body: unknown): Promise<T> {
+  let answer = await post<T | { pending: string }>(path, body);
+  let lost = 0;
+  while (answer && typeof answer === 'object' && 'pending' in answer) {
+    const waiting: { pending: string } = answer;
+    try {
+      answer = await request<T | { pending: string }>(`/api/worktrees/pending/${enc(waiting.pending)}`);
+      lost = 0;
+    } catch (e) {
+      // Asking again is safe: it does not start the work a second time.
+      if (!(e instanceof ApiError) || e.status !== 0 || ++lost > 5) throw e;
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+  return answer as T;
+}
+
 /** Set once the paged events route is known to be missing (older backend). */
 let eventsRouteMissing = false;
 let phoneBoardMissing = false;
+
+export interface DiscoverResult {
+  added: number;
+  updated: number;
+  /** Found but not saved. */
+  unsaved: number;
+  /** Logins of accounts the list has in another way. */
+  known: number;
+  /** Found but not readable, by provider and reason. */
+  skipped: { provider: ProviderKind; reason: 'expired' | 'sign_in_again' | 'credential_store' | 'unreachable' | 'other'; count: number }[];
+  dashboard: DashboardResponse;
+}
 
 export interface AccountSelection {
   verified_email?: string | null;
@@ -258,6 +292,12 @@ export const api = {
   resetAccount: (provider: ProviderKind) => post('/api/accounts/' + provider + '/use-default'),
   getResponsiveness: () => request<unknown[]>('/api/diagnostics/responsiveness', { signal: AbortSignal.timeout(2000) }),
   // ── workspace ──
+  async exportSession(provider: string, id: string) {
+    const res = await fetchLocalApi(`/api/sessions/${enc(provider)}/${enc(id)}/export`, { cache: 'no-store' });
+    if (!res.ok) throw responseError(res.status, await res.json().catch(() => null));
+    const filename = /filename="([a-zA-Z0-9_-]+\.md)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1];
+    return { blob: await res.blob(), filename: filename ?? 'seeagents.md' };
+  },
   openSessionFolder: (provider: string, id: string) =>
     post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/open-folder`),
   getBoard: (signal?: AbortSignal) => request<BoardSnapshot>('/api/board', { signal }),
@@ -287,8 +327,8 @@ export const api = {
     exclude?.length ? post<HistoryPage>('/api/history', { q, limit, past, folder, exclude, hide_agent_runs: hideAgentRuns }) :
       request<HistoryPage>(`/api/history?q=${enc(q)}&limit=${limit}${past ? '&past=true' : ''}${hideAgentRuns ? '&hide_agent_runs=true' : ''}${folder ? '&folder=' + enc(folder) : ''}`),
   // ── library: search, artifacts, skills and plugins, schedules ──
-  search: (q: string, limit = 40) => request<SearchPage>(`/api/search?q=${enc(q)}&limit=${limit}`),
-  getArtifacts: (days = 14) => request<Artifact[]>(`/api/artifacts?days=${days}`),
+  search: (q: string, limit = 40, refresh = true) => request<SearchPage>(`/api/search?q=${enc(q)}&limit=${limit}&refresh=${refresh}`),
+  getArtifacts: (days = 14, q = '') => request<ArtifactPage>(`/api/artifacts?days=${days}&page=true&q=${enc(q)}`),
   getExtensions: () => request<Extension[]>('/api/extensions'),
   nativeTerminal: (provider: string, id: string) =>
     post<{ ticket: string; term: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/native-terminal`),
@@ -304,10 +344,11 @@ export const api = {
   getGit: (provider: string, id: string, local = false) => request<GitStatus>(`/api/sessions/${enc(provider)}/${enc(id)}/git${local ? '?local=true' : ''}`),
   failedLog: (provider: string, id: string, run: string) =>
     request<{ log: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/failed-log?run=${enc(run)}`),
-  gitCommit: (provider: string, id: string, message: string, stagedOnly = false) =>
-    post<{ commit: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/commit`, { message, staged_only: stagedOnly }),
-  gitFiles: (provider: string, id: string, action: GitAction, paths: string[]) =>
-    post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/files`, { action, paths }),
+  gitCommit: (provider: string, id: string, message: string, stagedOnly: boolean, { branch, commit }: ReviewResp) =>
+    post<{ commit: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/commit`, { message, staged_only: stagedOnly, branch, commit }),
+  /** `seen`: their part of the diff on screen; refused when it is no longer the same. */
+  gitFiles: (provider: string, id: string, action: GitAction, paths: string[], seen?: { area?: ReviewArea; shown?: string; stamps?: Record<string, string> }) =>
+    post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/files`, { action, paths, ...seen }),
   gitHunk: (provider: string, id: string, action: GitAction, path: string, hunk: string) =>
     post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/hunk`, { action, path, hunk }),
   prComments: (provider: string, id: string) => request<PrComment[]>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr-comments`),
@@ -324,6 +365,8 @@ export const api = {
     skipped: { oversized: number; unparsable: number; unreadable_files: number };
   }>(`/api/usage?days=${days}&details=true`, { signal }),
   getPorts: (signal = AbortSignal.timeout(30_000)) => request<Listening[]>('/api/ports', { signal }),
+  sessionImage: (provider: string, id: string, path: string, signal?: AbortSignal) =>
+    request<{ data: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/image?path=${enc(path)}`, { signal }),
   attachmentPreview: (name: string, signal?: AbortSignal) => request<{ data: string }>(`/api/attachments/${enc(name)}/preview`, { signal }),
   attachFile: (file: File) => request<{ path: string }>(`/api/attachments/file?name=${enc(file.name)}`, { method: 'POST', body: file }),
   attachImage: (data: string) => post<{ path: string }>('/api/attachments', { data }),
@@ -366,7 +409,7 @@ export const api = {
         return page;
       } catch (e) {
         // Phones are allowed to read the events route, but not legacy detail.
-        if (phoneMode() || !(e instanceof ApiError) || (e.status !== 404 && e.status !== 405) || e.message === 'session_not_found') throw e;
+        if (phoneMode() || !(e instanceof ApiError) || (e.status !== 404 && e.status !== 405) || e.message === 'session_not_found' || e.message === 'session_unreachable') throw e;
         missing = e;
       }
     }
@@ -431,7 +474,12 @@ export const api = {
     prompt: string;
     model?: string;
     effort?: string;
+    /** Empty: standard speed. Left out: as the session runs. */
     fast?: string;
+    /** Claude: into the running turn, also when it runs with other settings. */
+    join?: boolean;
+    /** Claude: now, though it needs a new process and so ends the session's background tasks. */
+    end_tasks?: boolean;
     /** `live`: into the program that has the session open. Default: resume here. */
     route?: 'live';
     /** Claude: continue as a new branch of the conversation. */
@@ -456,9 +504,9 @@ export const api = {
       deadline.close();
     }
   },
-  /** Move a session's transcript to the OS Trash (restorable there). */
+  /** Move a session's transcript to the OS Trash (restorable there). checkpoints_left: some may still be in a repository. */
   trashSession: (provider: BoardProvider, id: string) =>
-    post<{ ok: boolean; moved: number }>('/api/sessions/trash', { provider, id }),
+    post<{ ok: boolean; moved: number; checkpoints_left?: boolean }>('/api/sessions/trash', { provider, id }),
   /** The system folder picker (macOS); `path` null when cancelled. */
   pickFolder: () => post<{ path: string | null }>('/api/pick-folder', {}),
   /** Summarise (compact) a session this app runs, now. */
@@ -482,6 +530,8 @@ export const api = {
   switchConversation: (source: PaneRef, target: BoardProvider) => post<ConversationLink>('/api/conversations/switch', { source, target }),
   handoffSession: (payload: { provider: BoardProvider; session_id: string; account?: string }) =>
     post<HandoffResp>('/api/sessions/handoff', payload),
+  sessionLogin: (provider: BoardProvider, id: string) =>
+    request<SessionLogin>(`/api/sessions/${enc(provider)}/${enc(id)}/login`),
   getProfiles: () => request<AccountProfile[]>('/api/profiles'),
   createProfile: (accountId: string) => post<AccountProfile>(`/api/profiles/${enc(accountId)}`, {}),
   focusWindow: (provider: BoardProvider, id: string) =>
@@ -490,11 +540,12 @@ export const api = {
   // ── worktrees (src/worktree_manage.rs) ──
   getWorktrees: (cwd: string, base?: string) =>
     request<WorktreeListing>(`/api/worktrees?cwd=${enc(cwd)}${base ? `&base=${enc(base)}` : ''}`),
-  createWorktree: (cwd: string, name: string, base?: string) =>
-    post<WorktreeCreated>('/api/worktrees', { cwd, name, ...(base ? { base } : {}) }),
-  /** 409 `worktree_unsafe` (with `changed`, `unpushed`, `ignored`) unless `force`. */
+  /** `auto`: the name was made up here, so a taken one gets a number behind it. */
+  createWorktree: (cwd: string, name: string, base?: string, auto?: boolean) =>
+    postLong<WorktreeCreated>('/api/worktrees', { cwd, name, ...(base ? { base } : {}), ...(auto ? { auto } : {}) }),
+  /** 409 `worktree_unsafe` (with `changed`, `unpushed`, `ignored`, `submodules`) unless `force`. */
   removeWorktree: (cwd: string, path: string, force: boolean, deleteBranch: boolean) =>
-    post<{ ok: boolean; branch_deleted: boolean; branch_note: string | null }>('/api/worktrees/remove', {
+    postLong<{ ok: boolean; branch_deleted: boolean; branch_note: string | null }>('/api/worktrees/remove', {
       cwd,
       path,
       force,
@@ -508,7 +559,7 @@ export const api = {
 
   // ── settings / meta ──
   getSettings: (signal?: AbortSignal) => request<DeepPartial<Settings>>('/api/settings', { signal }),
-  patchSettings: (patch: DeepPartial<Settings>, keepalive = false) =>
+  patchSettings: (patch: DeepPartial<Settings> | { phoneSessions: Record<string, boolean> }, keepalive = false) =>
     request<Settings & { notApplied?: string[] }>('/api/settings', { method: 'PATCH', body: patch, keepalive }),
   getMeta: (signal?: AbortSignal) => request<Meta>('/api/meta', { signal }),
 
@@ -518,7 +569,7 @@ export const api = {
   refreshOne: (id: string, lang: Lang) =>
     post<DashboardResponse>(`/api/accounts/${enc(id)}/refresh?lang=${enc(lang)}`),
   discoverLocal: (lang: Lang, includeKeychain: boolean) =>
-    post<{ added: number; updated: number; unsaved?: number; dashboard: DashboardResponse }>(
+    post<DiscoverResult>(
       `/api/discover?lang=${enc(lang)}`,
       { include_keychain: includeKeychain, lang },
     ),
@@ -552,6 +603,12 @@ export const api = {
   removePhone: (id: string) => request<RemoteStatus>(`/api/remote/devices/${enc(id)}`, { method: 'DELETE' }),
   setRelay: (url: string | null) => request<RemoteStatus>('/api/remote/relay', { method: 'PUT', body: { url } }),
   setLanHttp: (allow: boolean) => request<RemoteStatus>('/api/remote/lan', { method: 'PUT', body: { allow } }),
+  /** Dev servers opened to paired phones (src/previews.rs). */
+  getPreviews: (signal?: AbortSignal) => request<PreviewOverview>('/api/previews', { signal }),
+  allowPreview: (port: number, hours: number) => post<PreviewOverview>('/api/previews', { port, hours }),
+  endPreview: (port: number) => request<PreviewOverview>(`/api/previews/${port}`, { method: 'DELETE' }),
+  /** On a phone only. */
+  previewTicket: (port: number) => post<PreviewTicket>('/api/phone/previews/ticket', { port }),
   // ── permission requests answered from SeeAgents (docs/MOBILE.md stage 4) ──
   getApprovals: () => request<Approval[]>('/api/approvals'),
   /** `answers` (question text → chosen label, several joined by ", ") answers a question. */

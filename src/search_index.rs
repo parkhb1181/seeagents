@@ -21,10 +21,11 @@ use crate::board::{
     history::{files_in_root_order, light},
     redact::{redact, summary},
     tokens::LogKind,
-    transcript::{CappedLine, read_line_capped},
+    transcript::{CappedLine, MessageKeys, message_key, read_line_capped},
 };
 use crate::library::{LINE_CAP, SearchHit, SearchPage, message_texts, provider_name, snippet_of};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, params, params_from_iter, types::Value as SqlValue,
 };
@@ -43,7 +44,7 @@ use std::{
 
 pub const FILE_NAME: &str = "search.db";
 /// Bumped when the layout or what is indexed changes: the index is then rebuilt.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 9;
 /// Pause after each transcript read, so a first pass over gigabytes of history never
 /// competes with the app for the disk or a core.
 const FILE_PAUSE: Duration = Duration::from_millis(2);
@@ -54,8 +55,8 @@ const BYTE_PAUSE: Duration = Duration::from_millis(15);
 static PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// One full pass has finished (in this run or an earlier one): searches use the index.
 static READY: AtomicBool = AtomicBool::new(false);
-/// A pass is running right now.
 static FAILED: AtomicBool = AtomicBool::new(false);
+/// A pass is due or running.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The server is shutting down: a pass in progress stops between files.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -66,12 +67,13 @@ static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Where the index lives. Called when the server starts; nothing is read until the
 /// background job runs.
-pub fn init(data_dir: &Path) {
+pub fn init(data_dir: &Path, background: bool) {
     if let Ok(mut path) = PATH.lock() {
         *path = Some(data_dir.join(FILE_NAME));
     }
     READY.store(false, Ordering::Relaxed);
-    STOP.store(false, Ordering::Relaxed);
+    RUNNING.store(false, Ordering::Relaxed);
+    STOP.store(!background, Ordering::Relaxed);
     FAILED.store(false, Ordering::Relaxed);
     // An index finished by an earlier run is usable at once (and brought up to date
     // by the first pass).
@@ -86,7 +88,7 @@ pub fn init(data_dir: &Path) {
     }
 }
 
-/// The index can be built or refreshed. Called only after an indexed search failed.
+/// The index can be built or refreshed.
 pub fn building() -> bool {
     current_path().is_some()
         && !STOP.load(Ordering::Relaxed)
@@ -109,6 +111,7 @@ impl Drop for StopOnDrop {
 /// seconds after a search asks for fresher results). Aborting the task stops a pass in
 /// progress between two files.
 pub fn spawn(lease: std::sync::Arc<crate::server::DataDirLease>) -> tokio::task::JoinHandle<()> {
+    RUNNING.store(true, Ordering::Relaxed); // The startup pass is already scheduled.
     tokio::spawn(async move {
         let _stop = StopOnDrop;
         // Let the board, quotas and the window load first.
@@ -199,7 +202,8 @@ CREATE TABLE IF NOT EXISTS rows(
     fid INTEGER NOT NULL,
     skey TEXT NOT NULL,
     role INTEGER NOT NULL,
-    folded TEXT
+    folded TEXT,
+    message TEXT
 );
 CREATE INDEX IF NOT EXISTS rows_fid ON rows(fid);
 CREATE VIRTUAL TABLE IF NOT EXISTS msgs USING fts5(text, tokenize = 'trigram');
@@ -429,7 +433,11 @@ fn header_of(roots: &Roots, c: &Candidate) -> Option<Header> {
             skey: format!("{}:{}", antigravity::PROVIDER, entry.id),
             provider: antigravity::PROVIDER,
             id: entry.id.clone(),
-            title: entry.title.clone(),
+            title: if entry.title.is_empty() {
+                antigravity::switched_title(&entry.transcript).unwrap_or_default()
+            } else {
+                entry.title.clone()
+            },
             cwd: antigravity::index_cwd(entry)?,
             updated: entry.updated,
         }),
@@ -460,7 +468,7 @@ fn header_of(roots: &Roots, c: &Candidate) -> Option<Header> {
 fn record_messages(source: Source, record: &Value) -> Vec<(u8, String)> {
     let keep = |role: &str, text: &str| -> Option<(u8, String)> {
         let text = if role == "user" {
-            crate::sessions::visible_user_text(text)?
+            crate::library::typed_text(text)?
         } else {
             text.trim().to_owned()
         };
@@ -505,7 +513,7 @@ fn read_messages(
     path: &Path,
     end: u64,
     stop: &dyn Fn() -> bool,
-    mut emit: impl FnMut(u8, &str) -> rusqlite::Result<()>,
+    mut emit: impl FnMut(u8, &str, Option<String>) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<bool> {
     let Ok(file) = File::open(path) else {
         return Ok(false);
@@ -513,6 +521,8 @@ fn read_messages(
     let mut reader = BufReader::with_capacity(256 * 1024, file.take(end));
     let mut since_pause = 0u64;
     let mut line = Vec::new();
+    let mut next = 0u64;
+    let mut keys = MessageKeys::default();
     loop {
         if stop() {
             return Ok(false);
@@ -525,6 +535,8 @@ fn read_messages(
             Ok(None | Some(CappedLine::Partial { over: true, .. })) => return Ok(true),
             Err(_) => return Ok(false),
         };
+        let offset = next;
+        next += n as u64;
         since_pause += n as u64;
         if since_pause >= BYTES_PER_PAUSE {
             since_pause = 0;
@@ -536,14 +548,17 @@ fn read_messages(
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
-        if !may_hold_message(text) {
+        if !may_hold_message(text) && !(source == Source::Codex && MessageKeys::wants(text)) {
+            keys.skip(text);
             continue;
         }
         let Ok(record) = serde_json::from_str::<Value>(text) else {
             continue;
         };
+        let at = keys.see(offset, &record);
         for (role, text) in record_messages(source, &record) {
-            emit(role, &text)?;
+            let key = message_key(at, &record, if role == 0 { "user" } else { "assistant" });
+            emit(role, &text, key)?;
         }
     }
 }
@@ -684,17 +699,17 @@ fn index_into(
             let mut fallback = String::new();
             let complete = {
                 let mut row = tx.prepare_cached(
-                    "INSERT INTO rows(fid, skey, role, folded) VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO rows(fid, skey, role, folded, message) VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?;
                 let mut msg = tx.prepare_cached("INSERT INTO msgs(rowid, text) VALUES (?1, ?2)")?;
-                read_messages(c.source, &c.path, meta.len(), stop, |role, text| {
+                read_messages(c.source, &c.path, meta.len(), stop, |role, text, key| {
                     if role == 0 && fallback.is_empty() && h.title.is_empty() {
                         fallback = crate::board::plain_request(&crate::board::redact::redact(text));
                     }
                     let folded = (!text.is_ascii())
                         .then(|| text.to_lowercase())
                         .filter(|s| *s != text.to_ascii_lowercase());
-                    row.execute(params![fid, h.skey, role, folded])?;
+                    row.execute(params![fid, h.skey, role, folded, key])?;
                     msg.execute(params![tx.last_insert_rowid(), text])?;
                     Ok(())
                 })?
@@ -782,11 +797,19 @@ fn index_into(
 
 // ── query ────────────────────────────────────────────────────────────────────
 
+/// The form names are compared in: lower case, and composed, so a decomposed Hangul folder
+/// name (macOS) is found by typing it. Only for comparing; nothing is stored or opened so.
+pub(crate) fn comparable(text: &str) -> String {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(&text.to_lowercase())
+        .into_owned()
+}
+
 /// `provider:`, `project:` and `date:` terms of a query.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filters {
     pub provider: Option<&'static str>,
-    /// Matched against the working folder, case-insensitively.
+    /// Matched against the working folder, both as [`comparable`] has them.
     pub project: Option<String>,
     /// Milliseconds since the epoch: `from <= updated < to`.
     pub from: Option<i64>,
@@ -805,7 +828,7 @@ impl Filters {
     pub fn project_ok(&self, cwd: &str) -> bool {
         self.project
             .as_ref()
-            .is_none_or(|p| cwd.to_lowercase().contains(p.as_str()))
+            .is_none_or(|p| comparable(cwd).contains(p.as_str()))
     }
 
     pub fn time_ok(&self, t: SystemTime) -> bool {
@@ -906,7 +929,7 @@ pub fn parse_query(query: &str, now: DateTime<Local>) -> ParsedQuery {
                     out.filters.provider = Some(p);
                 }),
                 "project" | "folder" | "repo" => {
-                    out.filters.project = Some(v.to_owned());
+                    out.filters.project = Some(comparable(v));
                     Some(())
                 }
                 "date" | "when" => date_range(v, now).map(|(from, to)| {
@@ -974,25 +997,30 @@ fn rfc3339(ms: i64) -> String {
 }
 
 /// Search the index. `None` while it is not built yet (the caller scans instead).
-pub fn search(roots: &Roots, query: &str, limit: usize) -> Option<SearchPage> {
+pub fn search(roots: &Roots, query: &str, limit: usize, refresh: bool) -> Option<SearchPage> {
     let _reader = READERS.read().ok()?;
     if !READY.load(Ordering::Relaxed) {
         return None;
     }
+    // Sample before opening the snapshot: a pass can finish during the query.
+    let pending = RUNNING.load(Ordering::Relaxed);
+    let refresh = refresh && !STOP.load(Ordering::Relaxed);
     let mut conn = open_read(&current_path()?)?;
     // All rows and snippets come from the same WAL snapshot during a writer pass.
     let tx = conn.transaction().ok()?;
     if meta(&tx, "roots").as_deref() != Some(roots_key(roots).as_str()) {
         READY.store(false, Ordering::Relaxed);
-        WAKE.notify_one();
+        if refresh {
+            WAKE.notify_one();
+        }
         return None;
     }
-    let page = search_in(&tx, roots, query, limit, Local::now()).ok()?;
+    let mut page = search_in(&tx, roots, query, limit, Local::now()).ok()?;
     tx.commit().ok()?;
-    // Fresher results next time: a pass picks up what changed since the last one.
-    if !RUNNING.load(Ordering::Relaxed) {
+    if refresh && !pending && !RUNNING.swap(true, Ordering::Relaxed) {
         WAKE.notify_one();
     }
+    page.indexing = pending || refresh;
     Some(page)
 }
 
@@ -1006,6 +1034,7 @@ fn search_in(
     let empty = SearchPage {
         hits: Vec::new(),
         partial: false,
+        more: false,
         indexing: false,
     };
     let parsed = parse_query(query, now);
@@ -1029,7 +1058,16 @@ fn search_in(
         args.push(SqlValue::Text(p.to_owned()));
     }
     if let Some(project) = &filters.project {
-        session_where.push("s.cwd_folded LIKE ? ESCAPE '\\'".into());
+        conn.create_scalar_function(
+            "comparable",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(comparable(ctx.get_raw(0).as_str()?)),
+        )?;
+        session_where.push(
+            "s.skey IN (SELECT skey FROM sessions WHERE comparable(cwd_folded) LIKE ? ESCAPE '\\')"
+                .into(),
+        );
         args.push(SqlValue::Text(like_pattern(project)));
     }
     if let Some(from) = filters.from {
@@ -1041,11 +1079,13 @@ fn search_in(
         args.push(SqlValue::Integer(to));
     }
     let mut hits = Vec::new();
+    // One more than asked for tells whether there are more.
+    let fetch = limit + 1;
     if words.is_empty() {
         // Filters only: the sessions they select, newest first.
         let sql = format!(
             "SELECT s.provider, s.id, s.title, s.cwd, s.updated FROM sessions s
-             WHERE {} ORDER BY s.updated DESC LIMIT {limit}",
+             WHERE {} ORDER BY s.updated DESC LIMIT {fetch}",
             session_where.join(" AND ")
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -1059,10 +1099,17 @@ fn search_in(
                 role: "user",
                 snippet: String::new(),
                 matches: 0,
+                message: None,
             })
         })?;
         hits.extend(rows.flatten());
-        return Ok(SearchPage { hits, ..empty });
+        let more = hits.len() > limit;
+        hits.truncate(limit);
+        return Ok(SearchPage {
+            hits,
+            more,
+            ..empty
+        });
     }
     let mut text_where: Vec<String> = Vec::new();
     let mut text_args: Vec<SqlValue> = Vec::new();
@@ -1085,7 +1132,7 @@ fn search_in(
         "SELECT s.provider, s.id, s.title, s.cwd, s.updated, COUNT(*), MIN(msgs.rowid)
          FROM msgs JOIN rows r ON r.rid = msgs.rowid JOIN sessions s ON s.skey = r.skey
          WHERE {} AND {}
-         GROUP BY r.skey ORDER BY s.updated DESC LIMIT {limit}",
+         GROUP BY r.skey ORDER BY s.updated DESC LIMIT {fetch}",
         text_where.join(" AND "),
         session_where.join(" AND ")
     );
@@ -1113,8 +1160,9 @@ fn search_in(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let more = found.len() > limit;
     let mut first_msg = conn.prepare(
-        "SELECT r.role, msgs.text FROM msgs JOIN rows r ON r.rid = msgs.rowid WHERE msgs.rowid = ?1",
+        "SELECT r.role, msgs.text, r.message FROM msgs JOIN rows r ON r.rid = msgs.rowid WHERE msgs.rowid = ?1",
     )?;
     for MatchRow {
         provider,
@@ -1124,11 +1172,11 @@ fn search_in(
         updated,
         count,
         rid,
-    } in found
+    } in found.into_iter().take(limit)
     {
-        let (role, text): (i64, String) = first_msg
-            .query_row([rid], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap_or((0, String::new()));
+        let (role, text, message): (i64, String, Option<String>) = first_msg
+            .query_row([rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap_or((0, String::new(), None));
         // Around the first long word: the one the index matched.
         let anchor = words
             .iter()
@@ -1143,9 +1191,14 @@ fn search_in(
             role: if role == 0 { "user" } else { "assistant" },
             snippet: snippet_of(&text, anchor, 160),
             matches: usize::try_from(count).unwrap_or(0),
+            message,
         });
     }
-    Ok(SearchPage { hits, ..empty })
+    Ok(SearchPage {
+        hits,
+        more,
+        ..empty
+    })
 }
 
 #[cfg(test)]
@@ -1340,6 +1393,62 @@ mod tests {
     }
 
     #[test]
+    fn a_project_is_found_however_its_letters_are_composed() {
+        let mut f = fixture("nfc");
+        let (composed, split) = (
+            "ÉTÉ한글",
+            "E\u{301}TE\u{301}\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}",
+        );
+        for (id, name) in [("nfc-1", composed), ("nfd-1", split)] {
+            let mut row = claude_user("almond receipt");
+            row["cwd"] = json!(format!("/work/{name}_x"));
+            write_jsonl(&f.dir.join(format!("claude/-w/{id}.jsonl")), &[row]);
+        }
+        pass(&mut f);
+        for name in [composed, split] {
+            let name = name.to_lowercase();
+            assert_eq!(find(&f, &format!("project:{name}")).len(), 2);
+            assert_eq!(find(&f, &format!("almond project:{name}_x")).len(), 2);
+            assert!(find(&f, &format!("project:{name}%")).is_empty());
+            // The scan used before the index is ready.
+            let filters = parse_query(&format!("project:{name}"), Local::now()).filters;
+            assert!(filters.project_ok(composed) && filters.project_ok(split));
+        }
+        f.cleanup();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_search_tracks_the_pass_it_requests() {
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        let mut f = fixture("open-search");
+        pass(&mut f);
+        init(&f.dir, false);
+        assert!(!search(&f.roots, "almond", 20, true).unwrap().indexing);
+        init(&f.dir, true);
+        write_jsonl(
+            &f.dir.join("claude/-work-billing/aaaa-1111.jsonl"),
+            &[claude_user("almond receipt")],
+        );
+        let first = search(&f.roots, "almond", 20, true).unwrap();
+        assert!(first.hits.is_empty());
+        assert!(
+            first.indexing,
+            "a refresh is due even before the worker starts"
+        );
+        let waiting = crate::library::search("almond", 20, false);
+        assert!(waiting.indexing && waiting.partial && waiting.hits.is_empty());
+        assert_eq!(run_pass(&f.roots).unwrap().read, 1);
+        let last = search(&f.roots, "almond", 20, false).unwrap();
+        assert_eq!(last.hits.len(), 1);
+        assert!(!last.indexing);
+        assert!(!building());
+        f.cleanup();
+    }
+
+    #[test]
     fn reindexes_only_changed_files_and_drops_deleted_files() {
         let mut f = fixture("incremental");
         pass(&mut f);
@@ -1418,6 +1527,127 @@ mod tests {
         fs::remove_file(copy).unwrap();
         pass(&mut f);
         assert_eq!(find(&f, "provider:claude project:billing").len(), 1);
+        f.cleanup();
+    }
+
+    /// A hit names its message by the key the transcript view shows it under.
+    #[test]
+    fn a_hit_leads_to_its_message() {
+        let mut f = fixture("message-key");
+        let claude = f.dir.join("claude/-work-billing/aaaa-1111.jsonl");
+        let tool = json!({"type":"tool_use","id":"t","name":"Bash","input":{"command":"ls"}});
+        write_jsonl(
+            &claude,
+            &[
+                claude_user(&"x".repeat(LINE_CAP)),
+                json!({"type":"assistant","message":{"role":"assistant",
+                    "content":[tool, {"type":"text","text":"almond in the second place"}]}}),
+                claude_user(
+                    "<bash-input>ls</bash-input><bash-stdout>a</bash-stdout>\nwalnut after a command",
+                ),
+            ],
+        );
+        let codex = f
+            .dir
+            .join("codex/2026/11/02/rollout-2026-11-02T10-00-00-bbbb-2222.jsonl");
+        let item = |role: &str, text: &str| {
+            json!({"type":"response_item","payload":{"type":"message","role":role,
+                "content":[{"type":"output_text","text":text}]}})
+        };
+        let said = |kind: &str, text: &str| json!({"type":"event_msg","payload":{"type":kind,"message":text}});
+        let count = json!({"type":"event_msg","payload":{"type":"token_count"}});
+        let call = json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command",
+            "call_id":"c","arguments":"{\"cmd\":\"ls\"}"}});
+        // The index parses this one too: it names a role.
+        let call_for_user = json!({"type":"response_item","payload":{"type":"function_call",
+            "name":"notify","call_id":"d","arguments":{"to":"user"}}});
+        write_jsonl(
+            &codex,
+            &[
+                item("user", "hazel first as an item"),
+                said("user_message", "hazel first as an item"),
+                said("agent_message", "pecan first as an event"),
+                count,
+                item("assistant", "pecan first as an event"),
+                said("agent_message", "cashew before a call"),
+                call,
+                item("assistant", "cashew before a call"),
+                said("agent_message", "macadamia for the oauth_callback"),
+                item("assistant", "macadamia for the oauth_callback"),
+                said("agent_message", "chestnut before a call for a user"),
+                call_for_user,
+                item("assistant", "chestnut before a call for a user"),
+            ],
+        );
+        write_jsonl(
+            &antigravity::transcript_path(&f.dir.join("agy"), "cccc3333"),
+            &[json!({"type":"PLANNER_RESPONSE","step_index":2,"content":"Pistachio is planned"})],
+        );
+        pass(&mut f);
+        for (provider, id, word) in [
+            ("claude", "aaaa-1111", "로그인"),
+            ("claude", "aaaa-1111", "almond"),
+            ("claude", "aaaa-1111", "walnut"),
+            ("codex", "bbbb-2222", "dark mode"),
+            ("codex", "bbbb-2222", "hazel"),
+            ("codex", "bbbb-2222", "pecan"),
+            ("codex", "bbbb-2222", "cashew"),
+            ("codex", "bbbb-2222", "macadamia"),
+            ("codex", "bbbb-2222", "chestnut"),
+            ("antigravity", "cccc3333", "pistachio"),
+        ] {
+            let page = crate::board::session_events_from(&f.roots, provider, id, None, 500);
+            let events = page.unwrap().events;
+            let shown: Vec<_> = events
+                .iter()
+                .filter(|e| e.text.to_lowercase().contains(word))
+                .map(|e| e.key())
+                .collect();
+            let indexed = find(&f, word)[0].message.clone();
+            // Shown twice only where a call came between the two records of it.
+            assert_eq!(
+                shown.len(),
+                if ["cashew", "chestnut", "dark mode"].contains(&word) {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert_eq!(
+                indexed.as_ref(),
+                shown.iter().find(|k| Some(*k) == indexed.as_ref()),
+                "{word}"
+            );
+            assert!(indexed.is_some(), "{word}");
+            // The scan before the index is ready reads Claude and Codex only.
+            if provider != "antigravity" {
+                let scanned =
+                    crate::library::search_from(&f.roots, word, 20, Duration::from_secs(5));
+                assert_eq!(scanned.hits[0].message, indexed, "{word}");
+            }
+        }
+        f.cleanup();
+    }
+
+    #[test]
+    fn says_when_more_sessions_match_than_are_returned() {
+        let mut f = fixture("more");
+        for id in ["m-1", "m-2"] {
+            let file = f.dir.join(format!("claude/-w/{id}.jsonl"));
+            write_jsonl(&file, &[claude_user("almond token")]);
+        }
+        pass(&mut f);
+        for query in ["token", "provider:claude"] {
+            for (limit, more) in [(2, true), (3, false), (20, false)] {
+                let indexed = search_in(&f.conn, &f.roots, query, limit, Local::now()).unwrap();
+                let scanned =
+                    crate::library::search_from(&f.roots, query, limit, Duration::from_secs(5));
+                for page in [indexed, scanned] {
+                    let found = (page.hits.len(), page.more, page.partial);
+                    assert_eq!(found, (limit.min(3), more, false), "{query} {limit}");
+                }
+            }
+        }
         f.cleanup();
     }
 

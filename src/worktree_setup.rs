@@ -48,7 +48,8 @@ pub struct Plan {
 pub struct Skipped {
     pub path: String,
     /// `unsafe_path` | `pattern` | `missing` | `symlink` | `not_ignored` | `exists` |
-    /// `outside` | `budget` | `failed`
+    /// `outside` | `budget` | `failed`, or `lfs_pointer`: `path` is one of the Git LFS
+    /// files whose content was not downloaded.
     pub reason: &'static str,
 }
 
@@ -448,11 +449,12 @@ fn clean(text: &str) -> String {
         .replace('\r', "\n")
 }
 
-fn shell(cmd: &str) -> tokio::process::Command {
+/// The shell for a setup command. On Windows also for the composer's `!command`.
+pub(crate) fn shell(cmd: &str) -> tokio::process::Command {
     #[cfg(unix)]
     {
-        // A login shell, so the user's PATH (node, cargo, …) is there when the app
-        // was started from the Dock.
+        // A login shell, so what the user's login files set is there when the app was
+        // started from the Dock.
         let sh = std::env::var("SHELL")
             .ok()
             .filter(|s| s.starts_with('/'))
@@ -474,9 +476,9 @@ fn shell(cmd: &str) -> tokio::process::Command {
     }
 }
 
-/// Setup output as text. Windows console programs, cmd.exe itself included, write
+/// Shell output as text. Windows console programs, cmd.exe itself included, write
 /// in the OEM code page (CP949 on Korean Windows) rather than UTF-8.
-fn decode(bytes: &[u8]) -> String {
+pub(crate) fn decode(bytes: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_owned();
     }
@@ -508,6 +510,9 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
     push_output(job, &format!("$ {cmd}\n"));
     let mut c = shell(cmd);
     c.current_dir(dir)
+        // A login shell does not read `.zshrc`, where the installer of `bun`, for one,
+        // adds its folder.
+        .env("PATH", crate::platform::inherited_path_first())
         .env("SEEAGENTS_WORKTREE_PATH", dir)
         .env("SEEAGENTS_ROOT_PATH", root)
         .env("CI", "1")
@@ -814,6 +819,45 @@ mod tests {
     #[test]
     fn output_is_cleaned() {
         assert_eq!(clean("\x1b[32mok\x1b[0m\r\n10%\r20%"), "ok\n10%\n20%");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_searches_the_inherited_path_first() {
+        use std::os::unix::fs::PermissionsExt;
+        const INHERITED: &str = "/fixture/nvm/bin:/usr/bin:/bin";
+        let dir = std::env::temp_dir();
+        if std::env::var("PATH").as_deref() != Ok(INHERITED) {
+            // Again in a process with this PATH, and with a shell that reads no login
+            // files, as those may set another.
+            let sh = dir.join(format!("seeagents-sh-{}", uuid::Uuid::new_v4()));
+            std::fs::write(&sh, "#!/bin/sh\nexec /bin/sh -c \"$2\"\n").unwrap();
+            std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("PATH", INHERITED)
+                .env("SHELL", &sh)
+                .status();
+            std::fs::remove_file(&sh).unwrap();
+            assert!(ran.unwrap().success());
+            return;
+        }
+        let job = Arc::new(Mutex::new(JobView {
+            id: String::new(),
+            path: String::new(),
+            commands: vec![],
+            step: 0,
+            done: false,
+            ok: None,
+            output: String::new(),
+        }));
+        let command = "/usr/bin/printenv PATH";
+        assert!(run_one(&job, command, &dir, &dir).await);
+        let output = job.lock().unwrap().output.clone();
+        let path = output.strip_prefix(&format!("$ {command}\n")).unwrap();
+        let behind = path.trim().strip_prefix(INHERITED).expect(path);
+        let bun = dirs::home_dir().unwrap().join(".bun/bin");
+        assert!(std::env::split_paths(behind).any(|p| p == bun), "{path}");
     }
 
     #[test]

@@ -4,8 +4,9 @@ import { isUnsaved, newReceiptId, onRecoveryKey, readRecoveryRows, recoveryRowPr
 
 export type QueuedWork =
   /** `unasked` (of either kind): written for another agent, and not among what a handoff
-   * to this one was confirmed with. */
-  | { kind: 'message'; text: string; joinTurn?: boolean; payload: Parameters<typeof api.sendPrompt>[0]; unasked?: true }
+   * to this one was confirmed with. `tasks`: sending it would end the session's background
+   * tasks, so it waits for them. */
+  | { kind: 'message'; text: string; joinTurn?: boolean; payload: Parameters<typeof api.sendPrompt>[0]; unasked?: true; tasks?: true }
   /** `foreign`: queued for another agent, which this one cannot run (see `handedOff`).
    * `agreed`: a `/handoff` the user confirmed; one of an earlier version was never asked about. */
   | { kind: 'command'; text: string; command: SlashCommand; args: string; foreign?: true; agreed?: true; unasked?: true };
@@ -62,7 +63,7 @@ export function saveDraftMode(key: string, mode: 'new' | 'fork' | null) {
 }
 
 /** What the first queued item is waiting for, in the order the composer checks it. */
-export type QueueWait = 'sending' | 'check' | 'join' | 'locked' | 'offline' | 'pending' | 'child' | 'turn' | 'next';
+export type QueueWait = 'sending' | 'check' | 'join' | 'locked' | 'offline' | 'pending' | 'child' | 'turn' | 'tasks' | 'next';
 
 export function queueWait(state: {
   head: QueueEntry; executing: boolean; joinNow: boolean; ready: boolean; locked: boolean;
@@ -77,10 +78,13 @@ export function queueWait(state: {
   // A message still on its way holds the queue (failed or unconfirmed ones do not: see inFlightMessages).
   if (state.pendingMessages) return 'pending';
   if (state.childRunning) return 'child';
-  return state.waitingForTurn ? 'turn' : 'next';
+  if (state.waitingForTurn) return 'turn';
+  return waitsForTasks(state.head) ? 'tasks' : 'next';
 }
 
 export type QueueEntry = QueuedWork & { id: string; at: number; phase: 'waiting' | 'claimed' };
+
+export const waitsForTasks = (entry?: QueuedWork): boolean => entry?.kind === 'message' && entry.tasks === true;
 
 const listeners = new Map<string, Set<() => void>>();
 const active = new Set<string>();
@@ -127,7 +131,7 @@ function store(key: string, id: string, entry?: QueueEntry) {
   return true;
 }
 
-export function enqueue(key: string, work: QueuedWork, demoMode = false, moved?: Pick<QueueEntry, 'id' | 'at' | 'phase'>) {
+export function enqueue(key: string, work: QueuedWork, demoMode = false, moved?: Partial<Pick<QueueEntry, 'id' | 'at' | 'phase'>>) {
   if (demoMode && !demo.has(key)) demo.set(key, new Map());
   const id = moved?.id ?? newReceiptId();
   const at = moved?.at ?? Math.max(Date.now(), (queueEntries(key).at(-1)?.at ?? 0) + 1);
@@ -136,6 +140,24 @@ export function enqueue(key: string, work: QueuedWork, demoMode = false, moved?:
 
 export function queueExecuting(id: string) { return active.has(id); }
 
+/** A queued /fork belongs to the first message behind it. When sending or removing
+ * that message early, consume the still-waiting command too. */
+export function bindQueuedFork(key: string, earlyId?: string, removing = false) {
+  const commands: string[] = [];
+  for (const row of queueEntries(key)) {
+    if (row.kind === 'command') {
+      if (row.command.name === 'fork' && row.phase === 'waiting' && !row.foreign && !row.unasked) commands.push(row.id);
+      continue;
+    }
+    if (earlyId && row.id !== earlyId) { commands.length = 0; continue; }
+    if (earlyId && (!commands.length || row.phase !== 'waiting')) return false;
+    if (!removing && !row.payload.fork && !store(key, row.id, { ...row, payload: { ...row.payload, fork: true, route: undefined } })) return false;
+    if (earlyId) for (const id of commands) store(key, id);
+    return true;
+  }
+  return false;
+}
+
 async function exclusive(key: string, id: string, run: () => Promise<void>, wait = false) {
   if (navigator.locks) await navigator.locks.request('seeagents/queue/' + key + '/' + id, { ifAvailable: !wait }, lock => lock ? run() : undefined);
   else await run();
@@ -143,6 +165,7 @@ async function exclusive(key: string, id: string, run: () => Promise<void>, wait
 
 export async function changeQueued(key: string, id: string, retry = false) {
   const change = () => {
+    if (!retry) bindQueuedFork(key, id, true);
     const entry = queueEntries(key).find(row => row.id === id);
     if (!entry || active.has(id)) return;
     if (!retry) return void store(key, id);
@@ -155,21 +178,26 @@ export async function changeQueued(key: string, id: string, retry = false) {
 }
 
 type QueuedMessage = Extract<QueueEntry, { kind: 'message' }>;
+/** `wait`: the running turn did not take the message, so it starts the next one. `tasks`:
+ * it would end background tasks, so it waits for them. */
+export type Dispatched = void | 'wait' | 'tasks';
 
 // The same item lock guards automatic dispatch, an explicit send and recovery edits.
 async function dispatchQueued<T extends QueueEntry>(
   key: string, id: string, ready: () => boolean | Promise<boolean>,
-  select: (entries: QueueEntry[]) => T | undefined, run: (entry: T) => Promise<void>, wait = false,
+  select: (entries: QueueEntry[]) => T | undefined, run: (entry: T) => Promise<Dispatched>, wait = false,
 ) {
   await exclusive(key, id, async () => {
     if (!await ready()) return;
+    if (wait) bindQueuedFork(key, id);
     const entry = select(queueEntries(key));
     if (entry?.id !== id || entry.phase !== 'waiting' || active.has(id)) return;
     active.add(id);
     try {
       if (!store(key, id, { ...entry, phase: 'claimed' })) return;
-      await run(entry);
-      store(key, id);
+      const waits = await run(entry);
+      store(key, id, waits && entry.kind === 'message'
+        ? { ...entry, phase: 'waiting', joinTurn: false, tasks: waits === 'tasks' || undefined } : undefined);
     } finally {
       active.delete(id);
       for (const refresh of listeners.get(key) ?? []) refresh();
@@ -177,11 +205,11 @@ async function dispatchQueued<T extends QueueEntry>(
   }, wait);
 }
 
-export function dispatchHead(key: string, id: string, ready: () => Promise<boolean>, run: (entry: QueueEntry) => Promise<void>) {
+export function dispatchHead(key: string, id: string, ready: () => Promise<boolean>, run: (entry: QueueEntry) => Promise<Dispatched>) {
   return dispatchQueued(key, id, ready, entries => entries[0], run);
 }
 
-export function sendQueuedNow(key: string, id: string, ready: () => boolean, run: (entry: QueuedMessage) => Promise<void>) {
+export function sendQueuedNow(key: string, id: string, ready: () => boolean, run: (entry: QueuedMessage) => Promise<Dispatched>) {
   return dispatchQueued(key, id, ready, entries => entries.find((entry): entry is QueuedMessage =>
     entry.id === id && entry.kind === 'message'), run, true);
 }
@@ -205,7 +233,7 @@ export function handedOff(work: QueuedWork, to: { provider: QueuedMessage['paylo
     if (!asked) return { ...own, unasked: true };
     return 'foreign' in work || 'unasked' in work ? own : work;
   }
-  const { unasked: _before, ...message } = work;
+  const { unasked: _before, tasks: _there, ...message } = work;
   return { ...message, payload: { provider: to.provider, session_id: to.id, cwd: cwd ?? work.payload.cwd, prompt: work.payload.prompt }, ...(asked ? {} : { unasked: true as const }) };
 }
 

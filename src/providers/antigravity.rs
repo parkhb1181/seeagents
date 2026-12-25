@@ -1,3 +1,4 @@
+use super::SkipReason;
 use crate::models::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
@@ -200,43 +201,26 @@ async fn probe_local_rpc(
         profile_stats: None,
         last_synced_at: Some(Utc::now()),
         last_error: None,
+        failed_sync_started_at: None,
+        needs_reconnect: false,
         enabled: true,
         credentials: None,
     })
 }
 
-pub async fn discover_keychain() -> Option<AccountRecord> {
-    // macOS Keychain (`/usr/bin/security`) has no equivalent wired up on other platforms.
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        Command::new("/usr/bin/security")
-            .kill_on_drop(true)
-            .args([
-                "find-generic-password",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity",
-                "-w",
-            ])
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+pub async fn discover_keychain() -> Result<Option<AccountRecord>, SkipReason> {
+    // The macOS Keychain has no equivalent wired up on other platforms.
+    let item = ["-s", "gemini", "-a", "antigravity"];
+    let Some(secret) = super::keychain_item(&item).await? else {
+        return Ok(None);
+    };
+    let raw = String::from_utf8_lossy(&secret).trim().to_owned();
     let bytes = if let Some(b64) = raw.strip_prefix("go-keyring-base64:") {
-        STANDARD.decode(b64.trim()).ok()?
+        STANDARD.decode(b64.trim()).map_err(|_| SkipReason::Other)?
     } else {
         raw.into_bytes()
     };
-    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    let val: Value = serde_json::from_slice(&bytes).map_err(|_| SkipReason::Other)?;
     let tok = val.get("token").unwrap_or(&val);
     let access_token = tok
         .get("access_token")
@@ -247,10 +231,10 @@ pub async fn discover_keychain() -> Option<AccountRecord> {
         .and_then(Value::as_str)
         .map(str::to_owned);
     if access_token.is_none() && refresh_token.is_none() {
-        return None;
+        return Ok(None);
     }
 
-    Some(AccountRecord {
+    Ok(Some(AccountRecord {
         id: "antigravity-keychain-default".into(),
         provider: ProviderKind::Antigravity,
         source: AccountSource::LocalAuto,
@@ -267,6 +251,8 @@ pub async fn discover_keychain() -> Option<AccountRecord> {
         profile_stats: None,
         last_synced_at: None,
         last_error: None,
+        failed_sync_started_at: None,
+        needs_reconnect: false,
         enabled: true,
         credentials: Some(AccountCredentials {
             access_token,
@@ -276,7 +262,7 @@ pub async fn discover_keychain() -> Option<AccountRecord> {
             expires_at: None,
             project_id: None,
         }),
-    })
+    }))
 }
 
 pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
@@ -288,7 +274,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
     if account.source == AccountSource::LocalAuto && account.credentials.is_none() {
         let probed = discover_local_rpc(client)
             .await
-            .ok_or_else(|| "No running Antigravity app was found".to_owned())?;
+            .ok_or_else(|| super::asleep_error(ProviderKind::Antigravity))?;
         if let (Some(expected), Some(actual)) = (&account.email, &probed.email)
             && !expected.eq_ignore_ascii_case(actual)
         {
@@ -719,9 +705,7 @@ pub fn agy_installed() -> bool {
 }
 
 fn find_agy() -> Option<PathBuf> {
-    crate::settings::current()
-        .cli_override("agy")
-        .or_else(|| crate::platform::find_cli_binary("agy"))
+    crate::settings::current().find_cli("agy")
 }
 
 /// The first `x.y.z` in `agy --version` output.
@@ -738,8 +722,7 @@ fn parse_agy_version(text: &str) -> Option<(u32, u32, u32)> {
 
 fn agy_command(bin: &Path) -> Command {
     let mut cmd = crate::platform::cli_command(bin);
-    cmd.env("PATH", crate::platform::enriched_path())
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1003,6 +986,8 @@ fn agy_account(usage: AgyUsage) -> AccountRecord {
         profile_stats: None,
         last_synced_at: Some(Utc::now()),
         last_error: None,
+        failed_sync_started_at: None,
+        needs_reconnect: false,
         enabled: true,
         credentials: None,
     }
@@ -1010,17 +995,21 @@ fn agy_account(usage: AgyUsage) -> AccountRecord {
 
 /// The signed-in `agy` CLI as a local account, when it is installed and `/usage` answers.
 /// Only after a user action ([`allow_agy_retry`]); an existing agy account syncs regardless.
-pub async fn discover_agy() -> Option<AccountRecord> {
+pub async fn discover_agy() -> Result<Option<AccountRecord>, SkipReason> {
     if !AGY_DISCOVERY_ASKED.load(Ordering::SeqCst) {
-        return None;
+        return Ok(None);
     }
-    match run_agy_usage().await {
-        Ok(usage) => Some(agy_account(usage)),
-        Err(AgyFailure::NotInstalled) => None,
-        Err(failure) => {
-            tracing::info!(reason = %failure.message(), "agy quota not readable");
-            None
-        }
+    let failure = match run_agy_usage().await {
+        Ok(usage) => return Ok(Some(agy_account(usage))),
+        Err(AgyFailure::NotInstalled) => return Ok(None),
+        Err(failure) => failure,
+    };
+    tracing::info!(reason = %failure.message(), "agy quota not readable");
+    match failure {
+        AgyFailure::Other(error) => Err(super::skip_reason(&error, false)),
+        AgyFailure::ModelTurn => Err(SkipReason::Other),
+        // agy is there, but nobody is signed in to it.
+        AgyFailure::NotInstalled | AgyFailure::LoginNeeded => Ok(None),
     }
 }
 

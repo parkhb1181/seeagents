@@ -32,6 +32,8 @@ pub struct Settings {
     pub launch_at_login: bool,
     /// `split` | `single` | `accounts`
     pub default_view: String,
+    /// Message shortcut: `enter` | `shiftEnter` | `modEnter` (Cmd on macOS, Ctrl elsewhere).
+    pub send_key: String,
     /// `faceAndPercent` | `face` | `percent`
     pub tray_icon: String,
     /// `24h` | `12h`
@@ -73,6 +75,7 @@ impl Default for Settings {
             theme: "system".into(),
             launch_at_login: false,
             default_view: "split".into(),
+            send_key: "enter".into(),
             tray_icon: "faceAndPercent".into(),
             clock: "24h".into(),
             providers: ProviderToggles::default(),
@@ -132,6 +135,7 @@ pub struct SessionSettings {
     pub board_hours: u32,
     /// Look at the process table to tell running from stopped. Off = never report "stopped".
     pub process_probe: bool,
+    pub keep_awake: bool,
     pub restore_layout: bool,
     /// Sessions SeeAgents runs itself are let go after this long without a message.
     pub owned_idle_minutes: u32,
@@ -162,6 +166,7 @@ impl Default for SessionSettings {
             done_hide_minutes: 0,
             board_hours: 720,
             process_probe: true,
+            keep_awake: false,
             restore_layout: true,
             owned_idle_minutes: 60,
             owned_max: 8,
@@ -314,7 +319,12 @@ pub struct NotifySettings {
     /// % left at which `limit_low` warns (each level once per window), e.g. `[20, 10]`.
     pub limit_low_levels: Vec<u8>,
     pub banked_expiry: bool,
-    /// A used-up 5h or weekly limit: 15, 5 and 1 minutes before it comes back, and when it does.
+    /// The subscription renews within 3 days.
+    pub renewal: bool,
+    /// codex-reset.com puts a global Codex reset within 24 hours at 50% or more.
+    pub codex_forecast: bool,
+    /// A used-up 5h or weekly limit: 15, 5 and 1 minutes before it comes back, and when it
+    /// does. Also a 5h limit read as recovered.
     pub reset_countdown: bool,
     /// Quota left unused shortly before its window resets.
     pub quota_evaporation: bool,
@@ -330,6 +340,8 @@ impl Default for NotifySettings {
             limit_low: true,
             limit_low_levels: vec![20, 10],
             banked_expiry: true,
+            renewal: true,
+            codex_forecast: true,
             // Off until asked for: four countdown steps and the evaporation
             // reminders are the alerts people turn off first.
             reset_countdown: false,
@@ -544,6 +556,11 @@ impl Settings {
             "defaultView",
             &self.default_view,
             &["split", "single", "accounts"],
+        )?;
+        one_of(
+            "sendKey",
+            &self.send_key,
+            &["enter", "shiftEnter", "modEnter"],
         )?;
         one_of(
             "trayIcon",
@@ -864,6 +881,12 @@ impl Settings {
         Some(expand_home(raw)).filter(|p| p.is_file())
     }
 
+    /// The one search for a provider's CLI: the path set here, else where it is installed.
+    pub fn find_cli(&self, name: &str) -> Option<PathBuf> {
+        self.cli_override(name)
+            .or_else(|| crate::platform::find_cli_binary(name))
+    }
+
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
@@ -992,6 +1015,34 @@ fn parse_validated(value: Value) -> Result<Settings, FieldError> {
 /// Apply a `PATCH /api/settings` body to `current`. Nothing changes unless the whole
 /// result is valid.
 pub fn apply_patch(current: &Settings, patch: &Value) -> Result<Settings, FieldError> {
+    // Only a PATCH can request a membership change. A malformed stored
+    // object must never be interpreted as permission to share a session.
+    let Some(edit) = patch.get("phoneSessions").and_then(Value::as_object) else {
+        return apply_fields(current, patch);
+    };
+    let Some((key, Value::Bool(shared))) = edit
+        .iter()
+        .next()
+        .filter(|(key, _)| edit.len() == 1 && phone_session_key(key))
+    else {
+        return Err(FieldError::new(
+            "phoneSessions",
+            "invalid",
+            "expected one provider:session-id and a boolean",
+        ));
+    };
+    let mut list = current.phone_sessions.clone();
+    if !shared {
+        list.retain(|session| session != key);
+    } else if !list.contains(key) {
+        list.push(key.clone());
+    }
+    let mut patch = patch.clone();
+    patch["phoneSessions"] = serde_json::json!(list);
+    apply_fields(current, &patch)
+}
+
+fn apply_fields(current: &Settings, patch: &Value) -> Result<Settings, FieldError> {
     if !patch.is_object() {
         return Err(FieldError::new(
             "",
@@ -1056,21 +1107,21 @@ pub fn from_stored(stored: &Value) -> Settings {
     let Some(map) = stored.as_object() else {
         return defaults;
     };
-    if let Ok(all) = apply_patch(&defaults, stored) {
+    if let Ok(all) = apply_fields(&defaults, stored) {
         return all;
     }
     let mut current = defaults;
     for (key, value) in map {
         let mut single = Map::new();
         single.insert(key.clone(), value.clone());
-        if let Ok(next) = apply_patch(&current, &Value::Object(single)) {
+        if let Ok(next) = apply_fields(&current, &Value::Object(single)) {
             current = next;
             continue;
         }
         // One damaged value must not take the rest of its group with it.
         for (field, value) in value.as_object().into_iter().flatten() {
             let single = serde_json::json!({ key.as_str(): { field.as_str(): value } });
-            if let Ok(next) = apply_patch(&current, &single) {
+            if let Ok(next) = apply_fields(&current, &single) {
                 current = next;
             }
         }
@@ -1273,7 +1324,7 @@ mod tests {
             value,
             json!({
                 "language": "system", "theme": "system", "launchAtLogin": false,
-                "defaultView": "split", "trayIcon": "faceAndPercent", "clock": "24h",
+                "defaultView": "split", "sendKey": "enter", "trayIcon": "faceAndPercent", "clock": "24h",
                 "providers": { "codex": true, "claude": true, "antigravity": true },
                 "credentialVault": true, "autoDelegate": false, "phoneApprovals": false,
                 "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false, "quietHours": true, "mutedProjects": [] },
@@ -1282,14 +1333,14 @@ mod tests {
                 "sessions": {
                     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
                     "staleMinutes": 30, "doneHideMinutes": 0, "boardHours": 720,
-                    "processProbe": true, "restoreLayout": true,
+                    "processProbe": true, "keepAwake": false, "restoreLayout": true,
                     "ownedIdleMinutes": 60, "ownedMax": 8,
                     "autoCompact": true, "compactIdleMinutes": 54, "compactMinTokens": 200000,
                     "autoContinueOtherAccount": false, "promptSuggestions": true
                 },
                 "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
                 "notifications": {
-                    "needsInput": true, "failed": true, "done": false, "limitLow": true, "limitLowLevels": [20, 10], "bankedExpiry": true, "resetCountdown": false, "quotaEvaporation": false,
+                    "needsInput": true, "failed": true, "done": false, "limitLow": true, "limitLowLevels": [20, 10], "bankedExpiry": true, "renewal": true, "codexForecast": true, "resetCountdown": false, "quotaEvaporation": false,
                     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
                 },
                 "refresh": { "quota": "adaptive" },
@@ -1299,6 +1350,28 @@ mod tests {
             })
         );
         assert!(Settings::default().validate().is_ok());
+    }
+
+    #[test]
+    fn keep_awake_is_opt_in() {
+        let old = from_stored(&json!({"sessions": {"processProbe": false}}));
+        assert!(!old.sessions.keep_awake);
+        let enabled = apply_patch(&old, &json!({"sessions": {"keepAwake": true}})).unwrap();
+        assert!(from_stored(&enabled.to_value()).sessions.keep_awake);
+        assert_eq!(
+            apply_patch(&enabled, &json!({"sessions": {"keepAwake": false}})).unwrap(),
+            old
+        );
+    }
+
+    #[test]
+    fn send_key_round_trips_and_defaults_for_old_or_invalid_settings() {
+        for key in ["enter", "shiftEnter", "modEnter"] {
+            let s = apply_patch(&Settings::default(), &json!({"sendKey": key})).unwrap();
+            assert_eq!(from_stored(&s.to_value()).send_key, key);
+        }
+        assert_eq!(from_stored(&json!({})).send_key, "enter");
+        assert_eq!(from_stored(&json!({"sendKey": "tab"})).send_key, "enter");
     }
 
     #[test]
@@ -1400,6 +1473,7 @@ mod tests {
         let base = Settings::default();
         let cases = [
             (json!({ "theme": "neon" }), "theme", "not_allowed"),
+            (json!({ "sendKey": "tab" }), "sendKey", "not_allowed"),
             (json!({ "language": "fr" }), "language", "not_allowed"),
             (json!({ "theme": 3 }), "theme", "wrong_type"),
             (
@@ -1617,6 +1691,37 @@ mod tests {
         for junk in [json!(null), json!("x"), json!([]), json!(7)] {
             assert_eq!(from_stored(&junk), Settings::default());
         }
+    }
+
+    #[test]
+    fn phone_session_edits_touch_only_the_requested_key() {
+        assert!(
+            from_stored(&json!({"phoneSessions": {"claude:a": true}}))
+                .phone_sessions
+                .is_empty()
+        );
+        let initial = json!({"phoneSessions": ["claude:a", "codex:keep"]});
+        let mut saved = apply_patch(&Settings::default(), &initial).unwrap();
+        for _ in 0..2 {
+            saved = apply_patch(&saved, &json!({"phoneSessions": {"claude:a": false}})).unwrap();
+            saved = apply_patch(&saved, &json!({"phoneSessions": {"codex:b": true}})).unwrap();
+        }
+        assert_eq!(saved.phone_sessions, ["codex:keep", "codex:b"]);
+        assert_eq!(
+            apply_patch(&saved, &initial).unwrap().phone_sessions,
+            ["claude:a", "codex:keep"]
+        );
+        for bad in [
+            json!({"bad": false}),
+            json!({"claude:a": 1}),
+            json!({"claude:a": true, "codex:b": false}),
+        ] {
+            assert!(apply_patch(&saved, &json!({"phoneSessions": bad})).is_err());
+        }
+        saved.phone_sessions = (0..MAX_PHONE_SESSIONS)
+            .map(|i| format!("codex:{i}"))
+            .collect();
+        assert!(apply_patch(&saved, &json!({"phoneSessions": {"claude:a": true}})).is_err());
     }
 
     #[test]

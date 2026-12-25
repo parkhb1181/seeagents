@@ -66,7 +66,7 @@ fn prefix_ref(provider: ProviderKind, session: &str) -> String {
 /// Git as SeeAgents needs it here: no content filters, no fsmonitor command, no
 /// end-of-line conversion, no hooks (none of these commands runs any), no pager or
 /// prompt, and killed when it runs past `timeout`.
-async fn git(
+pub(crate) async fn git(
     dir: &Path,
     args: &[&str],
     index: Option<&Path>,
@@ -566,7 +566,7 @@ impl Pending {
     }
 }
 
-/// `send_prompt_to_session`'s hook: a snapshot before a message that goes to a
+/// `sessions::try_send_prompt`'s hook: a snapshot before a message that goes to a
 /// process SeeAgents runs (not one handed to another app).
 pub async fn before_send(req: &crate::sessions::SendSessionPromptReq) -> Pending {
     if req.provider == ProviderKind::Codex
@@ -605,7 +605,7 @@ pub async fn before_send(req: &crate::sessions::SendSessionPromptReq) -> Pending
     begin(cwd.as_deref(), &req.prompt).await
 }
 
-/// After `send_prompt_to_session`: name the snapshot when the message went to an
+/// After `sessions::try_send_prompt`: name the snapshot when the message went to an
 /// owned process (the fork's id when it made one).
 pub async fn after_send<E>(
     pending: Pending,
@@ -710,13 +710,12 @@ async fn checkpoints(repo: &Repo, provider: ProviderKind, session: &str) -> Vec<
     v
 }
 
-/// The repository of a session: the board's folder for it, else the one the page
-/// passed, but the latter only when it already holds this session's checkpoints.
-async fn locate(provider: ProviderKind, session: &str, cwd: Option<&str>) -> Option<Repo> {
+/// The folder a session works in, as the app or the board knows it.
+async fn folder_of(provider: ProviderKind, session: &str) -> Option<String> {
     let registered =
         crate::sessions::owned::registry::get(&format!("{}:{session}", slug(provider)))
             .and_then(|r| r.cwd);
-    let board = match registered.or(crate::remote::board_cwd(slug(provider), session).await) {
+    match registered.or(crate::remote::board_cwd(slug(provider), session).await) {
         Some(dir) => Some(dir),
         None => {
             let id = session.to_owned();
@@ -727,7 +726,13 @@ async fn locate(provider: ProviderKind, session: &str, cwd: Option<&str>) -> Opt
             .ok()
             .flatten()
         }
-    };
+    }
+}
+
+/// The repository of a session: the board's folder for it, else the one the page
+/// passed, but the latter only when it already holds this session's checkpoints.
+async fn locate(provider: ProviderKind, session: &str, cwd: Option<&str>) -> Option<Repo> {
+    let board = folder_of(provider, session).await;
     for (dir, trusted) in [(board, true), (cwd.map(str::to_owned), false)] {
         let Some(dir) = dir.filter(|d| !d.trim().is_empty()) else {
             continue;
@@ -1255,27 +1260,108 @@ fn prune_empty_parents(file: &Path, scope: &Path, top: &Path) {
     }
 }
 
-/// Resolve the checkpoint repository while the transcript still exists.
-pub async fn cleanup_location(provider: ProviderKind, session: &str) -> Option<Repo> {
-    if !safe_id(session) {
-        return None;
-    }
-    locate(provider, session, None).await
+/// Where the checkpoints of a session about to be deleted are.
+pub enum Cleanup {
+    /// It has none.
+    Nothing,
+    At(Repo),
+    /// Its folder is gone, and nothing leads to the repository they may still be in.
+    Lost,
 }
 
-/// Drop every checkpoint of a successfully deleted session.
-pub async fn forget(repo: &Repo, provider: ProviderKind, session: &str) {
+/// How long a session waits for that search before it goes to the trash without it.
+const SEARCH_LIMIT: Duration = Duration::from_secs(5);
+
+/// Resolve the checkpoint repository while the transcript still exists.
+pub async fn cleanup_location(provider: ProviderKind, session: &str) -> Cleanup {
     if !safe_id(session) {
-        return;
+        return Cleanup::Nothing;
+    }
+    tokio::time::timeout(SEARCH_LIMIT, search(provider, session))
+        .await
+        .unwrap_or(Cleanup::Lost)
+}
+
+/// The git folder all worktrees of a repository share, for a folder in one of them.
+/// Without starting Git; `None` where there is no repository to look at.
+fn common_git_dir(dir: &Path) -> Option<PathBuf> {
+    let dir = dir.canonicalize().ok().filter(|dir| dir.is_dir())?;
+    let own = dir.ancestors().find_map(crate::worktree_manage::gitdir)?;
+    let common = std::fs::read_to_string(own.join("commondir"));
+    let common = common.map_or_else(|_| own.clone(), |to| own.join(to.trim()));
+    common.canonicalize().ok()
+}
+
+/// A disk that does not answer must not hold up the limit of the search.
+async fn on_disk<T: Send + 'static>(look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(look).await.ok()
+}
+
+async fn search(provider: ProviderKind, session: &str) -> Cleanup {
+    let folder = folder_of(provider, session).await;
+    let Some(folder) = folder.filter(|dir| !dir.trim().is_empty()) else {
+        return Cleanup::Nothing;
+    };
+    let folder = PathBuf::from(crate::sessions::expand_dir(&folder));
+    // The closest folder that is left: the session's own, or one it was in.
+    let start = folder.clone();
+    let around = on_disk(move || {
+        let left = start.ancestors().find(|dir| dir.is_dir());
+        left.map(Path::to_path_buf)
+    });
+    let around = around.await.flatten();
+    if around.as_ref() == Some(&folder) {
+        return repo_of(&folder).await.map_or(Cleanup::Nothing, Cleanup::At);
+    }
+    // All worktrees of a repository share its checkpoints: any that is left will do.
+    // First the repository this one was made beside (`worktree::create`), then the one
+    // the folder was in, then those of the other sessions.
+    let made_beside = folder.ancestors().find_map(|dir| {
+        let repo = dir.file_name()?.to_str()?.strip_suffix(".worktrees")?;
+        Some(dir.with_file_name(repo))
+    });
+    let mut others: Vec<_> = crate::server::cached_board_access()
+        .iter()
+        .flat_map(|board| board.sessions.values().flat_map(|s| s.values()))
+        .flatten()
+        .map(PathBuf::from)
+        .collect();
+    others.sort();
+    others.dedup();
+    let prefix = prefix_ref(provider, session);
+    let known = made_beside.iter().cloned();
+    let mut seen = std::collections::HashSet::new();
+    for dir in known.chain(around).chain(others) {
+        let at = dir.clone();
+        let Some(shared) = on_disk(move || common_git_dir(&at)).await.flatten() else {
+            continue;
+        };
+        if !seen.contains(&shared)
+            && let Some(repo) = repo_of(&dir).await
+            && let Ok(have) = numbers(&repo, &prefix).await
+        {
+            if !have.is_empty() || made_beside.as_ref() == Some(&dir) {
+                return Cleanup::At(repo);
+            }
+            seen.insert(shared);
+        }
+    }
+    Cleanup::Lost
+}
+
+/// Drop every checkpoint of a successfully deleted session. False: some are left.
+pub async fn forget(repo: &Repo, provider: ProviderKind, session: &str) -> bool {
+    if !safe_id(session) {
+        return true;
     }
     let lock = lock_for(&repo.top);
     let _held = lock.lock().await;
     let prefix = prefix_ref(provider, session);
     let Ok(have) = numbers(repo, &prefix).await else {
-        return;
+        return false;
     };
     if have.is_empty() {
-        return;
+        return true;
     }
     let lines: String = have
         .iter()
@@ -1291,7 +1377,9 @@ pub async fn forget(repo: &Repo, provider: ProviderKind, session: &str) {
     .await
     {
         tracing::warn!(error = %e, "could not clean up session checkpoints");
+        return false;
     }
+    true
 }
 
 // ── rewind: files, conversation or both ────────────────────────────────────

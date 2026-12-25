@@ -136,6 +136,8 @@ pub struct TailState {
     pub limit: Option<Option<chrono::DateTime<chrono::Utc>>>,
     /// An outstanding call looks something up: web search or fetch, code or file search.
     pub researching: bool,
+    /// When the person sent the newest message that was not stopped, as recorded.
+    pub turn_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Tools that look things up rather than change them: web search and fetch, code
@@ -253,10 +255,15 @@ pub(crate) fn is_local_echo(record: &Value, message: &Value) -> bool {
     .any(|p| t.starts_with(p))
 }
 
-/// A Codex user-role record may contain only injected context. Only a human
-/// text or image prompt starts a new turn when the usual start marker is missing.
+/// A Codex user-role record may contain only injected context or a `!` command the
+/// person ran. Only a human text or image prompt starts a new turn when the usual
+/// start marker is missing.
 fn codex_user_prompt(content: Option<&Value>) -> bool {
-    let visible = |s: &str| crate::sessions::visible_user_text(s).is_some();
+    // Checked here only: the transcript and search still show the command.
+    let visible = |s: &str| {
+        !s.trim_start().starts_with("<user_shell_command>")
+            && crate::sessions::visible_user_text(s).is_some()
+    };
     match content {
         Some(Value::String(s)) => visible(s),
         Some(Value::Array(blocks)) => blocks.iter().any(|block| match str_of(block, "type") {
@@ -287,6 +294,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
     let mut approvals_off = false;
     // Codex approval request (`exec_approval_request`, ...) not answered yet: (tool, hint).
     let mut approvals: Vec<(String, String, String)> = Vec::new();
+    let mut turn_at = None;
 
     fn settle(outstanding: &mut Vec<Outstanding>, id: &str) {
         outstanding.retain(|call| call.id != id);
@@ -301,6 +309,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
             approvals.clear();
         }
         let record_type = str_of(record, "type");
+        let recorded_at = || str_of(record, "timestamp").parse().ok();
         match (record_type, payload_of(record)) {
             ("turn_context", Some(payload)) => {
                 let policy = str_of(payload, "approval_policy");
@@ -333,6 +342,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                     ended_with_error = false;
                 }
                 "task_started" | "turn_started" => {
+                    // No `turn_at`: a `!` command alone is a task too.
                     turn_id = payload.get("turn_id").and_then(Value::as_str);
                     aborted = false;
                     final_response = false;
@@ -341,6 +351,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                     approvals.clear();
                 }
                 "user_message" => {
+                    turn_at = recorded_at().or(turn_at);
                     aborted = false;
                     final_response = false;
                     ended_with_error = false;
@@ -359,6 +370,8 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                         continue;
                     }
                     aborted = true;
+                    // It never finishes, so a later `!` command must not report it.
+                    turn_at = None;
                     ended_with_error = false;
                     final_response = false;
                     outstanding.clear();
@@ -420,6 +433,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                     if !codex_user_prompt(payload.get("content")) {
                         continue;
                     }
+                    turn_at = recorded_at().or(turn_at);
                     final_response = false;
                     ended_with_error = false;
                     aborted = false;
@@ -517,6 +531,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                     }
                     if !had_result {
                         // A new human prompt starts a new turn; calls of an interrupted turn are moot.
+                        turn_at = recorded_at().or(turn_at);
                         outstanding.clear();
                     }
                 } else {
@@ -576,6 +591,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
             ended_with_error,
             aborted,
             limit,
+            turn_at,
             ..TailState::default()
         };
     }
@@ -605,6 +621,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
         pending_tool,
         pending_hint,
         limit,
+        turn_at,
     }
 }
 
@@ -1469,6 +1486,47 @@ mod tests {
         assert_eq!(tail_state(&rows), before_context);
         rows.push((3, user));
         assert_eq!(tail_state(&rows), TailState::default());
+    }
+
+    #[test]
+    fn a_codex_shell_command_is_not_a_message_from_the_person() {
+        let at = |second: u32| format!("2026-12-01T10:00:{second:02}Z");
+        let event = |second, kind: &str| json!({"type":"event_msg","timestamp":at(second),"payload":{"type":kind}});
+        let user = |second, text: &str| json!({"type":"response_item","timestamp":at(second),"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+        let shell = |second| {
+            user(
+                second,
+                "<user_shell_command>\n<command>\nls\n</command>\n<result>\nExit code: 0\n</result>\n</user_shell_command>",
+            )
+        };
+        // `!ls` on its own is a whole task without a message.
+        let command = [
+            event(5, "task_started"),
+            json!({"type":"event_msg","timestamp":at(6),"payload":{"type":"exec_command_end","call_id":"u","source":"user_shell"}}),
+            shell(6),
+            event(7, "task_complete"),
+        ];
+        let turn = |end: &str| {
+            let mut rows = vec![event(1, "task_started"), user(2, "go"), event(3, end)];
+            rows.extend(command.clone());
+            tail_state(&items(rows))
+        };
+        let done = turn("task_complete");
+        assert!(done.final_response);
+        assert_eq!(done.turn_at, at(2).parse().ok());
+        // The stopped turn before it did not finish with the command.
+        let stopped = turn("turn_aborted");
+        assert!(stopped.final_response);
+        assert_eq!(stopped.turn_at, None);
+        assert_eq!(tail_state(&items(command.to_vec())).turn_at, None);
+
+        // Run while the agent works, it leaves that turn as it was.
+        let call = json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c"}});
+        let mut rows = vec![event(1, "task_started"), user(2, "go"), call];
+        let before = tail_state(&items(rows.clone()));
+        assert!(before.pending_tool_call);
+        rows.push(shell(4));
+        assert_eq!(tail_state(&items(rows)), before);
     }
 
     #[test]

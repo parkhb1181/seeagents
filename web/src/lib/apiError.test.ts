@@ -80,6 +80,15 @@ it('says that a schedule cannot be changed while its message goes out', () => {
   expect(errorText(ko, new ApiError(400, 'already_starting'))).toBe(translate('ko', 'library.err.starting'));
 });
 
+it.each(['en', 'ko', 'ja', 'zh-CN'] as const)('names the attachments that are gone (%s)', lang => {
+  const id = '20d002a2-e6a8-44c5-b9b1-b57b02ee42fb';
+  const files = [{ name: `${id}--한글 name.xlsx`, index: 1 }, { name: `${id}.png`, index: 3 }];
+  const t: TFn = (k, p) => translate(lang, k, p);
+  const text = errorText(t, new ApiError(400, 'attachment_missing', undefined, { error: 'attachment_missing', files }));
+  expect(text).toContain(`한글 name.xlsx, ${t('composer.imageAlt')} 3`);
+  expect(text).not.toContain(id);
+});
+
 describe('isRawMessage', () => {
   it.each(['not_found', 'HTTP 502', 'not found', 'Failed to fetch', 'session_still_running', ''])('%s is raw', (m) => {
     expect(isRawMessage(m)).toBe(true);

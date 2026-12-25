@@ -221,6 +221,44 @@ pub(crate) fn document_name(name: &str) -> bool {
     })
 }
 
+/// An attachment named by a message whose file is gone.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct Missing {
+    pub name: String,
+    /// Its place among the message's attachments, from 1.
+    pub index: usize,
+}
+
+/// The attachments of `prompt` that are no longer in `dir`. Only the lines the composer
+/// puts at the end count (`attachmentLines` in the web UI), not ones quoted in the text,
+/// and only files this server saved itself.
+pub fn missing(dir: &Path, prompt: &str) -> Vec<Missing> {
+    let Ok(dir) = std::path::absolute(dir) else {
+        return Vec::new();
+    };
+    let path = |line: &str| {
+        let line = line.trim().strip_suffix(']')?;
+        line.strip_prefix("[Attached file: ")
+            .or_else(|| line.strip_prefix("[Attached image: "))
+            .map(PathBuf::from)
+    };
+    let mut paths: Vec<PathBuf> = prompt.trim_end().lines().rev().map_while(path).collect();
+    paths.reverse();
+    paths
+        .iter()
+        .enumerate()
+        .filter(|(_, path)| path.parent() == Some(&dir))
+        .filter_map(|(i, path)| {
+            let name = path.file_name()?.to_str()?;
+            let ours = attachment_name(Path::new(name)) || document_name(name);
+            (ours && matches!(path.try_exists(), Ok(false))).then(|| Missing {
+                name: name.to_owned(),
+                index: i + 1,
+            })
+        })
+        .collect()
+}
+
 /// Keep a recognizable basename for the agent while choosing a unique location.
 pub fn save_document(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     if bytes.len() > MAX_BYTES {
@@ -404,6 +442,32 @@ mod tests {
         });
         let opened = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(opened.is_none_or(|file| !file.metadata().unwrap().is_file()));
+    }
+
+    #[test]
+    fn only_files_attached_to_the_message_are_looked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("attachments");
+        let image = save_in(&dir, PNG_1PX).unwrap();
+        let line = |path: &Path| format!("[Attached image: {}]", path.display());
+        let gone = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
+        let names = |prompt: &str| -> Vec<usize> {
+            missing(&dir, prompt).into_iter().map(|m| m.index).collect()
+        };
+        let (kept, lost) = (line(&image), line(&gone));
+        assert_eq!(names(&format!("look\n\n{kept}\n{lost}\n")), [2]);
+        assert_eq!(names(&lost), [1]);
+        // Quoted in the text, another folder, or not a name given here.
+        assert!(names(&format!("{lost}\nwhat was this?")).is_empty());
+        assert!(names(&format!("{lost}\n\n{kept}")).is_empty());
+        for path in ["/elsewhere/attachments", "notes.png"] {
+            let path = dir.join(path).join(gone.file_name().unwrap());
+            assert!(names(&line(&path)).is_empty());
+        }
+        assert!(names(&line(&dir.join("notes.png"))).is_empty());
+        // The whole folder is gone.
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names(&kept), [1]);
     }
 
     #[test]

@@ -425,6 +425,7 @@
     "folderDrop": "フォルダー内のファイルを選んでください。",
     "phoneImages": "スマートフォンからは画像を添付できます。",
     "fileTooLarge": "{name} は10 MiBを超えています。",
+    "attachmentMissing": "コンピューターに残っていない添付です：{names}。削除して添付し直してください。",
     "waitingCount": "キュー（{n}件）",
     "queueClaimed": "実行状況を確認",
     "queueRetryTip": "会話にこのメッセージがない場合だけ再送してください。届いている場合は削除してください。",

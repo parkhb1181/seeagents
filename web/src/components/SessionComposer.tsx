@@ -36,7 +36,7 @@ import { startSession } from '../lib/startSession';
 import { freshInsert, readDraft, sameDraft, saveDraft, type ComposerDraft, type DraftImage, joinMoved, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
-import { errorText } from '../lib/apiError';
+import { errorText, isAttachmentMissing } from '../lib/apiError';
 
 /** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
 export interface ComposerInsert {
@@ -635,12 +635,20 @@ export const SessionComposer = memo(function SessionComposer({
             return;
           }
           fail(e);
+          // Nothing went out: the draft comes back, unless another one was begun meanwhile.
+          if (isAttachmentMissing(e) && override === undefined && mounted.current
+            && ['', text].includes(input.current?.value ?? '') && imageSlots.current.every(image => images.includes(image))) {
+            restoreSubmitted();
+            if (draftFork) setForkNext(true);
+            outbox.discard(pendingId);
+            return;
+          }
           // The failed message (with Retry) holds it now, as for the other agents.
           if (holdDraft && !localCopyMissing) clearSubmitted();
           if (onPhone && e instanceof ApiError && e.status === 403 && (e.message === 'local_session_creation' || isNotShared(e))) {
             outbox.failed(pendingId, errorText(t, e), deliver);
           } else if (receipt && outbox.uncertain) outbox.uncertain(pendingId);
-          else outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
+          else outbox.failed(pendingId, isAttachmentMissing(e) ? errorText(t, e) : e instanceof Error ? e.message : String(e), deliver);
         })
         .finally(() => { sendLock.current = false; setBusy(false); });
     };

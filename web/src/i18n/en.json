@@ -425,6 +425,7 @@
     "folderDrop": "Drop individual files from the folder.",
     "phoneImages": "Only images can be attached from a phone.",
     "fileTooLarge": "{name} exceeds the 10 MiB file limit.",
+    "attachmentMissing": "No longer on the computer: {names}. Remove it and attach it again.",
     "waitingCount": "Queue ({n})",
     "queueClaimed": "Check delivery",
     "queueRetryTip": "Send again only if this message is not in the conversation. Remove it if it arrived.",

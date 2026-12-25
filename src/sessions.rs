@@ -4174,10 +4174,19 @@ pub struct ShellResp {
 const SHELL_OUTPUT_CAP: usize = 30_000;
 const SHELL_TIMEOUT_SECS: u64 = 120;
 
-fn cap_output(bytes: &[u8]) -> (String, bool) {
-    let text = String::from_utf8_lossy(bytes);
+/// `cut`: reading stopped at the cap, maybe inside a character.
+fn cap_output(mut bytes: &[u8], cut: bool) -> (String, bool) {
+    // That half character must not make Windows read all of it in the console code page.
+    if cfg!(windows)
+        && cut
+        && let Err(e) = std::str::from_utf8(bytes)
+        && e.error_len().is_none()
+    {
+        bytes = &bytes[..e.valid_up_to()];
+    }
+    let text = crate::worktree_setup::decode(bytes);
     if text.len() <= SHELL_OUTPUT_CAP {
-        return (text.into_owned(), false);
+        return (text, cut);
     }
     let mut end = SHELL_OUTPUT_CAP;
     while !text.is_char_boundary(end) {
@@ -4210,11 +4219,7 @@ pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
         None => session_directory(None)?,
     };
     #[cfg(windows)]
-    let mut cmd = {
-        let mut c = tokio::process::Command::new("cmd");
-        c.args(["/C", &command]);
-        c
-    };
+    let mut cmd = crate::worktree_setup::shell(&command);
     #[cfg(not(windows))]
     let mut cmd = {
         let shell = std::env::var("SHELL")
@@ -4266,13 +4271,13 @@ pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
         }
         Ok(Err(e)) => Err(e.to_string()),
         Ok(Ok(((out, out_extra), (err, err_extra), status))) => {
-            let (stdout, cut_out) = cap_output(&out);
-            let (stderr, cut_err) = cap_output(&err);
+            let (stdout, cut_out) = cap_output(&out, out_extra);
+            let (stderr, cut_err) = cap_output(&err, err_extra);
             Ok(ShellResp {
                 exit_code: status.code(),
                 stdout,
                 stderr,
-                truncated: cut_out || cut_err || out_extra || err_extra,
+                truncated: cut_out || cut_err,
                 timed_out: false,
                 cwd: cwd_text,
             })
@@ -4283,6 +4288,26 @@ pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
 #[cfg(test)]
 mod shell_tests {
     use super::*;
+
+    #[test]
+    fn output_cut_inside_a_character_stays_readable() {
+        let text = "가".repeat(SHELL_OUTPUT_CAP);
+        let (out, cut) = cap_output(&text.as_bytes()[..SHELL_OUTPUT_CAP - 1], true);
+        assert!(cut && out.starts_with("가가"));
+        assert!(out.trim_end_matches('\u{fffd}').chars().all(|c| c == '가'));
+        assert_eq!(cap_output("가".as_bytes(), false), ("가".into(), false));
+        assert!(cap_output(text.as_bytes(), false).1);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn quotes_reach_cmd_as_typed() {
+        let ran = run_shell(ShellReq {
+            cwd: Some(std::env::temp_dir().display().to_string()),
+            command: r#"echo "a b""#.into(),
+        });
+        assert_eq!(ran.await.unwrap().stdout.trim(), r#""a b""#);
+    }
 
     #[tokio::test]
     async fn runs_in_the_folder_and_reports_the_exit_code() {
@@ -4341,17 +4366,18 @@ pub struct SlashCommand {
 fn front_matter(text: &str) -> (Option<String>, String) {
     let mut name = None;
     let mut desc = String::new();
-    let mut lines = text.lines();
+    let mut lines = text.lines().peekable();
     if text.starts_with("---") {
         lines.next();
-        for line in lines.by_ref() {
+        while let Some(line) = lines.next() {
             if line.trim() == "---" {
                 break;
             }
             if let Some(v) = line.strip_prefix("name:") {
                 name = Some(v.trim().trim_matches('"').to_owned());
             } else if let Some(v) = line.strip_prefix("description:") {
-                desc = v.trim().trim_matches('"').to_owned();
+                desc = crate::library::yaml_block(v, &mut lines)
+                    .unwrap_or_else(|| v.trim().trim_matches('"').to_owned());
             }
         }
     }
@@ -4624,6 +4650,17 @@ mod slash_tests {
         assert_eq!((review.kind, review.scope), ("skill", "project"));
         assert_eq!(list[0].kind, "app");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_description_written_as_a_yaml_block_is_read() {
+        let text =
+            "---\ndescription: >-\n  Review the diff\n  and say why\nname: review\n---\nBody\n";
+        let read = (Some("review".into()), "Review the diff and say why".into());
+        assert_eq!(front_matter(text), read);
+        // Nothing in the block: the first line of the text, as without a description.
+        let text = "---\ndescription: |\n---\nBody\n";
+        assert_eq!(front_matter(text), (None, "Body".into()));
     }
 
     #[test]

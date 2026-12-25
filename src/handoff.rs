@@ -100,8 +100,9 @@ pub fn summary_prompt(events: &[ChatEvent], cwd: &str) -> String {
     out
 }
 
-/// The account the user picked, or every one that may be picked without asking: not one
-/// whose saved login has to be reconnected when the session would run on it (`saved`).
+/// The account the user picked, or every one that may be picked without asking. With an
+/// account chosen in Account limits (`saved`) that is only this one, as a session on
+/// another is refused, and none when its saved login has to be reconnected.
 fn candidates(
     dash: crate::models::DashboardResponse,
     picked: Option<&str>,
@@ -109,14 +110,14 @@ fn candidates(
 ) -> Vec<BurnRecommendation> {
     let refused = dash
         .accounts
-        .into_iter()
-        .find(|a| a.needs_reconnect && saved == Some(a.id.as_str()))
-        .map(|a| a.id);
+        .iter()
+        .any(|a| a.needs_reconnect && saved == Some(a.id.as_str()));
     dash.recommendations
         .into_iter()
-        .filter(|r| match picked {
-            Some(id) => id == r.account_id,
-            None => refused.as_ref() != Some(&r.account_id),
+        .filter(|r| match (picked, saved) {
+            (Some(id), _) => id == r.account_id,
+            (None, Some(id)) => id == r.account_id && !refused,
+            (None, None) => true,
         })
         .collect()
 }
@@ -294,13 +295,10 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
             break;
         };
         let (provider, parent_id) = (req.provider, parent.clone());
-        if let Some(account) =
-            tokio::task::spawn_blocking(move || crate::profiles::account_of(provider, &parent_id))
-                .await
-                .map_err(|e| e.to_string())??
-        {
-            exclude_ids.insert(account);
-        }
+        let (ran_on, _) = tokio::task::spawn_blocking(move || current_login(provider, &parent_id))
+            .await
+            .map_err(|e| e.to_string())??;
+        exclude_ids.extend(ran_on);
         if let Some(email) = &link.source_email {
             exclude_ids.extend(
                 accounts
@@ -640,9 +638,13 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_saved_login_is_skipped_only_when_the_session_would_run_on_it() {
+    fn the_account_chosen_in_account_limits_is_the_only_automatic_candidate() {
         let mut store = crate::models::PersistedStore::default();
-        for (id, left, needs_reconnect) in [("refused", 95.0, true), ("works", 40.0, false)] {
+        for (id, left, needs_reconnect) in [
+            ("refused", 95.0, true),
+            ("works", 40.0, false),
+            ("spent", 1.0, false),
+        ] {
             store.accounts.push(
                 serde_json::from_value(serde_json::json!({
                     "id": id, "provider": "claude", "source": "o_auth", "label": id,
@@ -658,11 +660,27 @@ mod tests {
             let found = candidates(dash, picked, saved);
             found.into_iter().map(|r| r.account_id).collect::<Vec<_>>()
         };
-        // Its profile has a login of its own.
+        // None chosen: each profile has a login of its own.
         assert_eq!(ids(None, None), ["refused", "works"]);
-        assert_eq!(ids(None, Some("works")), ["refused", "works"]);
-        assert_eq!(ids(None, Some("refused")), ["works"]);
+        // A session on any other account would be refused.
+        assert_eq!(ids(None, Some("works")), ["works"]);
+        assert!(ids(None, Some("refused")).is_empty());
+        // The user's own pick is left as it is.
         assert_eq!(ids(Some("refused"), Some("refused")), ["refused"]);
+        assert_eq!(ids(Some("works"), Some("refused")), ["works"]);
+
+        let ready = ["refused", "works", "spent"].map(|id| (id.to_owned(), "ready"));
+        let ready = BTreeMap::from(ready);
+        let next = |saved, hit: &str| {
+            let dash = crate::advisor::build_dashboard(&store, NewsSnapshot::default(), "en");
+            let found = candidates(dash, None, Some(saved));
+            let hit = HashSet::from([hit.to_owned()]);
+            pick(&found, ProviderKind::Claude, &ready, &hit, None)
+        };
+        assert_eq!(next("works", "spent").as_deref(), Ok("works"));
+        for (saved, hit) in [("refused", "works"), ("spent", "works"), ("works", "works")] {
+            assert_eq!(next(saved, hit), Err("no_ready_account"), "{saved} {hit}");
+        }
     }
 
     #[test]

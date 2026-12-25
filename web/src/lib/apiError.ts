@@ -1,4 +1,5 @@
 import type { TFn, TKey } from '../i18n';
+import { attachedFilename } from './attach';
 
 export interface ErrorDescription {
   /** What to show: a localized sentence, or the server's own message when it wrote one. */
@@ -47,6 +48,10 @@ export function isRawMessage(message: string): boolean {
   return GENERIC.has(m.toLowerCase().replace(/[.!]$/, ''));
 }
 
+/** The message was not sent: a file attached to it is no longer on the computer. */
+export const isAttachmentMissing = (e: unknown): boolean =>
+  e instanceof Error && e.message === 'attachment_missing';
+
 function statusKey(status: number, message: string, body: unknown): TKey {
   const timeout = /\b(?:abort(?:ed)?|timed? ?out|timeout)\b/i.test(message);
   if (status === 0) return timeout ? 'apiError.timeout' : 'apiError.network';
@@ -75,6 +80,12 @@ export function describeError(t: TFn, e: unknown): ErrorDescription {
   const name = e instanceof Error ? e.name : '';
   const known = KNOWN[message.trim()];
   if (known) return { text: t(known), detail: status == null ? message : `${status} ${message}` };
+  if (isAttachmentMissing(e)) {
+    const files = (e as { details?: { files?: { name: string; index: number }[] } }).details?.files ?? [];
+    // An image has no name of its own: called as its chip is.
+    const names = files.map(f => attachedFilename(f.name) ?? `${t('composer.imageAlt')} ${f.index}`).join(', ');
+    return { text: t('composer.attachmentMissing', { names }), detail: `${status} ${message}` };
+  }
   if (name === 'AbortError' || name === 'TimeoutError') return { text: t('apiError.timeout'), detail: message || name };
   if (status === null) {
     // Not from the API (a TypeError from fetch, a thrown string…): only translate obvious transport failures.

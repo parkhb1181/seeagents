@@ -9,17 +9,25 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 struct Recovery {
     previous: Option<f64>,
+    /// The reset clock's key for "that window is back" (`countdown_key`), if it has a reset.
+    back: Option<String>,
     pending: Option<f64>,
 }
 
 impl Recovery {
-    fn observe(&mut self, current: Option<f64>) {
-        if let Some(current) = current
-            && self
-                .previous
-                .replace(current)
-                .is_some_and(|old| old <= 15.0)
+    /// `announced`: whether the notice of that key was sent; the recovery is no news then.
+    fn observe(
+        &mut self,
+        current: Option<f64>,
+        back: Option<String>,
+        announced: impl Fn(&str) -> bool,
+    ) {
+        let Some(current) = current else { return };
+        let previous = self.previous.replace(current);
+        let before = std::mem::replace(&mut self.back, back);
+        if previous.is_some_and(|old| old <= 15.0)
             && current >= 95.0
+            && !before.is_some_and(|key| announced(&key))
         {
             self.pending = Some(current);
         }
@@ -188,17 +196,17 @@ impl Notifier {
 
             // 3. 5h session recovery (from <=15% to >=95%)
             if settings.session_recovery && acc.quota_eligible {
-                let session_rem = acc
-                    .windows
-                    .iter()
-                    .find(|w| {
-                        w.window_seconds == Some(18000) || w.label.to_lowercase().contains("5h")
-                    })
-                    .and_then(|w| w.remaining_percent);
+                let session = acc.windows.iter().find(|w| is_session(w));
+                let session_rem = session.and_then(|w| w.remaining_percent);
+                let back = session.and_then(|w| Some(countdown_key(&acc.id, w, w.resets_at?, 0)));
                 let pending = {
+                    // A notice being sent, or one that failed, is tried again within minutes.
+                    let sent = self.retry_at.lock().await;
+                    let long_after = now + chrono::Duration::hours(1);
+                    let announced = |key: &str| sent.get(key).is_some_and(|t| *t > long_after);
                     let mut sessions = self.prev_session.lock().await;
                     let recovery = sessions.entry(acc.id.clone()).or_default();
-                    recovery.observe(session_rem);
+                    recovery.observe(session_rem, back, announced);
                     recovery.pending
                 };
                 if let Some(curr) = pending {
@@ -330,6 +338,11 @@ impl Notifier {
 /// Reset times move by seconds between readings: alert keys use the 10-minute slot.
 fn reset_slot(reset: DateTime<Utc>) -> i64 {
     (reset.timestamp() + 300).div_euclid(600)
+}
+
+/// The key of a countdown notice, `step` minutes before `reset` (0: it is back).
+fn countdown_key(account: &str, w: &QuotaWindow, reset: DateTime<Utc>, step: i64) -> String {
+    format!("countdown:{account}:{}:{}:{step}", w.id, reset_slot(reset))
 }
 
 /// One alert of the reset clock. `key` names the window, its reset and the step, so
@@ -470,7 +483,7 @@ pub fn clock_alerts(
                             + &switch_hint(accounts, acc, now, lang)
                     };
                     out.push(ClockAlert {
-                        key: format!("countdown:{base}:{m}"),
+                        key: countdown_key(&acc.id, w, reset, m),
                         title: lang.fill(
                             ["한도 리셋", "Limit reset", "枠のリセット", "额度重置"],
                             &[],
@@ -916,6 +929,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reset_that_was_announced_is_not_announced_again_as_a_recovery() {
+        let now = Utc::now();
+        let on = NotificationSettings::default();
+        // Left before the reset, minutes the clock runs past it, recoveries announced.
+        for (left, past, expected) in [(0.0, 2, 0), (12.0, 2, 1), (0.0, -30, 1)] {
+            let notifier = Notifier::new();
+            let reset = now + Duration::minutes(30);
+            let mut account = acc(vec![win("five_hour", 18000, left, reset)]);
+            account.last_synced_at = Some(now);
+            let mut store = crate::models::PersistedStore {
+                accounts: vec![account],
+                ..Default::default()
+            };
+            SENT.take();
+            let check = async |store: &crate::models::PersistedStore| {
+                let dash = crate::advisor::build_dashboard(store, Default::default(), "en");
+                notifier.evaluate(&dash, &on, Lang::En).await;
+            };
+            check(&store).await;
+            let clock = reset + Duration::minutes(past);
+            notifier
+                .quota_clock(&store.accounts, clock, true, false, &[], Lang::En)
+                .await;
+            store.accounts[0].windows[0] =
+                win("five_hour", 18000, 100.0, reset + Duration::hours(5));
+            check(&store).await;
+            check(&store).await;
+            let sent = SENT.take();
+            let recovered = sent.iter().filter(|s| s.contains("recovered")).count();
+            assert_eq!(recovered, expected, "{left}% {past} min: {sent:?}");
+            let waiting = notifier.prev_session.lock().await["a1"].pending;
+            assert_eq!(waiting, None, "nothing is left to send later");
+        }
+    }
+
+    #[tokio::test]
     async fn screen_safe_mode_keeps_emails_out_of_every_notice() {
         let now = Utc::now();
         let mut low = acc(vec![win("five_hour", 18000, 8.0, now + Duration::hours(3))]);
@@ -957,7 +1006,7 @@ mod tests {
     fn pending_recovery_survives_following_readings() {
         let mut recovery = Recovery::default();
         for reading in [10.0, 100.0, 90.0] {
-            recovery.observe(Some(reading));
+            recovery.observe(Some(reading), None, |_| false);
         }
         assert_eq!(recovery.pending, Some(100.0));
     }
@@ -1027,7 +1076,7 @@ mod tests {
         let notifier = Notifier::new();
         let empty = Recovery {
             previous: Some(0.0),
-            pending: None,
+            ..Default::default()
         };
         notifier
             .prev_session

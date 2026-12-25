@@ -5,7 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
-- Codex and Claude can recover quota through a verified local login, and the account then shows that its own login needs reconnecting. Failed checks keep the last reading and its age, except for a limit that has reset since, which shows no data. A refused login leaves Cook Order and quota totals at once, a temporary failure after 3 hours, and a local login whose app has not run for a while when its limit resets. Automatic delegation prefers an account with a current reading. Automatic delegation and handoff pass over a login that needs reconnecting only when they would run on it.
+- Codex and Claude can recover quota through a verified local login, and the account then shows that its own login needs reconnecting. Failed checks keep the last reading and its age, except for a limit that has reset since, which shows no data. A refused login leaves Cook Order and quota totals at once, a temporary failure after 3 hours, and a local login whose app has not run for a while when its limit resets. Automatic delegation prefers an account with a current reading. Automatic delegation passes over a login that needs reconnecting only when it would run on it. Automatic handoff uses only the account chosen in Account limits, if there is one.
 - Claude profiles now show when Credential store access prevents SeeAgents from checking a Keychain login.
 - Scripts can use `GET /api/search` with `refresh=false` to check an index update without requesting another one.
 - Review shows the commit ID alongside the branch. Scripts can send both values from the diff when committing.
@@ -36,7 +36,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - A new installation looks for logins on this computer only after you ask for it.
 - Push shows the commit and the remote branch first, and pushes only that.
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
-- Subscription renewal and Codex reset forecast notifications each have a switch in Settings. The notice of a recovered 5-hour limit follows the limit reset switch, which is off by default.
+- Subscription renewal and Codex reset forecast notifications each have a switch in Settings. The notice of a recovered 5-hour limit follows the limit reset switch, which is off by default, and is not sent for a reset already announced.
 - Settings no longer shows the usage statistics switch, which could not be turned on. SeeAgents sends no usage statistics.
 
 ### Fixed

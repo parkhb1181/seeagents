@@ -758,14 +758,40 @@ pub struct Extension {
     pub ours: bool,
 }
 
+/// The text of a front matter value written as a YAML block: `value` is what follows the
+/// key (`>`, `>-`, `|`, `|2-`, …) and the indented lines are taken from `lines`. `None`:
+/// an ordinary value. Lists show it in a line or two, so blank lines and deeper
+/// indentation are not kept.
+pub(crate) fn yaml_block(
+    value: &str,
+    lines: &mut std::iter::Peekable<std::str::Lines>,
+) -> Option<String> {
+    let head = value.split(" #").next().unwrap_or_default().trim();
+    let (join, marks) = match head.strip_prefix('>') {
+        Some(marks) => (" ", marks),
+        None => ("\n", head.strip_prefix('|')?),
+    };
+    if !marks.chars().all(|c| matches!(c, '+' | '-' | '1'..='9')) {
+        return None;
+    }
+    let mut text = Vec::new();
+    while let Some(line) =
+        lines.next_if(|l| l.trim().is_empty() || l.starts_with(char::is_whitespace))
+    {
+        text.push(line.trim());
+    }
+    text.retain(|l| !l.is_empty());
+    Some(text.join(join))
+}
+
 /// `name` and `description` from a SKILL.md front matter.
 fn skill_meta(text: &str) -> (Option<String>, Option<String>) {
-    let mut lines = text.lines();
+    let mut lines = text.lines().peekable();
     if lines.next().map(str::trim) != Some("---") {
         return (None, None);
     }
     let (mut name, mut desc) = (None, None);
-    for line in lines {
+    while let Some(line) = lines.next() {
         if line.trim() == "---" {
             break;
         }
@@ -783,7 +809,7 @@ fn skill_meta(text: &str) -> (Option<String>, Option<String>) {
         if let Some(v) = line.strip_prefix("name:") {
             name = Some(unquote(v));
         } else if let Some(v) = line.strip_prefix("description:") {
-            desc = Some(unquote(v));
+            desc = Some(yaml_block(v, &mut lines).unwrap_or_else(|| unquote(v)));
         }
     }
     (name, desc)
@@ -1282,6 +1308,32 @@ mod tests {
         assert_eq!(ours.description, "Hand work over \"quoted\"");
         assert!(list.iter().find(|e| e.name == "diff").unwrap().enabled);
         fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn a_description_written_as_a_yaml_block_is_read() {
+        let read = |head: &str, body: &str| {
+            let text = format!("---\ndescription: {head}\n{body}name: later\n---\nBody\n");
+            let (name, desc) = skill_meta(&text);
+            assert_eq!(name.as_deref(), Some("later"), "{text}");
+            desc.unwrap()
+        };
+        let body = "  Review: the diff.\n\n  --- and\n    more\n";
+        for head in [">", ">-", ">+", ">2-", "> # note"] {
+            assert_eq!(read(head, body), "Review: the diff. --- and more", "{head}");
+        }
+        for head in ["|", "|-", "|+", "|-2"] {
+            assert_eq!(
+                read(head, body),
+                "Review: the diff.\n--- and\nmore",
+                "{head}"
+            );
+        }
+        assert_eq!(read(">-", ""), "");
+        assert_eq!(read("|x| of a", ""), "|x| of a");
+        assert_eq!(read("Plain", ""), "Plain");
+        let windows = "---\r\ndescription: >-\r\n  One\r\n  two\r\n---\r\n";
+        assert_eq!(skill_meta(windows).1.as_deref(), Some("One two"));
     }
 
     #[test]

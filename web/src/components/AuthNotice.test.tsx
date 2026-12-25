@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { expect, it, vi } from 'vitest';
 import { api } from '../api';
+import { translate } from '../i18n';
 import { AuthHelpContext, AuthNotice, type AuthHelp } from './AuthNotice';
 import { Transcript, type SessionEventsState } from './Transcript';
 import type { ChatEvent } from '../types';
@@ -42,6 +43,7 @@ it('shows the advice without a terminal button where none can open', () => {
 it.each([
   ['profile', { login: 'profile', login_command: "CLAUDE_CONFIG_DIR='/p/a' claude auth login" }],
   ['saved', { login: 'saved' }],
+  ['local', { login: 'local' }],
   ['default', { login: 'default' }],
   ['failed', null],
 ] as const)('says how to sign in to the login the session runs on (%s)', async (kind, login) => {
@@ -61,9 +63,15 @@ it.each([
     await act(async () => answer());
     expect(asked).toHaveBeenCalledExactlyOnceWith('claude', 's');
     expect(text().includes('CLAUDE_CONFIG_DIR')).toBe(kind === 'profile');
-    expect(text().includes('#/accounts')).toBe(kind === 'saved');
+    const inAccounts = kind === 'saved' || kind === 'local';
+    expect(text().includes('#/accounts')).toBe(inAccounts);
     expect(text().includes('/login')).toBe(kind === 'default' || kind === 'failed');
-    expect(text().includes('Open terminal')).toBe(kind !== 'saved');
+    expect(text().includes('Open terminal')).toBe(!inAccounts);
+    // Only by the names of what Accounts has; no card there reconnects an account.
+    expect(text()).not.toContain('Reconnect');
+    const named = (...keys: Parameters<typeof translate>[1][]) => keys.every(k => text().includes(translate('en', k, { provider: 'Claude' })));
+    if (inAccounts) expect(named('acct.title', 'acct.add', 'add.oauthTitle')).toBe(true);
+    if (kind === 'saved') expect(named('gpt.restore', 'gpt.use', 'acct.edit', 'edit.remove')).toBe(true);
   } finally {
     await act(async () => view.unmount());
     vi.restoreAllMocks();

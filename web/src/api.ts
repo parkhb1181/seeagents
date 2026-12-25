@@ -407,7 +407,7 @@ export const api = {
         return page;
       } catch (e) {
         // Phones are allowed to read the events route, but not legacy detail.
-        if (phoneMode() || !(e instanceof ApiError) || (e.status !== 404 && e.status !== 405) || e.message === 'session_not_found') throw e;
+        if (phoneMode() || !(e instanceof ApiError) || (e.status !== 404 && e.status !== 405) || e.message === 'session_not_found' || e.message === 'session_unreachable') throw e;
         missing = e;
       }
     }

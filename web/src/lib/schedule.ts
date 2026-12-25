@@ -5,6 +5,9 @@ import { errorText } from './apiError';
 /** Window event: schedules were changed in the library, so other views read them again. */
 export const SCHEDULES_CHANGED = 'seeagents:schedules';
 
+/** The limit banner's prompt, which picks the work up again (agents read English best). */
+export const CONTINUE = 'Continue where you left off before the usage limit stopped you.';
+
 const ERR_KEYS: Record<string, TKey> = {
   bad_prompt: 'library.err.prompt',
   bad_name: 'library.err.name',

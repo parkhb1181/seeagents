@@ -2,7 +2,7 @@ import { SegmentButton, SegmentedControl, IconButton, InlineError, Button } from
 import { useEffect, useRef, useState } from 'react';
 import { Pencil, Play, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import { SCHEDULES_CHANGED, scheduleError, scheduleInput } from '../lib/schedule';
+import { CONTINUE, SCHEDULES_CHANGED, scheduleError, scheduleInput } from '../lib/schedule';
 import { useT } from '../i18n';
 import type { BoardProvider, Schedule, ScheduleWhen } from '../types';
 import { Dialog, ProviderMark, Skeleton, StateCard, Switch, ConfirmDialog } from './ui';
@@ -207,6 +207,9 @@ export function ScheduleForm({
   const chosen = (value: string | undefined, saved: string | null | undefined) => value || (saved === '' ? '' : null);
   const w = initial?.when;
   const [kind, setKind] = useState<ScheduleWhen['kind']>(w?.kind ?? 'daily');
+  // The server takes what a limit continuation leaves open from its session.
+  const asSession = initial?.resume && kind === 'once' && prompt.trim() === CONTINUE
+    && (chosen(model, initial.model) === null || chosen(effort, initial.effort) === null);
   const [time, setTime] = useState(w && 'time' in w ? w.time : '09:00');
   const [days, setDays] = useState<number[]>(w?.kind === 'weekly' ? w.days : [0, 1, 2, 3, 4]);
   const [hours, setHours] = useState(w?.kind === 'interval' ? w.hours : 6);
@@ -246,7 +249,9 @@ export function ScheduleForm({
     setBusy(true);
     const rescheduled = initial?.when.kind === 'once' && input.when.kind === 'once'
       && Date.parse(initial.when.at) !== Date.parse(input.when.at)
-      && (initial.last_run || initial.last_error);
+      && (initial.last_run || initial.last_error)
+      // Its work goes on elsewhere: it stays off, as switching it on is refused.
+      && initial.last_error !== 'already_continued';
     const payload = rescheduled ? { ...input, enabled: true } : input;
     (initial ? api.updateSchedule(initial.id, payload) : api.createSchedule(payload)).then(() => onSaved(open.current), (e) => {
       setError(errText(e) === 'past_time' ? t('library.err.future') : scheduleError(t, e));
@@ -268,6 +273,7 @@ export function ScheduleForm({
           <textarea className="input" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
         </label>
         <ModelFields models={models} provider={provider} model={model} effort={effort} fast={fast} onChange={(n) => { if (n.model !== undefined) setModel(n.model); if (n.effort !== undefined) setEffort(n.effort); if (n.fast !== undefined && fast !== undefined) setFast(n.fast); }} />
+        {asSession && <p className="muted small">{t('library.asSession')}</p>}
         <SegmentedControl label={t('library.repeat')} value={kind} onChange={setKind}
           options={(['once', 'daily', 'weekly', 'interval'] as const).map(k => ({ value: k, label: t(`library.kindOf.${k}`) }))} />
         {kind === 'once' && (

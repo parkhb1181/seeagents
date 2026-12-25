@@ -50,18 +50,14 @@ const text = () => JSON.stringify(view.toJSON());
 const button = (label: string) => view.root.findAllByType('button').find(b => b.children.join('') === label);
 const en = (k: Parameters<typeof translate>[1]) => translate('en', k);
 
-it('schedules the continuation with the model, effort and speed of the session', async () => {
+it('leaves the model, effort and speed to what is chosen when the continuation is sent', async () => {
+  mock.meta = { [key]: { model: 'opus', effort: '', fast: 'fast' } };
   await open([]);
   const save = vi.spyOn(api, 'createSchedule').mockResolvedValue(scheduled);
   await act(async () => button(en('limit.continueLater'))!.props.onClick());
-  // Nothing was chosen: nothing is named.
-  expect(save.mock.lastCall![0]).toMatchObject({ model: undefined, effort: undefined, fast: undefined });
-  await act(async () => view.unmount());
-
-  mock.meta = { [key]: { model: 'opus', effort: '', fast: 'fast' } };
-  await open([]);
-  await act(async () => button(en('limit.continueLater'))!.props.onClick());
-  expect(save.mock.lastCall![0]).toMatchObject({ model: 'opus', effort: '', fast: 'fast' });
+  const sent = JSON.parse(JSON.stringify(save.mock.lastCall![0]));
+  expect(sent).toMatchObject({ prompt: scheduled.prompt, resume: { session_id: session.id } });
+  for (const name of ['model', 'effort', 'fast']) expect(sent).not.toHaveProperty(name);
 });
 
 it('says that the limit reset once its time passes, with no timer left after that', async () => {

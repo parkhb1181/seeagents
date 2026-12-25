@@ -6,12 +6,8 @@ import { useT } from '../i18n';
 import { profileError } from './AccountProfile';
 import { phoneMode } from '../lib/phone';
 import { dateFormat } from '../lib/format';
-import { SCHEDULES_CHANGED, scheduleError } from '../lib/schedule';
-import { useSessionMeta } from '../state/app';
+import { CONTINUE, SCHEDULES_CHANGED, scheduleError } from '../lib/schedule';
 import type { BoardSession, PaneRef, Schedule } from '../types';
-
-/** The prompt that picks the work up again (agents read English best). */
-const CONTINUE = 'Continue where you left off before the usage limit stopped you.';
 
 /**
  * A session stopped on a usage limit: continue it by itself when the limit resets (a
@@ -34,7 +30,6 @@ function SessionLimitBanner({ session, onSwitch }: LimitBannerProps) {
   /** Why what was scheduled for this stop is not sent any more. */
   const [ended, setEnded] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const choice = useSessionMeta().meta[`${session.provider}:${session.id}`];
   const resetMs = Date.parse(session.limit?.reset_at ?? '');
   const reset = Number.isFinite(resetMs) ? new Date(resetMs) : null;
   const [now, setNow] = useState(Date.now);
@@ -86,10 +81,8 @@ function SessionLimitBanner({ session, onSwitch }: LimitBannerProps) {
         name: t('limit.scheduleName', { title: (session.title || session.id).slice(0, 60) }),
         provider: session.provider,
         cwd: session.cwd ?? '~',
+        // No model, effort or speed: it runs with those chosen for the session by then.
         prompt: CONTINUE,
-        model: choice?.model ?? undefined,
-        effort: choice?.effort ?? undefined,
-        fast: choice?.fast ?? undefined,
         when: { kind: 'once', at: at.toISOString() },
         enabled: true,
         resume: { session_id: session.id },

@@ -232,6 +232,8 @@ function PaneView({
   // sessions are found then.
   const gone = !phone && archive && !recovering && settings.providers[paneRef.provider]
     && state.error instanceof ApiError && state.error.status === 404 && state.error.message === 'session_not_found';
+  // Its folder may only be out of reach (a drive that is not connected): it stays then.
+  const unreachable = settings.providers[paneRef.provider] && state.error instanceof ApiError && state.error.message === 'session_unreachable';
   const leaveArchive = gone && meta[here]?.archived === true;
   const [leftArchive, setLeftArchive] = useState(false);
   useEffect(() => {
@@ -476,7 +478,7 @@ function PaneView({
       ) : (
         <div className="pane-missing">
           {boardReady || (archive && state.error instanceof ApiError && state.error.status === 404) ? (
-            <StateCard title={t('pane.missingTitle')} body={t(phone && settings.privacy.localSessionsOnly ? 'phoneApp.notShared' : gone && leftArchive ? 'pane.archivedGone' : 'pane.missingBody')} action={{ label: t('pane.close', { n }), onClick: () => onClose(index) }} />
+            <StateCard title={t('pane.missingTitle')} body={t(phone && settings.privacy.localSessionsOnly ? 'phoneApp.notShared' : gone && leftArchive ? 'pane.archivedGone' : unreachable ? 'pane.unreachable' : 'pane.missingBody')} action={{ label: t('pane.close', { n }), onClick: () => onClose(index) }} />
           ) : (
             <Loading />
           )}

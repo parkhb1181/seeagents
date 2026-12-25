@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { expect, it, vi } from 'vitest';
-import { api } from '../api';
+import { api, ApiError } from '../api';
+import { CONTINUE } from '../lib/schedule';
 import type { Schedule } from '../types';
 import { onceAt, ScheduleForm, ScheduledView } from './ScheduledView';
 
@@ -102,12 +103,38 @@ it('keeps the choices of a limit continuation when it is edited, and says why on
   };
   try {
     expect(await saved(row)).toMatchObject({ model: '', effort: 'high', fast: 'fast' });
+    // A new time switches one that ran on again, but not one whose work went on elsewhere.
+    const later = async (initial: Schedule) => {
+      await act(async () => { view = create(<ScheduleForm initial={initial} folders={[]} onClose={vi.fn()} onSaved={vi.fn()} />); });
+      await act(async () => view.root.findByProps({ type: 'datetime-local' }).props.onChange({ target: { value: '2099-01-02T03:04' } }));
+      await act(async () => view.root.findAllByType('button').find(b => b.children.join('') === 'Save')!.props.onClick());
+      await act(async () => view.unmount());
+      return save.mock.lastCall![1].enabled;
+    };
+    expect(await later(row)).toBe(false);
+    expect(await later({ ...row, last_error: 'no luck' })).toBe(true);
+    // From the banner: as chosen for its session, which the form says and saving keeps.
+    const banner = { ...row, prompt: CONTINUE, model: null, effort: null, fast: undefined };
+    const kept = await saved(banner);
+    expect(kept).toMatchObject({ model: null, effort: null });
+    expect(kept).not.toHaveProperty('fast');
+    const hint = 'as chosen for the session when it is sent';
+    const shown = (initial: Schedule) => renderToStaticMarkup(<ScheduleForm initial={initial} folders={[]} onClose={vi.fn()} onSaved={vi.fn()} />);
+    expect(shown(banner)).toContain(hint);
+    expect(shown({ ...banner, prompt: 'Continue' })).not.toContain(hint);
     // One written in Schedules: as before.
     const plain = await saved({ ...row, model: null, effort: null, fast: undefined, resume: null });
     expect(plain).toMatchObject({ model: null, effort: null });
     expect(plain).not.toHaveProperty('fast');
     await act(async () => { view = create(<ScheduledView folders={[]} />); });
-    expect(JSON.stringify(view.toJSON())).toContain('goes on in a new session on another account');
+    const text = () => JSON.stringify(view.toJSON());
+    const reason = 'goes on in a new session on another account';
+    expect(text().split(reason)).toHaveLength(2);
+    // Switched on again: refused, for the same reason, and with what still works.
+    vi.spyOn(api, 'setScheduleEnabled').mockRejectedValue(new ApiError(400, 'already_continued'));
+    await act(async () => view.root.findByProps({ role: 'switch' }).props.onClick());
+    expect(text().split(reason)).toHaveLength(3);
+    expect(text()).toContain('press “Run now”');
     await act(async () => view.unmount());
   } finally {
     vi.restoreAllMocks();

@@ -119,6 +119,21 @@ impl Schedule {
     fn continues_limit(&self) -> bool {
         limit_kind(&self.prompt, self.resume.as_ref(), &self.when)
     }
+
+    /// The model, effort and speed a message to `session` runs with. What a limit
+    /// continuation does not set itself is as chosen for the session by now.
+    fn choice_now(&self, session: &str) -> [Option<String>; 3] {
+        let own = [&self.model, &self.effort, &self.fast].map(Option::clone);
+        if !self.continues_limit() {
+            return own;
+        }
+        let settings = crate::settings::current();
+        let key = crate::sessions::owned::key(self.provider, session);
+        let chosen = settings.extra.get("sessionMeta").and_then(|m| m.get(&key));
+        let [model, effort, fast] = own;
+        [("model", model), ("effort", effort), ("fast", fast)]
+            .map(|(name, own)| own.or_else(|| Some(chosen?.get(name)?.as_str()?.to_owned())))
+    }
 }
 
 impl ScheduleInput {
@@ -639,6 +654,20 @@ pub async fn check_continued(input: &ScheduleInput) -> Result<(), String> {
     }
 }
 
+/// `check_continued` for the saved schedule `id`, before it is switched on.
+pub async fn check_continued_saved(id: &str) -> Result<(), String> {
+    let saved = with(|list| Ok(list.iter().find(|s| s.id == id).cloned()))?;
+    match saved.as_ref().and_then(|s| Some((s, s.resume.as_ref()?))) {
+        Some((s, r))
+            if s.continues_limit()
+                && crate::handoff::continued(s.provider, &r.session_id).await =>
+        {
+            Err(ALREADY_CONTINUED.into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The work of `session` goes on in another one: what the limit banner scheduled for it
 /// stays in the list, off, and says why.
 pub(crate) fn withdraw_limit(provider: ProviderKind, session: &str) -> Result<(), String> {
@@ -825,6 +854,7 @@ pub(crate) async fn launch(s: &Schedule, keep: &Keep) -> Result<Option<codex::La
         return Err(format!("{} is turned off in Settings", s.provider.display_name()).into());
     }
     if let Some(r) = &s.resume {
+        let [model, effort, fast] = s.choice_now(&r.session_id);
         let req = crate::sessions::SendSessionPromptReq {
             provider: s.provider,
             session_id: r.session_id.clone(),
@@ -832,9 +862,9 @@ pub(crate) async fn launch(s: &Schedule, keep: &Keep) -> Result<Option<codex::La
             cwd: Some(s.cwd.clone()),
             prompt: s.prompt.clone(),
             auto_send: true,
-            model: s.model.clone(),
-            effort: s.effort.clone(),
-            fast: s.fast.clone(),
+            model,
+            effort,
+            fast,
             route: None,
             fork: false,
             resume_at: None,

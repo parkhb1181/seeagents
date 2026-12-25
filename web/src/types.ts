@@ -414,7 +414,7 @@ export interface AccountProfile {
 
 /** `GET /api/sessions/{provider}/{id}/login`: the login the session's next turn runs on. */
 export type SessionLogin =
-  | { login: 'default' | 'saved' }
+  | { login: 'default' | 'local' | 'saved' }
   | { login: 'profile'; login_command: string };
 
 export interface HandoffResp {

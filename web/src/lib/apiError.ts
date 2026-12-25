@@ -49,6 +49,7 @@ const KNOWN: Record<string, TKey> = {
   git_timeout: 'apiError.timeout',
   gh_timeout: 'apiError.timeout',
   already_starting: 'library.err.starting',
+  already_continued: 'library.err.continued',
   'too many terminals open': 'terminal.tooMany',
   quota_account_busy: 'gpt.busy',
   'Wait for active Codex work to finish before changing the GPT account.': 'gpt.busy',

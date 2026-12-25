@@ -44,6 +44,8 @@ it.each([
   ['gone', new ApiError(404, 'session_not_found'), true, {}, true],
   ['of an agent that is off', new ApiError(404, 'session_not_found'), true, { claude: false }, false],
   ['not archived', new ApiError(404, 'session_not_found'), false, {}, false],
+  ['out of reach', new ApiError(404, 'session_unreachable'), true, {}, false],
+  ['out of reach, agent off', new ApiError(404, 'session_unreachable'), true, { claude: false }, false],
   ['another 404', new ApiError(404, 'Not found'), true, {}, false],
   ['an error', new ApiError(500, 'internal'), true, {}, false],
   ['offline', new ApiError(0, 'network error'), true, {}, false],
@@ -66,10 +68,20 @@ it.each([
     if (leaves) expect(store.update).toHaveBeenCalledExactlyOnceWith('claude:old', { archived: false });
     else expect(store.update).not.toHaveBeenCalled();
     expect(JSON.stringify(view.toJSON()).includes(translate('en', 'pane.archivedGone'))).toBe(leaves);
+    const outOfReach = error.message === 'session_unreachable' && !('claude' in providers);
+    expect(JSON.stringify(view.toJSON()).includes(translate('en', 'pane.unreachable'))).toBe(outOfReach);
   } finally {
     store.meta = null;
     store.providers = {};
   }
+});
+
+it('does not ask the older route about a log that is out of reach', async () => {
+  vi.stubGlobal('location', new URL('http://localhost/'));
+  const ask = vi.fn().mockImplementation(async () => Response.json({ error: 'session_unreachable' }, { status: 404 }));
+  vi.stubGlobal('fetch', ask);
+  await expect(api.getSessionEvents('claude', 'away')).rejects.toMatchObject({ status: 404, message: 'session_unreachable' });
+  expect(ask).toHaveBeenCalledOnce();
 });
 
 let exit: (code?: number) => void;

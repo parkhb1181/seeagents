@@ -778,10 +778,21 @@ remove a device. A new installation needs either a relay URL or explicit LAN acc
 The **LAN phone listener** serves the web app over plain HTTP on the advertised private
 address (preferred port 4748). It checks the peer address, the advertised `Host`, and
 `X-SeeAgents: 1` on methods other than GET and HEAD. Phones derive a one-use proof from
-the pairing QR and use their per-device key for RPC and events. The listener keeps its
-address while the computer has it, also when the default route moves to a dock or a VPN.
-Once the address is gone, the listener closes (`address` is null), a LAN pairing offer
-ends, and the private address of the default route is used as soon as there is one.
+the pairing QR and use their per-device key for RPC and events.
+
+A phone can only return to the address it paired on, so the server remembers the address
+each LAN phone last used. There is one listener. At the start and in regular checks it
+takes the first of these that the computer has:
+
+1. the address in use, while a paired phone uses it
+2. the address of the paired phone seen last
+3. the address in use
+4. the private address of the default route
+
+So a dock or a VPN that takes the default route moves nothing. When the listener moves or
+its address is gone, a LAN pairing offer ends. Without any address, `address` is null. A
+pairing QR shows the address in use. If a new phone cannot reach it because it belongs to
+an earlier phone, remove that phone, then disable phone access and pair again.
 
 | Phone route | Request | Response |
 | --- | --- | --- |

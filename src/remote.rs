@@ -154,6 +154,10 @@ struct SavedDevice {
     /// on (a key from a plain-http LAN page is never good on the internet).
     #[serde(default)]
     via: String,
+    /// This computer's address a `lan` phone last reached it on: the phone keeps its key
+    /// under that origin. Text, so that a bad value never makes the file unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan_ip: Option<String>,
 }
 
 /// Which path a phone request came in on.
@@ -511,6 +515,14 @@ impl Inner {
             .flatten()
         {
             task.abort();
+        }
+    }
+
+    /// Close the LAN listener, and the pairing offer that names its address.
+    fn close_lan(&mut self) {
+        self.lan = None;
+        if self.offer.as_ref().is_some_and(|o| o.via == Via::Lan) {
+            self.offer = None;
         }
     }
 
@@ -1154,17 +1166,17 @@ impl Remote {
     }
 
     async fn enable_at(self: &Arc<Self>, revision: u64) -> Result<(), RemoteError> {
-        let (lan_on, needs_listener) = {
+        let ip = {
             let inner = self.lock();
-            (inner.saved.lan_http(), inner.lan.is_none())
+            if inner.saved.lan_http() && inner.lan.is_none() {
+                pick_lan(&inner.saved.devices, None, lan_address(), has_address)
+            } else {
+                None
+            }
         };
-        let lan = if lan_on
-            && needs_listener
-            && let Some(ip) = lan_address()
-        {
-            Some(self.listen(ip).await?)
-        } else {
-            None
+        let lan = match ip {
+            Some(ip) => Some(self.listen(ip).await?),
+            None => None,
         };
         {
             let mut inner = self.lock();
@@ -1311,10 +1323,7 @@ impl Remote {
             self.update_saved(&mut inner, |s| s.lan_http = Some(on))?;
             inner.lan_revision += 1;
             if !on {
-                inner.lan = None;
-                if inner.offer.as_ref().is_some_and(|o| o.via == Via::Lan) {
-                    inner.offer = None;
-                }
+                inner.close_lan();
             }
             (inner.saved.enabled, inner.lan_revision)
         };
@@ -1402,6 +1411,12 @@ impl Remote {
             }
             let key: Key = pc::random_bytes();
             let id = hex_id("p_");
+            // A LAN offer ends with its listener, so this is the address in the QR.
+            let lan_ip = inner
+                .lan
+                .as_ref()
+                .filter(|_| via == Via::Lan)
+                .map(|lan| lan.addr.ip().to_string());
             self.update_saved(&mut inner, |s| {
                 s.devices.push(SavedDevice {
                     id: id.clone(),
@@ -1410,6 +1425,7 @@ impl Remote {
                     paired_at: Utc::now(),
                     last_seen: None,
                     via: via.as_str().to_owned(),
+                    lan_ip,
                 })
             })?;
             inner.offer = None;
@@ -1468,14 +1484,21 @@ impl Remote {
             .collect()
     }
 
-    fn touch(&self, device: &str) {
+    /// Note an accepted request, and on the LAN the address it came in on (`lan_ip`).
+    /// Saved once a minute, or when that address changed.
+    fn touch(&self, device: &str, lan_ip: Option<IpAddr>) {
+        let lan_ip = lan_ip.map(|ip| ip.to_string());
         let mut inner = self.lock();
         if let Some(d) = inner.saved.devices.iter_mut().find(|d| d.id == device) {
             let stale = d
                 .last_seen
                 .is_none_or(|t| (Utc::now() - t).num_seconds() > 60);
-            if stale {
+            let moved = lan_ip.is_some() && d.lan_ip != lan_ip;
+            if stale || moved {
                 d.last_seen = Some(Utc::now());
+                if moved {
+                    d.lan_ip = lan_ip;
+                }
                 if let Some(file) = &self.file {
                     let _ = Self::write_file(file, &inner.saved);
                 }
@@ -1637,6 +1660,18 @@ impl Remote {
         env: &Envelope,
         via: Via,
     ) -> Result<Envelope, StatusCode> {
+        self.handle_rpc_at(device, env, via, None).await
+    }
+
+    /// [`handle_rpc`](Self::handle_rpc) for a request that came in on the LAN address
+    /// `lan_ip`.
+    async fn handle_rpc_at(
+        self: &Arc<Self>,
+        device: &str,
+        env: &Envelope,
+        via: Via,
+        lan_ip: Option<IpAddr>,
+    ) -> Result<Envelope, StatusCode> {
         let remote = Arc::clone(self);
         let device_id = device.to_owned();
         let env = env.clone();
@@ -1662,7 +1697,7 @@ impl Remote {
                 &req.rid,
                 (allowed && req.method != "GET").then_some(req.ts),
             )?;
-            remote.touch(&device_id);
+            remote.touch(&device_id, lan_ip);
             Ok((key, req, Some(allowed)))
         })
         .await
@@ -2258,42 +2293,52 @@ impl Remote {
         )));
     }
 
-    /// Follow this computer's LAN address. The listener stays while its address is one
-    /// of this computer's, also when `ip` (the default route's) is another one: a phone
-    /// keeps its key under the old address and could not follow. Once the address is
-    /// gone (new network, DHCP) it closes, and `ip`, if any, is listened on instead.
-    async fn refresh_lan(self: &Arc<Self>, ip: Option<IpAddr>) {
-        let (revision, moved) = {
+    /// Listen on the address [`pick_lan`] names; `route` is the default route's. Once the
+    /// address in use is gone (new network, DHCP), its listener closes in any case.
+    async fn refresh_lan(self: &Arc<Self>, route: Option<IpAddr>) {
+        let (revision, before, ip) = {
             let mut inner = self.lock();
             if inner.closed || !inner.saved.enabled || !inner.saved.lan_http() {
                 return;
             }
-            if inner.lan.as_ref().is_some_and(|l| has_address(l.addr.ip())) {
+            let current = inner.lan.as_ref().map(|lan| lan.addr.ip());
+            let ip = pick_lan(&inner.saved.devices, current, route, has_address);
+            if ip == current {
                 return;
             }
-            let moved = inner.lan.take().is_some();
-            if moved && inner.offer.as_ref().is_some_and(|o| o.via == Via::Lan) {
-                inner.offer = None;
+            if current.is_some_and(|ip| !has_address(ip)) {
+                inner.close_lan();
             }
-            (inner.lan_revision, moved)
+            let before = inner.lan.as_ref().map(|lan| lan.addr);
+            (inner.lan_revision, before, ip)
         };
         let Some(ip) = ip else { return };
+        // An address still in use stays open until the new listener is there.
         let Ok(lan) = self.listen(ip).await else {
             return;
         };
         {
             let mut inner = self.lock();
+            let current = inner.lan.as_ref().map(|lan| lan.addr);
             if inner.closed
                 || revision != inner.lan_revision
                 || !inner.saved.enabled
                 || !inner.saved.lan_http()
-                || inner.lan.is_some()
+                || current != before
+                // A phone may have paired on the old address meanwhile.
+                || pick_lan(
+                    &inner.saved.devices,
+                    current.map(|addr| addr.ip()),
+                    route,
+                    has_address,
+                ) != Some(ip)
             {
                 return;
             }
+            inner.close_lan();
             inner.lan = Some(lan);
         }
-        tracing::info!(moved, "phone listener follows the LAN address");
+        tracing::info!("phone listener moved to another LAN address");
     }
 
     /// Phone access on the local network is on, but there is no address to listen on.
@@ -2338,7 +2383,7 @@ impl Remote {
                 tracing::warn!(kind = ?error.kind(), "phone listener ended with an error");
             }
         });
-        tracing::info!(address = %addr, "phone listener started on the local network");
+        tracing::info!("phone listener started on the local network");
         Ok(Lan {
             addr,
             shutdown: Some(tx),
@@ -2767,9 +2812,46 @@ pub fn lan_address() -> Option<IpAddr> {
             ("2001:db8::1".parse::<Ipv6Addr>().ok()?, 9).into(), // documentation prefix
         )
     };
-    v4.into_iter()
-        .chain(v6())
-        .find(|ip| peer_allowed(*ip) && !ip.is_loopback() && !ip.is_unspecified())
+    v4.into_iter().chain(v6()).find(|ip| lan_allowed(*ip))
+}
+
+/// May the phone listener open on this address? Private, and never loopback.
+fn lan_allowed(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    peer_allowed(ip) && !ip.is_loopback() && !ip.is_unspecified()
+}
+
+/// The address for the phone listener. A phone keeps its key under the address it paired
+/// on and cannot follow to another one, so: the one in use (`current`) while a phone uses
+/// it, else that of the phone seen last, else the one in use, else the default route's
+/// (`route`). Only addresses this computer `has` now.
+fn pick_lan(
+    devices: &[SavedDevice],
+    current: Option<IpAddr>,
+    route: Option<IpAddr>,
+    has: impl Fn(IpAddr) -> bool,
+) -> Option<IpAddr> {
+    let current = current.filter(|ip| has(*ip));
+    // From a file: held to the same rule as the default route's (tests use loopback).
+    let mut phones: Vec<(DateTime<Utc>, IpAddr)> = devices
+        .iter()
+        .filter(|d| d.via == Via::Lan.as_str())
+        .filter_map(|d| {
+            let ip: IpAddr = d.lan_ip.as_deref()?.parse().ok()?;
+            let allowed = lan_allowed(ip) || (cfg!(test) && ip.is_loopback());
+            allowed.then_some((d.last_seen.unwrap_or(d.paired_at), ip))
+        })
+        .collect();
+    if current.is_some_and(|ip| phones.iter().any(|(_, used)| *used == ip)) {
+        return current;
+    }
+    phones.sort_by_key(|(seen, _)| std::cmp::Reverse(*seen));
+    phones
+        .into_iter()
+        .map(|(_, ip)| ip)
+        .find(|ip| has(*ip))
+        .or(current)
+        .or(route)
 }
 
 /// Whether `ip` is still an address of this computer. Any other failure to bind (no
@@ -2950,7 +3032,11 @@ async fn lan_rpc(State(state): State<LanState>, body: Bytes) -> Response {
         )
             .into_response();
     };
-    match remote.handle_rpc(&req.device, &req.env, Via::Lan).await {
+    let lan_ip = Some(state.advertised.ip());
+    match remote
+        .handle_rpc_at(&req.device, &req.env, Via::Lan, lan_ip)
+        .await
+    {
         Ok(env) => Json(json!({ "env": env })).into_response(),
         Err(status) => (status, Json(json!({ "error": "unauthorized" }))).into_response(),
     }
@@ -4026,6 +4112,7 @@ mod tests {
             paired_at: Utc::now(),
             last_seen: None,
             via: "lan".into(),
+            lan_ip: None,
         });
         std::fs::write(dir.join(FILE_NAME), serde_json::to_vec(&old).unwrap()).unwrap();
         assert!(Remote::new(&dir).status().lan_http);
@@ -4591,6 +4678,161 @@ mod tests {
         remote.shutdown();
     }
 
+    /// A phone paired on the LAN, last seen `minutes` ago on `ip`.
+    fn lan_phone(ip: Option<&str>, minutes: i64) -> SavedDevice {
+        SavedDevice {
+            id: hex_id("p_"),
+            name: "phone".into(),
+            key: pc::b64(&pc::random_bytes::<32>()),
+            paired_at: Utc::now() - chrono::Duration::days(1),
+            last_seen: Some(Utc::now() - chrono::Duration::minutes(minutes)),
+            via: "lan".into(),
+            lan_ip: ip.map(str::to_owned),
+        }
+    }
+
+    fn lan_remote(devices: Vec<SavedDevice>) -> Arc<Remote> {
+        let remote = Remote::in_memory();
+        let mut inner = remote.lock();
+        inner.saved.enabled = true;
+        inner.saved.lan_http = Some(true);
+        inner.saved.devices = devices;
+        // Stands in for the real watcher, which would look at the board.
+        inner.watcher = Some(tokio::spawn(std::future::pending()));
+        drop(inner);
+        remote
+    }
+
+    fn listening_on(remote: &Remote) -> Option<IpAddr> {
+        remote.lock().lan.as_ref().map(|lan| lan.addr.ip())
+    }
+
+    #[test]
+    fn the_listening_address_is_picked_for_the_paired_phones() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (wired, wifi, vpn) = ("10.0.0.5", "192.168.0.10", "10.8.0.2");
+        let pick = |phones: &[SavedDevice], current: Option<&str>, here: &[&str]| {
+            pick_lan(phones, current.map(ip), here.first().map(|s| ip(s)), |a| {
+                here.iter().any(|s| ip(s) == a)
+            })
+            .map(|a| a.to_string())
+        };
+        let on = |a: &str| Some(a.to_owned());
+        // No phone, or one from an earlier version: the address in use, then the route's.
+        for phones in [vec![], vec![lan_phone(None, 1)]] {
+            assert_eq!(pick(&phones, Some(wifi), &[wired, wifi]), on(wifi));
+            assert_eq!(pick(&phones, Some(wifi), &[wired]), on(wired));
+            assert_eq!(pick(&phones, None, &[wired, wifi]), on(wired));
+            assert_eq!(pick(&phones, Some(wifi), &[]), None);
+        }
+        // Two phones on two addresses: the one seen last at the start, no move later.
+        let two = [lan_phone(Some(wired), 9), lan_phone(Some(wifi), 1)];
+        assert_eq!(pick(&two, None, &[vpn, wired, wifi]), on(wifi));
+        assert_eq!(pick(&two, Some(wired), &[vpn, wired, wifi]), on(wired));
+        assert_eq!(pick(&two, Some(vpn), &[vpn, wired, wifi]), on(wifi));
+        assert_eq!(pick(&two, Some(wifi), &[vpn, wired]), on(wired));
+        assert_eq!(pick(&two, None, &[vpn]), on(vpn));
+        // A phone that was never seen again counts from its pairing.
+        let mut new = lan_phone(Some(wired), 0);
+        (new.paired_at, new.last_seen) = (Utc::now(), None);
+        assert_eq!(
+            pick(&[two[1].clone(), new], None, &[wifi, wired]),
+            on(wired)
+        );
+        // What the file names is not listened on unless it is a private LAN address.
+        for bad in ["8.8.8.8", "0.0.0.0", "not an address"] {
+            assert_eq!(
+                pick(
+                    &[lan_phone(Some(bad), 1)],
+                    None,
+                    &[wifi, "8.8.8.8", "0.0.0.0"]
+                ),
+                on(wifi)
+            );
+        }
+        for bad in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "::", "8.8.8.8"] {
+            assert!(!lan_allowed(ip(bad)), "{bad}");
+        }
+        assert!(lan_allowed(ip(wifi)) && lan_allowed(ip("fd12:3456::1")));
+        let mut relay = lan_phone(Some(wired), 1);
+        relay.via = "relay".into();
+        assert_eq!(pick(&[relay], None, &[wifi, wired]), on(wifi));
+    }
+
+    #[test]
+    fn a_phones_address_is_saved_only_when_it_changed() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join(FILE_NAME);
+        // Written by an earlier version, and with a field only a later one knows.
+        let mut old = Saved::fresh();
+        old.devices.push(lan_phone(None, 0));
+        let id = old.devices[0].id.clone();
+        let mut old = serde_json::to_value(&old).unwrap();
+        assert!(old["devices"][0].get("lan_ip").is_none());
+        old["devices"][0]["later"] = json!("x");
+        std::fs::write(&file, old.to_string()).unwrap();
+
+        let remote = Remote::new(&dir);
+        let saved = || Remote::new(&dir).lock().saved.devices[0].lan_ip.clone();
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        remote.touch(&id, ip("192.168.0.10"));
+        assert_eq!(saved().as_deref(), Some("192.168.0.10"));
+        std::fs::write(&file, b"untouched").unwrap();
+        remote.touch(&id, ip("192.168.0.10"));
+        remote.touch(&id, None);
+        assert_eq!(std::fs::read(&file).unwrap(), b"untouched");
+        remote.touch(&id, ip("10.0.0.5"));
+        assert_eq!(saved().as_deref(), Some("10.0.0.5"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_listener_returns_to_the_address_a_phone_uses() {
+        let dock = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let wifi = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let remote = lan_remote(Vec::new());
+        // Undocked: on the Wi-Fi address. Then the dock, where the phone paired, is back.
+        remote.refresh_lan(Some(wifi)).await;
+        remote.make_offer().unwrap();
+        remote.lock().saved.devices = vec![lan_phone(Some("127.0.0.1"), 5)];
+        remote.refresh_lan(Some(dock)).await;
+        assert_eq!(listening_on(&remote), Some(dock));
+        assert!(
+            remote.lock().offer.is_none(),
+            "its QR named the old address"
+        );
+
+        // A second phone on the other address: both are present, so nothing moves and an
+        // open QR stays, whichever holds the default route.
+        let addr = remote.lock().lan.as_ref().map(|lan| lan.addr);
+        remote.make_offer().unwrap();
+        remote.lock().saved.devices.push(lan_phone(Some("::1"), 0));
+        for route in [Some(wifi), Some(dock), None] {
+            remote.refresh_lan(route).await;
+            assert_eq!(remote.lock().lan.as_ref().map(|lan| lan.addr), addr);
+        }
+        assert!(remote.lock().offer.is_some());
+
+        // The phone here is removed: the other one is served.
+        remote.lock().saved.devices.remove(0);
+        remote.refresh_lan(Some(dock)).await;
+        assert_eq!(listening_on(&remote), Some(wifi));
+        remote.shutdown();
+    }
+
+    #[tokio::test]
+    async fn phone_access_resumes_on_the_address_a_phone_uses() {
+        let remote = lan_remote(vec![lan_phone(Some("::1"), 5)]);
+        remote.enable().await.unwrap();
+        assert_eq!(
+            listening_on(&remote),
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            "not the default route's"
+        );
+        remote.shutdown();
+    }
+
     #[tokio::test]
     async fn a_pairing_offer_never_names_an_address_that_is_gone() {
         let remote = Remote::in_memory();
@@ -4875,6 +5117,9 @@ mod tests {
         let boxed: Envelope = serde_json::from_value(v["box"].clone()).unwrap();
         let k: Value = pc::open_json(&pc::pair_wrap(&secret), &boxed).unwrap();
         let key = pc::key_from_b64(k["device_key"].as_str().unwrap()).unwrap();
+        // Pairing notes the address; a phone from before that gets it with a request.
+        let noted = remote.lock().saved.devices[0].lan_ip.take();
+        assert_eq!(noted.as_deref(), Some("127.0.0.1"));
 
         let env = rpc(
             &key,
@@ -4896,6 +5141,7 @@ mod tests {
             pc::open_json(&key, &serde_json::from_value(v["env"].clone()).unwrap()).unwrap();
         assert_eq!(out["status"], 200);
         assert!(out["body"]["groups"].is_object());
+        assert_eq!(remote.lock().saved.devices[0].lan_ip, noted);
 
         // Event streams need a fresh proof sealed with the device key.
         let proof = |rid: &str, purpose: &str| {

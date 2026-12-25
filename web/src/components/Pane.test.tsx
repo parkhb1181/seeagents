@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { api } from '../api';
+import { api, ApiError } from '../api';
 import { translate } from '../i18n';
 import { allSessions } from '../lib/status';
 import { buildBoard } from '../mock/fixtures';
@@ -16,7 +16,7 @@ vi.mock('./SessionComposer', () => ({ SessionComposer: () => null, selRunning: (
 vi.mock('@xterm/addon-fit', () => ({ FitAddon: class {} }));
 vi.mock('@xterm/xterm', () => ({ Terminal: class {
   options = {};
-  loadAddon() {} open() {} focus() {} dispose() {}
+  loadAddon() {} open() {} focus() {} dispose() {} write() {}
   onData() { return { dispose() {} }; }
 } }));
 
@@ -27,7 +27,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-let exit: () => void;
+let exit: (code?: number) => void;
 async function open() {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('location', new URL('http://localhost/'));
@@ -46,7 +46,7 @@ async function open() {
     onopen?: () => void;
     onclose?: (e: { code: number }) => void;
     constructor() {
-      exit = () => this.onclose?.({ code: 1000 });
+      exit = (code = 1000) => this.onclose?.({ code });
       queueMicrotask(() => this.onopen?.());
     }
   });
@@ -78,6 +78,23 @@ it.each([false, true])('Open again relaunches the CLI and offers the command (re
   expect(api.terminalTicket).toHaveBeenCalledTimes(reattached ? 1 : 0);
   expect(view.root.findByType(TerminalPanel).props.nativeCommand).toBe(command);
   expect(send).not.toHaveBeenCalled();
+});
+
+it('says what to do when too many terminals run', async () => {
+  await open();
+  await act(async () => view.root.findByType(PaneHeader).props.onToggleTerminal());
+  const alerts = () => view.root.findAll(n => n.type === 'p' && n.props.role === 'alert').map(n => n.children.join(''));
+  const full = translate('en', 'terminal.tooMany');
+  await act(async () => exit(4001));
+  expect(alerts()).toEqual([full]);
+  const again = () => act(async () => view.root.findAllByType('button').find(b => b.children.join('') === translate('en', 'terminal.reopen'))!.props.onClick());
+  await again();
+  expect(alerts()).toEqual([]);
+  // The CLI is refused before it has a socket.
+  await act(async () => exit());
+  vi.mocked(api.nativeTerminal).mockRejectedValue(new ApiError(409, 'too many terminals open'));
+  await again();
+  expect(alerts()).toEqual([full]);
 });
 
 it('appends a direct command to the draft if the CLI ended while collapsed', async () => {

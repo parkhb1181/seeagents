@@ -1,4 +1,4 @@
-import { Button } from './common';
+import { Button, InlineError } from './common';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -12,6 +12,8 @@ import { REPLAY_MARK, replayGate } from '../lib/terminalReplay';
 
 /** The server's close code for a page that fell behind the output (`terminal::LAGGED_CLOSE`). */
 const LAGGED_CLOSE = 4000;
+/** Its close code when as many terminals run as may (`terminal::FULL_CLOSE`). */
+const FULL_CLOSE = 4001;
 /** Session ids are plain tokens; anything else is never typed into a shell. */
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -52,6 +54,7 @@ export function TerminalPanel({
   const connectRef = useRef(connect);
   connectRef.current = connect;
   const [state, setState] = useState<TerminalState>('connecting');
+  const [full, setFull] = useState(false);
   const [attempt, setAttempt] = useState({ reopen: false });
   useEffect(() => onState?.(state), [state, onState]);
 
@@ -89,6 +92,7 @@ export function TerminalPanel({
     let ws: WebSocket | null = null;
     let live = true;
     setState('connecting');
+    setFull(false);
     const send = (msg: object) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(msg));
     let lastSize = '';
     const resize = () => {
@@ -138,6 +142,7 @@ export function TerminalPanel({
           };
           ws.onclose = (e) => {
             if (!live) return;
+            setFull(e.code === FULL_CLOSE);
             // Fell behind a burst of output: the shell is still running, attach again
             // and get its scrollback instead of showing "closed".
             if (e.code === LAGGED_CLOSE) setAttempt({ reopen: false });
@@ -217,6 +222,7 @@ export function TerminalPanel({
         )}
         {actions}
       </header>
+      {full && <InlineError>{t('terminal.tooMany')}</InlineError>}
       <div ref={host} className="terminal-host" />
     </section>
   );

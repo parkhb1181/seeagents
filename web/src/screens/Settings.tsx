@@ -56,7 +56,7 @@ export function TextRow({ row }: { row: Extract<Row, { kind: 'text' }> }) {
       onChange={(e) => edit(e.target.value)}
       onBlur={commit}
       onKeyDown={(e) => {
-        if (e.nativeEvent.isComposing) return;
+        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
         if (e.key === 'Enter') commit();
         if (e.key === 'Escape') {
           e.preventDefault();
@@ -152,7 +152,7 @@ export function Settings() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) location.hash = '#/';
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) location.hash = '#/';
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);

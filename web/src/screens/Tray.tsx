@@ -1,6 +1,6 @@
 import { syncErrorText, syncTimeText } from '../components/QuotaDetails';
 import { SessionLabel } from '../components/SessionLabel';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ExternalLink, Power, RefreshCw, Settings as Gear } from 'lucide-react';
 import { api } from '../api';
 import { Mark, QuotaBar, Skeleton, StatusDot, Wordmark } from '../components/ui';
@@ -13,12 +13,44 @@ import { useData, useSettings } from '../state/app';
 /** The tray lives in its own small window; links target the named main window. */
 const MAIN_WINDOW = 'seeagents-main';
 
+/**
+ * True from the moment the popover is left until the saved settings were asked for again
+ * after it is shown: the window only hides, so it would come back with old settings.
+ */
+function useShownAgain(recheck: () => Promise<void>): boolean {
+  const [waiting, setWaiting] = useState(false);
+  useEffect(() => {
+    let left = false;
+    let visit = 0;
+    const leave = () => { left = true; visit++; setWaiting(true); };
+    const back = () => {
+      if (!left || document.hidden) return;
+      left = false;
+      const mine = visit;
+      // Without an answer the addresses stay hidden, and the next visit asks again.
+      recheck().then(() => { if (mine === visit) setWaiting(false); }, () => { left = true; });
+    };
+    const change = () => document.hidden ? leave() : back();
+    window.addEventListener('blur', leave);
+    window.addEventListener('focus', back);
+    document.addEventListener('visibilitychange', change);
+    return () => {
+      window.removeEventListener('blur', leave);
+      window.removeEventListener('focus', back);
+      document.removeEventListener('visibilitychange', change);
+    };
+  }, [recheck]);
+  return waiting;
+}
+
 /** Tray popover, 380×600, rendered in a frameless window by the desktop shell. */
 export function Tray() {
   const { t, lang } = useT();
   const { board, dashboard } = useData();
-  const { settings, loaded } = useSettings();
-  const mask = (text: string) => maskEmails(text, !loaded || settings.privacy.mask);
+  const { settings, loaded, recheck } = useSettings();
+  const waiting = useShownAgain(recheck);
+  const hideEmails = !loaded || waiting || settings.privacy.mask;
+  const mask = (text: string) => maskEmails(text, hideEmails);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const data = dashboard.data;
@@ -134,9 +166,9 @@ export function Tray() {
                 return (
                   <li key={a.id}>
                     <span className="tray-acct wrap-anywhere">
-                      {modelName(a, data?.accounts ?? [], !loaded || settings.privacy.mask)}
+                      {modelName(a, data?.accounts ?? [], hideEmails)}
                       {banked && <span className="muted small"> · {t('acct.banked', { n: a.banked_resets.length, when: fmtDate(banked, lang) })}</span>}
-                      {a.last_error && <span className="muted small block">{t('usage.syncFailed')} · {syncTimeText(a, t, lang)} · {syncErrorText(a.last_error, t, !loaded || settings.privacy.mask)}</span>}
+                      {a.last_error && <span className="muted small block">{t('usage.syncFailed')} · {syncTimeText(a, t, lang)} · {syncErrorText(a.last_error, t, hideEmails)}</span>}
                     </span>
                     <QuotaBar label={t('acct.fiveShort')} remaining={five?.remaining_percent} />
                     <QuotaBar label={t('acct.weekShort')} remaining={week?.remaining_percent} />

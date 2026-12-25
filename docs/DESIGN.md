@@ -136,7 +136,7 @@ Settings shape (camelCase JSON):
   sessions: { extraClaudeRoots: [str], extraCodexRoots: [str], claudePath: str|null, codexPath: str|null,
               staleMinutes: 30, doneHideMinutes: 0, boardHours: 720, processProbe: bool, restoreLayout: bool },
   layout: { view: "split"|"single", panes: [ {provider, id} ], focus: 0, sidebarOpen: bool },
-  notifications: { needsInput, failed, done, limitLow, bankedExpiry: bool, quietHours: { enabled, start:"22:00", end:"08:00" } },
+  notifications: { needsInput, failed, done, limitLow, bankedExpiry, renewal, codexForecast: bool, quietHours: { enabled, start:"22:00", end:"08:00" } },
   refresh: { quota: "adaptive"|60|120|300|900|1800 },
   privacy: { mask: bool, redactSecrets: bool, telemetry: false },
   updates: { auto: bool, channel: "stable"|"preview" } }

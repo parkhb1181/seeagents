@@ -36,6 +36,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - A new installation looks for logins on this computer only after you ask for it.
 - Push shows the commit and the remote branch first, and pushes only that.
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
+- Subscription renewal and Codex reset forecast notifications each have a switch in Settings. The notice of a recovered 5-hour limit follows the limit reset switch, which is off by default.
+- Settings no longer shows the usage statistics switch, which could not be turned on. SeeAgents sends no usage statistics.
 
 ### Fixed
 - When indexing finishes, search updates snippets and counts, removes stale results and adds new matches below the remaining results in their original order.
@@ -43,7 +45,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - On macOS, Claude sign-in stops waiting when Credential store access is off. Existing sessions can still resume in their original profile when the saved email matches.
 - If the branch or commit changes during review, Commit refreshes the changes and keeps your message without staging or committing anything.
 - Commit staged no longer leaves the reverse of a formatter’s edits staged. Folder checks and updates after hooks include staged submodule changes even when Git hides them. Changes staged while hooks run are preserved.
-- Email masking now covers the tray recommendation, session and folder names, and refresh errors, including while settings load.
+- Email masking now covers desktop notifications, the tray recommendation, session and folder names, and refresh errors, including while settings load and until the tray has checked them again when it reopens.
+- Open windows, the tray and paired phones follow settings changed in another window within about 15 seconds. Unsaved changes and a field being edited stay as they are.
+- Notifications about limits, Banked Resets, renewals and Codex reset forecasts are in the app language.
 - New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. New session checks for changes from other tabs before creating a worktree and again before sending.
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
 - Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps the CLI running and returns unsent queued commands to the queue for retry or removal. × ends the CLI.

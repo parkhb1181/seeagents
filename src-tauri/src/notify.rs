@@ -42,7 +42,9 @@ pub fn body_for(notice: &Notice) -> String {
 /// Announce a session state change; clicking it opens that session in the main window.
 pub fn session(app: &AppHandle, notice: &Notice, lang: Lang) {
     let title = title_for(notice.kind, lang);
-    let body = body_for(notice);
+    // A project folder can be named after an email.
+    let mask = seeagents::settings::current().privacy.mask;
+    let body = seeagents::desktop::notice_text(&body_for(notice), mask);
     let key = notice.session.key();
     show_clickable(app, title, &body, key);
 }

@@ -319,7 +319,12 @@ pub struct NotifySettings {
     /// % left at which `limit_low` warns (each level once per window), e.g. `[20, 10]`.
     pub limit_low_levels: Vec<u8>,
     pub banked_expiry: bool,
-    /// A used-up 5h or weekly limit: 15, 5 and 1 minutes before it comes back, and when it does.
+    /// The subscription renews within 3 days.
+    pub renewal: bool,
+    /// codex-reset.com puts a global Codex reset within 24 hours at 50% or more.
+    pub codex_forecast: bool,
+    /// A used-up 5h or weekly limit: 15, 5 and 1 minutes before it comes back, and when it
+    /// does. Also a 5h limit read as recovered.
     pub reset_countdown: bool,
     /// Quota left unused shortly before its window resets.
     pub quota_evaporation: bool,
@@ -335,6 +340,8 @@ impl Default for NotifySettings {
             limit_low: true,
             limit_low_levels: vec![20, 10],
             banked_expiry: true,
+            renewal: true,
+            codex_forecast: true,
             // Off until asked for: four countdown steps and the evaporation
             // reminders are the alerts people turn off first.
             reset_countdown: false,
@@ -1327,7 +1334,7 @@ mod tests {
                 },
                 "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
                 "notifications": {
-                    "needsInput": true, "failed": true, "done": false, "limitLow": true, "limitLowLevels": [20, 10], "bankedExpiry": true, "resetCountdown": false, "quotaEvaporation": false,
+                    "needsInput": true, "failed": true, "done": false, "limitLow": true, "limitLowLevels": [20, 10], "bankedExpiry": true, "renewal": true, "codexForecast": true, "resetCountdown": false, "quotaEvaporation": false,
                     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
                 },
                 "refresh": { "quota": "adaptive" },

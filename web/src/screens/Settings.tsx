@@ -12,6 +12,7 @@ import { Switch } from '../components/ui';
 import { LANGS, LANG_NAMES, useT, type TKey } from '../i18n';
 import { compactMinuteOptions, diagnostics, matchesSetting } from '../state/settings';
 import { fmtTime } from '../lib/format';
+import { useFieldDraft } from '../lib/fieldDraft';
 import { pairingError } from '../lib/pairing';
 import { useDashboard, useSettings } from '../state/app';
 import { NOT_APPLIED } from '../state/settings';
@@ -42,10 +43,9 @@ const SECTION_ICONS = { general: SlidersHorizontal, accounts: Users, sessions: M
 
 const splitList = (v: string) => v.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
 
-function TextRow({ row }: { row: Extract<Row, { kind: 'text' }> }) {
-  const [draft, setDraft] = useState(row.value);
-  useEffect(() => setDraft(row.value), [row.value]);
-  const commit = () => draft !== row.value && row.set(draft);
+export function TextRow({ row }: { row: Extract<Row, { kind: 'text' }> }) {
+  const { draft, edit, finish, reset } = useFieldDraft(row.value);
+  const commit = () => { if (finish() && draft !== row.value) row.set(draft); };
   return (
     <input
       className="input"
@@ -53,7 +53,7 @@ function TextRow({ row }: { row: Extract<Row, { kind: 'text' }> }) {
       value={draft}
       placeholder={row.placeholder}
       spellCheck={false}
-      onChange={(e) => setDraft(e.target.value)}
+      onChange={(e) => edit(e.target.value)}
       onBlur={commit}
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing) return;
@@ -61,7 +61,7 @@ function TextRow({ row }: { row: Extract<Row, { kind: 'text' }> }) {
         if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
-          setDraft(row.value);
+          reset();
         }
       }}
     />
@@ -449,7 +449,7 @@ export function Settings() {
       desc: t('set.notifyDesc'),
       extra: {
         searchText: [t('quota.threshold'), t('quota.thresholdHelp')].join(' '),
-        content: <ThresholdEditor key={s.notifications.limitLowLevels.join(',')} levels={s.notifications.limitLowLevels} save={(limitLowLevels) => patch({ notifications: { limitLowLevels } })} />,
+        content: <ThresholdEditor levels={s.notifications.limitLowLevels} save={(limitLowLevels) => patch({ notifications: { limitLowLevels } })} />,
       },
       rows: [
         { kind: 'toggle', label: t('status.needs'), desc: t('set.nNeedsDesc'), value: s.notifications.needsInput, set: (v) => patch({ notifications: { needsInput: v } }) },
@@ -457,6 +457,8 @@ export function Settings() {
         { kind: 'toggle', label: t('status.done'), desc: t('set.nDoneDesc'), value: s.notifications.done, set: (v) => patch({ notifications: { done: v } }) },
         { kind: 'toggle', label: t('set.nLimit'), desc: s.notifications.limitLowLevels.length ? t('set.nLimitDesc', { levels: s.notifications.limitLowLevels.map(n => n + '%').join(', ') }) : t('set.nLimitEmpty'), value: s.notifications.limitLow, set: (v) => patch({ notifications: { limitLow: v } }) },
         { kind: 'toggle', label: t('set.nBank'), desc: t('set.nBankDesc'), value: s.notifications.bankedExpiry, set: (v) => patch({ notifications: { bankedExpiry: v } }) },
+        { kind: 'toggle', label: t('set.nRenewal'), desc: t('set.nRenewalDesc'), value: s.notifications.renewal, set: (v) => patch({ notifications: { renewal: v } }) },
+        { kind: 'toggle', label: t('set.nForecast'), desc: t('set.nForecastDesc'), value: s.notifications.codexForecast, set: (v) => patch({ notifications: { codexForecast: v } }) },
         { kind: 'toggle', label: t('set.nReset'), desc: t('set.nResetDesc'), value: s.notifications.resetCountdown, set: (v) => patch({ notifications: { resetCountdown: v } }) },
         { kind: 'toggle', label: t('set.nEvaporate'), desc: t('set.nEvaporateDesc'), value: s.notifications.quotaEvaporation, set: (v) => patch({ notifications: { quotaEvaporation: v } }) },
         { kind: 'toggle', label: t('set.quiet'), desc: t('set.quietDesc'), value: s.notifications.quietHours.enabled, set: (v) => patch({ notifications: { quietHours: { enabled: v } } }) },
@@ -489,7 +491,6 @@ export function Settings() {
         { kind: 'toggle', label: t('set.localSessionsOnly'), desc: t('set.localSessionsDesc'), value: s.privacy.localSessionsOnly, set: (v) => patch({ privacy: { localSessionsOnly: v } }) },
         { kind: 'toggle', label: t('set.mask'), desc: t('set.maskDesc'), value: s.privacy.mask, set: (v) => patch({ privacy: { mask: v } }) },
         { kind: 'toggle', label: t('set.redact'), desc: t('set.redactDesc'), value: s.privacy.redactSecrets, set: (v) => patch({ privacy: { redactSecrets: v } }) },
-        { kind: 'toggle', label: t('set.telemetry'), desc: t('set.telemetryDesc'), value: s.privacy.telemetry, set: (v) => patch({ privacy: { telemetry: v } }) },
         { kind: 'button', label: t('set.dataDir'), desc: meta?.dataDir ?? t('set.dataDirDesc'), action: copied ? t('set.copied') : t('set.copyPath'), onClick: copyDataDir },
       ],
     },

@@ -191,6 +191,11 @@ pub struct AccountRecord {
 }
 
 impl AccountRecord {
+    /// Added as a Claude Code login found on this computer.
+    pub(crate) fn found_claude_login(&self) -> bool {
+        self.provider == ProviderKind::Claude && self.id.starts_with("claude-local-")
+    }
+
     pub fn quota_attempt_at(&self) -> Option<DateTime<Utc>> {
         self.last_synced_at.max(self.failed_sync_started_at)
     }
@@ -524,14 +529,19 @@ pub(crate) fn same_login(a: &AccountRecord, b: &AccountRecord) -> bool {
         })
 }
 
-/// Whether a locally discovered login is also present as an OAuth or manual account.
+/// Whether a locally discovered login is also present as an OAuth or manual account, or
+/// as one that was one and has the CLI's login since (`Store::merge_signed_in_account`).
 /// An older local Antigravity login (desktop RPC / Keychain) also counts as one while
 /// the official `agy` CLI account reads the quota.
 pub fn is_duplicate_login(acc: &AccountRecord, all: &[AccountRecord]) -> bool {
     acc.source == AccountSource::LocalAuto
         && all.iter().any(|other| {
             other.id != acc.id
-                && (other.source != AccountSource::LocalAuto && same_login(acc, other)
+                && ((other.source != AccountSource::LocalAuto
+                    || acc.found_claude_login()
+                        && other.provider == ProviderKind::Claude
+                        && !other.found_claude_login())
+                    && same_login(acc, other)
                     || superseded_by_agy(acc, other))
         })
 }

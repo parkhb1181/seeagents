@@ -207,7 +207,7 @@
     "authSessionTitle": "此会话的登录已过期",
     "authProfileBody": "此会话使用账号配置中的登录运行。请在终端运行下面的命令，重新登录同一账号，然后再发送一次消息。",
     "authLocalBody": "此会话使用在账户额度中选择的账号运行。该账号的登录信息读取自这台电脑，但现在已不存在。请在“{accounts}”中点击“{add}”，在“{browser}”下选择 Claude 并登录同一账号，然后再发送一次消息。",
-    "authSavedBody": "此会话使用在账户额度中选择的账号运行，其登录信息由 SeeAgents 自行保存。请在“{accounts}”中点击“{restore}”，或点击其他账号的“{use}”。如果要继续使用此账号，请通过“{edit}”中的“{remove}”将其移除，再点击“{add}”，在“{browser}”下选择 Claude 重新登录，然后点击该账号的“{use}”。之后再发送一次消息。",
+    "authSavedBody": "此会话使用在账户额度中选择的账号运行，其登录信息由 SeeAgents 自行保存。请在“{accounts}”中点击“{restore}”，或点击其他账号的“{use}”。如果要继续使用此账号，请点击“{add}”，在“{browser}”下选择 Claude 并重新登录同一账号；名称、设置以及在账户额度中的选择都会保留。之后再发送一次消息。",
     "authOpenTerminal": "打开终端",
     "authRawError": "原始错误",
     "cut": "记录写入后即可阅读这段回答的剩余部分。",

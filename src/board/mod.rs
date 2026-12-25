@@ -1151,11 +1151,15 @@ pub(crate) fn format_title(title: &str) -> String {
 
 /// A provider title wins over the first prompt, and a CLI rename wins over
 /// generated metadata. Only the prompt-derived fallback is disambiguated.
+/// `kept`: the title of a switched conversation (`handed_title`). Only the user's own
+/// rename comes before it; the names Codex and the desktop apps store do not say whose
+/// they are.
 pub(crate) fn provider_title(
     roots: &Roots,
     kind: LogKind,
     path: &Path,
     id: &str,
+    kept: Option<String>,
 ) -> Option<String> {
     let claude = if kind == LogKind::Claude {
         titles::claude_titles(path)
@@ -1165,19 +1169,30 @@ pub(crate) fn provider_title(
     if !claude.custom.is_empty() {
         return Some(claude.custom);
     }
-    desktop_title(roots, kind, path, id)
+    kept.or_else(|| desktop_title(roots, kind, path, id))
         .or_else(|| (!claude.ai.is_empty()).then_some(claude.ai))
         .or_else(|| (!claude.summary.is_empty()).then_some(claude.summary))
+}
+
+/// The title kept with the link of the switched conversation that starts with `request`.
+pub(crate) fn handed_title(mut request: &str) -> Option<String> {
+    while let Some((marker, asked)) = crate::conversations::handed_over(request) {
+        if let Some(title) = crate::conversations::kept_title(marker) {
+            return Some(title);
+        }
+        request = asked;
+    }
+    None
 }
 
 /// Prompt-only cleanup: drop short leading [tags], but never the redaction
 /// marker, and preserve a prompt consisting solely of a tag. A switched conversation
 /// goes by the title kept with its link.
 pub(crate) fn prompt_title(mut request: &str) -> String {
-    while let Some((marker, asked)) = crate::conversations::handed_over(request) {
-        if let Some(title) = crate::conversations::kept_title(marker) {
-            return title;
-        }
+    if let Some(title) = handed_title(request) {
+        return title;
+    }
+    while let Some((_, asked)) = crate::conversations::handed_over(request) {
         request = asked;
     }
     let safe = redact(request);
@@ -1556,8 +1571,10 @@ fn build_board_recording(
             LogKind::Claude => "claude",
             LogKind::Codex => "codex",
         };
-        let named = renamed_title(roots, provider, &parsed.id)
-            .or_else(|| provider_title(roots, candidate.kind, &candidate.path, &parsed.id));
+        let named = renamed_title(roots, provider, &parsed.id).or_else(|| {
+            let kept = handed_title(&parsed.request);
+            provider_title(roots, candidate.kind, &candidate.path, &parsed.id, kept)
+        });
         if named.is_none() && !parsed.request_lines.is_empty() {
             prompt_lines.insert(
                 format!("{provider}:{}", parsed.id),

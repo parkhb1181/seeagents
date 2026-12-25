@@ -538,6 +538,53 @@ impl Store {
             .map(|result| result.map(|(_, added)| added))
     }
 
+    /// `merge_discovered_account` for the login of a sign-in the user just finished. A
+    /// Claude account with the same login that SeeAgents kept itself, and that is refused by
+    /// now, goes on with the new one, which is Claude Code's to renew (`reread_local`).
+    pub async fn merge_signed_in_account(
+        &self,
+        account: AccountRecord,
+    ) -> Result<Option<bool>, String> {
+        use crate::models::{AccountSource, ProviderKind, same_login};
+        use crate::provider_login::{clear_rejected, login_refused};
+        let works = !account.needs_reconnect
+            && !account
+                .last_error
+                .as_deref()
+                .is_some_and(crate::providers::auth_failure);
+        let guard = self.data.clone().write_owned().await;
+        let mut staged = guard.clone();
+        let mut renewed = Vec::new();
+        for old in staged.accounts.iter_mut().filter(|old| {
+            works
+                && old.provider == ProviderKind::Claude
+                && old.source != AccountSource::Manual
+                && !old.found_claude_login()
+                && same_login(old, &account)
+                && login_refused(old)
+        }) {
+            // Nothing of the refused login is kept.
+            old.credentials = None;
+            old.last_error = None;
+            old.failed_sync_started_at = None;
+            let mut new = account.clone();
+            new.id.clone_from(&old.id);
+            preserve_discovered_fields(&mut new, old);
+            *old = new;
+            renewed.push(old.id.clone());
+        }
+        if renewed.is_empty() {
+            drop(guard);
+            return self.merge_discovered_account(account).await;
+        }
+        staged.removed_logins.retain(|r| !r.matches(&account));
+        self.commit_then(guard, staged, move || {
+            renewed.iter().for_each(|id| clear_rejected(id));
+        })
+        .await?;
+        Ok(Some(false))
+    }
+
     /// `merge_discovered_account` for a search nobody asked for: an account the user
     /// removed, even while the search ran, stays removed (`None`).
     pub async fn merge_found_account(

@@ -1269,17 +1269,48 @@ pub enum Cleanup {
     Lost,
 }
 
+/// How long a session waits for that search before it goes to the trash without it.
+const SEARCH_LIMIT: Duration = Duration::from_secs(5);
+
 /// Resolve the checkpoint repository while the transcript still exists.
 pub async fn cleanup_location(provider: ProviderKind, session: &str) -> Cleanup {
     if !safe_id(session) {
         return Cleanup::Nothing;
     }
+    tokio::time::timeout(SEARCH_LIMIT, search(provider, session))
+        .await
+        .unwrap_or(Cleanup::Lost)
+}
+
+/// The git folder all worktrees of a repository share, for a folder in one of them.
+/// Without starting Git; `None` where there is no repository to look at.
+fn common_git_dir(dir: &Path) -> Option<PathBuf> {
+    let dir = dir.canonicalize().ok().filter(|dir| dir.is_dir())?;
+    let own = dir.ancestors().find_map(crate::worktree_manage::gitdir)?;
+    let common = std::fs::read_to_string(own.join("commondir"));
+    let common = common.map_or_else(|_| own.clone(), |to| own.join(to.trim()));
+    common.canonicalize().ok()
+}
+
+/// A disk that does not answer must not hold up the limit of the search.
+async fn on_disk<T: Send + 'static>(look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(look).await.ok()
+}
+
+async fn search(provider: ProviderKind, session: &str) -> Cleanup {
     let folder = folder_of(provider, session).await;
     let Some(folder) = folder.filter(|dir| !dir.trim().is_empty()) else {
         return Cleanup::Nothing;
     };
     let folder = PathBuf::from(crate::sessions::expand_dir(&folder));
-    if folder.is_dir() {
+    // The closest folder that is left: the session's own, or one it was in.
+    let start = folder.clone();
+    let around = on_disk(move || {
+        let left = start.ancestors().find(|dir| dir.is_dir());
+        left.map(Path::to_path_buf)
+    });
+    let around = around.await.flatten();
+    if around.as_ref() == Some(&folder) {
         return repo_of(&folder).await.map_or(Cleanup::Nothing, Cleanup::At);
     }
     // All worktrees of a repository share its checkpoints: any that is left will do.
@@ -1289,7 +1320,6 @@ pub async fn cleanup_location(provider: ProviderKind, session: &str) -> Cleanup 
         let repo = dir.file_name()?.to_str()?.strip_suffix(".worktrees")?;
         Some(dir.with_file_name(repo))
     });
-    let around = folder.ancestors().find(|dir| dir.is_dir());
     let mut others: Vec<_> = crate::server::cached_board_access()
         .iter()
         .flat_map(|board| board.sessions.values().flat_map(|s| s.values()))
@@ -1300,12 +1330,20 @@ pub async fn cleanup_location(provider: ProviderKind, session: &str) -> Cleanup 
     others.dedup();
     let prefix = prefix_ref(provider, session);
     let known = made_beside.iter().cloned();
-    for dir in known.chain(around.map(Path::to_path_buf)).chain(others) {
-        if let Some(repo) = repo_of(&dir).await
+    let mut seen = std::collections::HashSet::new();
+    for dir in known.chain(around).chain(others) {
+        let at = dir.clone();
+        let Some(shared) = on_disk(move || common_git_dir(&at)).await.flatten() else {
+            continue;
+        };
+        if !seen.contains(&shared)
+            && let Some(repo) = repo_of(&dir).await
             && let Ok(have) = numbers(&repo, &prefix).await
-            && (!have.is_empty() || made_beside.as_ref() == Some(&dir))
         {
-            return Cleanup::At(repo);
+            if !have.is_empty() || made_beside.as_ref() == Some(&dir) {
+                return Cleanup::At(repo);
+            }
+            seen.insert(shared);
         }
     }
     Cleanup::Lost

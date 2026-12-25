@@ -44,7 +44,7 @@ use std::{
 
 pub const FILE_NAME: &str = "search.db";
 /// Bumped when the layout or what is indexed changes: the index is then rebuilt.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 /// Pause after each transcript read, so a first pass over gigabytes of history never
 /// competes with the app for the disk or a core.
 const FILE_PAUSE: Duration = Duration::from_millis(2);

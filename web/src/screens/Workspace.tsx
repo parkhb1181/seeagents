@@ -211,8 +211,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         const chat = conversations.get(sessionKey(s));
         return !chat || sessionKey(chat.head) === sessionKey(s);
       }).map((s) => {
-        const chat = conversations.get(sessionKey(s));
-        const title = meta[sessionKey(s)]?.title?.trim() || (chat && meta[sessionKey(chat.root)]?.title?.trim());
+        // The server already names a switched conversation by the title kept with its link.
+        const title = meta[sessionKey(s)]?.title?.trim();
         if (!title) return s;
         const kept = titled.current.get(s);
         if (kept && kept.title === title) return kept;

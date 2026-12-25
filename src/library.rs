@@ -745,6 +745,7 @@ fn written_files(roots: &Roots, days: u64, cap: usize) -> (Latest, bool) {
     let mut agy = crate::board::antigravity::transcripts_since(roots, since);
     agy.sort_by_key(|(_, modified, _)| std::cmp::Reverse(*modified));
     partial |= agy.len() > cap;
+    let kept = crate::conversations::kept_titles(crate::board::antigravity::PROVIDER);
     for (path, modified, cwd) in agy.into_iter().take(cap) {
         // `brain/<id>/.system_generated/logs/transcript.jsonl`
         let Some(id) = path
@@ -760,6 +761,7 @@ fn written_files(roots: &Roots, days: u64, cap: usize) -> (Latest, bool) {
             continue;
         }
         let (id, title) = crate::board::antigravity::main_conversation(&path, &id);
+        let title = kept.get(&id).cloned().unwrap_or(title);
         let provider = crate::board::antigravity::PROVIDER;
         keep_latest(&mut latest, &writes, (provider, &id, &title, &cwd));
     }

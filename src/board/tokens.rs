@@ -647,6 +647,14 @@ pub(super) fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
 /// Cached scan: transcripts are append-only, so an unchanged file costs nothing
 /// and a grown file is only read from where the previous scan stopped.
 pub fn scan_file_cached(kind: LogKind, path: &Path) -> Arc<FileStats> {
+    // Most files did not change: a look at the metadata is cheaper than opening them.
+    if let Ok(meta) = std::fs::metadata(path)
+        && let Ok(guard) = cache().lock()
+        && let Some((len, modified, id, _, stats)) = guard.get(path)
+        && (*len, *modified, *id) == (meta.len(), meta.modified().ok(), file_identity(&meta))
+    {
+        return stats.clone();
+    }
     let Ok(file) = File::open(path) else {
         return Arc::default();
     };
@@ -682,7 +690,7 @@ pub(super) fn scan_file_cached_at(
         return stats;
     }
     if let Ok(mut guard) = cache().lock() {
-        if guard.len() >= 4096 && !guard.contains_key(path) {
+        if guard.len() >= super::MAX_CACHED_FILES && !guard.contains_key(path) {
             return stats;
         }
         guard.insert(

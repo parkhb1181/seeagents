@@ -36,7 +36,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::SystemTime,
 };
 use subagents::{SubagentSummary, iso, parse_timestamp, seconds_between};
@@ -556,6 +556,8 @@ struct Parsed {
     model: String,
     effort: String,
     request: String,
+    /// `request_title` of `request`, set by `parse_session`.
+    title: String,
     /// The first prompt's lines (redacted, trimmed, capped), to tell apart sessions
     /// whose prompts start with the same line.
     request_lines: Vec<String>,
@@ -619,6 +621,10 @@ pub(crate) fn codex_filename_id(path: &Path) -> String {
     stem.to_owned()
 }
 
+/// Files each cache of the board holds at most: every session of a very large history. The
+/// board drops the entries of files it no longer lists, so this bounds only the extreme.
+const MAX_CACHED_FILES: usize = 20_000;
+
 // Keep the same subset across oversized scans. Reclaim slots from the scan's
 // own path set instead of statting every cached file on each miss.
 fn retain_scanned<T>(cache: &Mutex<HashMap<PathBuf, T>>, seen: &HashSet<PathBuf>) {
@@ -651,7 +657,7 @@ fn codex_file_id(path: &Path) -> String {
     if let Some((len, modified, identity)) = signature
         && let Ok(mut guard) = cache.lock()
     {
-        if guard.len() >= 20_000 && !guard.contains_key(path) {
+        if guard.len() >= MAX_CACHED_FILES && !guard.contains_key(path) {
             return id;
         }
         guard.insert(path.to_path_buf(), (len, modified, identity, id.clone()));
@@ -882,7 +888,7 @@ fn first_request(path: &Path, kind: LogKind) -> FirstRequest {
     if let Some((len, modified, identity)) = signature
         && let Ok(mut guard) = title_cache().lock()
     {
-        if guard.len() >= 4096 && !guard.contains_key(path) {
+        if guard.len() >= MAX_CACHED_FILES && !guard.contains_key(path) {
             return found;
         }
         guard.insert(path.to_path_buf(), (len, modified, identity, found.clone()));
@@ -890,37 +896,37 @@ fn first_request(path: &Path, kind: LogKind) -> FirstRequest {
     found
 }
 
-type ParseCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(u64, u64)>, Option<Parsed>)>;
+/// What a file was, and whether secrets were masked, when it was parsed.
+type ParseKey = (u64, Option<SystemTime>, Option<(u64, u64)>, bool);
+type ParseCache = HashMap<PathBuf, (ParseKey, Option<Arc<Parsed>>)>;
 
 fn parse_cache() -> &'static Mutex<ParseCache> {
     static CACHE: OnceLock<Mutex<ParseCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// `parse_session_uncached`, memoized on (size, mtime). Only already-redacted
-/// values are held (events are masked when they are created).
-fn parse_session(kind: LogKind, path: &Path) -> Option<Parsed> {
+/// `parse_session_uncached`, memoized on the file and the redaction setting (a build that
+/// runs while it changes must not leave old text behind). Only already-redacted values
+/// are held (events are masked when they are created), never the messages themselves.
+fn parse_session(kind: LogKind, path: &Path) -> Option<Arc<Parsed>> {
     let meta = std::fs::metadata(path).ok()?;
     let signature = (
         meta.len(),
         meta.modified().ok(),
         tokens::file_identity(&meta),
+        redact::is_enabled(),
     );
-    if let Some((len, modified, identity, cached)) =
-        parse_cache().lock().ok().and_then(|g| g.get(path).cloned())
-        && (len, modified, identity) == signature
+    if let Some((parsed_as, cached)) = parse_cache().lock().ok().and_then(|g| g.get(path).cloned())
+        && parsed_as == signature
     {
         return cached;
     }
-    let parsed = parse_session_uncached(kind, path);
+    let parsed = parse_session_uncached(kind, path).map(Arc::new);
     if let Ok(mut guard) = parse_cache().lock() {
-        if guard.len() >= 2048 && !guard.contains_key(path) {
+        if guard.len() >= MAX_CACHED_FILES && !guard.contains_key(path) {
             return parsed;
         }
-        guard.insert(
-            path.to_path_buf(),
-            (signature.0, signature.1, signature.2, parsed.clone()),
-        );
+        guard.insert(path.to_path_buf(), (signature, parsed.clone()));
     }
     parsed
 }
@@ -972,6 +978,7 @@ fn parse_session_uncached(kind: LogKind, path: &Path) -> Option<Parsed> {
         let first = first_request(path, kind);
         (parsed.request, parsed.request_lines) = first;
     }
+    parsed.title = request_title(&parsed.request);
     Some(parsed)
 }
 
@@ -1042,7 +1049,7 @@ struct Candidate {
     path: PathBuf,
     /// Last write to the session itself or any of its subagents.
     activity: SystemTime,
-    parsed: Parsed,
+    parsed: Arc<Parsed>,
 }
 
 fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
@@ -1061,6 +1068,11 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
         in_root.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
         files.extend(in_root);
     }
+    // Titles and ids are kept for older files too, until the file is gone.
+    retain_scanned(
+        titles::cache(),
+        &files.iter().map(|f| f.0.clone()).collect(),
+    );
     for (path, modified) in files {
         let id = path.file_stem().unwrap_or_default().to_os_string();
         if ids.contains(&id) {
@@ -1095,7 +1107,9 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
         .iter()
         .filter_map(|key| key.strip_prefix("codex:"))
         .collect();
-    for (path, modified) in codex_files(roots) {
+    let files = codex_files(roots);
+    retain_scanned(&CODEX_IDS, &files.iter().map(|f| f.0.clone()).collect());
+    for (path, modified) in files {
         if !fresh(modified) && kept.is_empty() {
             break;
         }
@@ -1188,10 +1202,12 @@ pub(crate) fn handed_title(mut request: &str) -> Option<String> {
 /// Prompt-only cleanup: drop short leading [tags], but never the redaction
 /// marker, and preserve a prompt consisting solely of a tag. A switched conversation
 /// goes by the title kept with its link.
-pub(crate) fn prompt_title(mut request: &str) -> String {
-    if let Some(title) = handed_title(request) {
-        return title;
-    }
+pub(crate) fn prompt_title(request: &str) -> String {
+    handed_title(request).unwrap_or_else(|| request_title(request))
+}
+
+/// The part of `prompt_title` that depends on the request alone.
+fn request_title(mut request: &str) -> String {
     while let Some((_, asked)) = crate::conversations::handed_over(request) {
         request = asked;
     }
@@ -1599,7 +1615,8 @@ fn build_board_recording(
                 LogKind::Claude => "claude",
                 LogKind::Codex => "codex",
             },
-            title: named.unwrap_or_else(|| transcript_title(parsed)),
+            // `named` already holds the title kept for a switched conversation.
+            title: named.unwrap_or_else(|| parsed.title.clone()),
             project: folder_name(&parsed.cwd).map(|f| redact(&f)),
             cwd: Some(redact(&parsed.cwd)).filter(|c| !c.is_empty()),
             actual_cwd: Some(parsed.cwd.clone()).filter(|c| !c.is_empty()),
@@ -2231,7 +2248,7 @@ pub(crate) fn recorded_cwd(provider: &str, id: &str) -> Option<String> {
     }
     let (kind, file) = session_file(&roots, provider, id)?;
     parse_session(kind, &file)
-        .map(|p| p.cwd)
+        .map(|p| p.cwd.clone())
         .filter(|s| !s.is_empty())
 }
 
@@ -2902,7 +2919,7 @@ pub fn subagent_events_from(
             while !parent.is_empty() && parent != session_id && seen.insert(parent.clone()) {
                 let (_, p) = session_file(roots, "codex", &parent)?;
                 let meta = parse_session(LogKind::Codex, &p)?;
-                parent = meta.codex_parent;
+                parent = meta.codex_parent.clone();
                 depth = depth.saturating_add(1);
             }
             if parent != session_id && !parsed.codex_parent.is_empty() {
@@ -3089,14 +3106,14 @@ mod tests {
         // Start at capacity. Uncached files must still appear without displacing a hit.
         let pinned = file("pinned");
         parse_session(LogKind::Codex, &pinned).unwrap();
-        parse_cache()
-            .lock()
-            .unwrap()
-            .extend((1..2048).map(|i| (base.join(i.to_string()), (0, None, None, None))));
+        parse_cache().lock().unwrap().extend(
+            (1..MAX_CACHED_FILES)
+                .map(|i| (base.join(i.to_string()), ((0, None, None, true), None))),
+        );
         for id in ["gone", "expired"] {
             parse_session(LogKind::Codex, &file(id)).unwrap();
         }
-        assert_eq!(parse_cache().lock().unwrap().len(), 2048);
+        assert_eq!(parse_cache().lock().unwrap().len(), MAX_CACHED_FILES);
         assert!(parse_cache().lock().unwrap().contains_key(&pinned));
         assert_eq!(discover(&roots, now).len(), 3);
         assert_eq!(parse_cache().lock().unwrap().len(), 1);
@@ -3108,6 +3125,46 @@ mod tests {
         assert_eq!(discover(&roots, later).len(), 1);
         assert_eq!(parse_cache().lock().unwrap().len(), 1);
         assert!(parse_cache().lock().unwrap().contains_key(&pinned));
+        // The id of a file is kept past its age, but not past the file.
+        let ids = || CODEX_IDS.lock().unwrap().contains_key(&file("gone"));
+        CODEX_IDS
+            .lock()
+            .unwrap()
+            .insert(file("gone"), (0, None, None, "gone".into()));
+        assert!(ids());
+        discover(&roots, now);
+        assert!(!ids());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_redaction_setting_shows_at_once_in_a_cached_title() {
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let (base, roots) = temp_roots("title-redaction");
+        let path = roots.claude_projects.clone().unwrap().join("-w/s.jsonl");
+        write(
+            &path,
+            &[
+                json!({"type":"user","cwd":"/w","message":{"content":"[TASK] use password=hunter2 now"}}),
+            ],
+            0,
+        );
+        let title = || {
+            let quiet = ProcessSnapshot::unreliable();
+            all(&build_board_from(&roots, SystemTime::now(), &quiet, false))[0]
+                .title
+                .clone()
+        };
+        for _ in 0..2 {
+            // No `clear_caches`: a build that was running while it was called.
+            redact::set_enabled(true);
+            assert_eq!(title(), "use password=[REDACTED] now");
+            redact::set_enabled(false);
+            assert_eq!(title(), "use password=hunter2 now");
+        }
         std::fs::remove_dir_all(base).unwrap();
     }
 

@@ -66,6 +66,15 @@ pub(super) fn clear_cache() {
 }
 
 pub(super) fn claude_titles(path: &Path) -> ClaudeTitles {
+    // Most files did not change: a look at the metadata is cheaper than opening them.
+    if let Ok(meta) = std::fs::metadata(path)
+        && let Ok(cache) = cache().lock()
+        && let Some(entry) = cache.get(path)
+        && (entry.len, entry.modified, entry.identity)
+            == (meta.len(), meta.modified().ok(), file_identity(&meta))
+    {
+        return entry.titles.clone();
+    }
     let Ok(mut file) = File::open(path) else {
         return ClaudeTitles::default();
     };

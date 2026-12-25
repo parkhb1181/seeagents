@@ -89,7 +89,7 @@ fn header(
     };
     let parsed = match kind {
         Some(kind) => parse_session(kind, path),
-        None => antigravity::export_metadata(roots, path, id),
+        None => antigravity::export_metadata(roots, path, id).map(Into::into),
     }
     .unwrap_or_default();
     let field = |value: &str| {

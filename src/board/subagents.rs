@@ -277,7 +277,7 @@ fn tail_view_cached(transcript: &Path, file: &mut File, meta: &Metadata) -> Opti
             .unwrap_or_default(),
     };
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 8192 && !guard.contains_key(transcript) {
+        if guard.len() >= super::MAX_CACHED_FILES && !guard.contains_key(transcript) {
             return Some(view);
         }
         guard.insert(

@@ -1574,21 +1574,60 @@ pub fn plain_events(data: &[u8], start: u64) -> Vec<ChatEvent> {
 
 /// Compact card feed (newest `limit` lines) from conversation events.
 pub fn feed(events: &[ChatEvent], limit: usize) -> Vec<EventLine> {
+    // From the newest back: older events would only be masked again to be dropped.
+    let mut newest: Vec<EventLine> = Vec::new();
+    for event in events.iter().rev() {
+        if newest.len() >= limit {
+            break;
+        }
+        newest.extend(feed_lines(event).into_iter().rev());
+    }
+    newest.truncate(limit);
+    newest.reverse();
+    newest
+}
+
+fn feed_lines(event: &ChatEvent) -> Vec<EventLine> {
     let mut lines: Vec<EventLine> = Vec::new();
-    for event in events {
-        match event.kind {
-            "diff" => {
-                if !event.file.is_empty() {
-                    let file = summary(&event.file, 80);
+    match event.kind {
+        "diff" => {
+            if !event.file.is_empty() {
+                let file = summary(&event.file, 80);
+                lines.push(EventLine {
+                    text: file.clone(),
+                    kind: "file",
+                    file: file.clone(),
+                });
+                for line in event
+                    .text
+                    .lines()
+                    .filter(|l| l.starts_with('+') || l.starts_with('-'))
+                {
                     lines.push(EventLine {
-                        text: file.clone(),
-                        kind: "file",
+                        text: summary(line, 80),
+                        kind: if line.starts_with('+') {
+                            "add"
+                        } else {
+                            "remove"
+                        },
                         file: file.clone(),
                     });
-                    for line in event
-                        .text
-                        .lines()
-                        .filter(|l| l.starts_with('+') || l.starts_with('-'))
+                }
+            } else {
+                // apply_patch body: "*** Update File: x" headers followed by +/- hunks.
+                let mut current = String::new();
+                for line in event.text.lines() {
+                    if let Some(file) = patch_files(line).into_iter().next() {
+                        current = summary(&file, 80);
+                        lines.push(EventLine {
+                            text: current.clone(),
+                            kind: "file",
+                            file: current.clone(),
+                        });
+                    } else if !current.is_empty()
+                        && (line.starts_with('+') || line.starts_with('-'))
+                        && !line.starts_with("+++ ")
+                        && !line.starts_with("--- ")
                     {
                         lines.push(EventLine {
                             text: summary(line, 80),
@@ -1597,72 +1636,44 @@ pub fn feed(events: &[ChatEvent], limit: usize) -> Vec<EventLine> {
                             } else {
                                 "remove"
                             },
-                            file: file.clone(),
+                            file: current.clone(),
                         });
-                    }
-                } else {
-                    // apply_patch body: "*** Update File: x" headers followed by +/- hunks.
-                    let mut current = String::new();
-                    for line in event.text.lines() {
-                        if let Some(file) = patch_files(line).into_iter().next() {
-                            current = summary(&file, 80);
-                            lines.push(EventLine {
-                                text: current.clone(),
-                                kind: "file",
-                                file: current.clone(),
-                            });
-                        } else if !current.is_empty()
-                            && (line.starts_with('+') || line.starts_with('-'))
-                            && !line.starts_with("+++ ")
-                            && !line.starts_with("--- ")
-                        {
-                            lines.push(EventLine {
-                                text: summary(line, 80),
-                                kind: if line.starts_with('+') {
-                                    "add"
-                                } else {
-                                    "remove"
-                                },
-                                file: current.clone(),
-                            });
-                        }
                     }
                 }
             }
-            "tool" => lines.push(EventLine {
-                text: summary(
-                    if event.text.is_empty() {
-                        &event.tool
-                    } else {
-                        &event.text
-                    },
-                    80,
-                ),
-                kind: "tool",
-                file: String::new(),
-            }),
-            "command" | "result" | "assistant" => {
-                let kind = if event.kind == "assistant" {
-                    "message"
-                } else {
-                    event.kind
-                };
-                let clean = redact(&event.text);
-                let Some(first) = clean.trim().lines().next().filter(|l| !l.is_empty()) else {
-                    continue;
-                };
-                let prefix = if kind == "command" { "$ " } else { "" };
-                lines.push(EventLine {
-                    text: summary(&format!("{prefix}{first}"), 80),
-                    kind,
-                    file: String::new(),
-                });
-            }
-            _ => {}
         }
+        "tool" => lines.push(EventLine {
+            text: summary(
+                if event.text.is_empty() {
+                    &event.tool
+                } else {
+                    &event.text
+                },
+                80,
+            ),
+            kind: "tool",
+            file: String::new(),
+        }),
+        "command" | "result" | "assistant" => {
+            let kind = if event.kind == "assistant" {
+                "message"
+            } else {
+                event.kind
+            };
+            let clean = redact(&event.text);
+            let Some(first) = clean.trim().lines().next().filter(|l| !l.is_empty()) else {
+                return lines;
+            };
+            let prefix = if kind == "command" { "$ " } else { "" };
+            lines.push(EventLine {
+                text: summary(&format!("{prefix}{first}"), 80),
+                kind,
+                file: String::new(),
+            });
+        }
+        _ => {}
     }
-    let skip = lines.len().saturating_sub(limit);
-    lines.split_off(skip)
+    lines
 }
 
 /// Head (first 64 KiB) plus tail (last 192 KiB) records of a JSONL file.

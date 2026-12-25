@@ -566,7 +566,7 @@ impl Pending {
     }
 }
 
-/// `send_prompt_to_session`'s hook: a snapshot before a message that goes to a
+/// `sessions::try_send_prompt`'s hook: a snapshot before a message that goes to a
 /// process SeeAgents runs (not one handed to another app).
 pub async fn before_send(req: &crate::sessions::SendSessionPromptReq) -> Pending {
     if req.provider == ProviderKind::Codex
@@ -605,7 +605,7 @@ pub async fn before_send(req: &crate::sessions::SendSessionPromptReq) -> Pending
     begin(cwd.as_deref(), &req.prompt).await
 }
 
-/// After `send_prompt_to_session`: name the snapshot when the message went to an
+/// After `sessions::try_send_prompt`: name the snapshot when the message went to an
 /// owned process (the fork's id when it made one).
 pub async fn after_send<E>(
     pending: Pending,

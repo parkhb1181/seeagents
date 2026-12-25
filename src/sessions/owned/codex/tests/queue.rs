@@ -154,6 +154,124 @@ async fn model_and_effort_changes_start_new_turns_in_fifo_order() {
     .await;
 }
 
+/// The parameters of a `turn/start` that is accepted as turn `id`.
+async fn start_params(server: &mut FakeServer, id: &str) -> Value {
+    let frame = server.recv().await;
+    assert_eq!(frame["method"], "turn/start", "{frame}");
+    server
+        .emit(json!({"id":frame["id"], "result":{"turn":{"id":id}}}))
+        .await;
+    frame["params"].clone()
+}
+
+#[tokio::test]
+async fn standard_speed_after_a_fast_turn_is_said_once() {
+    with_server(async |server| {
+        let thread = "standard-speed";
+        let speed = |fast: &str| {
+            crate::sessions::codex_choice(&None, &None, &Some(fast.into()), &[].into())
+        };
+        let (standard, fast) = (speed(""), speed("priority"));
+        hold(thread);
+        // No speed was ever set: nothing to clear.
+        let (sent, params) = tokio::join!(
+            try_turn(thread, "first", &standard),
+            start_params(server, "one")
+        );
+        sent.unwrap();
+        assert!(params.get("serviceTier").is_none(), "{params}");
+        complete(server, thread, "one", "completed").await;
+        server.barrier().await;
+
+        let (sent, params) =
+            tokio::join!(try_turn(thread, "fast", &fast), start_params(server, "two"));
+        sent.unwrap();
+        assert_eq!(params["serviceTier"], "priority");
+
+        // The fast turn still runs: the next two wait, and only one clears the speed.
+        queue_message(thread, "standard", &standard).await;
+        queue_message(thread, "again", &standard).await;
+        server.barrier().await;
+        complete(server, thread, "two", "completed").await;
+        let params = start_params(server, "three").await;
+        assert_eq!(params["input"][0]["text"], "standard");
+        assert_eq!(params.get("serviceTier"), Some(&Value::Null));
+        complete(server, thread, "three", "completed").await;
+        let params = start_params(server, "four").await;
+        assert_eq!(params["input"][0]["text"], "again");
+        assert!(params.get("serviceTier").is_none(), "{params}");
+        // Applied: a standard message joins the standard turn.
+        server.barrier().await;
+        assert_eq!(
+            plan(&state().threads[thread], &standard),
+            Plan::Steer("four".into())
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn workspace_write_keeps_what_the_users_config_adds() {
+    with_server(async |server| {
+        let picks = |sandbox: &str| -> crate::sessions::perm::Picks {
+            [("sandbox".into(), sandbox.into())].into()
+        };
+        let choice = |sandbox| crate::sessions::codex_choice(&None, &None, &None, &picks(sandbox));
+        let (write, read) = (choice("workspace-write"), choice("read-only"));
+        let own = json!({"type":"workspaceWrite", "networkAccess":true, "writableRoots":["/extra"],
+            "excludeSlashTmp":true, "excludeTmpdirEnvVar":false});
+        let bin = server.bin.clone();
+        // What the opened thread reports, and the policy its first turn then needs.
+        for (reported, first) in [
+            (own.clone(), None),
+            // Not what was picked (a thread the server still held): said again.
+            (
+                json!({"type":"dangerFullAccess"}),
+                Some(json!({"type":"workspaceWrite"})),
+            ),
+            (Value::Null, Some(json!({"type":"workspaceWrite"}))),
+        ] {
+            let thread = uuid::Uuid::new_v4().to_string();
+            let (sent, params) =
+                tokio::join!(send(&bin, None, &thread, "first", &write, false), async {
+                    let open = server.recv().await;
+                    assert_eq!(open["method"], "thread/resume");
+                    assert_eq!(open["params"]["sandbox"], "workspace-write");
+                    server
+                        .emit(json!({"id":open["id"],
+                            "result":{"thread":{"id":thread},"sandbox":reported}}))
+                        .await;
+                    start_params(server, "one").await
+                });
+            sent.unwrap();
+            assert_eq!(params.get("sandboxPolicy"), first.as_ref(), "{reported}");
+            complete(server, &thread, "one", "completed").await;
+            server.barrier().await;
+            // Away and back: the config's own additions come along when they are known.
+            for (choice, id, policy) in [
+                (&read, "two", json!({"type":"readOnly"})),
+                (
+                    &write,
+                    "three",
+                    if first.is_none() {
+                        own.clone()
+                    } else {
+                        json!({"type":"workspaceWrite"})
+                    },
+                ),
+            ] {
+                let (sent, params) =
+                    tokio::join!(try_turn(&thread, "next", choice), start_params(server, id));
+                sent.unwrap();
+                assert_eq!(params["sandboxPolicy"], policy);
+                complete(server, &thread, id, "completed").await;
+                server.barrier().await;
+            }
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn queued_turn_reports_its_own_result_after_a_failure() {
     use crate::board::status::{Status, managed_end};

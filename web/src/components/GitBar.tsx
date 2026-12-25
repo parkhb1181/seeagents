@@ -84,8 +84,9 @@ export function GitBar({
     setBusy(true); setMsg(null);
     try {
       const m = settings.sessionMeta?.[`${pane.provider}:${pane.id}`];
-      const r = await api.sendPrompt({ provider: pane.provider, session_id: pane.id, cwd: session.cwd, prompt,
-        model: (m?.model ?? session.model) || undefined, effort: (m?.effort ?? session.effort) || undefined, fast: m?.fast || undefined });
+      // A quick question to the agent at work: it need not wait for other settings.
+      const r = await api.sendPrompt({ provider: pane.provider, session_id: pane.id, cwd: session.cwd, prompt, join: true,
+        model: (m?.model ?? session.model) || undefined, effort: (m?.effort ?? session.effort) || undefined, fast: m?.fast ?? undefined });
       if (!r.ok || !r.auto_sent || (r.session_id && r.session_id !== pane.id)) throw new Error(r.hint || t('git.draftFailed'));
     } catch (e) {
       // Closed and opened again meanwhile, another one may have been asked for.

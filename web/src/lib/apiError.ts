@@ -45,6 +45,7 @@ const KNOWN: Record<string, TKey> = {
   bad_message: 'apiError.tooLarge',
   bad_title: 'apiError.tooLarge',
   session_busy: 'apiError.sessionBusy',
+  turn_settings_differ: 'apiError.sessionBusy',
   git_timeout: 'apiError.timeout',
   gh_timeout: 'apiError.timeout',
   already_starting: 'library.err.starting',
@@ -75,6 +76,17 @@ export function isRawMessage(message: string): boolean {
 /** The message was not sent: a file attached to it is no longer on the computer. */
 export const isAttachmentMissing = (e: unknown): boolean =>
   e instanceof Error && e.message === 'attachment_missing';
+
+/** The message was not sent: the running turn has another model, effort, speed or permission. */
+export const isTurnSettings = (e: unknown): boolean =>
+  e instanceof Error && e.message === 'turn_settings_differ';
+
+/** The message certainly did not reach the agent: the server says so, or a check in front of
+ * it refused the request. Any other failure may have come after the message went out. */
+export function isRefusedSend(e: unknown): boolean {
+  const { status, details, undelivered } = (e ?? {}) as { status?: number; details?: { sent?: unknown } | null; undelivered?: boolean };
+  return details?.sent === false || (!undelivered && [401, 403, 404, 422].includes(status ?? 0));
+}
 
 function statusKey(status: number, message: string, body: unknown): TKey {
   const timeout = /\b(?:abort(?:ed)?|timed? ?out|timeout)\b/i.test(message);

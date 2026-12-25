@@ -122,7 +122,8 @@ impl ClaudeUsage {
 }
 
 /// Codex writes a cumulative `token_count` event; the last one is the session total.
-/// `input_tokens` there includes cached input, so it is split to match the Claude shape.
+/// `input_tokens` there includes what was read from and written to the cache, so it is
+/// split to match the Claude shape.
 pub fn codex_usage_from_record(record: &Value) -> Option<TokenUsage> {
     if record.get("type").and_then(Value::as_str) != Some("event_msg") {
         return None;
@@ -134,9 +135,11 @@ pub fn codex_usage_from_record(record: &Value) -> Option<TokenUsage> {
     let total = payload.get("info")?.get("total_token_usage")?.as_object()?;
     let field = |key: &str| total.get(key).and_then(Value::as_u64).unwrap_or(0);
     let cached = field("cached_input_tokens");
-    let input = field("input_tokens").saturating_sub(cached);
-    let output = field("output_tokens");
     let cache_creation = field("cache_write_input_tokens");
+    let input = field("input_tokens")
+        .saturating_sub(cached)
+        .saturating_sub(cache_creation);
+    let output = field("output_tokens");
     let reported = field("total_tokens");
     Some(TokenUsage {
         input,
@@ -940,6 +943,18 @@ mod tests {
             Some("2033-05-18T03:30:00Z")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_input_leaves_out_what_was_read_from_and_written_to_the_cache() {
+        let row = json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{
+            "input_tokens":100,"cached_input_tokens":40,"cache_write_input_tokens":60,"output_tokens":10}}}});
+        let usage = codex_usage_from_record(&row).unwrap();
+        assert_eq!(
+            (usage.input, usage.cache_read, usage.cache_creation),
+            (0, 40, 60)
+        );
+        assert_eq!((usage.output, usage.total), (10, 110));
     }
 
     #[test]

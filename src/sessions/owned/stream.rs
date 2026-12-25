@@ -809,6 +809,33 @@ fn stopped_first(why: &str) -> StartFailed {
     }
 }
 
+/// The refusal of a message for a running turn with other settings (see `fits_turn`).
+pub const TURN_SETTINGS: &str = "turn_settings_differ";
+
+/// Whether a message with these `args` may join what Claude session `id` does now: it
+/// is idle (its process is then replaced if need be), or its turn runs with the model,
+/// effort, speed and permissions asked for. A permission mode Claude can switch to in
+/// place is no difference.
+pub async fn fits_turn(id: &str, args: &[String]) -> bool {
+    let mut args = args.to_vec();
+    restrict_claude_session(Cli::Claude, &mut args);
+    let k = key(ProviderKind::Claude, id);
+    let owned = OWNED.lock().await;
+    let Some(run) = owned.get(&k).filter(|run| !run.in_turn.retired()) else {
+        return true;
+    };
+    let denies = |args: &[String]| args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY);
+    let chosen = |args: &[String]| -> Vec<String> {
+        let own = args.iter().filter(|arg| *arg != LOCAL_ARTIFACT_DENY);
+        own.cloned().collect()
+    };
+    idle(&k, run)
+        || same_choice(&chosen(&run.args), &chosen(&args))
+            && mode_switch(Cli::Claude, run, &args) != Switch::Restart
+            // A turn that may do less than is allowed now takes the message.
+            && (denies(&run.args) || !denies(&args))
+}
+
 /// Send `prompt` to session `id`, starting (or, with `fork`, branching into a new id;
 /// Claude only) the long-lived process when it is not running yet. `args`: the
 /// model, effort and fast flags (`model_args`); a different set restarts the process.
@@ -900,7 +927,8 @@ pub async fn send(
             }
         }
         // A different model or effort needs a new process; a turn in flight keeps
-        // the old one (the message then runs with the settings it already has).
+        // the old one (a message told to join it runs with the settings it already
+        // has; others were refused before, see `fits_turn`).
         let switch = mode_switch(cli, run, &args);
         // Folders found later (`--add-dir`) never restart a running process.
         if (!same_choice(&run.args, &args)

@@ -1,6 +1,6 @@
 use crate::i18n::Lang;
 use crate::models::{AccountRecord, DashboardResponse, NotificationSettings, QuotaWindow};
-use crate::settings::NotifySettings;
+use crate::settings::Settings;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use tokio::process::Command;
@@ -44,11 +44,12 @@ pub struct Notifier {
 }
 
 /// The notices `evaluate` may send: the older `/api/notifications` values and the
-/// switches in Settings must both be on.
-pub fn switched_on(mut saved: NotificationSettings, n: &NotifySettings) -> NotificationSettings {
+/// switches in Settings must both be on. The Codex forecast also needs Codex itself.
+pub fn switched_on(mut saved: NotificationSettings, settings: &Settings) -> NotificationSettings {
+    let n = &settings.notifications;
     saved.banked_expiry_24h &= n.banked_expiry;
     saved.renewal_d3 &= n.renewal;
-    saved.codex_reset_signal &= n.codex_forecast;
+    saved.codex_reset_signal &= n.codex_forecast && settings.providers.codex;
     saved.session_recovery &= n.reset_countdown;
     saved
 }
@@ -117,7 +118,9 @@ impl Notifier {
         self.retry_at.lock().await.retain(|_, until| *until > now);
 
         for acc in &dashboard.accounts {
-            if !acc.enabled {
+            if !(acc.enabled && acc.provider_enabled) {
+                // As above: what comes back meanwhile is no news later.
+                self.prev_session.lock().await.remove(&acc.id);
                 continue;
             }
 
@@ -870,7 +873,10 @@ mod tests {
             )
             .unwrap();
             let notifier = Notifier::new();
-            let on = switched_on(saved, &settings.notifications);
+            let mut without_codex = settings.clone();
+            without_codex.providers.codex = false;
+            assert!(!switched_on(saved.clone(), &without_codex).codex_reset_signal);
+            let on = switched_on(saved, &settings);
             send_all(&notifier, Lang::En, &on).await;
             let sent = notifier.retry_at.lock().await;
             let mut kinds: Vec<&str> = sent.keys().filter_map(|k| k.split('-').next()).collect();
@@ -926,6 +932,46 @@ mod tests {
             notifier.evaluate(&dash, switches, Lang::En).await;
         }
         assert!(notifier.retry_at.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn accounts_of_a_provider_that_is_off_send_no_notice() {
+        let now = Utc::now();
+        let notifier = Notifier::new();
+        let mut account = acc(vec![win("five_hour", 18000, 0.0, now + Duration::hours(4))]);
+        account.last_synced_at = Some(now);
+        let provider = account.provider;
+        let mut store = crate::models::PersistedStore {
+            accounts: vec![account],
+            ..Default::default()
+        };
+        SENT.take();
+        let mut off = serde_json::json!({ "providers": {} });
+        off["providers"][serde_json::json!(provider).as_str().unwrap()] = false.into();
+        // The limit comes back while the provider is off: no news once it is on again.
+        for (left, settings) in [
+            (0.0, serde_json::json!({})),
+            (100.0, off),
+            (100.0, serde_json::json!({})),
+        ] {
+            store.accounts[0].windows[0].remaining_percent = Some(left);
+            store.settings = settings;
+            store.accounts[0].api_banked_resets = if store.settings["providers"].is_object() {
+                vec![crate::models::BankedResetCredit {
+                    id: "b".into(),
+                    label: "Banked Reset".into(),
+                    expires_at: Some(now + Duration::hours(5)),
+                    source: "claude_api".into(),
+                }]
+            } else {
+                vec![]
+            };
+            let dash = crate::advisor::build_dashboard(&store, Default::default(), "en");
+            notifier
+                .evaluate(&dash, &NotificationSettings::default(), Lang::En)
+                .await;
+        }
+        assert_eq!(SENT.take(), Vec::<String>::new());
     }
 
     #[tokio::test]

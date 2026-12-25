@@ -471,7 +471,10 @@ export const api = {
     prompt: string;
     model?: string;
     effort?: string;
+    /** Empty: standard speed. Left out: as the session runs. */
     fast?: string;
+    /** Claude: into the running turn, also when it runs with other settings. */
+    join?: boolean;
     /** `live`: into the program that has the session open. Default: resume here. */
     route?: 'live';
     /** Claude: continue as a new branch of the conversation. */

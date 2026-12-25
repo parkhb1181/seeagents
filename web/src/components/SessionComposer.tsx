@@ -3,7 +3,7 @@ import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
 import { CornerDownLeft, Plus, Sparkles, Square, SquareArrowOutUpRight, X } from 'lucide-react';
-import { bindQueuedFork, canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, watchQueue, type QueueEntry } from '../lib/sessionQueue';
+import { bindQueuedFork, canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, watchQueue, type Dispatched, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
 import { VoiceInput } from './VoiceInput';
@@ -36,7 +36,7 @@ import { startSession } from '../lib/startSession';
 import { freshInsert, readDraft, sameDraft, saveDraft, type ComposerDraft, type DraftImage, joinMoved, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
-import { errorText, isAttachmentMissing } from '../lib/apiError';
+import { errorText, isAttachmentMissing, isRefusedSend, isTurnSettings } from '../lib/apiError';
 
 /** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
 export interface ComposerInsert {
@@ -479,12 +479,14 @@ export const SessionComposer = memo(function SessionComposer({
     }
   };
   useImperativeHandle(fileDrop, () => ({ enabled: !locked, add: addFiles }));
-  const choice = { model: m.model || undefined, effort: m.effort || undefined, fast: m.fast || undefined };
+  // An empty speed was chosen too (standard): Codex keeps a fast one until told.
+  const choice = { model: m.model || undefined, effort: m.effort || undefined, fast: m.fast ?? undefined };
   const shellBusy = runs.some((r) => !r.result && r.error === null);
 
   const waitingForTurn = Boolean(handoffBlocked || running || (!session.managed && activeRun) || session.status === 'running' || compacting || requestCompact);
-  const saveToQueue = (work: Parameters<typeof enqueue>[1]) => {
-    if (enqueue(key, work, MOCK)) return true;
+  /** `at`: when it was written, for one that comes to the queue later than that. */
+  const saveToQueue = (work: Parameters<typeof enqueue>[1], at?: number) => {
+    if (enqueue(key, work, MOCK, { at })) return true;
     void prepareRecovery();
     setNotice({ tone: 'error', text: t('composer.queueUnsaved') });
     return false;
@@ -556,6 +558,10 @@ export const SessionComposer = memo(function SessionComposer({
       }
       return;
     }
+    // "Join now" is the user's word: the running turn's settings are fine.
+    if (immediate && session.provider === 'claude') payload.join = true;
+    // Ahead of anything queued while it is on its way, also in the same millisecond.
+    const sentAt = Date.now() - 1;
     // On screen at once; the composer is free for the next message.
     const pendingId = outbox.add(raw || payload.prompt, payload.prompt, queued?.id, payload.fork);
     if (raw) sentHere.current = [...sentHere.current, raw].slice(-50);
@@ -587,6 +593,9 @@ export const SessionComposer = memo(function SessionComposer({
     if (queuedMode === 'fork') { setModeFromQueue(false); shareQueueMode(null); }
     setNotice(null);
     let manualPaste = false;
+    // Still held by its queue entry (not by a Retry after that).
+    let held = Boolean(queued);
+    let waits = false;
     const deliver = () => {
       if (sendLock.current) {
         outbox.failed(pendingId, t('composer.resendDraft'), deliver);
@@ -635,7 +644,22 @@ export const SessionComposer = memo(function SessionComposer({
             if (queued) throw e;
             return;
           }
-          fail(e);
+          // The running turn has other settings, or cannot take what was told to join it:
+          // the message starts the next turn.
+          const differs = isTurnSettings(e);
+          if (!differs) fail(e);
+          if (held && (differs || (immediate && dispatch.current.waitingForTurn && isRefusedSend(e)))) {
+            outbox.discard(pendingId);
+            waits = true;
+            return;
+          }
+          if (differs) {
+            if (saveToQueue({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: false }, sentAt)) {
+              if (holdDraft) clearSubmitted();
+              outbox.discard(pendingId);
+            } else outbox.failed(pendingId, t('composer.queueUnsaved'), deliver);
+            return;
+          }
           // Nothing went out: the draft comes back, unless another one was begun meanwhile.
           if (isAttachmentMissing(e) && override === undefined && mounted.current
             && ['', text].includes(input.current?.value ?? '') && imageSlots.current.every(image => images.includes(image))) {
@@ -647,18 +671,18 @@ export const SessionComposer = memo(function SessionComposer({
           // The failed message (with Retry) holds it now, as for the other agents.
           if (holdDraft && !localCopyMissing) clearSubmitted();
           if (isAttachmentMissing(e)) outbox.failed(pendingId, errorText(t, e));
-          else if (onPhone && e instanceof ApiError && e.status === 403 && (e.message === 'local_session_creation' || isNotShared(e))) {
-            outbox.failed(pendingId, errorText(t, e), deliver);
-          } else if (receipt && outbox.uncertain) outbox.uncertain(pendingId);
+          else if (isRefusedSend(e)) outbox.failed(pendingId, errorText(t, e), deliver);
+          else if (receipt && outbox.uncertain) outbox.uncertain(pendingId);
           else outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
         })
-        .finally(() => { sendLock.current = false; setBusy(false); });
+        .finally(() => { held = false; sendLock.current = false; setBusy(false); });
     };
     const done = Promise.resolve(deliver());
     if (holdDraft && override === undefined) delivering.set(key, { text, images, done });
-    return done.then(() => {
+    return done.then((): Dispatched => {
       if (delivering.get(key)?.done === done) delivering.delete(key);
       if (manualPaste) throw new Error(t('composer.manualPaste'));
+      if (waits) return 'wait';
     });
   };
 
@@ -1018,9 +1042,8 @@ export const SessionComposer = memo(function SessionComposer({
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const sendWaitingMessage = (id: string) =>
-    sendQueuedNow(key, id, () => mounted.current && dispatch.current.canSendNow && !sendLock.current, async entry => {
-      await dispatch.current.send(entry.text, entry, 'now');
-    }).catch(fail);
+    sendQueuedNow(key, id, () => mounted.current && dispatch.current.canSendNow && !sendLock.current,
+      async entry => dispatch.current.send(entry.text, entry, 'now')).catch(fail);
   // What the queue waits for, and what "send now" does for an item, in words.
   const headWait = head ? queueWait({
     head, executing: queueExecuting(head.id), joinNow: joinHead && running, ready: queueReady, locked, running,
@@ -1057,7 +1080,7 @@ export const SessionComposer = memo(function SessionComposer({
           if (entry.kind === 'command' && entry.command.name === 'handoff' && !entry.agreed) throw new Error(t('composer.handoffNotAgreed'));
           if (entry.unasked) throw new Error(t('composer.unaskedMessage'));
           if (entry.kind === 'command') await dispatch.current.pick(entry.command, entry.args, true);
-          else await dispatch.current.send(entry.text, entry);
+          else return dispatch.current.send(entry.text, entry);
         });
       } catch (e) { if (!abort.signal.aborted || queueEntries(key)[0]?.id === head.id) fail(e); }
       finally { checking = false; }

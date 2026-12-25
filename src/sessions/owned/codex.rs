@@ -26,7 +26,7 @@ use crate::models::ProviderKind;
 use crate::sessions::{StartFailed, enriched_path, run_tracker};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -47,6 +47,7 @@ const STOP_WAIT: Duration = Duration::from_secs(5);
 pub struct Choice {
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Empty: standard speed was chosen. `None`: nothing was, the thread's stays.
     pub service_tier: Option<String>,
     /// `approvalPolicy`: `untrusted` / `on-request` / `never`.
     pub approval: Option<String>,
@@ -74,7 +75,9 @@ fn choice_differs(new: &Choice, applied: &Choice) -> bool {
     let differs = |n: &Option<String>, a: &Option<String>| n.is_some() && n != a;
     differs(&new.model, &applied.model)
         || differs(&new.effort, &applied.effort)
-        || differs(&new.service_tier, &applied.service_tier)
+        // Standard is what a thread without a speed runs with.
+        || new.service_tier.is_some()
+            && new.service_tier.as_deref().unwrap_or("") != applied.service_tier.as_deref().unwrap_or("")
         || differs(&new.approval, &applied.approval)
         || differs(&new.reviewer, &applied.reviewer)
         || differs(&new.sandbox, &applied.sandbox)
@@ -93,6 +96,9 @@ fn merge_choice(applied: &mut Choice, new: &Choice) {
         if n.is_some() {
             a.clone_from(n);
         }
+    }
+    if applied.service_tier.as_deref() == Some("") {
+        applied.service_tier = None;
     }
 }
 
@@ -330,6 +336,9 @@ struct Thread {
     goal_active: bool,
     /// Model / effort / tier the thread's turns run with, as far as we set them.
     applied: Choice,
+    /// The workspace-write policy Codex said the thread opened with: the mode plus what
+    /// the user's config adds (network, extra folders, the temporary folders).
+    workspace: Option<Value>,
     /// Messages whose choice differs from the running turn's: started in order once
     /// it ends.
     queued: VecDeque<Queued>,
@@ -349,7 +358,27 @@ impl Thread {
             compacting: false,
             goal_active: false,
             applied: Choice::default(),
+            workspace: None,
             queued: VecDeque::new(),
+        }
+    }
+
+    /// Leaves out of a `turn/start` what the thread already runs with and Codex would
+    /// take for a change, and completes the workspace-write policy.
+    fn trim_params(&self, choice: &Choice, params: &mut Value) {
+        let Some(p) = params.as_object_mut() else {
+            return;
+        };
+        if choice.service_tier.as_deref() == Some("") && self.applied.service_tier.is_none() {
+            p.remove("serviceTier");
+        }
+        if choice.sandbox.as_deref() == Some(WORKSPACE_WRITE) {
+            // A bare policy is narrower than the mode with the user's config.
+            if self.applied.sandbox == choice.sandbox {
+                p.remove("sandboxPolicy");
+            } else if let Some(own) = &self.workspace {
+                p.insert("sandboxPolicy".into(), own.clone());
+            }
         }
     }
 
@@ -946,7 +975,8 @@ fn turn_params(thread: &str, prompt: &str, choice: &Choice) -> Value {
         p["effort"] = json!(e);
     }
     if let Some(t) = &choice.service_tier {
-        p["serviceTier"] = json!(t);
+        // `null` clears the speed of the turns before.
+        p["serviceTier"] = if t.is_empty() { Value::Null } else { json!(t) };
     }
     // Codex keeps these for the turns after this one too.
     if let Some(a) = &choice.approval {
@@ -961,11 +991,13 @@ fn turn_params(thread: &str, prompt: &str, choice: &Choice) -> Value {
     p
 }
 
+const WORKSPACE_WRITE: &str = "workspace-write";
+
 /// `turn/start`'s `sandboxPolicy` for a sandbox mode (`thread/*` take the mode name).
 fn sandbox_policy(mode: &str) -> Option<Value> {
     Some(match mode {
         "read-only" => json!({ "type": "readOnly" }),
-        "workspace-write" => json!({ "type": "workspaceWrite" }),
+        WORKSPACE_WRITE => json!({ "type": "workspaceWrite" }),
         "danger-full-access" => json!({ "type": "dangerFullAccess" }),
         _ => return None,
     })
@@ -1998,8 +2030,8 @@ pub async fn goal(
         )
     {
         let picks = crate::sessions::perm::get(CODEX, thread);
-        let dir = resume(thread, cwd, &queued_choice(&Choice::default(), &picks)).await?;
-        hold_with_cwd(thread, dir.as_deref().or(cwd));
+        let opened = resume(thread, cwd, &queued_choice(&Choice::default(), &picks)).await?;
+        hold_opened(thread, &opened, cwd);
     }
     request_goal(thread, command).await.map_err(String::from)
 }
@@ -2249,6 +2281,18 @@ fn hold_with_cwd(thread: &str, cwd: Option<&Path>) {
     registry::touch(CODEX_SERVER);
 }
 
+/// Hold a thread just opened, as Codex's answer describes it. Only what the answer says
+/// counts: a thread the server still had open may keep another policy than was asked for.
+fn hold_opened(thread: &str, opened: &Value, cwd: Option<&Path>) {
+    hold_with_cwd(thread, str_at(opened, "/thread/cwd").map(Path::new).or(cwd));
+    if str_at(opened, "/sandbox/type") == Some("workspaceWrite")
+        && let Some(t) = state().threads.get_mut(thread)
+    {
+        t.workspace = opened.get("sandbox").cloned();
+        t.applied.sandbox = Some(WORKSPACE_WRITE.into());
+    }
+}
+
 #[cfg(test)]
 fn hold(thread: &str) {
     hold_with_cwd(thread, None);
@@ -2259,11 +2303,7 @@ fn holds(thread: &str) -> bool {
 }
 
 /// `thread/resume`, unarchiving first when Codex says the thread is archived.
-async fn resume(
-    thread: &str,
-    cwd: Option<&Path>,
-    choice: &Choice,
-) -> Result<Option<PathBuf>, String> {
+async fn resume(thread: &str, cwd: Option<&Path>, choice: &Choice) -> Result<Value, String> {
     let params = open_params(Some(thread), cwd, choice);
     let opened = match request("thread/resume", params.clone(), None, OPEN_TIMEOUT).await {
         Err(CallError::Rpc(e)) if e.contains("is archived") => {
@@ -2279,7 +2319,7 @@ async fn resume(
         other => other?,
     };
     match str_at(&opened, "/thread/id") {
-        Some(id) if id == thread => Ok(str_at(&opened, "/thread/cwd").map(PathBuf::from)),
+        Some(id) if id == thread => Ok(opened),
         Some(id) => Err(format!("codex app-server resumed {id} instead of {thread}")),
         None => Err("codex app-server did not name the thread it opened".into()),
     }
@@ -2440,13 +2480,11 @@ async fn start_turn(
         ))
     } else {
         clear_error(CODEX, thread);
-        request(
-            "turn/start",
-            turn_params(thread, prompt, choice),
-            Some(thread),
-            REQUEST_TIMEOUT,
-        )
-        .await
+        let mut params = turn_params(thread, prompt, choice);
+        if let Some(t) = state().threads.get(thread) {
+            t.trim_params(choice, &mut params);
+        }
+        request("turn/start", params, Some(thread), REQUEST_TIMEOUT).await
     };
     if matches!(r, Ok(_) | Err(CallError::Timeout(_)))
         && let Some(t) = state().threads.get_mut(thread)
@@ -2524,7 +2562,7 @@ pub async fn send(
 ) -> Result<String, StartFailed> {
     let _ops = OPS.read().await;
     ensure(bin).await?;
-    let mut actual_cwd = None;
+    let mut opened = None;
     let target = if fork {
         let r = request(
             "thread/fork",
@@ -2534,20 +2572,24 @@ pub async fn send(
         )
         .await
         .map_err(not_sent)?;
-        actual_cwd = str_at(&r, "/thread/cwd").map(PathBuf::from);
-        str_at(&r, "/thread/id")
+        let id = str_at(&r, "/thread/id")
             .ok_or("codex app-server did not name the fork")?
-            .to_owned()
+            .to_owned();
+        opened = Some(r);
+        id
     } else {
         if !holds(thread) {
-            actual_cwd = resume(thread, cwd, choice).await?;
+            opened = Some(resume(thread, cwd, choice).await?);
         }
         thread.to_owned()
     };
     if fork && target == thread {
         return Err("Codex did not return a new thread for the fork".into());
     }
-    hold_with_cwd(&target, actual_cwd.as_deref().or(cwd));
+    match &opened {
+        Some(opened) => hold_opened(&target, opened, cwd),
+        None => hold_with_cwd(&target, cwd),
+    }
     // Resuming took a while: the schedule may have been deleted.
     crate::sessions::check_wanted()?;
     try_turn(&target, prompt, choice).await?;
@@ -2577,7 +2619,7 @@ pub async fn send_fork_at(
     if target == thread {
         return Err("Codex did not return a new thread for the fork".into());
     }
-    hold_with_cwd(&target, str_at(&r, "/thread/cwd").map(Path::new).or(cwd));
+    hold_opened(&target, &r, cwd);
     try_turn(&target, prompt, choice).await?;
     Ok(target)
 }
@@ -2616,7 +2658,7 @@ pub(crate) async fn start_bound(
         .to_owned();
     crate::sessions::perm::initialize(CODEX, &id, picks).await?;
     bind(&id)?;
-    hold_with_cwd(&id, Some(cwd));
+    hold_opened(&id, &r, Some(cwd));
     // Opening the thread took a while: the schedule may have been deleted.
     crate::sessions::check_wanted()?;
     if let Some(command) = crate::sessions::GoalCommand::for_new_session(prompt)? {

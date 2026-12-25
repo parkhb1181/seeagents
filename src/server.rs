@@ -903,10 +903,8 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                 let news_snap = st.news.read().await.clone();
                 let lang = crate::desktop::language();
                 let dash = advisor::build_dashboard(&persisted, news_snap, lang.code());
-                let notify = crate::notifier::switched_on(
-                    persisted.notifications.clone(),
-                    &current.notifications,
-                );
+                let notify =
+                    crate::notifier::switched_on(persisted.notifications.clone(), &current);
                 st.notifier.evaluate(&dash, &notify, lang).await;
             }
         }));
@@ -3392,18 +3390,27 @@ async fn attachments_missing(state: &AppState, prompt: &str) -> Option<serde_jso
 async fn send_tracked_prompt(
     state: &AppState,
     req: sessions::SendSessionPromptReq,
-) -> std::result::Result<sessions::SendSessionPromptResp, String> {
+) -> std::result::Result<sessions::SendSessionPromptResp, sessions::StartFailed> {
     let provider = req.provider;
     let session = req.session_id.clone();
     if owned::owns(provider, &session) {
         state.checkpoints.track(provider, &session);
     }
-    let response = sessions::send_prompt_to_session(req).await?;
+    let response = sessions::try_send_prompt(req).await?;
     let target = response.session_id.as_deref().unwrap_or(&session);
     if response.auto_sent && owned::owns(provider, target) {
         state.checkpoints.track(provider, target);
     }
     Ok(response)
+}
+
+/// `sent: false`: refused before the agent got it, so it may be sent again.
+fn send_failure(e: sessions::StartFailed) -> serde_json::Value {
+    let mut body = serde_json::json!({ "error": e.message });
+    if !e.uncertain {
+        body["sent"] = false.into();
+    }
+    body
 }
 
 async fn post_send_session_prompt(
@@ -3420,7 +3427,7 @@ async fn post_send_session_prompt(
         }
         return match send_tracked_prompt(&state, prompt).await {
             Ok(resp) => Json(resp).into_response(),
-            Err(e) => error(StatusCode::BAD_REQUEST, &e),
+            Err(e) => json(StatusCode::BAD_REQUEST, send_failure(e)),
         };
     };
     if !sessions::is_session_id(&prompt.session_id) || prompt.prompt.trim().is_empty() {
@@ -3456,19 +3463,35 @@ async fn post_send_session_prompt(
                 body,
             );
         }
-        Err(_) => return error(StatusCode::CONFLICT, "could not reserve message receipt"),
+        Err(e) => {
+            let mut body = serde_json::json!({ "error": "could not reserve message receipt" });
+            // The id of another request says nothing about what became of that one.
+            if e != crate::chat_recovery::OTHER_REQUEST {
+                body["sent"] = false.into();
+            }
+            return json(StatusCode::CONFLICT, body);
+        }
         Ok(Claim::New) => {}
     }
     // A disconnected WebView must not cancel recording the provider's receipt.
     let task = tokio::spawn(async move {
         // Only now: the files of a message that did go out may be gone since.
         let sent = match attachments_missing(&state, &prompt.prompt).await {
-            Some(body) => Err(body),
-            None => send_tracked_prompt(&state, prompt)
-                .await
-                .map_err(|e| serde_json::json!({ "error": e })),
+            Some(body) => Err((body, false)),
+            None => send_tracked_prompt(&state, prompt).await.map_err(|e| {
+                let uncertain = e.uncertain;
+                (send_failure(e), uncertain)
+            }),
         };
         let (code, body, target) = match sent {
+            // Certainly not handed over: nothing to confirm, and the id may be used again.
+            Err((body, false)) => {
+                let released = tokio::task::spawn_blocking(move || journal.release(id)).await;
+                if !matches!(released, Ok(Ok(()))) {
+                    tracing::warn!("could not release the receipt of a refused message");
+                }
+                return Some((StatusCode::BAD_REQUEST, body));
+            }
             Ok(r) => {
                 let target = r
                     .session_id
@@ -3477,7 +3500,7 @@ async fn post_send_session_prompt(
                     .unwrap_or(session);
                 (StatusCode::OK, serde_json::json!(r), target)
             }
-            Err(body) => (StatusCode::BAD_REQUEST, body, session),
+            Err((body, _)) => (StatusCode::BAD_REQUEST, body, session),
         };
         let saved = tokio::task::spawn_blocking(move || {
             journal
@@ -5333,6 +5356,54 @@ mod tests {
                 assert_eq!(json_of(answer).await, refused, "{route} {receipt:?}");
             }
         }
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_refused_message_says_it_was_not_sent_and_may_be_sent_again() {
+        let (server, dir) = start("send-refused").await;
+        let secret = security::load_or_create_recovery_secret(&dir).unwrap();
+        let journal = crate::chat_recovery::Journal::new(&dir, &secret);
+        let session = uuid::Uuid::new_v4().to_string();
+        let receipt = uuid::Uuid::new_v4();
+        // `auto_send: false` is refused before a CLI is looked for.
+        for with_receipt in [false, true, true] {
+            let mut body = json!({ "provider": "claude", "session_id": session,
+                "prompt": "hi", "auto_send": false });
+            if with_receipt {
+                body["receipt"] = json!({ "id": receipt, "at": 1 });
+            }
+            let answer = authed(&server)
+                .post(format!("{}/api/sessions/send", server.url()))
+                .header("X-SeeAgents", "1")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), 400);
+            assert_eq!(
+                json_of(answer).await,
+                json!({ "error": "Automatic submission is disabled for this request.", "sent": false })
+            );
+            // Nothing to ask the user about after a restart.
+            assert!(
+                journal
+                    .pending(&format!("claude:{session}"))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Not kept as the answer to this id: the message may go out with it now.
+        let again: sessions::SendSessionPromptReq = serde_json::from_value(
+            json!({ "provider": "claude", "session_id": session, "prompt": "hi", "join": true }),
+        )
+        .unwrap();
+        let receipt = serde_json::from_value(json!({ "id": receipt, "at": 1 })).unwrap();
+        assert!(matches!(
+            journal.claim(&receipt, &format!("claude:{session}"), &again),
+            Ok(crate::chat_recovery::Claim::New)
+        ));
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

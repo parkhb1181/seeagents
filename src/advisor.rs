@@ -406,6 +406,7 @@ pub fn build_dashboard(
 ) -> DashboardResponse {
     let text = Text::new(lang);
     let now = Utc::now();
+    let settings = crate::settings::from_stored(&store.settings);
     let mut public_accounts = Vec::new();
     let mut recommendations = Vec::new();
     let mut timeline: Vec<TimelineEvent> = Vec::new();
@@ -452,7 +453,10 @@ pub fn build_dashboard(
             .collect();
         banked.sort_by_key(|b| b.expires_at);
 
-        let eligible = quota_eligible(acc, now);
+        // Accounts of a provider that is off in Settings are listed, but count nowhere.
+        let provider_enabled = settings.provider_enabled(acc.provider);
+        let counted = acc.enabled && provider_enabled;
+        let eligible = provider_enabled && quota_eligible(acc, now);
         let earliest_banked_hours = banked
             .iter()
             .filter_map(|b| b.expires_at)
@@ -460,9 +464,7 @@ pub fn build_dashboard(
             .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
         for b in &banked {
-            if acc.enabled
-                && let Some(exp) = b.expires_at
-            {
+            if counted && let Some(exp) = b.expires_at {
                 let hrs = (exp - now).num_minutes() as f64 / 60.0;
                 if hrs <= 72.0 {
                     expiring_banked_resets_72h += 1;
@@ -475,7 +477,7 @@ pub fn build_dashboard(
 
         let (next_renewal_iso, renewal_days_left) =
             compute_next_renewal(&acc.billing, now.with_timezone(&Local).date_naive());
-        if acc.enabled
+        if counted
             && let Some(days) = renewal_days_left
             && days <= 7
         {
@@ -491,7 +493,7 @@ pub fn build_dashboard(
 
         let token_est = build_token_estimate(acc, weekly_win, &banked, now);
 
-        if acc.enabled {
+        if counted {
             total_banked_resets += banked.len();
             if let Some(cost) = acc.billing.monthly_cost {
                 match acc.billing.currency.as_deref().unwrap_or("USD") {
@@ -544,7 +546,7 @@ pub fn build_dashboard(
                 && !has_usable_quota
                 && acc.windows.iter().any(|w| remaining(w).is_none()));
 
-        if !acc.enabled {
+        if !counted {
             reasons.push(text.disabled());
         } else if !eligible {
             reasons.push(text.quota_unknown());
@@ -814,8 +816,8 @@ pub fn build_dashboard(
             acc.task_tags.clone()
         };
 
-        // Collect 14-day timeline events for enabled accounts
-        if acc.enabled {
+        // Collect 14-day timeline events for the accounts that count
+        if counted {
             let weekly_val_usd = token_est.effective_monthly_usd / 4.33;
             for b in &banked {
                 if let Some(exp) = b.expires_at {
@@ -949,6 +951,7 @@ pub fn build_dashboard(
                 .map(crate::board::redact::redact_always),
             has_credentials: acc.credentials.is_some(),
             enabled: acc.enabled,
+            provider_enabled,
             quota_eligible: eligible,
             needs_reconnect: acc.needs_reconnect,
             burn_score: (score * 10.0).round() / 10.0,
@@ -1003,7 +1006,10 @@ pub fn build_dashboard(
     DashboardResponse {
         generated_at: now,
         summary: DashboardSummary {
-            total_accounts: public_accounts.len(),
+            total_accounts: public_accounts
+                .iter()
+                .filter(|a| a.provider_enabled)
+                .count(),
             total_banked_resets,
             expiring_banked_resets_72h,
             expiring_banked_resets_7d,
@@ -1119,6 +1125,82 @@ mod tests {
         let cook = crate::mcp::quota_json(&d, None, false);
         assert_eq!(cook["accounts"].as_array().unwrap().len(), 1);
         assert_eq!(cook["accounts"][0]["id"], "live");
+    }
+
+    #[test]
+    fn accounts_of_a_provider_that_is_off_count_nowhere_but_stay_listed() {
+        let mut off = account("off", 95., 4, &[1]);
+        off.provider = ProviderKind::Codex;
+        off.billing.monthly_cost = Some(200.0);
+        off.billing.auto_renew = true;
+        off.billing.next_renewal_date = Some(
+            (Local::now().date_naive() + Duration::days(2))
+                .format("%Y-%m-%d")
+                .to_string(),
+        );
+        let mut store = PersistedStore {
+            accounts: vec![account("on", 21., 96, &[]), off],
+            ..Default::default()
+        };
+        let all = build_dashboard(&store, NewsSnapshot::default(), "en");
+        assert_eq!(all.recommendations[0].account_id, "off");
+
+        store.settings = serde_json::json!({"providers": {"codex": false}});
+        let d = build_dashboard(&store, NewsSnapshot::default(), "en");
+        assert_eq!(d.accounts.len(), 2, "still there to be seen and deleted");
+        assert_eq!(d.recommendations.len(), 1);
+        assert_eq!(d.recommendations[0].account_id, "on");
+        assert!(
+            d.timeline
+                .iter()
+                .all(|e| e.account_id.as_deref() == Some("on"))
+        );
+        let on_only = PersistedStore {
+            accounts: vec![store.accounts[0].clone()],
+            ..Default::default()
+        };
+        let alone = build_dashboard(&on_only, NewsSnapshot::default(), "en").summary;
+        assert_eq!(serde_json::json!(d.summary), serde_json::json!(alone));
+
+        // Both the text and the JSON of `cook`, `status` and the MCP tools.
+        let status = crate::mcp::format_full_status_text(&d, None, "en");
+        assert!(
+            status.contains("• on ") && !status.contains("• off "),
+            "{status}"
+        );
+        let json = crate::mcp::quota_json(&d, None, true);
+        assert_eq!(json["accounts"].as_array().unwrap().len(), 1);
+
+        // On again: everything is back.
+        store.settings = serde_json::json!({});
+        let back = build_dashboard(&store, NewsSnapshot::default(), "en");
+        assert_eq!(back.recommendations[0].account_id, "off");
+        assert_eq!(
+            back.summary.total_banked_resets,
+            all.summary.total_banked_resets
+        );
+    }
+
+    #[test]
+    fn a_failed_check_of_a_provider_that_is_off_is_not_reported() {
+        let mut off = account("off", 95., 4, &[]);
+        off.provider = ProviderKind::Codex;
+        off.last_error = Some("HTTP 401".into());
+        let store = PersistedStore {
+            accounts: vec![off],
+            settings: serde_json::json!({"providers": {"codex": false}}),
+            ..Default::default()
+        };
+        let d = build_dashboard(&store, NewsSnapshot::default(), "en");
+        let cook = crate::mcp::format_cook_order_text(&d, None, "en");
+        assert!(
+            !cook.contains("refresh error") && !cook.contains("checks failed"),
+            "{cook}"
+        );
+        assert!(
+            !cook.contains("No accounts connected") && cook.contains("Settings"),
+            "{cook}"
+        );
     }
 
     #[test]

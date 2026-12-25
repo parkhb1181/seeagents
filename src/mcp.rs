@@ -105,6 +105,11 @@ fn fmt_countdown(dt: DateTime<Utc>, lang: Lang) -> String {
     }
 }
 
+/// The accounts of the providers that are on in Settings.
+fn shown_accounts(dash: &DashboardResponse) -> impl Iterator<Item = &PublicAccount> {
+    dash.accounts.iter().filter(|a| a.provider_enabled)
+}
+
 pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang: &str) -> String {
     let lang = Lang::parse(lang);
     let tz_label = Local::now().format("%Z").to_string();
@@ -121,9 +126,7 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
     };
 
     let mut out = String::new();
-    let stale_count = dash
-        .accounts
-        .iter()
+    let stale_count = shown_accounts(dash)
         .filter(|a| a.enabled && a.last_error.is_some())
         .count();
     if stale_count > 0 {
@@ -142,19 +145,24 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
                 "接続済みのアカウントがありません。{0} でこの端末のログインを検出するか、アカウントを追加してください。",
                 "还没有已连接的账号。请打开 {0} 检测本机登录或添加账号。",
             ], &[&server::local_server_url()])
+        } else if shown_accounts(dash).next().is_none() {
+            lang.pick([
+                "연결된 계정의 서비스가 모두 설정에서 꺼져 있습니다. 설정에서 서비스를 켜세요.",
+                "Every connected account belongs to a service that is turned off in Settings. Turn the service on there.",
+                "接続済みのアカウントのサービスは、すべて設定でオフになっています。設定でオンにしてください。",
+                "已连接账号所属的服务均已在设置中关闭。请在设置中开启。",
+            ])
+            .into()
         } else if stale_count > 0
             && task_clean.as_ref().is_none_or(|task| {
-                dash.accounts.iter().any(|a| {
+                shown_accounts(dash).any(|a| {
                     a.enabled && a.task_tags.iter().any(|tag| tag.eq_ignore_ascii_case(task))
                 })
             })
-            && dash
-                .accounts
-                .iter()
-                .all(|a| !a.enabled || !a.quota_eligible)
+            && shown_accounts(dash).all(|a| !a.enabled || !a.quota_eligible)
         {
             if stale_count == 1
-                && let Some(a) = dash.accounts.iter().find(|a| a.enabled)
+                && let Some(a) = shown_accounts(dash).find(|a| a.enabled)
             {
                 append_refresh_warning(&mut out, a, lang);
             }
@@ -322,7 +330,7 @@ pub fn format_full_status_text(dash: &DashboardResponse, task: Option<&str>, lan
         &[&tz_label],
     ));
 
-    for acc in &dash.accounts {
+    for acc in shown_accounts(dash) {
         let tok = acc
             .token_estimate
             .total_available_tokens
@@ -434,7 +442,7 @@ Use `seeagents` directly inside chat to tell the user which AI account (OpenAI C
 - `seeagents refresh [--lang ko|en|ja|zh-CN] [--json]` — Force-sync live provider quotas & feeds, then print the updated Cook Order.
 - `seeagents open` — Open the verified local dashboard.
 - `seeagents board [--all]` — Session counts.
-- `seeagents usage [--days N] [--json]` — Daily session usage.
+- `seeagents usage [--days N] [--json]` — Daily session usage of the last N days (1 to 120, default 30).
 - `seeagents update [--check]` — Check for or install updates.
 - `seeagents delegate --cd <folder> [--to auto|codex|claude|agy] TASK` — Request a second opinion.
 - `seeagents --mcp` — Run the stdio MCP server.
@@ -490,6 +498,7 @@ pub fn quota_json(dash: &DashboardResponse, task: Option<&str>, full: bool) -> s
         .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("all"));
     if full {
         let mut result = serde_json::json!(dash);
+        result["accounts"] = serde_json::json!(shown_accounts(dash).collect::<Vec<_>>());
         if let Some(task) = task {
             result["recommendations"] = serde_json::json!(
                 dash.recommendations

@@ -126,6 +126,49 @@ printf '%s\n' "$interrupt" > interrupt
 }
 
 #[tokio::test]
+async fn a_message_joins_only_a_turn_with_its_own_settings() {
+    let fake = FakeClaude::new(
+        r#"
+IFS= read -r first
+printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"running"}'
+while [ -d "$PWD" ] && [ ! -f go ]; do sleep 0.02; done
+printf '%s\n' '{"type":"result","is_error":false}'
+printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"idle"}'
+IFS= read -r finish
+"#,
+    );
+    let p = ProviderKind::Claude;
+    fake.start("first").await;
+    let joins = async |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        fits_turn(&fake.id, &args).await
+    };
+    let different: [&[&str]; 4] = [
+        &["--model=other"],
+        &["--effort", "high"],
+        &["--settings", r#"{"fastMode":true}"#],
+        // Claude takes this one only when it starts.
+        &["--permission-mode=bypassPermissions"],
+    ];
+    assert!(joins(&[]).await);
+    // Switched in place, or no setting of the turn at all.
+    assert!(joins(&["--permission-mode=plan", "--add-dir=/found/later"]).await);
+    for args in different {
+        assert!(!joins(args).await, "{args:?}");
+    }
+    fs::write(fake.dir.join("go"), "").unwrap();
+    wait_for("the turn to end", || !is_busy(p, &fake.id)).await;
+    for args in different {
+        assert!(
+            joins(args).await,
+            "{args:?}: the next turn starts with them"
+        );
+    }
+    fake.send("finish").await;
+    fake.wait_exit().await;
+}
+
+#[tokio::test]
 async fn an_interrupt_receipt_withdraws_what_it_left_queued() {
     let fake = FakeClaude::new(
         r#"

@@ -9,7 +9,7 @@ import { syncErrorText } from './QuotaDetails';
 import { SidebarFoot } from './SidebarFoot';
 import { Accounts } from '../screens/Accounts';
 import { Tray } from '../screens/Tray';
-import { displayAccounts, overallQuota, rankedAccounts, topRecommendation } from '../lib/format';
+import { allQuotaFailed, displayAccounts, overallQuota, rankedAccounts, topRecommendation } from '../lib/format';
 import * as poll from '../lib/poll';
 import type { BurnRecommendation, PublicAccount, UsageRow } from '../types';
 
@@ -112,6 +112,25 @@ it('uses the advisor decision for short outages and lists stale accounts last', 
   expect(rankedAccounts([stale, recent], recs)).toEqual([recent]);
   expect(displayAccounts([stale, recent], recs)).toEqual([recent, stale]);
   expect(topRecommendation([stale, recent], recs)).toBeUndefined();
+});
+
+it('leaves accounts of a provider that is off out everywhere but on the account screen', () => {
+  const off = { ...accounts[0], id: 'off', provider: 'claude', provider_name: 'Claude', label: 'Switched off', last_error: 'offline',
+    quota_eligible: false, provider_enabled: false } as PublicAccount;
+  const recs = [{ account_id: off.id, rank: 1 }] as BurnRecommendation[];
+  expect(displayAccounts([off, accounts[0]], recs)).toEqual([accounts[0]]);
+  expect(topRecommendation([off], recs)).toBeUndefined();
+  expect(allQuotaFailed([off])).toBe(false);
+  accounts.push(off);
+  try {
+    const html = (screen: Parameters<typeof renderToStaticMarkup>[0]) => renderToStaticMarkup(screen);
+    expect(html(createElement(Accounts, {}))).toContain('Switched off');
+    expect(html(createElement(UsageView))).not.toContain('Switched off');
+    expect(html(createElement(Tray))).not.toMatch(/Switched off|tray-acct[^>]*>Claude/);
+    expect(html(createElement(SidebarFoot, { compact: false, accountsOpen: false }))).not.toContain('Switched off');
+  } finally {
+    accounts.pop();
+  }
 });
 
 it('takes nothing from a limit that has reset since the last good reading', () => {

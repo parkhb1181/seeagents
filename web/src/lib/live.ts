@@ -390,7 +390,8 @@ export function createPendingOutbox(durable = false) {
           continue;
         }
         known.set(p.receipt, p.key);
-        added.push({ ...p, id: ++seq, state: 'unconfirmed', cursor: p.cursor ?? undefined });
+        // One that failed for certain stays so; its Retry went with the window.
+        added.push({ ...p, id: ++seq, ...(p.state === 'failed' ? { copy: true } : { state: 'unconfirmed' }), cursor: p.cursor ?? undefined });
       }
       if (added.length) commit([...current, ...added].sort((a, b) => a.at - b.at));
       else if (current.some((p, i) => p !== list[i])) commit(current);

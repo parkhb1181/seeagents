@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { ADDRESSES } from '../lib/links.test';
 import { liveTableTail } from '../lib/streamTable';
 import { Markdown } from './Markdown';
 
@@ -11,6 +12,19 @@ describe('markdown links', () => {
     expect(html).not.toContain('href="src/main.rs"');
     expect(html).not.toContain('href="#usage"');
     expect(html).toContain('title="src/main.rs"');
+  });
+
+  it.each(ADDRESSES)('leads to the same addresses as the buttons: %j', (text, ...urls) => {
+    const html = renderToStaticMarkup(<Markdown text={text} />);
+    const links = [...html.matchAll(/<a href="([^"]*)"/g)].map(m => new URL(m[1].replaceAll('&amp;', '&')).toString());
+    expect(links).toEqual(urls.map(url => new URL(url).toString()));
+  });
+
+  it('shows text as bold up to the mark behind its address', () => {
+    const html = (text: string) => renderToStaticMarkup(<Markdown text={text} />);
+    const link = '<a href="https://host.dev/12" target="_blank" rel="noreferrer noopener">https://host.dev/12</a>';
+    expect(html('새 **PR: https://host.dev/12**입니다')).toContain(`<p>새 <strong>PR: ${link}</strong>입니다</p>`);
+    expect(html('**PR `a` https://host.dev/12**입니다')).toMatch(/<p><strong>PR <code.*<\/a><\/strong>입니다<\/p>/);
   });
 
   it('ends an address in the text where the sentence goes on', () => {

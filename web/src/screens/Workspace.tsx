@@ -462,7 +462,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     },
     [expectArrival, openKeeping, openInWindow],
   );
-  // Not part of the pane: the saved layout keeps those. Gone once shown, or with its pane.
+  // Not part of the pane: the saved layout keeps those. Gone once shown, or when another pane is used.
   const [jump, setJump] = useState<MessageTarget | null>(null);
   const jumped = useCallback(() => setJump(null), []);
   const openFound = useCallback((ref: PaneRef, message?: string) => {
@@ -473,8 +473,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const jumpHead = jump && conversations.get(jump.session)?.head;
   const jumpPane = jumpHead ? sessionKey(jumpHead) : jump?.session;
   useEffect(() => {
-    if (jump && !layout.panes.some(p => paneKey(p) === jumpPane || paneKey(p) === jump.session)) setJump(null);
-  }, [jump, jumpPane, layout.panes]);
+    if (jump && focusedKey !== jumpPane && focusedKey !== jump.session) setJump(null);
+  }, [jump, jumpPane, focusedKey]);
   const approvalOrigin = useCallback((a: Approval): ApprovalOrigin | undefined => {
     const s = byKeyRef.current.get(`${a.provider}:${a.session_id}`);
     if (!s) return undefined;

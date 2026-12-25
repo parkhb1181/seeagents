@@ -10,6 +10,7 @@ import { ConversationHistory } from './ConversationHistory';
 import { withoutHandoff, type Conversation, type ConversationLink } from '../lib/conversations';
 import { api, ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
+import { isTextField } from '../lib/textField';
 import { drawerOpen, setDrawerOpen } from '../lib/terminals';
 import { TerminalDrawer } from './TerminalDrawer';
 import { ReturnRecap } from './ReturnRecap';
@@ -131,6 +132,7 @@ function PaneView({
     setReview(false);
     setChangesOnly(false);
     setRecapTarget(target);
+    onJumped?.();
   };
   // They cover the message or leave it out.
   useEffect(() => {
@@ -138,6 +140,19 @@ function PaneView({
     setReview(false);
     setChangesOnly(false);
   }, [jumpTo]);
+  // Opened while the message is looked for: it is not wanted any more.
+  useEffect(() => { if (review || changesOnly) onJumped?.(); }, [review, changesOnly]);
+  // Nor once something is written, here or elsewhere. A terminal takes its keys without an `input`.
+  useEffect(() => {
+    if (!jumpTo || !onJumped) return;
+    const onInput = () => onJumped();
+    const onKey = (e: KeyboardEvent) => {
+      if (isTextField(e.target) && !e.metaKey && !e.ctrlKey && !/^(Shift|Alt|CapsLock|Tab|Escape)$/.test(e.key)) onJumped();
+    };
+    window.addEventListener('input', onInput, true);
+    window.addEventListener('keydown', onKey, true);
+    return () => { window.removeEventListener('input', onInput, true); window.removeEventListener('keydown', onKey, true); };
+  }, [jumpTo, onJumped]);
   const jump = review || changesOnly ? null : jumpTo;
   const jumpHere = jump?.session === sessionKey(paneRef) ? jump.message : null;
   // Line notes outlive closing the review, a restart and a handoff, until they are sent.
@@ -283,7 +298,8 @@ function PaneView({
   const outbox = useMemo<Outbox>(
     () => ({
       discard,
-      add: (text, recordText, receiptId, fork) => {
+      add: (text, recordText, receiptId, fork, auto) => {
+        if (!auto) onJumped?.();
         setChangesOnly(false);
         setSendRevision(n => n + 1);
         return pendingOutbox.add(here, text, recordText, eventsRef.current, receiptId, fork);
@@ -300,15 +316,16 @@ function PaneView({
       interrupt: () => pendingOutbox.interrupt(here),
       failed: pendingOutbox.failed,
     }),
-    [here, state.refresh, discard],
+    [here, state.refresh, discard, onJumped],
   );
   const retry = useCallback((id: number) => {
+    onJumped?.();
     setChangesOnly(false);
     setSendRevision(n => n + 1);
     const p = pendingOutbox.get().find(p => p.id === id);
     if (p?.state === 'unconfirmed' || p?.copy) toComposer(p.recordText || p.text, 'append', p.fork && !p.resolved);
     else pendingOutbox.retry(id, eventsRef.current);
-  }, [toComposer]);
+  }, [toComposer, onJumped]);
   // The running turn's clock: the last user message, or when this client saw the turn start.
   const [runningSince, setRunningSince] = useState<number | null>(null);
   const seenStatus = useRef(session?.status);

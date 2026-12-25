@@ -42,18 +42,19 @@ function endAddresses() {
       // `[address](address)` and `<address>` take more room than the address.
       const { start, end } = node.position ?? {};
       if (start?.offset !== undefined && end?.offset !== undefined && end.offset - start.offset !== label.value.length) return;
-      const before = parent.children[index - 1];
+      // Marks still in the text are the ones the parser could not pair; the rest of a line only takes its place.
+      const before = parent.children.slice(0, index).map(n => n.type === 'text' ? n.value : n.type === 'break' ? '\n' : 'x').join('');
       const next = parent.children[index + 1];
       // The parser leaves marks at the end out (`/__tests__`); the same rule as for the buttons decides.
       const marks = next?.type === 'text' ? /^[*_~]+(?![^\s.,;:!?)])/.exec(next.value)?.[0] ?? '' : '';
-      const address = trimAddress(node.url + marks, before?.type === 'text' ? before.value : '').slice(scheme.length);
+      const address = trimAddress(node.url + marks, before).slice(scheme.length);
       if (next?.type === 'text' && address.length > label.value.length) {
         next.value = next.value.slice(address.length - label.value.length);
         label.value = address;
         node.url = scheme + address;
         return;
       }
-      let rest = label.value.slice(address.length);
+      const rest = label.value.slice(address.length);
       if (!rest) return;
       if (/^(?:https?:\/*)?$/i.test(address)) {
         parent.children.splice(index, 1, label);
@@ -62,12 +63,16 @@ function endAddresses() {
       label.value = address;
       node.url = scheme + address;
       // The closing `**` was taken for a part of the address, so the text was not bold.
-      const bold = rest.startsWith('**') && before?.type === 'text' && before.value.endsWith('**');
-      if (bold) {
-        before.value = before.value.slice(0, -2);
-        rest = rest.slice(2);
+      if (rest.startsWith('**')) for (let at = index - 1; at >= 0; at--) {
+        const opener = parent.children[at];
+        const [, head, inside] = opener.type === 'text' && /^(.*)\*\*(?!\s)(.*)$/s.exec(opener.value) || [];
+        if (head === undefined) continue;
+        const bold = [...inside ? [{ type: 'text' as const, value: inside }] : [], ...parent.children.slice(at + 1, index), node];
+        parent.children.splice(at, index - at + 1, { type: 'text', value: head },
+          { type: 'strong', children: bold as typeof node.children }, { type: 'text', value: rest.slice(2) });
+        return at + 3;
       }
-      parent.children.splice(index, 1, bold ? { type: 'strong', children: [node] } : node, { type: 'text', value: rest });
+      parent.children.splice(index, 1, node, { type: 'text', value: rest });
       return index + 2;
     });
   };

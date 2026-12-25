@@ -289,15 +289,21 @@ async fn claude_identity(bin: &Path, cwd: &Path) -> Option<String> {
     login
 }
 
-fn account_quota(accounts: &[AccountRecord], target: Target, identity: &str) -> Option<f64> {
-    // A separately connected copy of the same login can also have a fresh snapshot.
+/// `saved`: the account whose saved login the run would use (`provider_login`).
+fn account_quota(
+    accounts: &[AccountRecord],
+    target: Target,
+    identity: &str,
+    saved: Option<&str>,
+) -> Option<f64> {
+    // A separately connected copy of the same login can also have a fresh snapshot, one
+    // hidden from the lists included.
     let account = accounts
         .iter()
         .filter(|a| {
             a.provider == target.provider()
                 && crate::advisor::quota_eligible(a, chrono::Utc::now())
-                && !a.needs_reconnect
-                && crate::models::listed_login(a, accounts)
+                && !(a.needs_reconnect && saved == Some(a.id.as_str()))
         })
         .filter(|a| match target {
             Target::Claude => a
@@ -517,7 +523,11 @@ async fn choose_target(
             Target::Claude if has_quota => claude_identity(&bin, cwd).await,
             _ => None,
         };
-        let left = identity.and_then(|id| account_quota(&saved.accounts, target, &id));
+        let left = identity.and_then(|id| {
+            use crate::provider_login::{Run, saved_login_of};
+            let login = saved_login_of(Run::Delegation, target.provider());
+            account_quota(&saved.accounts, target, &id, login.as_deref())
+        });
         candidates.push((target, left));
     }
     if candidates.is_empty() {
@@ -1819,9 +1829,12 @@ mod tests {
                 "email":login, "enabled":true, "windows":[{"id":"five_hour", "label":"session", "window_seconds":18000, "remaining_percent":quota}]
             })).unwrap()
         };
+        let quota = |accounts: &[AccountRecord], target, id: &str| {
+            account_quota(accounts, target, id, None)
+        };
         let mut accounts = [account("local", 0.0), account("other", 98.0)];
-        assert_eq!(account_quota(&accounts, Target::Claude, "LOCAL"), Some(0.0));
-        assert_eq!(account_quota(&accounts, Target::Claude, "unmeasured"), None);
+        assert_eq!(quota(&accounts, Target::Claude, "LOCAL"), Some(0.0));
+        assert_eq!(quota(&accounts, Target::Claude, "unmeasured"), None);
 
         for a in &mut accounts {
             a.provider = ProviderKind::Codex;
@@ -1829,17 +1842,61 @@ mod tests {
                 serde_json::from_value(serde_json::json!({"external_account_id":"team"})).unwrap();
         }
         accounts[1].last_synced_at = Some(chrono::Utc::now());
-        assert_eq!(account_quota(&accounts, Target::Codex, "local"), Some(0.0));
-        assert_eq!(account_quota(&accounts, Target::Codex, "team"), None);
+        assert_eq!(quota(&accounts, Target::Codex, "local"), Some(0.0));
+        assert_eq!(quota(&accounts, Target::Codex, "team"), None);
         // Unknown, not refused: such a login comes after a measured one.
         accounts[1].last_error = Some("HTTP 401".into());
-        assert_eq!(account_quota(&accounts, Target::Codex, "other"), None);
+        assert_eq!(quota(&accounts, Target::Codex, "other"), None);
         accounts[1].last_error = Some("HTTP 429".into());
-        assert_eq!(account_quota(&accounts, Target::Codex, "other"), Some(98.));
-        // Read with another login: this one cannot start a session.
-        accounts[1].last_error = None;
-        accounts[1].needs_reconnect = true;
-        assert_eq!(account_quota(&accounts, Target::Codex, "other"), None);
+        assert_eq!(quota(&accounts, Target::Codex, "other"), Some(98.));
+    }
+
+    #[test]
+    fn a_refused_saved_login_counts_only_when_the_run_would_use_it() {
+        let account = |source: &str, left: f64| -> AccountRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": source, "provider": "claude", "source": source, "label": source,
+                "email": "me@example.org", "enabled": true, "needs_reconnect": source == "o_auth",
+                "windows": [{"id": "five_hour", "label": "Session", "window_seconds": 18000,
+                             "remaining_percent": left}]
+            }))
+            .unwrap()
+        };
+        // Claude is delegated to on the CLI's own login, with which this was read. A
+        // measured login is also what takes ANTHROPIC_API_KEY out of the environment.
+        let claude = |accounts: &[AccountRecord]| {
+            let saved = crate::provider_login::saved_login_of(
+                crate::provider_login::Run::Delegation,
+                ProviderKind::Claude,
+            );
+            assert_eq!(saved, None);
+            account_quota(accounts, Target::Claude, "me@example.org", saved.as_deref())
+        };
+        let mut oauth = account("o_auth", 90.0);
+        assert_eq!(claude(std::slice::from_ref(&oauth)), Some(90.0));
+
+        // Not even read with the CLI's login: that login's own row, hidden, still counts.
+        oauth.last_error = Some("Claude API HTTP 401 Unauthorized".into());
+        oauth.needs_reconnect = false;
+        let accounts = [oauth.clone(), account("local_auto", 70.0)];
+        assert!(!crate::models::listed_login(&accounts[1], &accounts));
+        assert_eq!(claude(&accounts), Some(70.0));
+
+        // Codex runs on the saved login only of the account chosen in Account limits.
+        oauth.last_error = None;
+        oauth.needs_reconnect = true;
+        oauth.provider = ProviderKind::Codex;
+        for (saved, left) in [
+            (None, Some(90.0)),
+            (Some("x"), Some(90.0)),
+            (Some("o_auth"), None),
+        ] {
+            let accounts = std::slice::from_ref(&oauth);
+            assert_eq!(
+                account_quota(accounts, Target::Codex, "o_auth", saved),
+                left
+            );
+        }
     }
 
     #[test]

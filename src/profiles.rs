@@ -229,6 +229,9 @@ pub struct ProfileView {
     pub login_command: Option<String>,
     pub logout_command: Option<String>,
     pub login_email: Option<String>,
+    /// A session on this profile would run on the account's saved login instead of the
+    /// profile's own (`provider_login::saved_login_of`).
+    pub uses_saved_login: bool,
 }
 fn state(dir: &Path, expected: Option<&str>) -> &'static str {
     if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
@@ -262,10 +265,14 @@ fn view(account: &AccountRecord, exists: bool) -> ProfileView {
         login_command: None,
         logout_command: None,
         login_email: None,
+        uses_saved_login: false,
     };
     if v.state == "unsupported" || !exists {
         return v;
     }
+    use crate::provider_login::{Run, saved_login_of};
+    v.uses_saved_login =
+        saved_login_of(Run::Session, account.provider).as_ref() == Some(&account.id);
     let dir = profile_dir(&account.id);
     v.state = state(&dir, account.email.as_deref());
     v.login_email = claude_login_email(&dir);

@@ -1,7 +1,7 @@
 import { AlertTriangle, Clock } from 'lucide-react';
 import { useT, type TFn } from '../i18n';
 import { accountName, fmtDate, fmtDuration, fmtPercent, fmtRelative, fmtTime, maskEmails, numberFormat, quotaLevel, secondsUntil, type Lang } from '../lib/format';
-import { percentLeft, accountHeadline, headlineWindow, isExhausted, windowLabel } from '../lib/quota';
+import { percentLeft, accountHeadline, currentWindows, headlineWindow, isExhausted, windowLabel } from '../lib/quota';
 import { useSettings } from '../state/app';
 import type { PublicAccount, WindowPace } from '../types';
 import { QuotaRing, useWindowNames } from './QuotaRing';
@@ -118,7 +118,7 @@ export function QuotaDetails({ account, clock, pacesOnly = false, compact = fals
   const { settings } = useSettings();
   const names = useWindowNames();
   const paces = new Map((account.window_paces ?? []).map((p) => [p.window_id, p]));
-  const windows = account.windows.filter((w) => !pacesOnly || paces.has(w.id));
+  const windows = currentWindows(account).filter((w) => !pacesOnly || paces.has(w.id));
   const headline = headlineWindow(windows);
   const matchedPaces = windows.flatMap(w => {
     const pace = paces.get(w.id);

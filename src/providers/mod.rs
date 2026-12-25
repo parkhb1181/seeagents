@@ -108,21 +108,21 @@ pub(crate) fn asleep_app(error: &str) -> Option<&str> {
     error.strip_prefix(ASLEEP)?.strip_suffix(" once.")
 }
 
-/// A Claude Code or Codex login whose own access token has expired.
-fn local_token_expired(a: &AccountRecord) -> bool {
-    let Some(creds) = a.credentials.as_ref().filter(|_| {
+/// When the access token of a Claude Code or Codex login expired, if it has.
+fn local_token_expired_at(a: &AccountRecord) -> Option<i64> {
+    let creds = a.credentials.as_ref().filter(|_| {
         a.source == AccountSource::LocalAuto && a.provider != ProviderKind::Antigravity
-    }) else {
-        return false;
-    };
+    })?;
     creds
         .expires_at
         .or_else(|| codex::decode_jwt_claims(creds.access_token.as_deref()?)?["exp"].as_i64())
-        .is_some_and(|at| at <= Utc::now().timestamp())
+        .filter(|at| *at <= Utc::now().timestamp())
 }
 
 /// Tell a sleeping local login from a refused one. What was known about the same token
 /// stays: it does not fall asleep after it was refused, nor does a busy service clear it.
+/// Any token is refused once it has expired, so only a refusal known to be older counts,
+/// and it keeps its time for the next check.
 fn settle_failure(before: &AccountRecord, account: &mut AccountRecord) {
     let Some(error) = &account.last_error else {
         return;
@@ -132,12 +132,20 @@ fn settle_failure(before: &AccountRecord, account: &mut AccountRecord) {
         .last_error
         .as_deref()
         .filter(|_| token(before) == token(account));
-    let refused = earlier.is_some_and(auth_failure);
-    if auth_failure(error) {
-        if !refused && local_token_expired(account) {
+    let rejected = earlier.is_some_and(auth_failure);
+    let auth = auth_failure(error);
+    let temporary = !auth && temporary_failure(error);
+    if let Some(expired) = local_token_expired_at(account)
+        && (auth || temporary && rejected)
+    {
+        let since = before.failed_sync_started_at;
+        if rejected && since.is_some_and(|at| at.timestamp() < expired) {
+            account.last_error.clone_from(&before.last_error);
+            account.failed_sync_started_at = since;
+        } else {
             account.last_error = Some(asleep_error(account.provider));
         }
-    } else if temporary_failure(error) && (refused || earlier.and_then(asleep_app).is_some()) {
+    } else if temporary && (rejected || earlier.and_then(asleep_app).is_some()) {
         account.last_error.clone_from(&before.last_error);
     }
 }

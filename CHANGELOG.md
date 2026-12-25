@@ -5,7 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
-- Codex and Claude can recover quota through a verified local login, and the account then shows that its own login needs reconnecting. Failed checks keep the last reading and its age. A refused login leaves Cook Order and quota totals at once, a temporary failure after 3 hours, and a local login whose app has not run for a while when its limit resets. Automatic delegation prefers an account with a current reading and a working login.
+- Codex and Claude can recover quota through a verified local login, and the account then shows that its own login needs reconnecting. Failed checks keep the last reading and its age, except for a limit that has reset since, which shows no data. A refused login leaves Cook Order and quota totals at once, a temporary failure after 3 hours, and a local login whose app has not run for a while when its limit resets. Automatic delegation prefers an account with a current reading. Automatic delegation and handoff pass over a login that needs reconnecting only when they would run on it.
 - Claude profiles now show when Credential store access prevents SeeAgents from checking a Keychain login.
 - Scripts can use `GET /api/search` with `refresh=false` to check an index update without requesting another one.
 - Review shows the commit ID alongside the branch. Scripts can send both values from the diff when committing.

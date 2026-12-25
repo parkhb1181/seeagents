@@ -160,15 +160,37 @@ async fn local_login_asleep() {
         a.last_synced_at = Some(now - chrono::Duration::hours(2));
         assert!(eligible(&a, now));
 
-        // Refused before its expiry: refused, and later still so.
+        // Refused before its expiry: refused, and still so however often it is checked.
         let mut a = account((now + day).timestamp());
         sync_account(&Client::new(), &mut a).await;
         assert!(!eligible(&a, now), "{provider:?} {:?}", a.last_error);
         let error = a.last_error.take();
+        let hour = chrono::Duration::hours(1);
         a = account(past);
-        a.last_error = error;
-        sync_account(&Client::new(), &mut a).await;
-        assert!(!eligible(&a, now), "{provider:?} {:?}", a.last_error);
+        a.last_error.clone_from(&error);
+        a.failed_sync_started_at = Some(now - day - hour);
+        for _ in 0..3 {
+            sync_account(&Client::new(), &mut a).await;
+            assert!(!eligible(&a, now), "{provider:?} {:?}", a.last_error);
+            // A wait after a 429 in between changes nothing.
+            note_result(&a.id, true, now);
+            sync_account(&Client::new(), &mut a).await;
+            assert!(!eligible(&a, now), "{provider:?} {:?}", a.last_error);
+            note_result(&a.id, false, now);
+        }
+
+        // An older version called an expired login refused, or did not say when.
+        for at in [None, Some(now - day + hour)] {
+            for busy in [false, true] {
+                a = account(past);
+                a.last_error.clone_from(&error);
+                a.failed_sync_started_at = at;
+                note_result(&a.id, busy, now);
+                sync_account(&Client::new(), &mut a).await;
+                note_result(&a.id, false, now);
+                assert_eq!(a.last_error, Some(asleep_error(provider)), "{at:?} {busy}");
+            }
+        }
     }
 }
 

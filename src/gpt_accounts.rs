@@ -99,6 +99,18 @@ pub(crate) fn delegation_account_id(accounts: &[AccountRecord]) -> Option<String
     delegation_account_id_in(&cli_root(), accounts)
 }
 
+/// `selected_account`, also in a standalone CLI, which has not initialized this module.
+pub(crate) fn chosen_account() -> Option<String> {
+    chosen_account_in(&cli_root())
+}
+
+fn chosen_account_in(root: &Path) -> Option<String> {
+    match selection_in(root).ok()?? {
+        Saved::Quota(target) => Some(target.account_id),
+        Saved::Profile(_) => None,
+    }
+}
+
 fn delegation_account_id_in(root: &Path, accounts: &[AccountRecord]) -> Option<String> {
     let saved = selection_in(root).ok()?;
     let dir = match &saved {
@@ -546,7 +558,10 @@ fn delegation_follows_the_selected_workspace_member() {
         pick(json!({"id":id,"login":login(&profile)})),
         accounts[0].id
     );
+    // Codex's own login in that profile, not the one saved for the account.
+    assert_eq!(chosen_account_in(root), None);
     for a in &accounts {
         assert_eq!(pick(json!({"account_id":a.id,"workspace":"team"})), a.id);
+        assert_eq!(chosen_account_in(root).as_ref(), Some(&a.id));
     }
 }

@@ -488,7 +488,7 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `POST /api/sessions/send` | `{ provider, session_id, prompt, resume_id?, cwd?, model?, effort?, fast?, route?, fork?, auto_send? }` | `{ ok, mode, target, auto_sent, hint, session_id? }` |
 | `POST /api/sessions/stop` | `{ provider, session_id }` | `{ ok, stopped }` |
 | `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission?, account?, receipt? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. `receipt` (a UUID; version 7, whose time also tells requests from before a damaged receipt file was replaced) makes a repeated request return the session it already started; `409 start_pending` while that is still starting (repeat the same request), `409 start_unconfirmed` when nobody can say whether it started. |
-| `GET /api/profiles` | — | Account profile views: `account_id, provider, state, dir, login_command, logout_command, login_email`. State is `unsupported\|none\|needs_login\|ready\|mismatch\|credential_vault_disabled`. |
+| `GET /api/profiles` | — | Account profile views: `account_id, provider, state, dir, login_command, logout_command, login_email, uses_saved_login`. State is `unsupported\|none\|needs_login\|ready\|mismatch\|credential_vault_disabled`. `uses_saved_login` is true when the account is the one chosen in Account limits: a session on this profile then runs on the account's saved login instead of the profile's own. |
 | `POST /api/profiles/{id}` | `{}` | Create a private CLI home, return its profile view and login command. The user signs in directly; no credential is copied. |
 | `POST /api/sessions/handoff` | `{ provider, session_id, account? }` | `{ ok, session_id, account_id, account_label, cwd }`. Claude only. Source must be stopped at a limit; uses the source's recorded folder and redacted recent conversation. Optional account restricts recommendation candidates. |
 | `GET /api/permission-modes` | — | `{ claude, codex, antigravity }`: each a list of axes `{ id, label, default, options: [{ id, label, description, level: safe\|caution\|danger }] }`. Claude: `mode` (manual, acceptEdits, plan, auto, dontAsk, bypassPermissions). Codex: `approval` (untrusted, on-request, auto-review, never) and `sandbox` (read-only, workspace-write, danger-full-access; `default` null = `config.toml`). Antigravity: `mode` (default, accept-edits, plan, auto, bypass = `--dangerously-skip-permissions`). |
@@ -623,6 +623,10 @@ A login found on this computer can also be asleep: the Claude Code or Codex acce
 expired while the app was not used, or the Antigravity app is not running. `last_error` is
 then `Local login asleep. Open or run <app> once.` and the last reading stays eligible until
 its weekly window resets (else the 5-hour or model window, or 3 hours without a reset time).
+Once the token has expired, an earlier rejection still counts only if it was recorded
+before the expiry.
+`windows` keeps the values as last read. While `last_error` is set, the app shows a window
+whose `resets_at` has passed as no data and leaves it out of rings and averages.
 Eligibility alone does not guarantee a recommendation.
 The full dashboard keeps excluded rows. Cook Order returns an empty recommendations
 list when no account qualifies.
@@ -637,9 +641,11 @@ for that account. The CLI owns its refresh token. Session logs are never a quota
 Claude checks the local token's Anthropic profile UUID against the OAuth account
 before reading usage, and looks in Keychain only while `credentialVault` is on.
 Neither fallback replaces the saved OAuth login. `needs_reconnect` is then true: the quota
-is current, but sessions cannot start on the saved login. Automatic delegation treats such
-an account's quota as unknown, and automatic handoff skips it. A successful read or token
-refresh with its own login, or a reconnect, clears the mark.
+is current, but a run on the saved login cannot start. Only the account chosen in Account
+limits runs on its saved login: automatic handoff skips it, and automatic delegation to
+Codex treats its quota as unknown. A session on another account's ready profile, and any
+delegation on the CLI's own login (always so for Claude), is not affected. A successful
+read or token refresh with its own login, or a reconnect, clears the mark.
 
 Overlapping refreshes and discovery keep the latest reading together with its timestamp.
 A failure that started before that reading cannot set `last_error`, and a later failure

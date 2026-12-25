@@ -1,5 +1,5 @@
 import type { BurnRecommendation, PublicAccount, QuotaWindow } from '../types';
-import { accountHeadline, isScopedWindow, poolKey } from './quota';
+import { accountHeadline, currentWindows, isScopedWindow, poolKey } from './quota';
 
 export type Lang = 'ko' | 'en' | 'ja' | 'zh-CN';
 
@@ -198,7 +198,7 @@ export function headlineWindow(windows: QuotaWindow[]): { win: QuotaWindow | nul
 export function overallQuota(accounts: PublicAccount[]): number | null {
   const values = accounts
     .filter(quotaEligible)
-    .map((a) => headlineWindow(a.windows).win?.remaining_percent)
+    .map((a) => headlineWindow(currentWindows(a)).win?.remaining_percent)
     .filter((v): v is number => typeof v === 'number');
   if (values.length === 0) return null;
   return Math.round(values.reduce((s, v) => s + v, 0) / values.length);

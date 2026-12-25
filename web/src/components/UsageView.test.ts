@@ -114,6 +114,49 @@ it('uses the advisor decision for short outages and lists stale accounts last', 
   expect(topRecommendation([stale, recent], recs)).toBeUndefined();
 });
 
+it('takes nothing from a limit that has reset since the last good reading', () => {
+  const account = accounts[0];
+  const { windows } = account;
+  const at = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
+  account.windows = [
+    { id: 'five_hour', label: 'Session (5h)', remaining_percent: 0, used_percent: 100, window_seconds: 18_000, resets_at: at(-16), extra_note: null },
+    { id: 'seven_day', label: 'Weekly (7d)', remaining_percent: 95, used_percent: 5, window_seconds: 604_800, resets_at: at(48), extra_note: null },
+  ];
+  account.last_error = 'Local login asleep. Open or run Codex once.';
+  account.quota_eligible = true;
+  const screens = () => [
+    createElement(Accounts, {}), createElement(UsageView), createElement(Tray),
+    createElement(SidebarFoot, { compact: false, accountsOpen: false }),
+  ].map(screen => renderToStaticMarkup(screen));
+  try {
+    expect(overallQuota([account])).toBe(95);
+    const [card, usage, tray, foot] = screens();
+    for (const html of [card, usage]) {
+      expect(html).toMatch(/class="quota-ring-pct"[^>]*>95%</);
+      expect(html).toContain('No data');
+    }
+    for (const html of [card, usage, tray, foot]) {
+      expect(html).toMatch(/95%/);
+      expect(html).not.toMatch(/\b0%( left)?</);
+    }
+    expect(renderToStaticMarkup(createElement(SidebarFoot, { compact: true, accountsOpen: false }))).toContain('lv-ok');
+    // A limit without a reset time, or one still running, stays as it was read.
+    account.windows[0].resets_at = null;
+    expect(overallQuota([account])).toBe(0);
+    account.windows[0].resets_at = at(1);
+    expect(overallQuota([account])).toBe(0);
+    // So does everything a successful check reported.
+    account.windows[0].resets_at = at(-1);
+    account.last_error = null;
+    expect(overallQuota([account])).toBe(0);
+    expect(screens()[0]).toMatch(/class="quota-ring-pct"[^>]*>0%</);
+  } finally {
+    account.windows = windows;
+    account.last_error = null;
+    delete (account as Partial<PublicAccount>).quota_eligible;
+  }
+});
+
 it('dates failed readings on the account card, in current quota, the tray and the sidebar', () => {
   const account = accounts[0];
   account.last_error = 'offline';

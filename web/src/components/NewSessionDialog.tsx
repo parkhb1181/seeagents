@@ -1,30 +1,38 @@
 import { InlineError, Button, IconButton } from './common';
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { api, ApiError } from '../api';
-import { forgetSetup, WorktreeSetup } from './Worktrees';
+import { forgetSetup, WorktreeSetup, worktreeErrors } from './Worktrees';
 import type { WorktreeCreated, WorktreeListing } from '../types';
 import { PermissionLoad, PermissionPicker, useDraftPermissions } from './PermissionModes';
 import { phoneMode } from '../lib/phone';
-import { useT, type TKey } from '../i18n';
+import { enterAction, handleMessageEnter } from '../lib/sendKey';
+import { useT } from '../i18n';
 import type { BoardProvider } from '../types';
-import { ArrowUp, CornerDownLeft, Settings2, X } from 'lucide-react';
+import { ArrowUp, CornerDownLeft, Paperclip, Settings2, X } from 'lucide-react';
 import { newTerminalRef } from '../lib/terminals';
-import { readDraft, saveDraft, watchDraft } from '../lib/composerDraft';
-import { clearNewSessionDraft, draftFolder, draftPicks } from '../lib/draftPane';
-import { savedValue, saveValue } from '../lib/recoveryStorage';
+import { readDraft, sameDraft, saveDraft, watchDraft, type DraftImage } from '../lib/composerDraft';
+import { clearNewSessionDraft, draftFolder, draftPicks, finishNewSessionDraft, rememberPhoneDraft, starts, type StartResult } from '../lib/draftPane';
+import { attachmentLines } from '../lib/attach';
+import { attachFiles, MAX_ATTACHMENTS, useFileDrop } from '../lib/attachFiles';
+import { errorText } from '../lib/apiError';
+import { DraftAttachments } from './MessageImages';
+import { isUnsaved, onRecoveryKey, savedValue, saveValue } from '../lib/recoveryStorage';
 import { startSession } from '../lib/startSession';
 import { useUnsaved } from '../lib/useUnsaved';
 import type { LayoutPane } from '../types';
 import type { PermPicks } from '../lib/perm';
 import type { ModelPick } from './ModelCard';
-import { AccountField, selectedAccount, useReadyAccounts } from './AccountProfile';
-import { errText } from './libraryFormat';
+import { AccountField, profileError, selectedAccount, useReadyAccounts } from './AccountProfile';
 import { agentNames, FolderField, ModelFields, ProviderField } from './SessionFields';
 import { useModelCatalog } from './useModelCatalog';
 import { startChoice } from './ModelCard';
 import { initialFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { useSessionMeta, useSettings } from '../state/app';
 import { sessionKey } from '../lib/status';
+
+// Browser Back can replace the form while its request is still in flight (see `starts`).
+// No form was open when these ended (Settings, say): the draft's next form takes the result.
+const settled = new Map<string, StartResult>();
 
 interface DraftOptions {
   configuring: boolean;
@@ -41,8 +49,10 @@ interface DraftOptions {
   created: WorktreeCreated | null;
 }
 
-export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, initialProvider, focused, onFocus, style, enabled = true }: {
+export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, onOpen, initialProvider, focused, onFocus, style, enabled = true }: {
   draftId: string;
+  /** Its place in the workspace layout, where sessions can be dropped on it. */
+  index?: number;
   folders: string[];
   /** The folder of the session in view when this draft was opened (first choice for a new draft). */
   initialCwd?: string | null;
@@ -58,7 +68,8 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   const models = useModelCatalog('mount');
   const { update: updateMeta } = useSessionMeta();
   const { settings } = useSettings();
-  const [saved] = useState(() => savedValue<DraftOptions>('options:' + draftId));
+  const [saved, setSaved] = useState(() => savedValue<DraftOptions>('options:' + draftId));
+  const edited = useRef<{ provider?: BoardProvider; choice?: Partial<ModelPick>; account?: string; picked?: PermPicks }>({});
   const providers = (['claude', 'codex', 'antigravity'] as const).filter(p => settings.providers[p]);
   const [initial] = useState(() => {
     const requested = saved?.provider ?? initialProvider;
@@ -66,28 +77,47 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   });
   const [provider, setProvider] = useState(initial.provider);
   const [choice, setChoice] = useState(saved?.provider === initial.provider ? saved.choice : initial.choice);
-  const [opened] = useState(() => initialCwd ?? draftFolder(draftId));
-  const [cwd, setCwd] = useState(() => initialFolder(saved?.cwd, opened, folders));
-  const autoFolder = useRef(!saved && !opened?.trim() && !folders.length);
+  const [fallback, setFallback] = useState(() => initialFolder(undefined, initialCwd ?? draftFolder(draftId), folders));
+  const [folder, setFolder] = useState<string>();
+  const cwd = folder ?? saved?.cwd ?? fallback;
   useEffect(() => {
-    if (autoFolder.current && folders[0]) { setCwd(folders[0]); autoFolder.current = false; }
-  }, [folders]);
-  const [prompt, setPrompt] = useState(() => readDraft(draftId)?.text ?? '');
-  // The saved draft was read only after this opened (see `onRecoveryKey`).
-  useEffect(() => watchDraft(draftId, () => setPrompt(readDraft(draftId)?.text ?? '')), [draftId]);
+    if (!fallback && folders[0]) setFallback(folders[0]);
+  }, [folders, fallback]);
+  const [restored] = useState(() => readDraft(draftId));
+  const [prompt, setPrompt] = useState(restored?.text ?? '');
+  // An upload ends whenever it does: it reads what is there then, not what was when it began.
+  const imageSlots = useRef<DraftImage[]>(restored?.images ?? []);
+  const latestPrompt = useRef(prompt);
+  latestPrompt.current = prompt;
+  const [images, showImages] = useState(imageSlots.current);
+  const setImages = (list: DraftImage[]) => { imageSlots.current = list; showImages(list); };
+  const uploading = images.some(image => !image.path);
+  const hasContent = Boolean(prompt.trim() || images.length);
   // Without its request id a start repeated after a restart could run twice.
   const [draftUnsaved, optionsUnsaved, startUnsaved] = [useUnsaved('draft:' + draftId), useUnsaved('options:' + draftId), useUnsaved('start:' + draftId)];
   const unsaved = draftUnsaved || optionsUnsaved || startUnsaved;
   const input = useRef<HTMLTextAreaElement>(null);
   const pane = useRef<HTMLElement>(null);
-  const [configuring, setConfiguring] = useState(saved?.configuring ?? true);
-  const [terminal, setTerminal] = useState(!phoneMode() && Boolean(saved?.terminal));
-  const [busy, setBusy] = useState(false);
+  const [showSettings, setConfiguring] = useState(saved?.configuring ?? true);
+  const configuring = showSettings || (phoneMode() && !folders.includes(cwd));
+  const [terminal, setTerminal] = useState(!phoneMode() && !hasContent && Boolean(saved?.terminal));
+  const [busy, setBusy] = useState(() => starts.has(draftId));
   const [error, setError] = useState<string | null>(null);
+  const [attachError, setAttachError] = useState('');
+  const open = useRef(true);
+  useEffect(() => { open.current = true; return () => { open.current = false; }; }, []);
+  const problem = (e: unknown) => {
+    const code = e instanceof Error ? e.message : String(e);
+    if (worktreeErrors[code]) return t(worktreeErrors[code]);
+    return code === 'credential_vault_disabled' ? profileError(t, code) : errorText(t, e);
+  };
   const [started, setStarted] = useState(false);
-  const [useWorktree, setUseWorktree] = useState(saved?.useWorktree ?? false);
-  const [branch, setBranch] = useState(saved?.branch ?? '');
-  const [base, setBase] = useState(saved?.base ?? '');
+  const [worktreeEdit, setUseWorktree] = useState<boolean>();
+  const [branchEdit, setBranch] = useState<string>();
+  const [baseEdit, setBase] = useState<string>();
+  const useWorktree = worktreeEdit ?? saved?.useWorktree ?? false;
+  const branch = branchEdit ?? saved?.branch ?? '';
+  const base = baseEdit ?? saved?.base ?? '';
   const [repo, setRepo] = useState<WorktreeListing | null>(null);
   const [baseError, setBaseError] = useState('');
   const [created, setCreated] = useState<WorktreeCreated | null>(saved?.created ?? null);
@@ -96,10 +126,10 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
     setRepo(null); setBaseError('');
     if (!useWorktree || !cwd || created) return;
     let live = true;
-    api.getWorktrees(cwd).then(r => { if (live) setRepo(r); }, e => { if (live) setBaseError(errText(e)); });
+    api.getWorktrees(cwd).then(r => { if (live) setRepo(r); }, e => { if (live) setBaseError(problem(e)); });
     return () => { live = false; };
   }, [cwd, useWorktree, created]);
-  const permission = useDraftPermissions(provider, true, draftPicks(saved, initial.provider));
+  const permission = useDraftPermissions(provider, true, draftPicks(saved, provider));
   // An empty override lets the execution server apply the account chosen in Account limits.
   const [pickedAccount, setAccount] = useState<string | null>(saved?.account ?? '');
   const readyList = useReadyAccounts(provider);
@@ -107,72 +137,167 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   const account = selectedAccount(readyAccounts, pickedAccount);
   // A branch name from the first words of the message until the user types one.
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
-  const startLock = useRef(false);
+  const reloadDraft = () => {
+    const draft = readDraft(draftId);
+    if (draft?.text.trim() || draft?.images.length) setTerminal(false);
+    setPrompt(draft?.text ?? '');
+    setImages([...draft?.images ?? [], ...imageSlots.current.filter(image => !image.path)]);
+  };
+  useEffect(() => watchDraft(draftId, () => {
+    if (!starts.has(draftId)) reloadDraft();
+  }), [draftId]);
+  const recoverOptions = () => {
+    // saveWaiting won't overwrite an older copy with the open form's defaults.
+    if (started || !isUnsaved('options:' + draftId)) return;
+    const late = savedValue<DraftOptions>('options:' + draftId);
+    if (!late) return;
+    // Show the recovered destination even if the previous window had collapsed the form.
+    setConfiguring(true);
+    setSaved(created ? { ...late, cwd, useWorktree, branch, base, created } : late);
+    const changed = edited.current;
+    if (!created && folder === undefined && worktreeEdit === undefined && late.created && !terminal) {
+      setCreated(late.created);
+      setSetupRunning(Boolean(late.created.setup_job && !late.created.setup_job.done));
+    }
+    // A model, account or permission belongs to the provider it was picked for.
+    if (!providers.includes(late.provider) || (changed.provider && changed.provider !== late.provider)) return;
+    setProvider(late.provider);
+    setChoice({ ...late.choice, ...changed.choice });
+    setAccount(changed.account ?? late.account ?? '');
+    const picks = draftPicks(late, late.provider);
+    permission.reset(late.provider, changed.picked ? { ...picks, picked: { ...picks?.picked, ...changed.picked } } : picks);
+  };
+  useEffect(() => onRecoveryKey(() => {
+    if (!starts.has(draftId)) recoverOptions();
+  }), [draftId, settings.providers, created, started, terminal, folder, worktreeEdit, cwd, useWorktree, branch, base]);
+  const emptyPhoneDraft = phoneMode() && !hasContent;
   useEffect(() => {
+    if (emptyPhoneDraft) { clearNewSessionDraft(draftId); return; }
+    if (phoneMode()) rememberPhoneDraft(draftId, provider);
     saveValue('options:' + draftId, { configuring, picked: permission.draft, permissions: permission.inherited, provider, choice, cwd, terminal, useWorktree, branch, base, account: pickedAccount, created });
-  }, [draftId, configuring, permission.draft, provider, choice, cwd, terminal, useWorktree, branch, base, pickedAccount, created]);
+  }, [draftId, saved, emptyPhoneDraft, configuring, permission.draft, provider, choice, cwd, terminal, useWorktree, branch, base, pickedAccount, created]);
   useEffect(() => {
     if (focused) (configuring ? pane.current : input.current)?.focus({ preventScroll: true });
   }, [focused, configuring]);
-  const canStart = enabled && !busy && (terminal ? Boolean(cwd.trim()) : providers.includes(provider)
-    && permission.ready && readyList !== undefined && (configuring || Boolean(prompt.trim())) && (!phoneMode() || folders.includes(cwd))
+  const canStart = enabled && !busy && !uploading && (terminal ? Boolean(cwd.trim()) : providers.includes(provider)
+    && permission.ready && readyList !== undefined && (configuring || hasContent) && (!phoneMode() || folders.includes(cwd))
     && !setupRunning && (!useWorktree || Boolean(created || repo)));
+  const finish = ({ open, started, error }: StartResult) => {
+    setBusy(false);
+    if (open) return onOpen(open);
+    if (started) return setStarted(true);
+    if (error) setError(error);
+    reloadDraft();
+    recoverOptions();
+  };
+  useLayoutEffect(() => {
+    const result = settled.get(draftId);
+    if (result) { settled.delete(draftId); finish(result); return; }
+    const pending = starts.get(draftId);
+    if (!pending) return;
+    pending.finish = finish;
+    return () => { if (pending.finish === finish) pending.finish = undefined; };
+  });
+  const addFiles = (files: File[], directory = false) => {
+    if (busy) return;
+    if (terminal) return setAttachError(t('composer.terminalFiles', { terminal: t('tabs.terminal') }));
+    setAttachError('');
+    attachFiles(files, { directory, onPhone: phoneMode(), current: () => imageSlots.current, t,
+      update: change => {
+        // Closed meanwhile: the draft may be discarded, sent or open elsewhere.
+        if (!open.current) return;
+        setImages(change(imageSlots.current));
+        saveDraft(draftId, latestPrompt.current, imageSlots.current);
+      },
+      fail: setAttachError });
+  };
+  const { over, handlers: dropHandlers } = useFileDrop(() => enabled && !busy && !started, addFiles);
+  const fileInput = useRef<HTMLInputElement>(null);
   const start = async () => {
-    if (startLock.current || !canStart) return;
-    startLock.current = true;
+    if (starts.has(draftId) || !canStart) return;
+    const pending = { finish };
+    starts.set(draftId, pending);
+    const result: StartResult = {};
     setBusy(true);
     setError(null);
-    try {
+    setAttachError('');
+    const run = async () => {
       if (terminal) {
         const term = newTerminalRef(cwd.trim());
         await api.folderTerminalTicket(term.id, term.cwd);
-        clearNewSessionDraft(draftId);
-        onOpen(term);
+        if (!finishNewSessionDraft(draftId, { text: '', images: [] })) result.open = term;
         return;
       }
-      let target = created?.path || cwd;
+      const draft = { text: prompt, images };
+      const unchanged = () => {
+        const current = readDraft(draftId);
+        return current ? sameDraft(current, draft) : !hasContent;
+      };
+      let target = created?.cwd || created?.path || cwd;
       if (useWorktree && !created) {
+        if (!unchanged()) return;
         const worktree = branch.trim() || suggested;
-        const result = await api.createWorktree(cwd, worktree, base || 'HEAD');
+        const result = await api.createWorktree(cwd, worktree, base || 'HEAD', !branch.trim());
         forgetSetup(result.path);
         setCreated(result);
         setSetupRunning(Boolean(result.setup_job && !result.setup_job.done));
         // Keep the dialog open for copy results, command approval and output.
-        target = result.path;
-        if (result.setup.run.length || result.copied.length || result.skipped.length || result.setup.error) {
+        target = result.cwd || result.path;
+        if (result.folder_missing || result.setup.run.length || result.copied.length || result.skipped.length || result.setup.error) {
           setConfiguring(true);
           return;
         }
       }
-      if (!prompt.trim()) {
+      if (!hasContent) {
         setConfiguring(false);
         return;
       }
+      // Another tab may have edited the draft while the worktree was being created.
+      if (!unchanged()) return;
       const chosen = startChoice(choice);
       const r = await startSession(draftId, {
-        provider, cwd: target || null, prompt,
+        provider, cwd: target || null, prompt: images.length ? `${prompt}\n\n${attachmentLines(images.map(i => i.path))}`.trim() : prompt,
         ...chosen,
         permission: permission.picks,
         ...(account ? { account } : {}),
       });
       // The chips and the next messages keep what the session was started with.
       if (r.session_id && chosen) updateMeta(sessionKey({ provider, id: r.session_id }), chosen);
-      clearNewSessionDraft(draftId);
-      if (r.session_id) {
-        onOpen({ provider, id: r.session_id });
-      } else setStarted(true);
-    } catch (e) { setError(e instanceof ApiError && e.status === 413 ? t('composer.tooLong') : errText(e)); }
-    finally { startLock.current = false; setBusy(false); }
+      if (finishNewSessionDraft(draftId, draft)) return;
+      if (r.session_id) result.open = { provider, id: r.session_id };
+      else result.started = true;
+    };
+    try {
+      // A waiting tab must compare again after the sender has cleaned up the draft.
+      if (navigator.locks) await navigator.locks.request('seeagents/start/' + draftId, run);
+      else await run();
+    } catch (e) { result.error = e instanceof ApiError && e.status === 413 ? t('composer.tooLong') : problem(e); }
+    finally {
+      starts.delete(draftId);
+      if (pending.finish) pending.finish(result); else settled.set(draftId, result);
+    }
   };
   return (
-    <section ref={pane} tabIndex={-1} className={`pane draft-pane${focused ? ' focused' : ''}`} style={style}
+    <section ref={pane} tabIndex={-1} data-pane={index} className={`pane draft-pane${focused ? ' focused' : ''}${over && !terminal ? ' file-over' : ''}`} style={style}
+      {...dropHandlers}
+      onPaste={e => {
+        const files = Array.from(e.clipboardData.files);
+        // A folder or branch name is pasted as text.
+        if (started || !files.length || (e.target as HTMLElement | undefined)?.tagName === 'INPUT') return;
+        e.preventDefault();
+        addFiles(files);
+      }}
       aria-label={t('library.newSession')} onKeyDown={e => {
-        if (e.defaultPrevented || e.key !== 'Enter' || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey
-          || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+        if (e.defaultPrevented || e.target === input.current || (e.key !== 'Enter' && e.key !== ' ')) return;
         const target = e.target;
         if (!(target instanceof HTMLElement) || !e.currentTarget.contains(target)) return;
         const button = target.closest('button');
-        if (button && button.tabIndex !== -1) return;
+        const startButton = button?.hasAttribute('data-start');
+        if (button && button.tabIndex !== -1 && !startButton) return;
+        // Native button activation would otherwise bypass the shortcut.
+        if (startButton && (e.key === 'Enter' || prompt.trim())) e.preventDefault();
+        const key = prompt.trim() ? settings.sendKey : 'enter';
+        if (enterAction(e.nativeEvent, key, { newSession: true }) !== 'send') return;
         if (target instanceof HTMLSelectElement && CSS.supports('selector(select:open)') && target.matches(':open')) return;
         e.preventDefault();
         if (!e.repeat) void start();
@@ -185,18 +310,28 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
       {!configuring && <div className="draft-space" />}
         {(configuring || created) && <fieldset aria-label={t('nav.settings')} className="draft-settings form-stack" hidden={!configuring} disabled={busy}>
           {!phoneMode() && !created && <label className="check-row">
-            <input type="checkbox" checked={terminal} disabled={Boolean(prompt.trim()) && !terminal}
-              onChange={e => setTerminal(e.target.checked)} />{t('tabs.terminal')}
+            <input type="checkbox" checked={terminal} disabled={hasContent}
+              onChange={e => { setTerminal(e.target.checked); setAttachError(''); }} />{t('tabs.terminal')}
           </label>}
-          {!created && <FolderField value={cwd} onChange={path => { autoFolder.current = false; setCwd(path); setBase(''); }}
+          {!created && <FolderField value={cwd} onChange={path => { setFolder(path); setBase(''); }}
             folders={folders} label={t('library.folder')} />}
           {!terminal && <>
-          <ProviderField options={providers} value={provider} onChange={(p) => { if (busy || p === provider) return; setProvider(p); setAccount(''); setChoice(newSessionDefaults(settings, p).choice); permission.reset(p); }} />
+          <ProviderField options={providers} value={provider} onChange={(p) => {
+            if (busy || p === provider) return;
+            edited.current = { provider: p };
+            setProvider(p); setAccount(''); setChoice(newSessionDefaults(settings, p).choice); permission.reset(p);
+          }} />
           {readyList === undefined && <p className="muted small">{t('common.loading')}</p>}
           {!phoneMode() && provider === 'claude' && readyList?.length === 0 && <p className="muted small">{t('profile.newSessionHint')}</p>}
-          {!phoneMode() && <AccountField ready={readyAccounts} value={account} onChange={setAccount} />}
+          {!phoneMode() && <AccountField ready={readyAccounts} value={account} onChange={id => {
+            edited.current.provider = provider; edited.current.account = id; setAccount(id);
+          }} />}
           <ModelFields models={models} provider={provider} {...choice}
-            onChange={change => setChoice(prev => ({ ...prev, ...change }))} />
+            onChange={change => {
+              edited.current.provider = provider;
+              edited.current.choice = { ...edited.current.choice, ...change };
+              setChoice(prev => ({ ...prev, ...change }));
+            }} />
           <div className="field">
             <span>{t('perm.title')}</span>
             {permission.axes ? (
@@ -206,7 +341,11 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
                   axes={permission.axes}
                   picks={permission.picks}
                   disabled={busy}
-                  onPick={permission.pick}
+                  onPick={(axis, option) => {
+                    edited.current.provider = provider;
+                    edited.current.picked = { ...edited.current.picked, [axis]: option };
+                    permission.pick(axis, option);
+                  }}
                 />
               </div>
             ) : <PermissionLoad failed={permission.failed} retry={permission.retry} />}
@@ -238,35 +377,49 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
           </>}
         </fieldset>}
       <div className="draft-composer">
-        {error && <InlineError>{t('common.failed', { msg: WT_ERR[error] ? t(WT_ERR[error]) : error })}</InlineError>}
+        {error && <InlineError>{t('common.failed', { msg: error })}</InlineError>}
+        {attachError && <InlineError>{attachError}</InlineError>}
         {unsaved && !terminal && <p className="inline-error small" role="status">{t('common.unsaved')}</p>}
+        {images.length > 0 && <DraftAttachments images={images} remove={id => {
+          if (busy) return;
+          const next = imageSlots.current.filter(i => i.id !== id);
+          setImages(next);
+          saveDraft(draftId, prompt, next);
+        }} />}
         {!terminal && <textarea ref={input} className="draft-input" rows={2} value={prompt} readOnly={busy}
           aria-label={t('library.firstMessage')} placeholder={t('library.firstMessagePlaceholder')}
-          onChange={e => { setPrompt(e.target.value); saveDraft(draftId, e.target.value, []); }}
+          onKeyDown={e => handleMessageEnter(e, settings.sendKey, start, { newSession: true })}
+          onChange={e => {
+            const text = e.target.value;
+            setPrompt(text);
+            saveDraft(draftId, phoneMode() && !text.trim() && !images.length ? '' : text, imageSlots.current);
+          }}
           />}
         <div className="draft-controls">
           {!configuring && <button type="button" className="draft-config-btn" aria-expanded={false}
             disabled={busy} onClick={() => setConfiguring(true)}>
             <Settings2 size={15} />{t('nav.settings')}
           </button>}
+          {!terminal && <>
+            <IconButton label={t('composer.attach')} disabled={busy || images.length >= MAX_ATTACHMENTS}
+              onClick={() => fileInput.current?.click()}><Paperclip size={16} aria-hidden="true" /></IconButton>
+            <input ref={fileInput} type="file" accept={phoneMode() ? 'image/*' : undefined} multiple hidden
+              onChange={e => {
+                if (e.target.files) addFiles(Array.from(e.target.files));
+                e.target.value = '';
+              }} />
+          </>}
           <span className="draft-choice">{terminal ? t('tabs.terminal') : choice.model || agentNames[provider]}</span>
-          {configuring || terminal ? <Button type="button" small variant="primary" disabled={!canStart} onClick={start}>
+          {busy && <span role="status">{t('tx.sending')}</span>}
+          {configuring || terminal ? <Button data-start type="button" small variant="primary" disabled={!canStart} onClick={start}>
             {t('library.saveAndStart')} <CornerDownLeft size={14} aria-hidden="true" />
           </Button> :
-            <IconButton className="icon-act" label={t('composer.send')} disabled={!canStart} onClick={start}><ArrowUp size={17} /></IconButton>}
+            <IconButton data-start className="icon-act" label={t('composer.send')} disabled={!canStart} onClick={start}><ArrowUp size={17} /></IconButton>}
         </div>
       </div></>}
     </section>
   );
 }
-
-const WT_ERR: Record<string, TKey> = {
-  bad_worktree_name: 'library.err.worktreeName',
-  worktree_exists: 'library.err.worktreeExists',
-  not_a_repo: 'library.err.notRepo',
-  start_unconfirmed: 'library.err.startUnconfirmed',
-  start_pending: 'library.err.startPending',
-};
 
 /** `fix the login page` → `seeagents/fix-the-login-page` (empty when nothing usable). */
 export function slugBranch(text: string): string {

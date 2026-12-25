@@ -53,11 +53,14 @@ export function folderOf(s: Pick<BoardSession, 'project' | 'cwd' | 'provider'>):
   return parts[parts.length - 1] ?? s.provider;
 }
 
+/** The form names are compared in when searching: a folder name on macOS can be decomposed Hangul. */
+export const searchable = (text?: string | null) => (text ?? '').toLowerCase().normalize('NFC');
+
 export function matchesQuery(s: BoardSession, query: string): boolean {
-  const q = query.trim().toLowerCase();
+  const q = searchable(query.trim());
   if (!q) return true;
   return [s.title, s.project, s.cwd, s.provider, s.model].some((v) =>
-    (v ?? '').toLowerCase().includes(q),
+    searchable(v).includes(q),
   );
 }
 
@@ -142,6 +145,11 @@ export function orderSubagents(subs: SubagentSummary[]): SubagentSummary[] {
   return out;
 }
 
+/** Whether the work screen lists a session: not an archived one, nor one of a folder that is hidden or archived. */
+export function isListed(s: BoardSession, settings: { sessionMeta?: Record<string, SessionMeta>; sidebarFolders?: Record<string, 'hidden' | 'archived' | null> }): boolean {
+  return !settings.sessionMeta?.[sessionKey(s)]?.archived && !settings.sidebarFolders?.[projectKey(s.cwd, folderOf(s))];
+}
+
 export interface ProjectGroup {
   /** `pinned`, or `project:<folder>`. */
   key: string;
@@ -178,7 +186,7 @@ export function groupByProject(
   const archived: BoardSession[] = [];
   const pinned: BoardSession[] = [];
   const stored = new Map<string, BoardSession[]>();
-  const needle = query.trim().toLowerCase();
+  const needle = searchable(query.trim());
   for (const s of sessions) {
     const m = meta[sessionKey(s)];
     const title = folderOf(s);
@@ -196,7 +204,7 @@ export function groupByProject(
       continue;
     }
     if (needle && ![m?.title?.trim() || s.title, s.project, s.cwd, s.provider, s.model]
-      .some(value => value?.toLowerCase().includes(needle))) continue;
+      .some(value => searchable(value).includes(needle))) continue;
     if (m?.pinned) {
       pinned.push(s);
       continue;
@@ -216,7 +224,7 @@ export function groupByProject(
   for (const [key, pinnedAt] of Object.entries(folderPins)) {
     if (pinnedAt == null || folders[key] || byFolder.has(key)) continue;
     const path = key.slice(key.indexOf(':') + 1);
-    if (needle && !path.toLowerCase().includes(needle)) continue;
+    if (needle && !searchable(path).includes(needle)) continue;
     byFolder.set(key, { key, title: folderName(path), sessions: [], runs: [], top: 'unknown', newest: 0 });
   }
   const urgent = (s: AgentStatus) => Number(s !== 'needs' && s !== 'failed');

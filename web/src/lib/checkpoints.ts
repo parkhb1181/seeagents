@@ -24,7 +24,7 @@ export interface RewindInput {
   cwd?: string | null;
   checkpoint?: number;
   expected_tree?: string;
-  conversation?: { offset: number; prompt: string; after?: boolean; model?: string; effort?: string };
+  conversation?: { offset: number; prompt: string; after?: boolean; model?: string; effort?: string; fast?: string };
 }
 export interface RewindResult {
   restored: { undo: number; written: number; removed: number; failed: string[] } | null;

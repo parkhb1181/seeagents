@@ -1,10 +1,13 @@
-import { Button } from './common';
+import { Trash2 } from 'lucide-react';
+import { Button, IconButton, InlineError } from './common';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
-import { APK_HOST, APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel } from '../lib/phone';
+import { APK_HOST, APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel, pushWanted } from '../lib/phone';
+import { errorText } from '../lib/apiError';
+import { phonePairingError } from '../lib/pairing';
 import { useBoard } from '../state/app';
 import { clearPhoneSnapshots } from '../lib/phoneCache';
-import { Mark, StateCard } from './ui';
+import { ConfirmDialog, Mark, StateCard } from './ui';
 import { CHANGED } from './Approvals';
 import { NOTICES } from './NoticesBar';
 
@@ -55,7 +58,7 @@ function PairScreen({
   replacing: ReturnType<typeof loadCreds>;
 }) {
   const { t } = useT();
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Error | null>(null);
   // Already paired: a link alone never switches this phone to another computer.
   const [confirmed, setConfirmed] = useState(replacing === null);
   const started = useRef(false);
@@ -68,7 +71,7 @@ function PairScreen({
         history.replaceState(null, '', '/');
         location.reload();
       },
-      (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
+      (e: unknown) => setError(e instanceof Error ? e : new Error(String(e))),
     );
   }, [offer, confirmed]);
   if (!confirmed) {
@@ -97,7 +100,7 @@ function PairScreen({
     <div className="phone-gate">
       <Mark size={48} />
       {error ? (
-        <StateCard tone="error" title={t('phoneApp.pairFailed')} body={t('phoneApp.pairFailedBody', { msg: error })} />
+        <StateCard tone="error" title={t('phoneApp.pairFailed')} body={phonePairingError(t, error)} />
       ) : (
         <StateCard title={t('phoneApp.pairing')} body={t('phoneApp.pairingBody')} />
       )}
@@ -118,18 +121,40 @@ function Unpaired() {
 export function HostSwitcher() {
   const { t } = useT();
   const { hosts, active } = readHosts();
-  const selected = loadCreds()?.desktop ?? active;
+  const creds = loadCreds();
+  const selected = creds?.desktop ?? active;
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const restart = () => {
+    history.replaceState(null, '', '/');
+    location.reload();
+  };
+  // Only here: the computer keeps the phone in its own list until it is removed there.
+  const forget = () => {
+    setBusy(true);
+    setError(null);
+    forgetCreds().then(restart, (e: unknown) => {
+      setBusy(false);
+      setError(errorText(t, e));
+    });
+  };
   return (
     <div className="phone-banner phone-hosts">
       <label htmlFor="phone-host">{t('phoneApp.host')}</label>
       <select id="phone-host" className="input" value={selected ?? ''} onChange={(e) => {
-        void switchHost(e.target.value).then(() => {
-          history.replaceState(null, '', '/');
-          location.reload();
-        });
+        void switchHost(e.target.value).then(restart);
       }}>
         {hosts.map((h) => <option key={h.desktop} value={h.desktop}>{hostLabel(h)}</option>)}
       </select>
+      {creds && <IconButton label={t('phoneApp.removeHost')} onClick={() => { setError(null); setAsking(true); }}>
+        <Trash2 size={16} aria-hidden="true" />
+      </IconButton>}
+      {creds && asking && <ConfirmDialog title={t('phoneApp.removeHostTitle', { name: hostLabel(creds) })} busy={busy}
+        confirmLabel={t('worktrees.remove')} onConfirm={forget} onClose={() => setAsking(false)}>
+        <p>{t('phoneApp.removeHostBody')}</p>
+        {error && <InlineError>{error}</InlineError>}
+      </ConfirmDialog>}
     </div>
   );
 }
@@ -160,7 +185,7 @@ function PhoneBridge() {
     if (creds) void workerHosts(readHosts().hosts);
     // Already allowed: register again on every start, so a new pairing or a subscription
     // the push service dropped does not leave the phone silently without pushes.
-    if (creds && creds.via !== 'lan' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    if (pushWanted()) {
       enablePush().then((ok) => !ok && setPush('off'), () => setPush('off'));
     }
   }, []);

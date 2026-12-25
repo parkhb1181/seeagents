@@ -84,10 +84,17 @@ pub fn watch(
     let id = id.to_owned();
     let watched = (provider_name.clone(), id.clone());
     let frame = move |seq: u64, mut snap: crate::sessions::owned::live::Snapshot| {
-        if crate::board::redact::is_enabled() {
+        let privacy = crate::settings::current().privacy;
+        if privacy.redact_secrets {
             crate::server::redact_live_text(&mut snap);
         }
         let mut data = json!({ "provider": provider_name, "id": id, "subscription": subscription, "seq": seq, "snap": snap });
+        if !privacy.redact_secrets
+            && !snap.message_complete
+            && ((snap.running && !snap.done) || snap.end_reason == Some("interrupted"))
+        {
+            data["partial"] = Value::Bool(true);
+        }
         cap_text(&mut data);
         data
     };
@@ -100,8 +107,9 @@ pub fn watch(
         });
     };
     // The RPC and event channel carry the same initial frame. Either can win.
-    let first = frame(1, rx.borrow_and_update().clone());
+    let mut first = frame(1, rx.borrow_and_update().clone());
     send(first.clone());
+    protect_frame(&mut first, crate::settings::current().privacy);
     let task = tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + TTL;
         let mut seq = 1;
@@ -121,6 +129,51 @@ pub fn watch(
         old.2.abort();
     }
     first
+}
+
+/// Recheck the serialized display fields, leaving session, tool and approval IDs intact.
+pub(crate) fn protect_frame(data: &mut Value, privacy: crate::settings::PrivacySettings) {
+    use crate::board::redact::phone_text;
+    let partial = data
+        .as_object_mut()
+        .and_then(|o| o.remove("partial"))
+        .is_some();
+    if !privacy.redact_secrets && !privacy.mask {
+        return;
+    }
+    let snap = &mut data["snap"];
+    if partial && let Value::String(text) = &mut snap["text"] {
+        crate::server::hold_partial_word(text);
+    }
+    let protect = |obj: &mut Value, fields: &[&str]| {
+        for field in fields {
+            if let Some(Value::String(text)) = obj.get_mut(*field) {
+                phone_text(text, privacy);
+            }
+        }
+    };
+    protect(snap, &["text", "suggestion"]);
+    protect(&mut snap["user"], &["text"]);
+    if let Some(tools) = snap.get_mut("running_tools").and_then(Value::as_array_mut) {
+        for tool in tools {
+            protect(tool, &["name", "message"]);
+        }
+    }
+    if let Some(approvals) = snap.get_mut("approvals").and_then(Value::as_array_mut) {
+        for approval in approvals {
+            protect(approval, &["tool", "detail", "project"]);
+            if let Some(qs) = approval.get_mut("questions")
+                && let Ok(raw) =
+                    serde_json::from_value::<Vec<crate::approvals::Question>>(qs.take())
+            {
+                *qs = json!(crate::approvals::display_questions_with(&raw, |s| {
+                    let mut text = s.to_owned();
+                    phone_text(&mut text, privacy);
+                    text
+                }));
+            }
+        }
+    }
 }
 
 /// Keep the start of a very long reply (it only grows at the end) and say it was cut.

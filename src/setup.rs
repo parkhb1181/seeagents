@@ -219,6 +219,9 @@ fn bundled_delegate_skill(bytes: &[u8]) -> bool {
                 // 1.1.0, before the routing and `status` corrections (LF and CRLF).
                 | "cebd81e648d0426864d46282be0e35912d60c510cb8ec02731a2040354ee3bdc"
                 | "a73512f900aa7aabe20bbca6c8a10de33f81866d125042c6a61a90b4724cc0c1"
+                // 1.2.0, before the note on runs side by side (LF and CRLF).
+                | "8513b44a8500ff5221aff7040d7f13f8fa34f457efe6e8b8847c4fa2e4cb8754"
+                | "b71fac2c5e208d26cb54f53eed67ba4a338e97d33bb4427b198ea2131f5257f9"
         )
 }
 

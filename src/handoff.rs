@@ -11,8 +11,10 @@
 use crate::board::redact::redact_always;
 use crate::board::transcript::ChatEvent;
 use crate::models::{AccountRecord, BurnRecommendation, NewsSnapshot, ProviderKind};
-use crate::profiles::Continuation;
+use crate::profiles::{Continuation, VAULT_DISABLED};
+use crate::provider_login;
 use crate::store::Store;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -99,27 +101,109 @@ pub fn summary_prompt(events: &[ChatEvent], cwd: &str) -> String {
     out
 }
 
-/// The account to continue on: the advisor's order, ready profiles only, not the one
-/// (or the login) that hit the limit, and not itself out of quota.
+/// The account the user picked, or every one that may be picked without asking. With an
+/// account chosen in Account limits (`saved`) that is only this one, as a session on
+/// another is refused, and none when its saved login has to be reconnected.
+fn candidates(
+    dash: crate::models::DashboardResponse,
+    picked: Option<&str>,
+    saved: Option<&str>,
+) -> Vec<BurnRecommendation> {
+    let refused = dash
+        .accounts
+        .iter()
+        .any(|a| a.needs_reconnect && saved == Some(a.id.as_str()));
+    dash.recommendations
+        .into_iter()
+        .filter(|r| match (picked, saved) {
+            (Some(id), _) => id == r.account_id,
+            (None, Some(id)) => id == r.account_id && !refused,
+            (None, None) => true,
+        })
+        .collect()
+}
+
+/// A session of the chain that stopped at a limit: the login it ran on, and when it stopped.
+struct Stop {
+    ids: HashSet<String>,
+    email: Option<String>,
+    at: Option<DateTime<Utc>>,
+}
+
+impl Stop {
+    /// `marker`: `offset:index:timestamp` of the last event (`Continuation::source_marker`).
+    fn new(ids: HashSet<String>, email: Option<String>, marker: Option<&str>) -> Self {
+        let at = marker
+            .and_then(|m| m.splitn(3, ':').nth(2))
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Utc));
+        Self { ids, email, at }
+    }
+
+    fn ran_on(&self, a: &AccountRecord) -> bool {
+        self.ids.contains(&a.id)
+            || matches!((&self.email, &a.email), (Some(x), Some(y)) if x.eq_ignore_ascii_case(y))
+    }
+}
+
+/// Whether a successful check after `stopped` measured quota. The limit of one model
+/// counts too, as a new session could stop at it again, but not for an account the user
+/// `named`. Extra usage and the limit of other apps do not stop a session while the plan
+/// has quota.
+fn has_quota_since(a: &AccountRecord, stopped: Option<DateTime<Utc>>, named: bool) -> bool {
+    let mut left = a
+        .windows
+        .iter()
+        .filter(|w| !["claude-extra-usage", "seven_day_oauth_apps"].contains(&w.id.as_str()))
+        .filter(|w| !named || crate::advisor::primary_window(w))
+        .filter_map(|w| w.remaining_percent)
+        .peekable();
+    matches!((a.last_synced_at, stopped), (Some(checked), Some(at)) if checked > at)
+        && left.peek().is_some()
+        && left.all(|x| x >= MIN_LEFT)
+}
+
+/// The accounts that hit a limit in this chain, until a newer check says otherwise. That
+/// of the session being continued (the first of `stops`) always, unless the user `named`
+/// the account to use: this is about another account.
+fn exhausted(stops: &[Stop], accounts: &[AccountRecord], named: bool) -> HashSet<String> {
+    accounts
+        .iter()
+        .filter(|a| {
+            stops
+                .iter()
+                .enumerate()
+                .any(|(i, s)| s.ran_on(a) && (i == 0 && !named || !has_quota_since(a, s.at, named)))
+        })
+        .map(|a| a.id.clone())
+        .collect()
+}
+
+/// The account to continue on: the advisor's order, ready profiles only, not one that
+/// hit the limit (`exhausted`), and not itself out of quota.
 pub fn pick(
     recs: &[BurnRecommendation],
     provider: ProviderKind,
-    ready: &HashSet<String>,
+    states: &BTreeMap<String, &str>,
     exclude_ids: &HashSet<String>,
-    exclude_email: Option<&str>,
-) -> Option<String> {
+) -> Result<String, &'static str> {
     let low = |v: Option<f64>| v.is_some_and(|x| x < MIN_LEFT);
     let mut ranked: Vec<&BurnRecommendation> = recs.iter().collect();
     ranked.sort_by_key(|r| r.rank);
-    ranked
+    let mut reason = "no_ready_account";
+    for r in ranked
         .into_iter()
-        .filter(|r| r.provider == provider && ready.contains(&r.account_id))
+        .filter(|r| r.provider == provider)
         .filter(|r| !exclude_ids.contains(&r.account_id))
-        .filter(|r| {
-            !matches!((exclude_email, r.email.as_deref()), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
-        })
-        .find(|r| !low(r.session_remaining) && !low(r.weekly_remaining))
-        .map(|r| r.account_id.clone())
+        .filter(|r| !low(r.session_remaining) && !low(r.weekly_remaining))
+    {
+        match states.get(&r.account_id).copied() {
+            Some("ready") => return Ok(r.account_id.clone()),
+            Some(VAULT_DISABLED) => reason = VAULT_DISABLED,
+            _ => {}
+        }
+    }
+    Err(reason)
 }
 
 /// Identify the original login only from metadata bound to the session.
@@ -131,7 +215,85 @@ fn current_login(
     Ok((id.into_iter().collect(), email))
 }
 
-pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, String> {
+/// How the last event of a transcript is noted (`Continuation::source_marker`).
+fn marker_of(e: &ChatEvent) -> String {
+    format!("{}:{}:{}", e.offset, e.index, e.timestamp)
+}
+
+/// Whether the session can still be opened.
+fn exists(provider: ProviderKind, id: &str) -> bool {
+    crate::sessions::owns_session(provider, id)
+        || crate::board::transcript_path(provider_name(provider), id).is_some()
+}
+
+/// Whether the work of `session` went on in another session, which is still there, and
+/// nothing happened in this one since.
+pub async fn continued(provider: ProviderKind, session: &str) -> bool {
+    if !crate::profiles::supported(provider) {
+        return false;
+    }
+    // Also waits for a handoff that is under way.
+    let known = DONE.lock().await.get(session).cloned();
+    let id = session.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let link = known.or_else(|| crate::profiles::continuations().ok()?.remove(&id));
+        link.is_some_and(|link| {
+            let page = crate::board::session_events(provider_name(provider), &id, None, 200);
+            let last = page.as_ref().and_then(|p| p.events.last());
+            went_on(&link, last, |next| exists(provider, next))
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// `last`: the last event of the continued session now.
+fn went_on(link: &Continuation, last: Option<&ChatEvent>, exists: impl Fn(&str) -> bool) -> bool {
+    link.source_marker.is_some() && last.map(marker_of) == link.source_marker && exists(&link.next)
+}
+
+/// The work went on elsewhere: what the limit banner scheduled for `session` is not sent.
+async fn withdraw_scheduled(provider: ProviderKind, session: String) {
+    let withdrawn =
+        tokio::task::spawn_blocking(move || crate::schedules::withdraw_limit(provider, &session));
+    if let Ok(Err(error)) = withdrawn.await {
+        // Refused at its time (`continued`).
+        tracing::warn!(%error, "could not withdraw the scheduled continuation");
+    }
+}
+
+/// The model, effort and speed chosen for a session (`meta`, its entry in `sessionMeta`)
+/// that a new one of the provider can use on `account`: not a model whose own limit is
+/// used up there.
+fn carried(
+    meta: Option<&serde_json::Value>,
+    offered: &crate::sessions::ProviderModels,
+    account: &AccountRecord,
+) -> [Option<String>; 3] {
+    let chosen = |name: &str| {
+        let value = meta?.get(name)?.as_str()?.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    };
+    let used_up = |model: &str| {
+        account.windows.iter().any(|w| {
+            !crate::advisor::primary_window(w)
+                && w.label.to_ascii_lowercase().contains(model)
+                && w.remaining_percent.is_some_and(|left| left < MIN_LEFT)
+        })
+    };
+    [
+        chosen("model").filter(|m| offered.models.iter().any(|x| x.id == *m) && !used_up(m)),
+        chosen("effort").filter(|e| offered.efforts.contains(e)),
+        chosen("fast").filter(|f| offered.fast.iter().any(|x| x.id == *f)),
+    ]
+}
+
+/// `keep` saves the model, effort and speed of the new session.
+pub async fn handoff(
+    store: &Store,
+    req: HandoffReq,
+    keep: &crate::schedules::Keep,
+) -> Result<HandoffResp, String> {
     if !crate::profiles::supported(req.provider) {
         return Err(format!(
             "{} sessions cannot continue on another account yet",
@@ -165,7 +327,7 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         let marker = page
             .events
             .last()
-            .map(|e| format!("{}:{}:{}", e.offset, e.index, e.timestamp))
+            .map(marker_of)
             .ok_or("The session transcript is not available")?;
         let mut cursor = page.next_before;
         let mut events = page.events;
@@ -212,13 +374,11 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         }
         check_account(store, req.provider, Some(&link.account)).await?;
         let next = link.next.clone();
-        let still_exists = tokio::task::spawn_blocking(move || {
-            crate::sessions::owns_session(provider, &next)
-                || crate::board::session_owner(provider_s, &next).found
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let still_exists = tokio::task::spawn_blocking(move || exists(provider, &next))
+            .await
+            .map_err(|e| e.to_string())?;
         if still_exists {
+            withdraw_scheduled(provider, key).await;
             return Ok(HandoffResp {
                 ok: true,
                 session_id: Some(link.next.clone()),
@@ -235,20 +395,20 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
     }
     let accounts = persisted.accounts.clone();
     let (provider, session) = (req.provider, req.session_id.clone());
-    let (ready, (exclude_ids, exclude_email)) = tokio::task::spawn_blocking({
+    let (states, (exclude_ids, exclude_email)) = tokio::task::spawn_blocking({
         let accounts = accounts.clone();
         let registered = persisted.account_profiles.clone();
         move || {
             let enabled: Vec<_> = accounts.iter().filter(|a| a.enabled).cloned().collect();
-            let ready: HashSet<String> = crate::profiles::ready_ids(&enabled, &registered)
+            let states = crate::profiles::views(&enabled, &registered)
                 .into_iter()
+                .map(|p| (p.account_id, p.state))
                 .collect();
-            Ok::<_, String>((ready, current_login(provider, &session)?))
+            Ok::<_, String>((states, current_login(provider, &session)?))
         }
     })
     .await
     .map_err(|e| e.to_string())??;
-    let (mut exclude_ids, exclude_email) = (exclude_ids, exclude_email);
     if exclude_ids.is_empty() && exclude_email.is_none() && req.account.is_none() {
         return Err(
             "The original login cannot be identified. Choose the destination account manually."
@@ -256,6 +416,7 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         );
     }
     // Do not bounce between exhausted accounts in a continuation chain.
+    let mut stops = vec![Stop::new(exclude_ids, exclude_email.clone(), Some(&marker))];
     let mut ancestor = key.clone();
     let mut visited = HashSet::new();
     while visited.insert(ancestor.clone()) {
@@ -263,53 +424,34 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
             break;
         };
         let (provider, parent_id) = (req.provider, parent.clone());
-        if let Some(account) =
-            tokio::task::spawn_blocking(move || crate::profiles::account_of(provider, &parent_id))
-                .await
-                .map_err(|e| e.to_string())??
-        {
-            exclude_ids.insert(account);
-        }
-        if let Some(email) = &link.source_email {
-            exclude_ids.extend(
-                accounts
-                    .iter()
-                    .filter(|a| {
-                        a.email
-                            .as_deref()
-                            .is_some_and(|e| e.eq_ignore_ascii_case(email))
-                    })
-                    .map(|a| a.id.clone()),
-            );
-        }
+        let (ran_on, _) = tokio::task::spawn_blocking(move || current_login(provider, &parent_id))
+            .await
+            .map_err(|e| e.to_string())??;
+        let stopped = link.source_marker.as_deref();
+        stops.push(Stop::new(ran_on, link.source_email.clone(), stopped));
         ancestor = parent.clone();
     }
     let dash = crate::advisor::build_dashboard(&persisted, NewsSnapshot::default(), "en");
-    let candidates: Vec<_> = dash
-        .recommendations
-        .into_iter()
-        .filter(|r| match req.account.as_deref() {
-            Some(id) => id == r.account_id,
-            // Not picked on its own while its last check failed: what it shows is old.
-            None => accounts
-                .iter()
-                .any(|a| a.id == r.account_id && a.last_error.is_none()),
-        })
-        .collect();
+    let saved = provider_login::saved_login_of(provider_login::Run::Session, req.provider);
     let account_id = pick(
-        &candidates,
+        &candidates(dash, req.account.as_deref(), saved.as_deref()),
         req.provider,
-        &ready,
-        &exclude_ids,
-        exclude_email.as_deref(),
-    )
-    .ok_or("no_ready_account")?;
+        &states,
+        &exhausted(&stops, &accounts, req.account.is_some()),
+    )?;
     let account = accounts
         .iter()
         .find(|a| a.id == account_id && a.provider == req.provider)
         .ok_or("Unknown account")?;
     check_account(store, req.provider, Some(&account_id)).await?;
 
+    let session = crate::sessions::owned::key(provider, &key);
+    let offered = tokio::task::spawn_blocking(crate::sessions::claude_models)
+        .await
+        .map_err(|e| e.to_string())?;
+    let settings = crate::settings::current();
+    let meta = settings.extra.get("sessionMeta");
+    let [model, effort, fast] = carried(meta.and_then(|m| m.get(&session)), &offered, account);
     let prompt = summary_prompt(&events, &cwd);
     let mut permission = crate::sessions::permission_state(provider, &key)?.picks;
     permission
@@ -319,16 +461,18 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         provider: req.provider,
         cwd: Some(cwd.clone()),
         prompt,
-        model: None,
-        effort: None,
-        fast: None,
+        model: model.clone(),
+        effort: effort.clone(),
+        fast: fast.clone(),
         worktree: None,
         worktree_base: None,
         permission: Some(permission),
         account: Some(account.id.clone()),
     })
     .await?;
+    withdraw_scheduled(provider, key.clone()).await;
     if let Some(next) = started.session_id.as_ref() {
+        crate::schedules::keep_choice(keep, provider, next, [&model, &effort, &fast]);
         let link = Continuation {
             next: next.clone(),
             account: account.id.clone(),
@@ -405,7 +549,10 @@ fn newly_limited(
 /// With `sessions.autoContinueOtherAccount` on, continue owned sessions that stop at
 /// a limit on the next ready account, once per failure. Old transcripts without
 /// an owned registry record from this run are left to the user.
-pub fn spawn_watcher(store: Arc<Store>) -> tokio::task::JoinHandle<()> {
+pub fn spawn_watcher(
+    store: Arc<Store>,
+    keep: crate::schedules::Keep,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut attempts = Attempts::new();
         loop {
@@ -431,7 +578,7 @@ pub fn spawn_watcher(store: Arc<Store>) -> tokio::task::JoinHandle<()> {
                     session_id: id.clone(),
                     account: None,
                 };
-                match handoff(&store, req).await {
+                match handoff(&store, req, &keep).await {
                     Ok(r) => {
                         attempts.insert(id.clone(), (marker, None));
                         tracing::info!(session = %id, next = ?r.session_id, "continued on another account")
@@ -592,30 +739,233 @@ mod tests {
             rec(3, "c", "c@x.com", Some(40.0)),
             rec(4, "d", "d@x.com", None),
         ];
-        let ready: HashSet<String> = ["a", "b", "c", "d"].map(String::from).into();
+        let mut ready = BTreeMap::from(["a", "b", "c", "d"].map(|id| (id.to_owned(), "ready")));
         let none = HashSet::new();
-        // The default login (me@x.com) hit the limit: not `a`, `b` is empty → `c`.
+        // `a` hit the limit, `b` is empty → `c`.
+        let hit = HashSet::from(["a".to_owned()]);
         assert_eq!(
-            pick(&recs, ProviderKind::Claude, &ready, &none, Some("ME@x.com")).as_deref(),
-            Some("c")
+            pick(&recs, ProviderKind::Claude, &ready, &hit).unwrap(),
+            "c"
         );
-        let excl: HashSet<String> = ["c".to_string()].into();
+        let both = HashSet::from(["a".to_owned(), "c".to_owned()]);
         assert_eq!(
-            pick(&recs, ProviderKind::Claude, &ready, &excl, Some("me@x.com")).as_deref(),
-            Some("d")
+            pick(&recs, ProviderKind::Claude, &ready, &both).unwrap(),
+            "d"
         );
-        let only_a: HashSet<String> = ["a".to_string()].into();
+        ready.insert("c".into(), VAULT_DISABLED);
+        let choose =
+            |states: &BTreeMap<String, &str>| pick(&recs, ProviderKind::Claude, states, &hit);
+        assert_eq!(choose(&ready).unwrap(), "d");
+        ready.remove("d");
+        assert_eq!(choose(&ready), Err(VAULT_DISABLED));
+        ready.remove("c");
+        assert_eq!(choose(&ready), Err("no_ready_account"));
         assert_eq!(
-            pick(
-                &recs,
-                ProviderKind::Claude,
-                &only_a,
-                &none,
-                Some("me@x.com")
-            ),
-            None
+            pick(&recs, ProviderKind::Codex, &ready, &none),
+            Err("no_ready_account")
         );
-        assert_eq!(pick(&recs, ProviderKind::Codex, &ready, &none, None), None);
+    }
+
+    #[test]
+    fn an_account_that_hit_a_limit_is_back_once_a_newer_check_measures_quota() {
+        // S1 stopped on x at 10:00; S2, which continued it on y, at 15:10.
+        let marker = |time: &str| format!("120:0:2026-12-25T{time}:00.000Z");
+        let ids = |id: &str| HashSet::from([id.to_owned()]);
+        let stops = [
+            Stop::new(ids("y"), None, Some(&marker("15:10"))),
+            Stop::new(ids("x"), None, Some(&marker("10:00"))),
+        ];
+        let account = |id: &str, checked: &str, windows: &[(&str, f64)]| -> AccountRecord {
+            let windows = windows.iter().map(
+                |(id, left)| serde_json::json!({"id": id, "label": id, "remaining_percent": left}),
+            );
+            serde_json::from_value(serde_json::json!({
+                "id": id, "email": format!("{id}@x.org"), "provider": "claude",
+                "source": "o_auth", "label": id, "enabled": true,
+                "last_synced_at": format!("2026-12-25T{checked}:00Z"),
+                "windows": windows.collect::<Vec<_>>(),
+            }))
+            .unwrap()
+        };
+        let left = |five, week| [("five_hour", five), ("seven_day", week)];
+        let excluded = |stops: &[Stop], a: &AccountRecord, named: bool| {
+            exhausted(stops, std::slice::from_ref(a), named).contains(&a.id)
+        };
+        let out = |stops: &[Stop], a: &AccountRecord| excluded(stops, a, false);
+        let named_out = |stops: &[Stop], a: &AccountRecord| excluded(stops, a, true);
+        // Its 5 hours are over. The reading of y is from before it stopped.
+        assert!(!out(&stops, &account("x", "15:05", &left(100.0, 60.0))));
+        assert!(out(&stops, &account("y", "15:05", &left(4.0, 60.0))));
+        assert!(named_out(&stops, &account("y", "15:05", &left(4.0, 60.0))));
+        assert!(!out(&stops, &account("other", "09:00", &left(4.0, 60.0))));
+        // The session being continued goes to another account, unless the user names its own.
+        let back = account("y", "20:15", &left(100.0, 40.0));
+        assert!(out(&stops, &back));
+        assert!(!named_out(&stops, &back));
+        // Nothing newer says that the quota is back.
+        for x in [
+            account("x", "09:59", &left(100.0, 60.0)),
+            account("x", "10:00", &left(100.0, 60.0)),
+            account("x", "10:05", &left(2.0, 60.0)),
+            account("x", "10:05", &left(100.0, 2.0)),
+            account("x", "10:05", &[]),
+        ] {
+            assert!(out(&stops, &x), "{:?} {:?}", x.last_synced_at, x.windows);
+            assert!(
+                named_out(&stops, &x),
+                "{:?} {:?}",
+                x.last_synced_at,
+                x.windows
+            );
+        }
+        // The used up limit of one model does not keep the user from naming the account.
+        for model in ["seven_day_opus", "seven_day_sonnet", "claude-limit-0"] {
+            let windows = [("five_hour", 100.0), ("seven_day", 60.0), (model, 0.0)];
+            let x = account("x", "15:05", &windows);
+            assert!(out(&stops, &x), "{model}");
+            assert!(!named_out(&stops, &x), "{model}");
+            let y = account("y", "20:15", &windows);
+            assert!(!named_out(&stops, &y), "{model}");
+            // Alone it says nothing about the plan.
+            assert!(named_out(&stops, &account("x", "15:05", &[(model, 60.0)])));
+        }
+        // Used up extra usage is no limit while the plan has quota.
+        let extra = [("seven_day", 60.0), ("claude-extra-usage", 0.0)];
+        assert!(!out(&stops, &account("x", "15:05", &extra)));
+        assert!(!named_out(&stops, &account("x", "15:05", &extra)));
+        // Back on x, which then stopped again: the later stop counts.
+        let again = [
+            Stop::new(ids("x"), None, Some(&marker("15:30"))),
+            Stop::new(ids("x"), None, Some(&marker("10:00"))),
+        ];
+        let x = account("x", "15:05", &left(100.0, 60.0));
+        assert!(out(&again, &x) && named_out(&again, &x));
+        // Also when x stopped both earlier in the chain and last.
+        let x = account("x", "20:15", &left(100.0, 60.0));
+        assert!(out(&again, &x) && !named_out(&again, &x));
+
+        // Known by email, or stopped at an unknown time.
+        let x = account("x", "15:05", &left(100.0, 60.0));
+        for (marker, excluded) in [
+            (Some(marker("10:00")), false),
+            (Some(marker("15:10")), true),
+            (Some("120:0:".to_owned()), true),
+            (None, true),
+        ] {
+            let by_id = Stop::new(ids("x"), None, marker.as_deref());
+            let by_email = Stop::new(HashSet::new(), Some("X@x.org".into()), marker.as_deref());
+            for stop in [by_id, by_email] {
+                assert_eq!(
+                    named_out(std::slice::from_ref(&stop), &x),
+                    excluded,
+                    "{marker:?}"
+                );
+                assert!(out(std::slice::from_ref(&stop), &x), "{marker:?}");
+                let last = Stop::new(ids("y"), None, None);
+                assert_eq!(out(&[last, stop], &x), excluded, "{marker:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_continuation_carries_the_choices_the_account_can_use() {
+        let account = |label: &str, left: f64| -> AccountRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": "a", "provider": "claude", "source": "o_auth", "label": "a", "enabled": true,
+                "windows": [
+                    {"id": "seven_day", "label": "Weekly (7d)", "remaining_percent": 60.0},
+                    {"id": "seven_day_opus", "label": label, "remaining_percent": left}
+                ],
+            }))
+            .unwrap()
+        };
+        let offered = crate::sessions::claude_models();
+        let take = |meta: serde_json::Value, account: &AccountRecord| {
+            carried(Some(&meta), &offered, account).map(|v| v.unwrap_or_default())
+        };
+        let chosen = serde_json::json!({"model": "opus", "effort": "high", "fast": "fast"});
+        let free = account("Opus Weekly", 40.0);
+        assert_eq!(take(chosen.clone(), &free), ["opus", "high", "fast"]);
+        // Its own limit is used up there; that of another model does not matter.
+        let spent = account("Opus Weekly", 1.0);
+        assert_eq!(take(chosen.clone(), &spent), ["", "high", "fast"]);
+        let other = account("Sonnet Weekly", 1.0);
+        assert_eq!(take(chosen, &other), ["opus", "high", "fast"]);
+        // Defaults and what Claude does not have.
+        let odd = serde_json::json!({"model": "", "effort": "huge", "fast": "priority"});
+        assert_eq!(take(odd, &free), ["", "", ""]);
+        assert_eq!(carried(None, &offered, &free), [None, None, None]);
+    }
+
+    #[test]
+    fn a_session_counts_as_continued_until_something_happens_in_it() {
+        let stopped = ev("assistant", "limit");
+        let mut link = Continuation {
+            next: "next".into(),
+            account: "a".into(),
+            source_email: None,
+            source_marker: Some(marker_of(&stopped)),
+            cwd: "/work".into(),
+        };
+        assert!(went_on(&link, Some(&stopped), |next| next == "next"));
+        // The new session is gone.
+        assert!(!went_on(&link, Some(&stopped), |_| false));
+        // The user went on here after all: a limit it stops at now is another one.
+        let later = ChatEvent {
+            offset: 900,
+            ..ev("assistant", "limit again")
+        };
+        assert!(!went_on(&link, Some(&later), |_| true));
+        // Written by a version that did not note where the session stopped.
+        link.source_marker = None;
+        assert!(!went_on(&link, Some(&stopped), |_| true));
+        assert!(!went_on(&link, None, |_| true));
+    }
+
+    #[test]
+    fn the_account_chosen_in_account_limits_is_the_only_automatic_candidate() {
+        let mut store = crate::models::PersistedStore::default();
+        for (id, left, needs_reconnect) in [
+            ("refused", 95.0, true),
+            ("works", 40.0, false),
+            ("spent", 1.0, false),
+        ] {
+            store.accounts.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "provider": "claude", "source": "o_auth", "label": id,
+                    "enabled": true, "needs_reconnect": needs_reconnect,
+                    "windows": [{"id": "w", "label": "Weekly", "remaining_percent": left}]
+                }))
+                .unwrap(),
+            );
+        }
+        let ids = |picked, saved| {
+            let dash = crate::advisor::build_dashboard(&store, NewsSnapshot::default(), "en");
+            assert_eq!(dash.recommendations.len(), 2, "its quota is still current");
+            let found = candidates(dash, picked, saved);
+            found.into_iter().map(|r| r.account_id).collect::<Vec<_>>()
+        };
+        // None chosen: each profile has a login of its own.
+        assert_eq!(ids(None, None), ["refused", "works"]);
+        // A session on any other account would be refused.
+        assert_eq!(ids(None, Some("works")), ["works"]);
+        assert!(ids(None, Some("refused")).is_empty());
+        // The user's own pick is left as it is.
+        assert_eq!(ids(Some("refused"), Some("refused")), ["refused"]);
+        assert_eq!(ids(Some("works"), Some("refused")), ["works"]);
+
+        let ready = ["refused", "works", "spent"].map(|id| (id.to_owned(), "ready"));
+        let ready = BTreeMap::from(ready);
+        let next = |saved, hit: &str| {
+            let dash = crate::advisor::build_dashboard(&store, NewsSnapshot::default(), "en");
+            let found = candidates(dash, None, Some(saved));
+            let hit = HashSet::from([hit.to_owned()]);
+            pick(&found, ProviderKind::Claude, &ready, &hit)
+        };
+        assert_eq!(next("works", "spent").as_deref(), Ok("works"));
+        for (saved, hit) in [("refused", "works"), ("spent", "works"), ("works", "works")] {
+            assert_eq!(next(saved, hit), Err("no_ready_account"), "{saved} {hit}");
+        }
     }
 
     #[test]

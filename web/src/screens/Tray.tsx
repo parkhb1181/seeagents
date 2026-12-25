@@ -1,30 +1,70 @@
+import { syncErrorText, syncTimeText } from '../components/QuotaDetails';
 import { SessionLabel } from '../components/SessionLabel';
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ExternalLink, Power, RefreshCw, Settings as Gear } from 'lucide-react';
 import { api } from '../api';
 import { Mark, QuotaBar, Skeleton, StatusDot, Wordmark } from '../components/ui';
 import { useT } from '../i18n';
-import { fmtDate, modelName, fmtPercent, fmtRelative, overallQuota, pickWindows, rankedAccounts } from '../lib/format';
-import { allSessions, byUrgency, countStatuses, folderOf, sessionKey } from '../lib/status';
+import { fmtDate, maskEmails, modelName, fmtPercent, fmtRelative, overallQuota, pickWindows, displayAccounts, allQuotaFailed, topRecommendation } from '../lib/format';
+import { conversationMap, headsOnly } from '../lib/conversations';
+import { usePoll } from '../lib/poll';
+import { currentWindows } from '../lib/quota';
+import { allSessions, byUrgency, countStatuses, folderOf, isListed, sessionKey } from '../lib/status';
 import { useData, useSettings } from '../state/app';
 
 /** The tray lives in its own small window; links target the named main window. */
 const MAIN_WINDOW = 'seeagents-main';
 
+/**
+ * True from the moment the popover is left until the saved settings were asked for again
+ * after it is shown: the window only hides, so it would come back with old settings.
+ */
+function useShownAgain(recheck: () => Promise<void>): boolean {
+  const [waiting, setWaiting] = useState(false);
+  useEffect(() => {
+    let left = false;
+    let visit = 0;
+    const leave = () => { left = true; visit++; setWaiting(true); };
+    const back = () => {
+      if (!left || document.hidden) return;
+      left = false;
+      const mine = visit;
+      // Without an answer the addresses stay hidden, and the next visit asks again.
+      recheck().then(() => { if (mine === visit) setWaiting(false); }, () => { left = true; });
+    };
+    const change = () => document.hidden ? leave() : back();
+    window.addEventListener('blur', leave);
+    window.addEventListener('focus', back);
+    document.addEventListener('visibilitychange', change);
+    return () => {
+      window.removeEventListener('blur', leave);
+      window.removeEventListener('focus', back);
+      document.removeEventListener('visibilitychange', change);
+    };
+  }, [recheck]);
+  return waiting;
+}
+
 /** Tray popover, 380×600, rendered in a frameless window by the desktop shell. */
 export function Tray() {
   const { t, lang } = useT();
   const { board, dashboard } = useData();
-  const { settings } = useSettings();
+  const { settings, loaded, recheck } = useSettings();
+  const waiting = useShownAgain(recheck);
+  const hideEmails = !loaded || waiting || settings.privacy.mask;
+  const mask = (text: string) => maskEmails(text, hideEmails);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const data = dashboard.data;
   const initialLoading = (!data && dashboard.loading) || (!board.data && board.loading);
-  const sessions = allSessions(board.data);
+  const links = usePoll(api.conversationLinks, 15_000, { pauseWhenHidden: true });
+  const chats = useMemo(() => conversationMap(links.data ?? []), [links.data]);
+  // The same sessions as on the work screen.
+  const sessions = headsOnly(allSessions(board.data), chats).filter(s => isListed(s, settings));
   const counts = countStatuses(sessions);
   const attention = byUrgency(sessions.filter((s) => s.status !== 'done')).slice(0, 5);
-  const accounts = data ? rankedAccounts(data.accounts, data.recommendations) : [];
-  const top = data?.recommendations[0];
+  const accounts = data ? displayAccounts(data.accounts, data.recommendations) : [];
+  const top = data && topRecommendation(accounts, data.recommendations);
   const overall = data ? overallQuota(data.accounts) : null;
 
   const sync = () => {
@@ -71,7 +111,7 @@ export function Tray() {
       </header>
 
       <main id="main" className="tray-body">
-        {error && <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>}
+        {error && <p className="inline-error" role="alert">{t('common.failed', { msg: mask(error) })}</p>}
         {initialLoading && <Skeleton lines={6} />}
         {!data && !board.data && board.error && !board.loading && (
           <div className="inline-error" role="alert">
@@ -82,12 +122,13 @@ export function Tray() {
           </div>
         )}
 
+        {!initialLoading && allQuotaFailed(accounts) && <p className="muted small" role="status">{t('acct.allFailed')}</p>}
         {!initialLoading && top && (
           <section className="tray-pick" aria-labelledby="t-pick">
             <h2 id="t-pick">{t('acct.useNext')}</h2>
             <div className="tray-pick-row">
               <span className="rank">{t('acct.rank', { n: 1 })}</span>
-              <b>{top.label || top.provider_name}</b>
+              <b>{mask(top.label || top.provider_name)}</b>
             </div>
             <span className="small">{topDetail}</span>
           </section>
@@ -108,8 +149,8 @@ export function Tray() {
                     <a href={`#/?open=${encodeURIComponent(sessionKey(s))}`} target={MAIN_WINDOW}>
                       <StatusDot status={s.status} />
                       <SessionLabel
-                        title={settings.sessionMeta?.[sessionKey(s)]?.title?.trim() || s.title || t('sidebar.untitled')}
-                        project={folderOf(s)}
+                        title={mask(settings.sessionMeta?.[sessionKey(s)]?.title?.trim() || s.title || t('sidebar.untitled'))}
+                        project={mask(folderOf(s))}
                       />
                       <span className={`small st-${s.status}`}>{t(`status.${s.status}`)}</span>
                     </a>
@@ -125,13 +166,14 @@ export function Tray() {
             <h2 id="t-lim">{t('tray.limits')}</h2>
             <ul className="tray-limits">
               {accounts.map((a) => {
-                const { five, week } = pickWindows(a.windows);
+                const { five, week } = pickWindows(currentWindows(a));
                 const banked = a.banked_resets.map((b) => b.expires_at).filter((v): v is string => Boolean(v)).sort()[0];
                 return (
                   <li key={a.id}>
-                    <span className="tray-acct">
-                      {modelName(a, data?.accounts ?? [], settings.privacy.mask)}
+                    <span className="tray-acct wrap-anywhere">
+                      {modelName(a, data?.accounts ?? [], hideEmails)}
                       {banked && <span className="muted small"> · {t('acct.banked', { n: a.banked_resets.length, when: fmtDate(banked, lang) })}</span>}
+                      {a.last_error && <span className="muted small block">{t('usage.syncFailed')} · {syncTimeText(a, t, lang)} · {syncErrorText(a.last_error, t, hideEmails)}</span>}
                     </span>
                     <QuotaBar label={t('acct.fiveShort')} remaining={five?.remaining_percent} />
                     <QuotaBar label={t('acct.weekShort')} remaining={week?.remaining_percent} />
@@ -147,7 +189,7 @@ export function Tray() {
         <a href="#/settings" target={MAIN_WINDOW} className="icon-btn" aria-label={t('nav.settings')} title={t('nav.settings')}>
           <Gear size={16} aria-hidden="true" />
         </a>
-        <span className="muted small grow center">{data ? t('acct.synced', { when: fmtRelative(data.generated_at, lang) }) : ''}</span>
+        <span className="muted small grow center">{data ? t('acct.dashboardUpdated', { when: fmtRelative(data.generated_at, lang) }) : ''}</span>
         <button type="button" className="icon-btn" aria-label={t('tray.quit')} title={t('tray.quit')} onClick={quit}>
           <Power size={16} aria-hidden="true" />
         </button>

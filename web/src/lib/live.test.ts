@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { inFlightMessages } from './pane';
 import { addPending, observeNewestPage, caughtUp, cutAt, REPLY_CORRELATION_MS, reconcilePending, revealStep, sameMessage, sinceIndex, splitStable, extendStable, sseFrames, type Pending, offeredText } from './live';
 
 const K = 'claude:s1';
@@ -136,6 +137,20 @@ describe('pending messages', () => {
     const list = addPending([], { ...base, key, id: 1, text: 'go' }, displayed);
     expect(reconcilePending(list, key, displayed)).toBe(list);
     expect(reconcilePending(list, key, [...displayed, event(21, 'go')])).toEqual([]);
+  });
+
+  it('matches the exact attachment left after Claude separates shell runs', () => {
+    const key = 'claude:shell-images';
+    const text = 'Compare this';
+    const body = text + '\n\n[Attached image: /tmp/a.png]';
+    const shell = '<bash-input>pwd</bash-input>\n<bash-stdout>/tmp</bash-stdout>';
+    const list = addPending([], { ...base, key, id: 1, text, recordText: shell + '\n\n' + body }, [event(1, 'old')]);
+    for (const other of [body.replace('a.png', 'b.png'), 'Please ' + body, body + ' again']) {
+      expect(reconcilePending(list, key, [event(2, other)])).toBe(list);
+    }
+    const remaining = reconcilePending(list, key, [event(2, body)]);
+    expect(remaining).toEqual([]);
+    expect(inFlightMessages(remaining)).toBe(0);
   });
 
   it('acknowledges the submitted context, a redacted body and a truly clipped body', () => {

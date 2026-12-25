@@ -39,6 +39,8 @@ describe('parseDiff', () => {
     expect(n).toMatchObject({ path: 'new.md', status: 'added', added: 2, removed: 0 });
     expect(n.hunks[0].lines[0]).toEqual({ kind: 'add', text: '# Title', old: null, new: 1 });
     expect(img.binary).toBe(true);
+    expect(n.raw).toMatch(/^diff --git a\/new\.md [^]*\n\+body\n$/);
+    expect([a, n, img].map((f) => f.raw).join('')).toBe(SAMPLE);
   });
 
   it('turns notes into one message for the agent', () => {

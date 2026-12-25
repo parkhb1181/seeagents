@@ -12,6 +12,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod face;
+mod login_item;
 mod notify;
 mod responsiveness;
 mod serve;
@@ -42,26 +43,44 @@ fn started_in_background() -> bool {
 
 /// Make the OS login item match `settings.launchAtLogin`. The shell owns it: the
 /// backend only stores the setting (see `seeagents::desktop::attach_shell`).
-fn apply_autostart(app: &AppHandle, wanted: bool) -> Result<(), tauri_plugin_autostart::Error> {
+fn apply_autostart(
+    app: &AppHandle,
+    wanted: bool,
+    chosen: bool,
+) -> Result<(), tauri_plugin_autostart::Error> {
     let autostart = app.autolaunch();
-    if autostart.is_enabled()? != wanted {
-        if wanted {
-            autostart.enable()?;
-        } else {
-            autostart.disable()?;
-        }
-        tracing::info!(enabled = wanted, "launch at login updated");
+    // Either is empty when unknown (the app was moved while it runs): then no entry is
+    // taken over, and the switch still works.
+    let exe = login_item::running_exe().unwrap_or_default();
+    let home = app.path().home_dir().unwrap_or_default();
+    let entry = login_item::Entry {
+        enabled: autostart.is_enabled()?,
+        commands: login_item::recorded(&home, &app.package_info().name),
+    };
+    let installed = !cfg!(debug_assertions) && login_item::installed(&exe, &home);
+    match login_item::step(wanted, chosen, installed, &entry, &exe) {
+        login_item::Step::Keep => return Ok(()),
+        login_item::Step::Enable => autostart.enable()?,
+        login_item::Step::Disable => autostart.disable()?,
     }
+    tracing::info!(enabled = wanted, "launch at login updated");
     Ok(())
 }
 
 #[derive(Default)]
 struct AutostartState {
+    seen: Option<bool>,
+    /// The switch was changed since the app started.
+    chosen: bool,
     applied: Option<bool>,
     failed: Option<(bool, Instant)>,
 }
 
 impl AutostartState {
+    fn see(&mut self, wanted: bool) {
+        self.chosen |= self.seen.replace(wanted).is_some_and(|was| was != wanted);
+    }
+
     fn due(&self, wanted: bool, now: Instant) -> bool {
         self.applied != Some(wanted)
             && self.failed.is_none_or(|(value, at)| {
@@ -104,8 +123,9 @@ async fn follow(app: AppHandle) {
 
         let wanted = settings.launch_at_login;
         let now = Instant::now();
+        autostart.see(wanted);
         if autostart.due(wanted, now) {
-            let result = apply_autostart(&app, wanted);
+            let result = apply_autostart(&app, wanted, autostart.chosen);
             if let Err(error) = &result {
                 tracing::warn!(%error, enabled = wanted, "could not update launch at login");
                 if autostart
@@ -169,6 +189,7 @@ async fn follow(app: AppHandle) {
             );
         }
 
+        let board = desktop::listed(&board);
         let mut text = strings::tooltip(
             lang,
             board.count(desktop::SessionState::Running),
@@ -543,6 +564,18 @@ mod tests {
         state.record(true, true, now);
         assert!(!state.due(true, now + Duration::from_secs(60)));
         assert!(state.due(false, now));
+    }
+
+    #[test]
+    fn the_setting_found_at_the_start_is_not_a_new_choice() {
+        let mut state = AutostartState::default();
+        state.see(true);
+        state.see(true);
+        assert!(!state.chosen);
+        state.see(false);
+        assert!(state.chosen);
+        state.see(true);
+        assert!(state.chosen);
     }
 
     #[test]

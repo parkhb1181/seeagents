@@ -32,6 +32,7 @@ export function FolderField({ value, onChange, folders, label }: { value: string
       <span className="folder-row">
         {phoneMode() ? (
           <select className="input" value={value} onChange={e => onChange(e.target.value)}>
+            {(value || folders.length > 0) && !folders.includes(value) && <option value={value} disabled>{value ? t('tabs.unavailableFolder', { folder: value }) : t('tabs.pickFolder')}</option>}
             {folders.length === 0 && <option value="">{t('tabs.noFolders')}</option>}
             {folders.map(folder => <option key={folder} value={folder}>{folder}</option>)}
           </select>

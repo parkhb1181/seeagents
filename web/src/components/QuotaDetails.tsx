@@ -1,11 +1,24 @@
 import { AlertTriangle, Clock } from 'lucide-react';
 import { useT, type TFn } from '../i18n';
 import { accountName, fmtDate, fmtDuration, fmtPercent, fmtRelative, fmtTime, maskEmails, numberFormat, quotaLevel, secondsUntil, type Lang } from '../lib/format';
-import { percentLeft, accountHeadline, headlineWindow, isExhausted, windowLabel } from '../lib/quota';
+import { percentLeft, accountHeadline, currentWindows, headlineWindow, isExhausted, windowLabel } from '../lib/quota';
 import { useSettings } from '../state/app';
 import type { PublicAccount, WindowPace } from '../types';
 import { QuotaRing, useWindowNames } from './QuotaRing';
 import './quota.css';
+
+export function syncTimeText(account: PublicAccount, t: TFn, lang: Lang) {
+  return account.last_synced_at
+    ? t('acct.synced', { when: fmtRelative(account.last_synced_at, lang) })
+    : t('acct.syncTimeUnknown');
+}
+
+export function syncErrorText(error: string, t: TFn, mask: boolean) {
+  const app = error.match(/^Local login asleep\. Open or run (.+) once\.$/)?.[1];
+  if (app) return t('acct.asleep', { app });
+  const code = error.match(/HTTP (401|403)\b/)?.[1];
+  return code ? `${t('gpt.unavailable')} (HTTP ${code})` : maskEmails(error, mask);
+}
 
 /** Plot real readings against a uniform-use guideline, not fabricated history. */
 export function pacePoints(p: WindowPace) {
@@ -105,7 +118,7 @@ export function QuotaDetails({ account, clock, pacesOnly = false, compact = fals
   const { settings } = useSettings();
   const names = useWindowNames();
   const paces = new Map((account.window_paces ?? []).map((p) => [p.window_id, p]));
-  const windows = account.windows.filter((w) => !pacesOnly || paces.has(w.id));
+  const windows = currentWindows(account).filter((w) => !pacesOnly || paces.has(w.id));
   const headline = headlineWindow(windows);
   const matchedPaces = windows.flatMap(w => {
     const pace = paces.get(w.id);
@@ -154,7 +167,7 @@ export function QuotaDetails({ account, clock, pacesOnly = false, compact = fals
   });
   return (
     <div className={`quota-details${compact ? ' quota-details-compact' : ''} prov-tone-${account.provider}`}>
-      {pacesOnly && <span className="muted small">{t("acct.synced", { when: fmtRelative(account.last_synced_at, lang) })}</span>}
+      {pacesOnly && <span className="muted small">{syncTimeText(account, t, lang)}</span>}
       {!compact && !pacesOnly && credits != null && <p>
         {t('quota.credits')}: <strong>{credits}</strong>
       </p>}

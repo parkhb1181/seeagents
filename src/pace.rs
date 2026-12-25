@@ -181,7 +181,7 @@ pub fn compute(w: &QuotaWindow, samples: &[PaceSample], now: DateTime<Utc>) -> O
         _ => None,
     };
     // Since the window began: too noisy in its first minutes.
-    let window_rate = (elapsed_h >= 5.0 / 60.0).then(|| (100.0 - remaining) / elapsed_h);
+    let window_rate = (elapsed_h >= 5.0 / 60.0).then_some((100.0 - remaining) / elapsed_h);
     let (pct_per_hour, basis) = match (recent_rate, window_rate) {
         (Some(r), _) => (Some(r), "recent"),
         (None, Some(r)) => (Some(r), "window"),

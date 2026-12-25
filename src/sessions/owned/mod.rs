@@ -134,7 +134,7 @@ pub fn open() {
 #[cfg(test)]
 pub(crate) mod test_gate;
 
-/// Run-tracker key of a session, the same one `send_prompt_to_session` uses.
+/// Run-tracker key of a session, the same one `try_send_prompt` uses.
 pub(crate) fn key(provider: ProviderKind, id: &str) -> String {
     let prefix = match provider {
         ProviderKind::Claude => "claude",
@@ -250,8 +250,8 @@ async fn make_room(
                     acp::release(&k).await
                 } else {
                     match held.as_deref_mut() {
-                        Some(map) => stream::release(map, &k),
-                        None => stream::release(&mut *stream::OWNED.lock().await, &k),
+                        Some(map) => stream::release(map, &k, false),
+                        None => stream::release(&mut *stream::OWNED.lock().await, &k, false),
                     }
                 };
                 if let Some(pid) = pid {
@@ -309,7 +309,8 @@ pub(crate) async fn release_for_switch(provider: ProviderKind, id: &str) -> Resu
         pid = acp::release(&k).await;
     }
     if pid.is_none() {
-        pid = stream::release(&mut *stream::OWNED.lock().await, &k);
+        // The user chose another account: its background tasks go too.
+        pid = stream::release(&mut *stream::OWNED.lock().await, &k, true);
     }
     if let Some(pid) = pid {
         terminate(pid).await;

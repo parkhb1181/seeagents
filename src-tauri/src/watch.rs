@@ -1,5 +1,6 @@
 //! Tracks agent-board state changes for desktop notifications.
 
+use chrono::{DateTime, Utc};
 use seeagents::{
     Settings,
     desktop::{BoardBrief, SessionBrief, SessionState},
@@ -27,12 +28,17 @@ pub struct Notice {
     pub session: SessionBrief,
 }
 
+/// A session's last observed state, its newest finished turn then, and when that was.
+type Seen = (SessionState, Option<DateTime<Utc>>, Instant);
+
 #[derive(Default)]
 pub struct Tracker {
     /// `None` until the first board: what is already there at launch is not news.
-    /// Each session's last observed state and when, kept while it is briefly off the
+    /// How each session was seen last, kept while it is briefly off the
     /// board so its return is not announced again.
-    previous: Option<HashMap<String, (SessionState, Instant)>>,
+    previous: Option<HashMap<String, Seen>>,
+    /// When the last board was built.
+    looked_at: Option<DateTime<Utc>>,
 }
 
 impl Tracker {
@@ -41,17 +47,25 @@ impl Tracker {
         let mut notices = Vec::new();
         if let Some(previous) = &self.previous {
             for session in &board.sessions {
-                let before = previous.get(&session.key()).map(|(state, _)| *state);
+                let seen = previous.get(&session.key());
+                let before = seen.map(|(state, ..)| *state);
+                // A turn that began and ended since the last board was never seen working.
+                let ended = session.ended_since(seen.map_or(self.looked_at, |(_, turn, _)| *turn));
                 let kind = match session.state {
                     SessionState::Needs if before != Some(SessionState::Needs) => {
                         Some(NoticeKind::Needs)
                     }
-                    SessionState::Failed if before != Some(SessionState::Failed) => {
+                    SessionState::Failed if before != Some(SessionState::Failed) || ended => {
                         Some(NoticeKind::Failed)
                     }
-                    // Only a session we watched working counts as "just finished".
+                    // Only a session we watched working, or that worked since the last
+                    // board, counts as "just finished".
                     SessionState::Done
-                        if matches!(before, Some(SessionState::Running | SessionState::Needs)) =>
+                        if ended
+                            || matches!(
+                                before,
+                                Some(SessionState::Running | SessionState::Needs)
+                            ) =>
                     {
                         Some(NoticeKind::Done)
                     }
@@ -67,10 +81,14 @@ impl Tracker {
         }
         let seen = self.previous.get_or_insert_with(HashMap::new);
         // The board shows at most 30 days of history.
-        seen.retain(|_, (_, at)| now.saturating_duration_since(*at) < SEEN_FOR);
+        seen.retain(|_, (_, _, at)| now.saturating_duration_since(*at) < SEEN_FOR);
         for session in &board.sessions {
-            seen.insert(session.key(), (session.state, now));
+            let before = seen.get(&session.key()).and_then(|(_, turn, _)| *turn);
+            // Without a finished turn yet, any that starts from here on is news.
+            let turn = session.turn_at.or(before).or(board.generated_at);
+            seen.insert(session.key(), (session.state, turn, now));
         }
+        self.looked_at = board.generated_at;
         notices
     }
 }
@@ -123,11 +141,15 @@ mod tests {
             state,
             project: Some("demo".into()),
             title: None,
+            turn_at: None,
+            folder: String::new(),
+            updated_at: None,
         }
     }
 
     fn board(sessions: &[(&str, SessionState)]) -> BoardBrief {
         BoardBrief {
+            generated_at: None,
             sessions: sessions
                 .iter()
                 .map(|(id, state)| session(id, *state))
@@ -213,6 +235,55 @@ mod tests {
                 .update(&board(&[("old", Done), ("idle", Done)]), now)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_turn_that_came_and_went_between_two_looks_is_announced_once() {
+        let at = |second: i64| chrono::DateTime::from_timestamp(second, 0);
+        let look = |time: i64, sessions: &[(&str, SessionState, i64)]| BoardBrief {
+            generated_at: at(time),
+            sessions: sessions
+                .iter()
+                .map(|(id, state, turn)| SessionBrief {
+                    turn_at: at(*turn),
+                    ..session(id, *state)
+                })
+                .collect(),
+        };
+        let mut tracker = Tracker::default();
+        let now = Instant::now();
+        let mut first = look(10, &[("a", Done, 1), ("b", Failed, 1), ("c", Stopped, 1)]);
+        // An interrupted turn has no finished one to name.
+        first.sessions[2].turn_at = None;
+        assert!(tracker.update(&first, now).is_empty());
+        let next = look(
+            20,
+            &[
+                ("a", Done, 13),
+                ("b", Failed, 13),
+                ("c", Done, 13),
+                ("new", Done, 13),
+                ("old", Done, 5),
+                ("halted", Stopped, 13),
+            ],
+        );
+        let notices = tracker.update(&next, now);
+        let told: Vec<_> = notices
+            .iter()
+            .map(|n| (n.session.id.as_str(), n.kind))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("a", NoticeKind::Done),
+                ("b", NoticeKind::Failed),
+                ("c", NoticeKind::Done),
+                ("new", NoticeKind::Done),
+            ]
+        );
+        assert!(tracker.update(&next, now).is_empty(), "the same board");
+        let later = look(30, &[("a", Done, 13), ("b", Failed, 13)]);
+        assert!(tracker.update(&later, now).is_empty());
     }
 
     #[test]

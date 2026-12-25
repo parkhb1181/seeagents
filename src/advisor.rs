@@ -4,6 +4,40 @@ use chrono::{Datelike, Local, NaiveDate, TimeZone, Utc};
 
 const KRW_PER_USD: f64 = 1400.0;
 
+/// Whether the last reading still counts. After a failed check only a temporary failure
+/// or a sleeping local login can use it. Unknown errors fail closed.
+pub(crate) fn quota_eligible(a: &AccountRecord, now: chrono::DateTime<Utc>) -> bool {
+    a.enabled
+        && (a.last_error.is_none()
+            || a.last_synced_at.is_some_and(|at| at <= now)
+                && last_reading_until(a).is_some_and(|until| now < until))
+}
+
+/// Until when the last reading of an account whose check failed counts.
+pub(crate) fn last_reading_until(a: &AccountRecord) -> Option<chrono::DateTime<Utc>> {
+    let error = a.last_error.as_deref()?;
+    let grace = a.last_synced_at? + QUOTA_GRACE;
+    if crate::providers::asleep_app(error).is_some() {
+        // Nobody used it, so the reading holds until the window it speaks for resets.
+        let (session, weekly) = find_primary_windows(&a.windows);
+        let window = weekly
+            .filter(|w| remaining(w).is_some())
+            .or(session)
+            .or_else(|| {
+                a.windows
+                    .iter()
+                    .filter(|w| remaining(w).is_some())
+                    .max_by(|x, y| remaining(x).partial_cmp(&remaining(y)).unwrap())
+            });
+        return Some(window.and_then(|w| w.resets_at).unwrap_or(grace));
+    }
+    (!crate::providers::auth_failure(error) && crate::providers::temporary_failure(error))
+        .then_some(grace)
+}
+
+/// Longer than the refresh interval (up to 15 minutes) plus the longest back-off (2 hours).
+const QUOTA_GRACE: chrono::Duration = chrono::Duration::hours(3);
+
 fn compute_next_renewal(billing: &BillingInfo, today: NaiveDate) -> (Option<String>, Option<i64>) {
     if !billing.auto_renew {
         return (None, None);
@@ -52,7 +86,8 @@ fn clamp_day(year: i32, month: u32, day: u32) -> NaiveDate {
     }
 }
 
-fn primary_window(w: &QuotaWindow) -> bool {
+/// Not the limit of a single model.
+pub(crate) fn primary_window(w: &QuotaWindow) -> bool {
     !["agy-m-", "codex-add-", "claude-limit-", "seven_day_"]
         .iter()
         .any(|p| w.id.starts_with(p))
@@ -371,6 +406,7 @@ pub fn build_dashboard(
 ) -> DashboardResponse {
     let text = Text::new(lang);
     let now = Utc::now();
+    let settings = crate::settings::from_stored(&store.settings);
     let mut public_accounts = Vec::new();
     let mut recommendations = Vec::new();
     let mut timeline: Vec<TimelineEvent> = Vec::new();
@@ -417,7 +453,10 @@ pub fn build_dashboard(
             .collect();
         banked.sort_by_key(|b| b.expires_at);
 
-        total_banked_resets += banked.len();
+        // Accounts of a provider that is off in Settings are listed, but count nowhere.
+        let provider_enabled = settings.provider_enabled(acc.provider);
+        let counted = acc.enabled && provider_enabled;
+        let eligible = provider_enabled && quota_eligible(acc, now);
         let earliest_banked_hours = banked
             .iter()
             .filter_map(|b| b.expires_at)
@@ -425,7 +464,7 @@ pub fn build_dashboard(
             .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
         for b in &banked {
-            if let Some(exp) = b.expires_at {
+            if counted && let Some(exp) = b.expires_at {
                 let hrs = (exp - now).num_minutes() as f64 / 60.0;
                 if hrs <= 72.0 {
                     expiring_banked_resets_72h += 1;
@@ -438,19 +477,34 @@ pub fn build_dashboard(
 
         let (next_renewal_iso, renewal_days_left) =
             compute_next_renewal(&acc.billing, now.with_timezone(&Local).date_naive());
-        if let Some(days) = renewal_days_left
+        if counted
+            && let Some(days) = renewal_days_left
             && days <= 7
         {
             upcoming_renewals_7d += 1;
         }
 
         let (session_win, weekly_win) = find_primary_windows(&acc.windows);
+        // A 5-hour window that reset since an old reading no longer says anything.
+        let session_win = session_win
+            .filter(|w| acc.last_error.is_none() || w.resets_at.is_none_or(|at| at > now));
         let session_rem = session_win.and_then(remaining);
         let weekly_rem = weekly_win.and_then(remaining);
 
         let token_est = build_token_estimate(acc, weekly_win, &banked, now);
 
-        if acc.enabled {
+        if counted {
+            total_banked_resets += banked.len();
+            if let Some(cost) = acc.billing.monthly_cost {
+                match acc.billing.currency.as_deref().unwrap_or("USD") {
+                    "KRW" | "₩" => monthly_cost_krw += cost,
+                    _ => monthly_cost_usd += cost,
+                }
+            } else if token_est.effective_monthly_usd > 0.0 {
+                monthly_cost_usd += token_est.effective_monthly_usd;
+            }
+        }
+        if eligible {
             if let Some(rem_tok) = token_est.remaining_weekly_tokens {
                 total_remaining_tokens = total_remaining_tokens.saturating_add(rem_tok);
             }
@@ -463,14 +517,6 @@ pub fn build_dashboard(
             }
             if let Some(tot_val) = token_est.total_available_value_usd {
                 total_available_value_usd += tot_val;
-            }
-            if let Some(cost) = acc.billing.monthly_cost {
-                match acc.billing.currency.as_deref().unwrap_or("USD") {
-                    "KRW" | "₩" => monthly_cost_krw += cost,
-                    _ => monthly_cost_usd += cost,
-                }
-            } else if token_est.effective_monthly_usd > 0.0 {
-                monthly_cost_usd += token_est.effective_monthly_usd;
             }
         }
 
@@ -500,8 +546,10 @@ pub fn build_dashboard(
                 && !has_usable_quota
                 && acc.windows.iter().any(|w| remaining(w).is_none()));
 
-        if !acc.enabled {
+        if !counted {
             reasons.push(text.disabled());
+        } else if !eligible {
+            reasons.push(text.quota_unknown());
         } else {
             // 1. Value-weighted remaining capacity / daily burn pressure
             if let (Some(rem_val), Some(rem_tok)) = (
@@ -768,8 +816,8 @@ pub fn build_dashboard(
             acc.task_tags.clone()
         };
 
-        // Collect 14-day timeline events for enabled accounts
-        if acc.enabled {
+        // Collect 14-day timeline events for the accounts that count
+        if counted {
             let weekly_val_usd = token_est.effective_monthly_usd / 4.33;
             for b in &banked {
                 if let Some(exp) = b.expires_at {
@@ -803,6 +851,11 @@ pub fn build_dashboard(
                         .remaining_weekly_tokens
                         .map(|t| text.tokens_left(&format_tokens_short(t)))
                         .unwrap_or_else(|| text.percent_left(w.remaining_percent.unwrap_or(0.0)));
+                    let detail = if eligible {
+                        rem_str
+                    } else {
+                        text.quota_unknown()
+                    };
                     timeline.push(TimelineEvent {
                         id: format!("tl-wk-{}", acc.id),
                         kind: "weekly_reset".into(),
@@ -812,8 +865,10 @@ pub fn build_dashboard(
                         account_id: Some(acc.id.clone()),
                         account_label: acc.label.clone(),
                         title: text.weekly_quota_reset(),
-                        detail: rem_str,
-                        urgent: days <= 1.5 && w.remaining_percent.unwrap_or(0.0) >= 25.0,
+                        detail,
+                        urgent: eligible
+                            && days <= 1.5
+                            && w.remaining_percent.unwrap_or(0.0) >= 25.0,
                     });
                 }
             }
@@ -839,7 +894,7 @@ pub fn build_dashboard(
             }
         }
 
-        if acc.enabled && (has_usable_quota || !banked.is_empty()) {
+        if eligible && (has_usable_quota || !banked.is_empty()) {
             recommendations.push(BurnRecommendation {
                 rank: 0,
                 account_id: acc.id.clone(),
@@ -890,9 +945,15 @@ pub fn build_dashboard(
             },
             token_estimate: token_est,
             last_synced_at: acc.last_synced_at,
-            last_error: acc.last_error.clone(),
+            last_error: acc
+                .last_error
+                .as_deref()
+                .map(crate::board::redact::redact_always),
             has_credentials: acc.credentials.is_some(),
             enabled: acc.enabled,
+            provider_enabled,
+            quota_eligible: eligible,
+            needs_reconnect: acc.needs_reconnect,
             burn_score: (score * 10.0).round() / 10.0,
             burn_reasons: reasons,
         });
@@ -945,7 +1006,10 @@ pub fn build_dashboard(
     DashboardResponse {
         generated_at: now,
         summary: DashboardSummary {
-            total_accounts: public_accounts.len(),
+            total_accounts: public_accounts
+                .iter()
+                .filter(|a| a.provider_enabled)
+                .count(),
             total_banked_resets,
             expiring_banked_resets_72h,
             expiring_banked_resets_7d,
@@ -1009,9 +1073,219 @@ mod tests {
             profile_stats: None,
             last_synced_at: Some(now),
             last_error: None,
+            failed_sync_started_at: None,
+            needs_reconnect: false,
             enabled: true,
             credentials: None,
         }
+    }
+
+    #[test]
+    fn failed_quota_is_history_only_unless_a_transient_error_is_recent() {
+        let mut store = PersistedStore::default();
+        let mut a = account("former-first", 95., 4, &[1]);
+        for (error, minutes, eligible) in [
+            (
+                "Codex token refresh rejected (HTTP 401 Unauthorized)",
+                0,
+                false,
+            ),
+            ("Claude API HTTP 403 Forbidden", 1, false),
+            ("No refresh token: sign in again", 0, false),
+            ("invalid response", 0, false),
+            ("HTTP 401, local HTTP 429", 1, false),
+            ("Codex usage request failed: operation timed out", 5, true),
+            // The window can be closed (a check every 15 minutes) and back-off lasts up to 2 hours.
+            ("Claude API HTTP 429 Too Many Requests", 175, true),
+            ("Claude API HTTP 429 Too Many Requests", 180, false),
+            ("HTTP 503", 20, true),
+            ("Claude API HTTP 529 <unknown status code>", 20, true),
+            ("Codex API HTTP 522 <unknown status code>", 20, true),
+            ("Codex API HTTP 404 Not Found", 1, false),
+        ] {
+            a.last_error = Some(error.into());
+            a.last_synced_at = Some(Utc::now() - Duration::minutes(minutes));
+            store.accounts = vec![a.clone()];
+            let d = build_dashboard(&store, NewsSnapshot::default(), "en");
+            assert_eq!(d.accounts[0].windows[0].remaining_percent, Some(95.));
+            assert_eq!(d.accounts[0].last_synced_at, a.last_synced_at);
+            assert_eq!(d.accounts[0].quota_eligible, eligible);
+            assert_eq!(!d.recommendations.is_empty(), eligible, "{error}");
+            assert_eq!(d.summary.total_available_tokens > 0, eligible);
+            assert_eq!(d.summary.total_banked_resets, 1);
+            if !eligible {
+                assert_eq!(d.accounts[0].burn_score, 0.);
+                assert!(crate::mcp::format_cook_order_text(&d, None, "en").contains("All"));
+            }
+        }
+        store.accounts.push(account("live", 21., 96, &[]));
+        let d = build_dashboard(&store, NewsSnapshot::default(), "en");
+        assert_eq!(d.recommendations.len(), 1);
+        assert_eq!(d.recommendations[0].account_id, "live");
+        let cook = crate::mcp::quota_json(&d, None, false);
+        assert_eq!(cook["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(cook["accounts"][0]["id"], "live");
+    }
+
+    #[test]
+    fn accounts_of_a_provider_that_is_off_count_nowhere_but_stay_listed() {
+        let mut off = account("off", 95., 4, &[1]);
+        off.provider = ProviderKind::Codex;
+        off.billing.monthly_cost = Some(200.0);
+        off.billing.auto_renew = true;
+        off.billing.next_renewal_date = Some(
+            (Local::now().date_naive() + Duration::days(2))
+                .format("%Y-%m-%d")
+                .to_string(),
+        );
+        let mut store = PersistedStore {
+            accounts: vec![account("on", 21., 96, &[]), off],
+            ..Default::default()
+        };
+        let all = build_dashboard(&store, NewsSnapshot::default(), "en");
+        assert_eq!(all.recommendations[0].account_id, "off");
+
+        store.settings = serde_json::json!({"providers": {"codex": false}});
+        let d = build_dashboard(&store, NewsSnapshot::default(), "en");
+        assert_eq!(d.accounts.len(), 2, "still there to be seen and deleted");
+        assert_eq!(d.recommendations.len(), 1);
+        assert_eq!(d.recommendations[0].account_id, "on");
+        assert!(
+            d.timeline
+                .iter()
+                .all(|e| e.account_id.as_deref() == Some("on"))
+        );
+        let on_only = PersistedStore {
+            accounts: vec![store.accounts[0].clone()],
+            ..Default::default()
+        };
+        let alone = build_dashboard(&on_only, NewsSnapshot::default(), "en").summary;
+        assert_eq!(serde_json::json!(d.summary), serde_json::json!(alone));
+
+        // Both the text and the JSON of `cook`, `status` and the MCP tools.
+        let status = crate::mcp::format_full_status_text(&d, None, "en");
+        assert!(
+            status.contains("• on ") && !status.contains("• off "),
+            "{status}"
+        );
+        let json = crate::mcp::quota_json(&d, None, true);
+        assert_eq!(json["accounts"].as_array().unwrap().len(), 1);
+
+        // On again: everything is back.
+        store.settings = serde_json::json!({});
+        let back = build_dashboard(&store, NewsSnapshot::default(), "en");
+        assert_eq!(back.recommendations[0].account_id, "off");
+        assert_eq!(
+            back.summary.total_banked_resets,
+            all.summary.total_banked_resets
+        );
+    }
+
+    #[test]
+    fn a_failed_check_of_a_provider_that_is_off_is_not_reported() {
+        let mut off = account("off", 95., 4, &[]);
+        off.provider = ProviderKind::Codex;
+        off.last_error = Some("HTTP 401".into());
+        let store = PersistedStore {
+            accounts: vec![off],
+            settings: serde_json::json!({"providers": {"codex": false}}),
+            ..Default::default()
+        };
+        let d = build_dashboard(&store, NewsSnapshot::default(), "en");
+        let cook = crate::mcp::format_cook_order_text(&d, None, "en");
+        assert!(
+            !cook.contains("refresh error") && !cook.contains("checks failed"),
+            "{cook}"
+        );
+        assert!(
+            !cook.contains("No accounts connected") && cook.contains("Settings"),
+            "{cook}"
+        );
+    }
+
+    #[test]
+    fn a_sleeping_login_is_recommended_until_its_window_resets() {
+        // The 5 hours were used up, but that window has reset since.
+        let mut a = account("asleep", 95., 48, &[]);
+        a.last_synced_at = Some(Utc::now() - Duration::hours(20));
+        a.last_error = Some(crate::providers::asleep_error(ProviderKind::Claude));
+        let mut session = a.windows[0].clone();
+        session.id = "five_hour".into();
+        session.label = "Session (5h)".into();
+        session.window_seconds = Some(18_000);
+        session.remaining_percent = Some(0.0);
+        session.resets_at = Some(Utc::now() - Duration::hours(16));
+        a.windows.push(session);
+        let mut store = PersistedStore {
+            accounts: vec![a],
+            ..Default::default()
+        };
+        let d = build_dashboard(&store, NewsSnapshot::default(), "en");
+        assert_eq!(d.recommendations[0].weekly_remaining, Some(95.0));
+        assert_eq!(d.recommendations[0].session_remaining, None);
+        let shown = d.accounts[0].last_error.as_deref().unwrap();
+        assert_eq!(crate::providers::asleep_app(shown), Some("Claude Code"));
+
+        // A pool of models with no weekly limit speaks for the one with the most left.
+        let a = &mut store.accounts[0];
+        a.provider = ProviderKind::Antigravity;
+        a.windows = [(80.0, 3), (10.0, 30)]
+            .map(|(left, hours)| QuotaWindow {
+                id: format!("agy-m-{left}"),
+                label: "Model".into(),
+                remaining_percent: Some(left),
+                used_percent: None,
+                window_seconds: None,
+                resets_at: Some(Utc::now() + Duration::hours(hours)),
+                extra_note: None,
+            })
+            .to_vec();
+        assert!(quota_eligible(a, Utc::now()));
+        assert!(!quota_eligible(a, Utc::now() + Duration::hours(4)));
+    }
+
+    #[test]
+    fn a_failed_check_keeps_dates_and_money_but_not_quota() {
+        let mut a = account("refused", 95., 20, &[5]);
+        a.billing.monthly_cost = Some(100.0);
+        a.billing.next_renewal_date = Some(
+            (Local::now().date_naive() + Duration::days(2))
+                .format("%Y-%m-%d")
+                .to_string(),
+        );
+        a.last_error = Some("Claude API HTTP 401 Unauthorized".into());
+        let mut store = PersistedStore {
+            accounts: vec![a],
+            ..Default::default()
+        };
+        let d = build_dashboard(&store, NewsSnapshot::default(), "en");
+        let s = &d.summary;
+        assert_eq!(
+            (
+                s.total_banked_resets,
+                s.expiring_banked_resets_72h,
+                s.expiring_banked_resets_7d,
+                s.upcoming_renewals_7d,
+                s.monthly_cost_usd,
+            ),
+            (1, 1, 1, 1, 100.0)
+        );
+        assert_eq!(s.total_available_tokens, 0);
+        let kinds: Vec<_> = d.timeline.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds.len(), 3, "{kinds:?}");
+        // The date of the weekly reset stays, without the old amount or a warning about it.
+        let weekly = d
+            .timeline
+            .iter()
+            .find(|e| e.kind == "weekly_reset")
+            .unwrap();
+        assert_eq!(weekly.detail, Text::new("en").quota_unknown());
+        assert!(!weekly.urgent);
+
+        store.accounts[0].enabled = false;
+        let d = build_dashboard(&store, NewsSnapshot::default(), "en");
+        assert!(d.timeline.is_empty() && d.summary.monthly_cost_usd == 0.0);
+        assert_eq!(d.summary.total_banked_resets, 0);
     }
 
     #[test]

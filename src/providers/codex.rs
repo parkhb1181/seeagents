@@ -12,23 +12,26 @@ const RESET_CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit
 const PROFILE_URL: &str = "https://chatgpt.com/backend-api/wham/profiles/me";
 
 pub fn discover_local() -> Option<AccountRecord> {
-    let dir = std::env::var_os("CODEX_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
-    let path = dir.join("auth.json");
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
+    let home = crate::gpt_accounts::primary().ok()?;
+    local_account(&crate::gpt_accounts::read_auth(&home)?)
+}
+
+pub(crate) fn local_account(v: &Value) -> Option<AccountRecord> {
     let tokens = v.get("tokens")?;
     let access_token = tokens.get("access_token")?.as_str()?.trim().to_owned();
     if access_token.is_empty() {
         return None;
     }
+    local_identity(v, Some(access_token))
+}
 
-    let claims = tokens
-        .get("id_token")
-        .and_then(Value::as_str)
-        .and_then(decode_jwt_claims);
+fn local_identity(v: &Value, access_token: Option<String>) -> Option<AccountRecord> {
+    if !matches!(v["auth_mode"].as_str(), None | Some("chatgpt")) {
+        return None;
+    }
+    let tokens = v.get("tokens")?;
+    let id_token = tokens.get("id_token").and_then(Value::as_str);
+    let claims = id_token.and_then(decode_jwt_claims);
 
     let account_id = tokens
         .get("account_id")
@@ -70,11 +73,13 @@ pub fn discover_local() -> Option<AccountRecord> {
         profile_stats: None,
         last_synced_at: None,
         last_error: None,
+        failed_sync_started_at: None,
+        needs_reconnect: false,
         enabled: true,
         credentials: Some(AccountCredentials {
-            access_token: Some(access_token),
+            access_token,
             refresh_token: None, // Never take ownership of native refresh token
-            id_token: None,
+            id_token: id_token.map(str::to_owned),
             external_account_id: Some(account_id),
             expires_at: None,
             project_id: None,
@@ -91,18 +96,194 @@ pub fn decode_jwt_claims(jwt: &str) -> Option<Value> {
     serde_json::from_slice(&decoded).ok()
 }
 
-pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
+pub(crate) fn user_id(account: &AccountRecord) -> Option<String> {
+    if account.provider != ProviderKind::Codex {
+        return None;
+    }
+    let claims = decode_jwt_claims(account.credentials.as_ref()?.id_token.as_deref()?)?;
+    // Optional: without either, people are told apart by email. `sub` would not do, a
+    // token that has only that would look like someone else.
+    let auth = &claims["https://api.openai.com/auth"];
+    [&auth["chatgpt_user_id"], &auth["user_id"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn person_matches(
+    account: &AccountRecord,
+    id: Option<&str>,
+    email: Option<&str>,
+) -> Option<bool> {
+    if let Some(id) = id
+        && let Some(other) = user_id(account)
+    {
+        return Some(id == other);
+    }
+    let (a, b) = (account.email.as_deref()?.trim(), email?.trim());
+    (!a.is_empty() && !b.is_empty()).then(|| a.eq_ignore_ascii_case(b))
+}
+
+fn workspace(account: &AccountRecord) -> Option<&str> {
+    account
+        .credentials
+        .as_ref()?
+        .external_account_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+}
+
+// Prefer a confirmed match over a legacy record with no comparable identity.
+// Resolve again at save time in case another login arrived during discovery.
+pub(crate) fn resolve_account_id(account: &mut AccountRecord, saved: &[AccountRecord]) {
+    let Some(team) = workspace(account) else {
+        return;
+    };
+    let id = user_id(account);
+    let mut legacy = None;
+    let mut by_email = None;
+    for old in saved.iter().filter(|a| {
+        a.provider == ProviderKind::Codex
+            && a.source == account.source
+            && workspace(a) == Some(team)
+    }) {
+        match person_matches(old, id.as_deref(), account.email.as_deref()) {
+            Some(true) if id.is_some() && user_id(old).is_none() => by_email = Some(old),
+            Some(true) => {
+                account.id.clone_from(&old.id);
+                return;
+            }
+            None if legacy.is_none() || old.id == account.id => legacy = Some(old),
+            _ => {}
+        }
+    }
+    if let Some(old) = by_email.or(legacy) {
+        account.id.clone_from(&old.id);
+    } else if saved.iter().any(|a| a.id == account.id) {
+        // The workspace-only id belongs to someone else. Keep both ids opaque.
+        account.id = format!("{}-{}", account.id, uuid::Uuid::new_v4());
+    }
+}
+
+// Borrowing credentials requires positive evidence of both workspace and person.
+pub(crate) fn matching_local_login(account: &AccountRecord, local: &AccountRecord) -> bool {
+    workspace(account).is_some_and(|w| workspace(local) == Some(w))
+        && person_matches(account, user_id(local).as_deref(), local.email.as_deref()) == Some(true)
+}
+
+// A separate, short-lived server uses the CLI's own file login. The shared
+// session server may be running on a different, explicitly selected account.
+async fn try_app_server(account: &mut AccountRecord) -> Option<bool> {
+    use std::{collections::HashMap, sync::LazyLock, time::Instant};
+    static FAILED: LazyLock<tokio::sync::Mutex<HashMap<String, Instant>>> =
+        LazyLock::new(Default::default);
+    let mut failed = FAILED.try_lock().ok()?;
+    failed.retain(|_, at| at.elapsed().as_secs() < 30 * 60);
+    if super::backoff_until(&account.id, Utc::now()).is_some() || failed.contains_key(&account.id) {
+        return None;
+    }
+    let home = crate::gpt_accounts::primary().ok()?.canonicalize().ok()?;
+    let matches = || {
+        crate::gpt_accounts::read_auth(&home)
+            .and_then(|v| local_identity(&v, None))
+            .is_some_and(|a| matching_local_login(account, &a))
+    };
+    if !matches() {
+        return None;
+    }
+    failed.insert(account.id.clone(), Instant::now());
+    let limits = crate::sessions::owned::codex::local_limits(&home).await?;
+    if !matches() {
+        return None;
+    }
+    let window = |key: &str| -> Option<Value> {
+        let w = &limits[key];
+        if w.is_null() {
+            return Some(Value::Null);
+        }
+        let used = w["usedPercent"]
+            .as_f64()
+            .filter(|u| (0.0..=100.0).contains(u))?;
+        Some(serde_json::json!({
+            "used_percent": used,
+            "limit_window_seconds": w["windowDurationMins"].as_u64().and_then(|m| m.checked_mul(60)),
+            "reset_at": w["resetsAt"].as_i64()
+        }))
+    };
+    let (primary, secondary) = (window("primary")?, window("secondary")?);
+    if primary.is_null() && secondary.is_null() {
+        return None;
+    }
+    let usage = serde_json::json!({"rate_limit":{"primary_window":primary,"secondary_window":secondary},
+        "credits":{"balance":account.extra_credits_balance}});
+    let read = parse_usage(&usage, account).ok()?;
+    failed.remove(&account.id);
+    account.needs_reconnect = true;
+    Some(read)
+}
+
+async fn try_local_usage(
+    client: &Client,
+    account: &mut AccountRecord,
+    original: String,
+) -> Result<bool, String> {
+    if super::is_rate_limited(&original) {
+        return Err(original);
+    }
+    if let Some(local) = discover_local()
+        && matching_local_login(account, &local)
+        && let Some(creds) = local.credentials
+        && let (Some(token), Some(id)) = (creds.access_token, creds.external_account_id)
+    {
+        let (usage, credits, profile) = tokio::join!(
+            fetch_usage(client, &token, &id),
+            fetch_reset_credits(client, &token, &id),
+            fetch_profile_stats(client, &token, &id),
+        );
+        let usage = match usage {
+            Ok(usage) => usage,
+            Err(err) if unauthorized(&err) => return try_app_server(account).await.ok_or(original),
+            Err(err) => return Err(local_usage_error(original, err)),
+        };
+        if let Ok(has_limits) = parse_usage(&usage, account) {
+            apply_extras(credits, profile, account);
+            account.needs_reconnect = true;
+            return Ok(has_limits);
+        }
+    } else {
+        return try_app_server(account).await.ok_or(original);
+    }
+    Err(original)
+}
+
+fn local_usage_error(original: String, fallback: String) -> String {
+    if super::is_rate_limited(&fallback) {
+        format!("{original} · {fallback}")
+    } else {
+        original
+    }
+}
+
+/// Banked resets and token history: optional, so a failed read keeps the last ones.
+fn apply_extras(
+    credits: Result<Value, String>,
+    profile: Result<Value, String>,
+    account: &mut AccountRecord,
+) {
+    if let Ok(credits) = credits {
+        account.api_banked_resets = parse_reset_credits(&credits);
+    }
+    if let Ok(profile) = profile {
+        account.profile_stats = parse_profile_stats(&profile, account);
+    }
+}
+
+pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<bool, String> {
     // For LocalAuto, always re-read latest token from ~/.codex/auth.json first
     if account.source == AccountSource::LocalAuto
         && let Some(fresh) = discover_local()
-        && fresh
-            .credentials
-            .as_ref()
-            .and_then(|c| c.external_account_id.as_ref())
-            == account
-                .credentials
-                .as_ref()
-                .and_then(|c| c.external_account_id.as_ref())
+        && matching_local_login(account, &fresh)
     {
         account.credentials = fresh.credentials;
     }
@@ -114,8 +295,8 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
             .as_ref()
             .and_then(|c| c.expires_at)
             .is_some_and(|exp| exp <= Utc::now().timestamp() + 120);
-        if needs_refresh {
-            refresh_oauth_token(client, account).await?;
+        if needs_refresh && let Err(err) = refresh_oauth_token(client, account).await {
+            return try_local_usage(client, account, err).await;
         }
     }
 
@@ -124,10 +305,13 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
             .credentials
             .as_ref()
             .ok_or_else(|| "No Codex credentials".to_owned())?;
-        let at = creds
-            .access_token
-            .clone()
-            .ok_or_else(|| "No access token".to_owned())?;
+        let Some(at) = creds.access_token.clone().filter(|s| !s.is_empty()) else {
+            let err = "No access token".to_owned();
+            if account.source == AccountSource::OAuth {
+                return try_local_usage(client, account, err).await;
+            }
+            return Err(err);
+        };
         let aid = creds
             .external_account_id
             .clone()
@@ -141,44 +325,45 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         fetch_profile_stats(client, &access_token, &account_id),
     );
 
-    let (usage_res, credits_res, profile_res) =
-        if account.source == AccountSource::OAuth && unauthorized(&usage_res) {
-            refresh_oauth_token(client, account).await?;
-            let creds = account.credentials.as_ref().unwrap();
-            let at = creds.access_token.as_ref().unwrap();
-            tokio::join!(
-                retry_unauthorized(usage_res, fetch_usage(client, at, &account_id)),
-                retry_unauthorized(credits_res, fetch_reset_credits(client, at, &account_id)),
-                retry_unauthorized(profile_res, fetch_profile_stats(client, at, &account_id))
-            )
-        } else {
-            (usage_res, credits_res, profile_res)
-        };
+    let (usage_res, credits_res, profile_res) = if account.source == AccountSource::OAuth
+        && matches!(&usage_res, Err(e) if unauthorized(e))
+    {
+        if let Err(err) = refresh_oauth_token(client, account).await {
+            return try_local_usage(client, account, err).await;
+        }
+        let creds = account.credentials.as_ref().unwrap();
+        let at = creds.access_token.as_ref().unwrap();
+        tokio::join!(
+            retry_unauthorized(usage_res, fetch_usage(client, at, &account_id)),
+            retry_unauthorized(credits_res, fetch_reset_credits(client, at, &account_id)),
+            retry_unauthorized(profile_res, fetch_profile_stats(client, at, &account_id))
+        )
+    } else {
+        (usage_res, credits_res, profile_res)
+    };
 
-    parse_usage(&usage_res?, account)?;
+    let has_limits = match usage_res {
+        Err(err) if account.source == AccountSource::OAuth && unauthorized(&err) => {
+            return try_local_usage(client, account, err).await;
+        }
+        result => parse_usage(&result?, account)?,
+    };
 
-    if let Ok(credits_val) = credits_res {
-        account.api_banked_resets = parse_reset_credits(&credits_val);
-    }
-
-    if let Ok(profile_val) = profile_res {
-        account.profile_stats = parse_profile_stats(&profile_val, account);
-    }
-
-    Ok(())
+    apply_extras(credits_res, profile_res, account);
+    account.needs_reconnect = false;
+    Ok(has_limits)
 }
 
-fn unauthorized(result: &Result<Value, String>) -> bool {
-    result
-        .as_ref()
-        .is_err_and(|err| err.starts_with("Codex API HTTP 401 ") || err.starts_with("HTTP 401 "))
+fn unauthorized(err: &str) -> bool {
+    let http = err.strip_prefix("Codex API ").unwrap_or(err);
+    http.starts_with("HTTP 401 ") || http.starts_with("HTTP 403 ")
 }
 
 async fn retry_unauthorized(
     result: Result<Value, String>,
     retry: impl Future<Output = Result<Value, String>>,
 ) -> Result<Value, String> {
-    if unauthorized(&result) {
+    if matches!(&result, Err(e) if unauthorized(e)) {
         retry.await
     } else {
         result
@@ -205,6 +390,10 @@ pub(crate) async fn refresh_oauth_token(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "No refresh token: sign in again".to_owned())?;
 
+    #[cfg(test)]
+    if let Some(reply) = super::fallback_tests::refresh(account, &refresh_token) {
+        return reply;
+    }
     let resp = client
         .post(CODEX_TOKEN_URL)
         .form(&[
@@ -238,10 +427,15 @@ pub(crate) async fn refresh_oauth_token(
         }
         creds.expires_at = Some(Utc::now().timestamp() + body.expires_in.unwrap_or(3600));
     }
+    account.needs_reconnect = false;
     Ok(())
 }
 
 async fn fetch_usage(client: &Client, token: &str, account_id: &str) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(reply) = super::fallback_tests::response(USAGE_URL, token) {
+        return reply;
+    }
     let resp = client
         .get(USAGE_URL)
         .header("Authorization", format!("Bearer {token}"))
@@ -265,6 +459,10 @@ async fn fetch_reset_credits(
     token: &str,
     account_id: &str,
 ) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(reply) = super::fallback_tests::response(RESET_CREDITS_URL, token) {
+        return reply;
+    }
     let resp = client
         .get(RESET_CREDITS_URL)
         .header("Authorization", format!("Bearer {token}"))
@@ -319,7 +517,8 @@ fn validate_rate(rate: &Value) -> Result<(), String> {
     }
 }
 
-fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String> {
+/// Whether the response supplied limits, including an explicit null rate_limit.
+fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<bool, String> {
     let mut windows = Vec::new();
     let primary = value.get("rate_limit");
     if let Some(rate) = primary {
@@ -407,7 +606,7 @@ fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String>
     if has_limits {
         account.windows = windows;
     }
-    Ok(())
+    Ok(has_limits)
 }
 
 async fn fetch_profile_stats(
@@ -415,6 +614,10 @@ async fn fetch_profile_stats(
     token: &str,
     account_id: &str,
 ) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(reply) = super::fallback_tests::response(PROFILE_URL, token) {
+        return reply;
+    }
     let resp = client
         .get(PROFILE_URL)
         .header("Authorization", format!("Bearer {token}"))
@@ -564,12 +767,151 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn member(id: &str, email: &str) -> AccountRecord {
+        let claims = json!({"email":email, "https://api.openai.com/auth":{
+            "chatgpt_account_id":"team", "chatgpt_user_id":id
+        }});
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        local_account(&json!({"tokens":{
+            "access_token":format!("test-{id}"), "id_token":format!("a.{payload}.b")
+        }}))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn workspace_members_do_not_hide_or_replace_each_other_on_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::load_from(dir.path());
+        let mut alice = member("a", "shared@example.org");
+        alice.billing.monthly_cost = Some(10.0);
+        let bob = member("b", "shared@example.org");
+        assert!(!matching_local_login(&alice, &bob));
+        assert!(matching_local_login(&bob, &member("b", "new@example.org")));
+        store.merge_found_account(alice.clone()).await.unwrap();
+        assert_eq!(
+            store.merge_found_account(bob.clone()).await.unwrap(),
+            Some(true)
+        );
+        let saved = store.snapshot().await.accounts;
+        assert_eq!(json!(saved[0]), json!(alice));
+        assert_ne!(saved[1].id, alice.id);
+        assert!(saved[1].billing.monthly_cost.is_none());
+        assert_eq!(
+            store.merge_found_account(bob.clone()).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(store.snapshot().await.accounts[1].id, saved[1].id);
+
+        let mut oauth = alice.clone();
+        oauth.id = "codex-oauth-team".into();
+        oauth.source = AccountSource::OAuth;
+        assert!(is_duplicate_login(&alice, std::slice::from_ref(&oauth)));
+        assert!(!is_duplicate_login(&bob, std::slice::from_ref(&oauth)));
+        store.upsert_account(oauth.clone()).await.unwrap();
+        store.delete_account(&oauth.id, &[]).await.unwrap();
+        assert_eq!(store.merge_found_account(alice).await.unwrap(), None);
+        assert_eq!(store.merge_found_account(bob).await.unwrap(), Some(false));
+        assert_eq!(store.snapshot().await.accounts[0].id, saved[1].id);
+    }
+
+    #[test]
+    fn workspace_members_with_only_email_are_distinct_even_after_removal() {
+        let alice = member("", "alice@example.org");
+        let bob = member("", "bob@example.org");
+        assert!(!same_login(&alice, &bob));
+        let removed = RemovedLogin::of(&alice);
+        assert!(!removed.matches(&bob));
+        assert!(removed.matches(&member("", "ALICE@example.org")));
+        // A saved local login that names nobody still takes the CLI's current token,
+        // but nobody else's account borrows one on that evidence.
+        let mut unnamed = alice.clone();
+        unnamed.email = None;
+        assert!(same_login(&unnamed, &alice));
+        assert!(!matching_local_login(&unnamed, &alice));
+    }
+
+    #[test]
+    fn local_usage_keeps_the_auth_error_and_signals_backoff() {
+        let original = "Codex API HTTP 401 Unauthorized";
+        let limited = "Codex API HTTP 429 Too Many Requests";
+        let combined = local_usage_error(original.into(), limited.into());
+        assert!(combined.contains(original) && super::super::is_rate_limited(&combined));
+        assert_eq!(
+            local_usage_error(original.into(), "HTTP 500".into()),
+            original
+        );
+    }
+
+    #[test]
+    fn local_usage_requires_the_same_workspace_and_email() {
+        let login = |id: Option<&str>, email: Option<&str>| {
+            let mut account = super::super::test_account(ProviderKind::Codex);
+            account.email = email.map(str::to_owned);
+            account.credentials =
+                Some(serde_json::from_value(json!({"external_account_id": id})).unwrap());
+            account
+        };
+        let id = Some("workspace");
+        let email = Some("a@example.com");
+        let saved = login(id, email);
+        assert!(matching_local_login(
+            &saved,
+            &login(id, Some("A@EXAMPLE.COM"))
+        ));
+        for other in [
+            login(id, Some("b@example.com")),
+            login(Some("other"), email),
+            login(None, email),
+            login(id, None),
+            login(id, Some("")),
+            login(Some(""), email),
+        ] {
+            assert!(!matching_local_login(&saved, &other));
+            assert!(!matching_local_login(&other, &saved));
+        }
+        for incomplete in [
+            login(None, email),
+            login(id, None),
+            login(id, Some("")),
+            login(Some(""), email),
+        ] {
+            assert!(!matching_local_login(&incomplete, &incomplete));
+        }
+    }
+
     #[test]
     fn refresh_response_without_expires_in_keeps_the_rotated_tokens() {
         let body: RefreshResponse =
             serde_json::from_value(json!({"access_token":"a2","refresh_token":"r2"})).unwrap();
         assert_eq!(body.refresh_token.as_deref(), Some("r2"));
         assert_eq!(body.expires_in, None);
+    }
+
+    #[test]
+    fn quota_reading_credits_alone_do_not_confirm_cached_windows() {
+        let mut account = super::super::test_account(ProviderKind::Codex);
+        let previous = Utc::now() - chrono::Duration::days(1);
+        parse_usage(
+            &json!({"rate_limit":{"primary_window":{"used_percent":24}}}),
+            &mut account,
+        )
+        .unwrap();
+        account.last_synced_at = Some(previous);
+        account.last_error = Some("previous failure".into());
+        account.failed_sync_started_at = Some(previous + chrono::Duration::minutes(1));
+        let result = parse_usage(&json!({"credits":{"balance":"5"}}), &mut account);
+        super::super::finish_sync(&mut account, Utc::now(), result);
+        assert_eq!(account.extra_credits_balance, Some(5.0));
+        assert_eq!(account.windows[0].used_percent, Some(24.0));
+        assert_eq!(account.last_synced_at, Some(previous));
+        assert_eq!(account.last_error.as_deref(), Some("previous failure"));
+
+        let result = parse_usage(&json!({"rate_limit":null}), &mut account);
+        super::super::finish_sync(&mut account, Utc::now(), result);
+        assert!(account.windows.is_empty());
+        assert!(account.last_synced_at > Some(previous));
+        assert!(account.last_error.is_none());
+        assert!(account.failed_sync_started_at.is_none());
     }
 
     #[test]

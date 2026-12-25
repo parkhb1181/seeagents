@@ -1,5 +1,6 @@
 /** Line notes of the review pane: kept until sent, across restarts and handoffs. */
 import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react';
+import type { PushTarget } from '../types';
 import type { DiffFile, DiffLine, LineNote } from './diff';
 import { isUnsaved, newReceiptId, onRecoveryKey, savedValue, savedValueKey, saveValue } from './recoveryStorage';
 
@@ -100,6 +101,57 @@ export function useReviewNotes(session: string): [ReviewNotes, Dispatch<SetState
   return [notes, setNotes];
 }
 
+/**
+ * The open note editor: folding a file, switching the layout, a new diff or closing the
+ * review remounts it. `left` is how the last one was left; the focus is taken again only
+ * from there.
+ */
+export interface Typing { text?: string; left?: { focused: boolean; start: number; end: number } }
+
+/** What is being written in a review and was not saved or sent yet, and what its git bar does. */
+export interface ReviewDraft {
+  commitMsg: string;
+  prTitle: string;
+  prBody: string;
+  prForm: boolean;
+  /** A draft the agent was asked for. */
+  asked: { kind: 'commit' | 'pr'; tag: string } | null;
+  /** The note being written: its line, and the key it is stored under ('' for a new one). */
+  editing: { from: string; note: LineNote; typing: Typing } | null;
+  /** An operation of the git bar runs. */
+  busy: boolean;
+  /** How the last one ended. */
+  msg: { ok: boolean; text: string; said?: string } | null;
+  /** What is asked about is what is sent: the server refuses when it changed meanwhile. */
+  confirm: { kind: 'push' | 'pr'; to: PushTarget } | null;
+  /** How many operations that can change the repository have ended. */
+  done: number;
+}
+
+/**
+ * Holds a `ReviewDraft` outside the review, which is gone while it is closed. Only what
+ * reads a changed value renders again: typing must not draw the pane or the diff.
+ */
+export function reviewDraft() {
+  let draft: ReviewDraft = {
+    commitMsg: '', prTitle: '', prBody: '', prForm: false, asked: null, editing: null,
+    busy: false, msg: null, confirm: null, done: 0,
+  };
+  const watching = new Set<() => void>();
+  return {
+    get: () => draft,
+    set: (part: Partial<ReviewDraft>) => {
+      draft = { ...draft, ...part };
+      for (const refresh of watching) refresh();
+    },
+    subscribe: (refresh: () => void) => {
+      watching.add(refresh);
+      return () => { watching.delete(refresh); };
+    },
+  };
+}
+export type ReviewDraftStore = ReturnType<typeof reviewDraft>;
+
 export interface PlacedNotes {
   /** Key of the line a note is shown on now -> the note, and the key it is stored under. */
   placed: Map<string, { from: string; note: LineNote }>;
@@ -136,5 +188,13 @@ export function placeNotes(notes: ReviewNotes, files: DiffFile[]): PlacedNotes {
   }
   return { placed, lost };
 }
+
+/** A line of the diff as a note names it. */
+export const lineNote = (path: string, l: DiffLine, note = ''): LineNote =>
+  ({ path, line: lineNo(l), removed: l.kind === 'del', code: l.text, note });
+
+/** The key of the line in the current diff that `note` is about, if it is still there. */
+export const followLine = (note: LineNote, files: DiffFile[]): string | undefined =>
+  placeNotes(new Map([['', note]]), files).placed.keys().next().value;
 
 const lineNo = (l: DiffLine) => (l.kind === 'del' ? l.old : l.new) ?? 0;

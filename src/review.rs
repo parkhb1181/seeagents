@@ -13,7 +13,7 @@ use std::{
 };
 
 /// Largest diff sent (bytes); the rest is cut and flagged.
-const MAX_DIFF: usize = 1024 * 1024;
+pub(crate) const MAX_DIFF: usize = 1024 * 1024;
 const MAX_NEW_FILES: usize = 20;
 const MAX_NEW_FILE_BYTES: u64 = 64 * 1024;
 
@@ -22,8 +22,12 @@ pub struct Review {
     pub cwd: String,
     /// The folder is inside a git repository.
     pub repo: bool,
+    pub branch: String,
+    pub commit: String,
     /// Unified diff (`git diff HEAD`, then new files as additions).
     pub diff: String,
+    /// The diff or the list of new files was cut. A new file whose content is left out says
+    /// so in its own part of the diff instead.
     pub truncated: bool,
     /// Each changed path and where its change is (index / work tree), for staging.
     pub files: Vec<crate::git_ops::FileState>,
@@ -246,6 +250,8 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         return Ok(Review {
             cwd: cwd.to_owned(),
             repo: false,
+            branch: String::new(),
+            commit: String::new(),
             diff: String::new(),
             truncated: false,
             files: Vec::new(),
@@ -253,9 +259,9 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         });
     }
     // An unborn branch has no HEAD: compare with the empty tree then.
-    let has_head = git(dir, &["rev-parse", "--verify", "-q", "HEAD"])
-        .await
-        .is_ok();
+    let branch = current_branch(dir).await.unwrap_or_default();
+    let commit = revision(dir, "HEAD").await.unwrap_or_default();
+    let has_head = !commit.is_empty();
     let sha256 = !has_head
         && git(dir, &["rev-parse", "--show-object-format"])
             .await
@@ -272,11 +278,12 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         "-U3",
     ];
     match area {
-        Area::All if has_head => base.push("HEAD"),
+        Area::All if has_head => base.push(&commit),
         Area::All if sha256 => {
             base.push("6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321")
         }
         Area::All => base.push("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+        Area::Staged if has_head => base.extend(["--cached", &commit]),
         Area::Staged => base.push("--cached"),
         Area::Unstaged => {}
     }
@@ -302,8 +309,7 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         .await?;
         if paths_cut {
             truncated = true;
-            // Only complete NUL-terminated paths can be opened.
-            untracked.truncate(untracked.iter().rposition(|b| *b == 0).map_or(0, |p| p + 1));
+            crate::git_ops::whole_records(&mut untracked);
         }
         for (index, bytes) in untracked
             .split(|b| *b == 0)
@@ -324,12 +330,9 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
             };
             match result {
                 Ok(d) => diff.push_str(&d),
-                Err(reason) => {
-                    truncated = true;
-                    diff.push_str(&format!(
-                        "diff --git a/{rel} b/{rel}\nnew file mode 100644\n@@ -0,0 +0,0 @@ Content omitted ({reason})\n"
-                    ));
-                }
+                Err(reason) => diff.push_str(&format!(
+                    "diff --git a/{rel} b/{rel}\nnew file mode 100644\n@@ -0,0 +0,0 @@ Content omitted ({reason})\n"
+                )),
             }
             if diff.len() >= MAX_DIFF {
                 truncated = true;
@@ -345,7 +348,9 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         }
         diff.truncate(cut);
     }
-    let mut files = crate::git_ops::file_states(dir).await?;
+    let (mut files, files_cut) = crate::git_ops::file_states(dir).await?;
+    // Only new files can be missing, and they are no part of what is staged.
+    truncated |= files_cut && area != Area::Staged;
     let changed = files.len();
     if crate::settings::current().privacy.redact_secrets {
         diff = crate::board::redact::redact(&diff);
@@ -356,6 +361,8 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
     Ok(Review {
         cwd: cwd.to_owned(),
         repo: true,
+        branch,
+        commit,
         diff,
         truncated,
         hidden: changed - files.len(),
@@ -390,6 +397,9 @@ pub struct PullRequest {
     pub state: String,
     pub url: String,
     pub checks: Vec<Check>,
+    /// It is merged or closed, and the branch has commits that are not in it: another one
+    /// can be opened.
+    pub new_commits: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -466,11 +476,12 @@ async fn capture_command(
     let job = crate::terminal::resume_in_job(&child).map_err(|e| format!("{name}: {e}"))?;
     let stdout = child.stdout.take().ok_or("missing stdout")?;
     let stderr = child.stderr.take().ok_or("missing stderr")?;
+    let error_limit = if tail { limit } else { 4096 };
     let result = tokio::time::timeout(timeout, async {
         tokio::try_join!(
             child.wait(),
             capture_pipe(stdout, limit, tail),
-            capture_pipe(stderr, 4096, false)
+            capture_pipe(stderr, error_limit, tail)
         )
     })
     .await;
@@ -544,12 +555,16 @@ pub fn run_id_of(link: &str) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-async fn branch_status(dir: &Path) -> GitStatus {
-    let branch = git(dir, &["symbolic-ref", "--short", "HEAD"])
+async fn current_branch(dir: &Path) -> Option<String> {
+    git(dir, &["symbolic-ref", "--short", "HEAD"])
         .await
         .ok()
         .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
-        .filter(|b| !b.is_empty() && b != "HEAD");
+        .filter(|b| !b.is_empty() && b != "HEAD")
+}
+
+async fn branch_status(dir: &Path) -> GitStatus {
+    let branch = current_branch(dir).await;
     let (ahead, behind) = git(
         dir,
         &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
@@ -569,6 +584,38 @@ async fn branch_status(dir: &Path) -> GitStatus {
         gh: false,
         pr: None,
     }
+}
+
+/// Whether `HEAD` has commits that are neither in its pull request nor already on the branch
+/// that one went to (where a squashed one arrives as another commit).
+async fn commits_after_pr(dir: &Path) -> bool {
+    let fields = "headRefOid,baseRefName,commits";
+    let Ok(raw) = gh(dir, &["pr", "view", "--json", fields]).await else {
+        return false;
+    };
+    let pr: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let listed = pr["commits"].as_array().into_iter().flatten();
+    let mut known: Vec<String> = listed
+        .map(|commit| &commit["oid"])
+        .chain([&pr["headRefOid"]])
+        .filter_map(|oid| oid.as_str())
+        .filter(|oid| !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect();
+    if known.is_empty() {
+        return false;
+    }
+    if let Some(base) = pr["baseRefName"].as_str() {
+        let remotes = format!("refs/remotes/*/{base}");
+        let refs = git(dir, &["for-each-ref", "--format=%(refname)", &remotes]).await;
+        let refs = refs.unwrap_or_default();
+        known.extend(String::from_utf8_lossy(&refs).lines().map(str::to_owned));
+    }
+    // Some of the pull request may never have been fetched ("Update branch" on GitHub).
+    let mut args = vec!["rev-list", "--count", "--ignore-missing", "HEAD", "--not"];
+    args.extend(known.iter().map(String::as_str));
+    let count = git(dir, &args).await.unwrap_or_default();
+    !matches!(String::from_utf8_lossy(&count).trim(), "" | "0")
 }
 
 pub async fn git_status_dir(cwd: &str) -> Result<GitStatus, String> {
@@ -597,7 +644,10 @@ pub async fn git_status_dir(cwd: &str) -> Result<GitStatus, String> {
             }
         })
         .collect();
+    let new_commits =
+        v.get("state").and_then(|s| s.as_str()) != Some("OPEN") && commits_after_pr(dir).await;
     status.pr = Some(PullRequest {
+        new_commits,
         number: v.get("number").and_then(|n| n.as_u64()).unwrap_or(0),
         title: crate::board::redact::summary(
             v.get("title").and_then(|t| t.as_str()).unwrap_or(""),
@@ -652,6 +702,7 @@ pub async fn commit(
     id: &str,
     message: &str,
     staged_only: bool,
+    from: Option<(&str, &str)>,
 ) -> Result<String, String> {
     let msg = message.trim();
     if msg.is_empty() || msg.len() > 5000 {
@@ -660,18 +711,33 @@ pub async fn commit(
     let cwd = crate::remote::board_cwd(provider, id)
         .await
         .ok_or("not_found")?;
-    if staged_only {
-        return commit_staged_dir(Path::new(&cwd), msg).await;
+    commit_at(Path::new(&cwd), msg, staged_only, from).await
+}
+
+async fn commit_at(
+    dir: &Path,
+    msg: &str,
+    staged_only: bool,
+    from: Option<(&str, &str)>,
+) -> Result<String, String> {
+    let _lock = crate::checkpoint::lock_for(&crate::git_ops::toplevel(dir).await?)
+        .lock_owned()
+        .await;
+    if let Some((branch, commit)) = from
+        && (current_branch(dir).await.unwrap_or_default() != branch
+            || revision(dir, "HEAD").await.unwrap_or_default() != commit)
+    {
+        return Err("push_changed".into());
     }
-    commit_dir(Path::new(&cwd), msg).await
+    if staged_only {
+        return commit_staged_dir(dir, msg).await;
+    }
+    commit_dir(dir, msg).await
 }
 
 /// Commit the index as it is. Something staged outside the session's folder would go
 /// in too, so that is refused, as is an empty index.
 pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, String> {
-    let _lock = crate::checkpoint::lock_for(&crate::git_ops::toplevel(dir).await?)
-        .lock_owned()
-        .await;
     if operation_in_progress(dir).await?
         && !git(dir, &["rev-parse", "--show-prefix"])
             .await?
@@ -680,18 +746,19 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
     {
         return Err("operation_in_progress".into());
     }
-    let tree = git(dir, &["write-tree"]).await?;
+    let index = SavedIndex::read(dir).await?.copy()?;
+    let index = Some(index.0.as_path());
+    let (tree, _) = git_capped_index(dir, &["write-tree"], MAX_DIFF, index).await?;
     let tree = std::str::from_utf8(&tree)
         .map_err(|_| "invalid_tree")?
         .trim_end();
-    let index = crate::checkpoint::TempIndex::new();
-    let index = Some(index.0.as_path());
     git_capped_index(dir, &["read-tree", tree], MAX_DIFF, index).await?;
     let (inside, inside_truncated) = git_capped_index(
         dir,
         &[
             "diff",
             "--cached",
+            "--ignore-submodules=none",
             "--no-renames",
             "--no-relative",
             "--name-only",
@@ -708,6 +775,7 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
         &[
             "diff",
             "--cached",
+            "--ignore-submodules=none",
             "--no-renames",
             "--no-relative",
             "--name-only",
@@ -731,16 +799,71 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
         committed_anyway(dir, before, msg, e).await?;
     }
     let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
-    Ok(String::from_utf8_lossy(&head).trim().to_owned())
+    let head = String::from_utf8_lossy(&head).trim().to_owned();
+    if let Err(e) = reconcile_staged(dir, tree, &head).await {
+        tracing::warn!("commit succeeded but the staged files could not be updated: {e}");
+    }
+    Ok(head)
+}
+
+/// Apply only the hook's edits, and only to entries still at the staged version.
+async fn reconcile_staged(dir: &Path, tree: &str, head: &str) -> Result<(), String> {
+    let top = crate::git_ops::toplevel(dir).await?;
+    let names = [
+        "diff",
+        "--ignore-submodules=none",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        tree,
+    ];
+    let changed = git(&top, &[&names[..], &[head, "--"]].concat()).await?;
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let now = SavedIndex::read(&top).await?;
+    let copy = now.copy()?;
+    let index = Some(copy.0.as_path());
+    let args = [&names[..], &["--cached", "--"]].concat();
+    let (later, cut) = git_capped_index(&top, &args, MAX_DIFF, index).await?;
+    if cut {
+        return Err("git_output_too_large".into());
+    }
+    // A literal pathspec can still match a whole directory after a file/directory swap.
+    fn parents(p: &[u8]) -> impl Iterator<Item = &[u8]> {
+        memchr::memchr_iter(b'/', p).map(|i| &p[..i])
+    }
+    let later: std::collections::HashSet<_> = later.split(|b| *b == 0).collect();
+    let dirs: std::collections::HashSet<_> = later.iter().flat_map(|p| parents(p)).collect();
+    let mut paths = Vec::new();
+    for p in changed.split(|b| *b == 0) {
+        if !later.contains(p) && !dirs.contains(p) && !parents(p).any(|d| later.contains(d)) {
+            paths.extend_from_slice(p);
+            paths.push(0);
+        }
+    }
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let args = [
+        "--literal-pathspecs",
+        "restore",
+        "--staged",
+        "--source",
+        head,
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    ];
+    crate::checkpoint::git(&top, &args, index, Some(paths), git_limit()).await?;
+    let bytes = tokio::fs::read(&copy.0).await.map_err(|e| e.to_string())?;
+    now.replace_if_unchanged(Some(bytes)).await;
+    Ok(())
 }
 
 async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
     // A merge, cherry-pick, revert or rebase in progress cannot be committed in part
     // (`--only`): at the repository root it is concluded with everything; from a
     // subfolder it is refused before anything is staged.
-    let _lock = crate::checkpoint::lock_for(&crate::git_ops::toplevel(dir).await?)
-        .lock_owned()
-        .await;
     refuse_unresolved(dir).await?;
     let commit: &[&str] = if operation_in_progress(dir).await? {
         let prefix = git(dir, &["rev-parse", "--show-prefix"]).await?;
@@ -832,13 +955,17 @@ impl SavedIndex {
         Ok(Self { path, bytes })
     }
 
-    /// This index after a Git command; the one in use is not touched.
-    async fn after(&self, dir: &Path, args: &[&str]) -> Result<Self, String> {
-        let copy = match &self.bytes {
+    fn copy(&self) -> Result<crate::checkpoint::TempIndex, String> {
+        match &self.bytes {
             Some(bytes) => crate::checkpoint::TempIndex::holding(bytes),
             None => Ok(crate::checkpoint::TempIndex::new()),
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+    }
+
+    /// This index after a Git command; the one in use is not touched.
+    async fn after(&self, dir: &Path, args: &[&str]) -> Result<Self, String> {
+        let copy = self.copy()?;
         git_plain_index(dir, args, Some(&copy.0)).await?;
         Ok(Self {
             path: self.path.clone(),
@@ -871,6 +998,10 @@ impl SavedIndex {
                 return true;
             }
         }
+        now.replace_if_unchanged(self.bytes).await
+    }
+
+    async fn replace_if_unchanged(self, bytes: Option<Vec<u8>>) -> bool {
         let restored = tokio::task::spawn_blocking(move || {
             use std::io::Write;
             let mut lock = self.path.clone().into_os_string();
@@ -880,14 +1011,14 @@ impl SavedIndex {
                 .create_new(true)
                 .open(&lock)?;
             let written = std::fs::read(&self.path).and_then(|current| {
-                if Some(current) != now.bytes {
+                if Some(current) != self.bytes {
                     return Err(std::io::Error::other("the index changed"));
                 }
-                file.write_all(self.bytes.as_deref().unwrap_or_default())?;
+                file.write_all(bytes.as_deref().unwrap_or_default())?;
                 file.sync_all()
             });
             drop(file);
-            if written.is_ok() && self.bytes.is_none() {
+            if written.is_ok() && bytes.is_none() {
                 // There was no index yet.
                 let removed = std::fs::remove_file(&self.path);
                 return std::fs::remove_file(&lock).and(removed);
@@ -901,7 +1032,7 @@ impl SavedIndex {
         .await;
         let done = matches!(restored, Ok(Ok(())));
         if !done {
-            tracing::warn!("the staged files could not be put back after a failed commit");
+            tracing::warn!("the staged files could not be updated");
         }
         done
     }
@@ -1116,8 +1247,20 @@ async fn push_confirmed(dir: &Path, confirmed: &PushTarget) -> Result<(), String
     // by name: its address may hold a login, which has no place in a process list, and
     // who can change this repository's configuration can also run hooks in it.
     let refspec = format!("{}:{}", now.commit, now.target);
-    let push = ["push", "--no-follow-tags", "--", &remote, &refspec];
-    git_plain(dir, &push).await?;
+    let push = [
+        "push",
+        "--porcelain",
+        "--no-follow-tags",
+        "--",
+        &remote,
+        &refspec,
+    ];
+    // A hook may print more than is kept: the push goes on all the same, and how it ended
+    // comes last.
+    let (out, _) = run_plain(dir, &push, None, true).await?;
+    if !out.status.success() {
+        return Err(push_refusal(&out));
+    }
     if !has_upstream {
         // What `--set-upstream` writes; that needs a branch to push from.
         for (key, value) in [("remote", &remote), ("merge", &now.target)] {
@@ -1130,6 +1273,94 @@ async fn push_confirmed(dir: &Path, confirmed: &PushTarget) -> Result<(), String
         }
     }
     Ok(())
+}
+
+/// Why a push failed. A refusal is `<code>; git: <what Git and the server said>`, which the
+/// app has a sentence for; anything else (no network, no login) stays Git's own text.
+fn push_refusal(out: &std::process::Output) -> String {
+    let stdout = printed(&out.stdout);
+    let stderr = printed(&out.stderr);
+    let summary = stdout.lines().find_map(|line| {
+        let mut fields = line.strip_prefix("!\t")?.split('\t');
+        fields.nth(1)
+    });
+    if let Some(summary) = summary {
+        // What the server printed: its rule, and often where to read more. Git writes out the
+        // escape character of what it does not take for a colour (`tput sgr0`).
+        let server = stderr.replace("^[(B", "");
+        let rule = server
+            .lines()
+            .filter_map(|line| line.strip_prefix("remote:"))
+            .map(|line| line.strip_prefix(' ').unwrap_or(line))
+            .filter(|line| !line.is_empty());
+        return rejected([summary].into_iter().chain(rule), summary);
+    }
+    let said: Vec<_> = stderr
+        .lines()
+        .filter(|line| !line.starts_with("error: failed to push some refs"))
+        .collect();
+    // Without a line for the branch and without a fatal error of its own, Git was stopped
+    // by the `pre-push` hook of this repository.
+    let hook = out.status.code() == Some(1) && !said.iter().any(|line| line.starts_with("fatal:"));
+    // Masked before it is cut: half a secret would not be recognized.
+    let mask = |text: &str| crate::board::redact::redact(text).trim().to_owned();
+    let said = mask(&said.join("\n"));
+    if !hook {
+        return match said.is_empty() {
+            true => "git push failed".into(),
+            false => shortened(&said, MAX_SAID / 2, MAX_SAID / 2),
+        };
+    }
+    // A hook runs tests: what failed comes last, on one stream or the other.
+    let shown = mask(&stdout);
+    let room = |other: &str| (MAX_SAID - other.chars().count().min(MAX_SAID)).max(MAX_SAID / 2);
+    let parts = [
+        shortened(&shown, 0, room(&said)),
+        shortened(&said, 0, room(&shown)),
+    ];
+    let text = parts.join("\n");
+    format!("push_hook; git: {}", text.trim())
+}
+
+/// How much of what a hook or a server printed is shown (characters).
+const MAX_SAID: usize = 2000;
+
+/// What a program printed, as a terminal would leave it: without escape sequences, and only
+/// the last state of a progress line. Lines keep their indentation.
+fn printed(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let lines = text.lines().map(|line| {
+        let line = line.trim_end_matches('\r');
+        let line = line.rsplit('\r').next().unwrap_or_default();
+        crate::board::redact::plain(line).trim_end().to_owned()
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The first `start` and last `end` characters of a text longer than both.
+fn shortened(text: &str, start: usize, end: usize) -> String {
+    let count = text.chars().count();
+    if count <= start + end {
+        return text.to_owned();
+    }
+    let first: String = text.chars().take(start).collect();
+    let last: String = text.chars().skip(count - end).collect();
+    format!("{first}\n…\n{last}").trim().to_owned()
+}
+
+/// The error for a branch that Git reported as `summary`, one of `[rejected] (fetch first)`,
+/// `[remote rejected] (pre-receive hook declined)` and the like.
+fn rejected<'a>(said: impl Iterator<Item = &'a str>, summary: &str) -> String {
+    let behind = ["fetch first", "non-fast-forward"];
+    let code = if behind.iter().any(|reason| summary.contains(reason)) {
+        "push_behind"
+    } else {
+        "push_refused"
+    };
+    let said = said.collect::<Vec<_>>().join("\n");
+    let said = crate::board::redact::redact(&said);
+    let said = shortened(said.trim(), MAX_SAID / 2, MAX_SAID / 2);
+    format!("{code}; git: {said}")
 }
 
 /// A remote's address as shown to the user: `https://user:token@host/…` keeps its secret.
@@ -1269,7 +1500,10 @@ async fn pushed_ref(
         return Err("ambiguous_push_target".into());
     }
     match found {
-        Some(("!", _, summary)) => Err(summary.unwrap_or("rejected").trim().to_owned()),
+        Some(("!", _, summary)) => {
+            let summary = summary.unwrap_or("rejected");
+            Err(rejected([summary].into_iter(), summary))
+        }
         Some((_, refs, _)) => {
             let to = text.lines().find_map(|line| line.strip_prefix("To "));
             Ok(Some((refs.to_owned(), to.unwrap_or_default().to_owned())))
@@ -1382,6 +1616,26 @@ async fn git_plain_index(
     args: &[&str],
     index: Option<&Path>,
 ) -> Result<Vec<u8>, String> {
+    // A successful commit/push remains successful even when its hook printed
+    // more than the retained output limit; drain instead of killing the command.
+    let (out, _) = run_plain(dir, args, index, false).await?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let outp = String::from_utf8_lossy(&out.stdout);
+        let text = if err.trim().is_empty() { outp } else { err };
+        return Err(text.trim().chars().take(300).collect());
+    }
+    Ok(out.stdout)
+}
+
+/// What Git answered (with `tail` the end of it, if it is too long), and whether more than the
+/// limit was left out of it.
+async fn run_plain(
+    dir: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    tail: bool,
+) -> Result<(std::process::Output, bool), String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(dir)
         .args(args)
@@ -1391,16 +1645,7 @@ async fn git_plain_index(
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
-    // A successful commit/push remains successful even when its hook printed
-    // more than the retained output limit; drain instead of killing the command.
-    let (out, _) = capture_command(&mut cmd, git_limit(), MAX_DIFF, false, "git").await?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let outp = String::from_utf8_lossy(&out.stdout);
-        let text = if err.trim().is_empty() { outp } else { err };
-        return Err(text.trim().chars().take(300).collect());
-    }
-    Ok(out.stdout)
+    capture_command(&mut cmd, git_limit(), MAX_DIFF, tail, "git").await
 }
 
 #[cfg(test)]
@@ -1586,6 +1831,192 @@ mod tests {
         run(dir, &["config", "user.email", "test@invalid"]);
         run(dir, &["config", "commit.gpgSign", "false"]);
         run(dir, &["config", "core.hooksPath", ".git/no-hooks"]);
+    }
+
+    fn ignored_submodule(dir: &Path, path: &str) {
+        test_repo(dir);
+        let module = dir.join(path);
+        test_repo(&module);
+        run(&module, &["commit", "--allow-empty", "-qm", "one"]);
+        std::fs::write(
+            dir.join(".gitmodules"),
+            format!("[submodule \"vendor\"]\npath = {path}\nignore = all\n"),
+        )
+        .unwrap();
+        run(dir, &["add", ".gitmodules", path]);
+        run(dir, &["commit", "-qm", "base"]);
+        run(&module, &["commit", "--allow-empty", "-qm", "two"]);
+        run(dir, &["add", "-f", path]);
+    }
+
+    #[tokio::test]
+    async fn ignored_submodule_outside_a_staged_commit_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        ignored_submodule(dir, "vendor");
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("one"), "inside").unwrap();
+        run(dir, &["add", "sub"]);
+        assert_eq!(
+            commit_staged_dir(&sub, "inside").await.unwrap_err(),
+            "staged_outside"
+        );
+    }
+
+    #[tokio::test]
+    async fn ignored_submodule_inside_a_staged_commit_is_included() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        ignored_submodule(dir, "sub/vendor");
+        commit_staged_dir(&dir.join("sub"), "inside").await.unwrap();
+        assert_eq!(
+            revision(dir, "HEAD:sub/vendor").await.unwrap(),
+            revision(&dir.join("sub/vendor"), "HEAD").await.unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn ignored_submodule_reconciliation_keeps_later_staging() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        ignored_submodule(dir, "vendor");
+        let staged = SavedIndex::read(dir)
+            .await
+            .unwrap()
+            .tree(dir)
+            .await
+            .unwrap();
+        let staged = std::str::from_utf8(&staged).unwrap().trim();
+        reconcile_staged(dir, staged, "HEAD").await.unwrap();
+        let original = revision(dir, "HEAD:vendor").await.unwrap();
+        assert_eq!(revision(dir, ":vendor").await.unwrap(), original);
+        run(
+            &dir.join("vendor"),
+            &["commit", "--allow-empty", "-qm", "three"],
+        );
+        run(dir, &["add", "-f", "vendor"]);
+        let later = revision(dir, ":vendor").await.unwrap();
+        assert_ne!(later, original);
+        reconcile_staged(dir, staged, "HEAD").await.unwrap();
+        assert_eq!(revision(dir, ":vendor").await.unwrap(), later);
+    }
+
+    #[tokio::test]
+    async fn ignored_submodule_is_rechecked_before_discard() {
+        use crate::git_ops::{Action, files_dir};
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        ignored_submodule(dir, "vendor");
+        run(dir, &["restore", "--staged", "vendor"]);
+        let result = files_dir(dir, Action::Discard, &["vendor".into()], Some(dir)).await;
+        assert_eq!(result.err().as_deref(), Some("unsupported_discard_path"));
+        // Restoring a missing path must not check out the submodule or move its HEAD.
+        run(dir, &["submodule", "absorbgitdirs", "vendor"]);
+        run(dir, &["config", "submodule.vendor.active", "true"]);
+        run(dir, &["config", "submodule.recurse", "true"]);
+        std::fs::rename(dir.join("vendor"), dir.join("kept")).unwrap();
+        let head = || std::fs::read(dir.join(".git/modules/vendor/HEAD")).unwrap();
+        let before = head();
+        files_dir(dir, Action::Discard, &["vendor".into()], Some(dir))
+            .await
+            .unwrap();
+        assert!(!dir.join("vendor/.git").exists());
+        assert_eq!(head(), before);
+    }
+
+    #[tokio::test]
+    async fn commit_checks_the_reviewed_branch_and_head_before_staging() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        test_repo(dir);
+        let review = || review_dir(dir.to_str().unwrap());
+        let first = review().await.unwrap();
+        assert_eq!(first.branch, "main");
+        assert!(first.commit.is_empty());
+        let commit = async |r: &Review, staged| {
+            commit_at(dir, "message", staged, Some((&r.branch, &r.commit))).await
+        };
+        std::fs::write(dir.join("file"), "first").unwrap();
+        commit(&first, false).await.unwrap();
+        let shown = review().await.unwrap();
+        assert_eq!(shown.commit, revision(dir, "HEAD").await.unwrap());
+        run(dir, &["switch", "-qc", "other"]);
+        std::fs::write(dir.join("file"), "staged").unwrap();
+        run(dir, &["add", "file"]);
+        std::fs::write(dir.join("file"), "later").unwrap();
+        for staged in [false, true] {
+            assert_eq!(commit(&shown, staged).await.unwrap_err(), "push_changed");
+            assert_eq!(git(dir, &["show", ":file"]).await.unwrap(), b"staged");
+            assert_eq!(revision(dir, "HEAD").await.unwrap(), shown.commit);
+        }
+        run(dir, &["switch", "-q", "main"]);
+        commit(&shown, true).await.unwrap();
+        assert_eq!(commit(&shown, false).await.unwrap_err(), "push_changed");
+        run(dir, &["switch", "-q", "--detach"]);
+        let detached = review().await.unwrap();
+        assert!(detached.branch.is_empty());
+        commit(&detached, false).await.unwrap();
+        assert_eq!(git(dir, &["show", "HEAD:file"]).await.unwrap(), b"later");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_hook_edits_follow_the_commit_except_for_later_staging() {
+        use std::os::unix::fs::PermissionsExt;
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        test_repo(dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        for name in ["format", "also", "remove", "keep"] {
+            std::fs::write(sub.join(name), "original").unwrap();
+        }
+        run(dir, &["add", "sub"]);
+        std::fs::write(sub.join("format"), "working").unwrap();
+        std::fs::write(sub.join("also"), "later").unwrap();
+        std::fs::write(dir.join("outside"), "outside").unwrap();
+        std::fs::create_dir(sub.join("nested")).unwrap();
+        std::fs::write(sub.join("nested/later"), "later").unwrap();
+        let hooks = dir.join(".git/no-hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        let script = r#"#!/bin/sh
+set -e
+blob=$(printf formatted | git hash-object -w --stdin)
+for path in sub/format sub/also sub/added sub/nested; do
+  git update-index --add --cacheinfo "100644,$blob,$path"
+done
+git update-index --force-remove sub/remove
+"#;
+        std::fs::write(&hook, format!("{script}exit 1\n")).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let index = || std::fs::read(dir.join(".git/index")).unwrap();
+        let before = index();
+        assert!(commit_staged_dir(&sub, "refused").await.is_err());
+        let refused = index();
+        std::fs::write(
+            &hook,
+            format!("{script}unset GIT_INDEX_FILE\ngit add sub/also sub/nested/later outside\n"),
+        )
+        .unwrap();
+        commit_staged_dir(&sub, "formatted").await.unwrap();
+        assert_eq!(
+            git(dir, &["show", "HEAD:sub/also"]).await.unwrap(),
+            b"formatted"
+        );
+        assert_eq!(git(dir, &["show", ":sub/also"]).await.unwrap(), b"later");
+        assert_eq!(
+            git(dir, &["diff", "--cached", "--name-only"])
+                .await
+                .unwrap(),
+            b"outside\nsub/also\nsub/nested\nsub/nested/later\n"
+        );
+        assert_eq!(std::fs::read(sub.join("format")).unwrap(), b"working");
+        assert_eq!(std::fs::read(sub.join("remove")).unwrap(), b"original");
+        assert!(!sub.join("added").exists());
+        assert!(refused == before, "a refused commit changed the real index");
     }
 
     #[cfg(unix)]
@@ -1882,6 +2313,262 @@ mod tests {
         }
     }
 
+    /// A repository on `main` with one commit, pushed to the bare `origin` beside it.
+    fn pushed_repo(dir: &Path) -> (PathBuf, PathBuf) {
+        let (repo, origin) = (dir.join("repo"), dir.join("origin"));
+        test_repo(&repo);
+        std::fs::create_dir_all(&origin).unwrap();
+        run(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        std::fs::write(repo.join("f"), "one\n").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-qm", "one"]);
+        run(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        run(&repo, &["push", "-qu", "origin", "main"]);
+        (repo, origin)
+    }
+
+    #[cfg(unix)]
+    fn hook(git_dir: &Path, name: &str, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = git_dir.join("hooks").join(name);
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run(git_dir, &["config", "core.hooksPath", "hooks"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_push_says_why_and_changes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, origin) = pushed_repo(&temp.path().canonicalize().unwrap());
+        let commit = async |file: &str| {
+            std::fs::write(repo.join(file), file).unwrap();
+            run(&repo, &["add", file]);
+            run(&repo, &["commit", "-qm", file]);
+        };
+        let there = async || git(&origin, &["rev-parse", "main"]).await.unwrap();
+
+        // The remote's own rule, with what it said.
+        commit("a").await;
+        let before = there().await;
+        hook(
+            &origin,
+            "pre-receive",
+            "echo 'GH006: Protected branch update failed.' >&2; exit 1",
+        );
+        let said = push_dir(&repo).await.unwrap_err();
+        assert!(said.starts_with("push_refused; git: "), "{said}");
+        assert!(said.contains("GH006: Protected branch update failed."));
+        assert!(said.contains("[remote rejected]"), "{said}");
+        std::fs::remove_file(origin.join("hooks/pre-receive")).unwrap();
+
+        // A check of this repository.
+        hook(
+            &repo.join(".git"),
+            "pre-push",
+            "echo 'tests failed' >&2; exit 1",
+        );
+        run(&repo, &["config", "core.hooksPath", ".git/hooks"]);
+        let said = push_dir(&repo).await.unwrap_err();
+        assert_eq!(said, "push_hook; git: tests failed");
+        std::fs::remove_file(repo.join(".git/hooks/pre-push")).unwrap();
+        assert_eq!(there().await, before);
+
+        // Someone else pushed first: seen before anything is asked, fetched or not.
+        let other = temp.path().join("other");
+        test_repo(&other);
+        run(&other, &["pull", "-q", origin.to_str().unwrap(), "main"]);
+        run(&other, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+        run(&other, &["push", "-q", origin.to_str().unwrap(), "main"]);
+        let theirs = there().await;
+        for fetched in [false, true] {
+            if fetched {
+                run(&repo, &["fetch", "-q"]);
+            }
+            let said = push_dir(&repo).await.unwrap_err();
+            assert!(said.starts_with("push_behind; git: [rejected]"), "{said}");
+        }
+        assert_eq!(there().await, theirs);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_push_keeps_the_part_that_names_the_cause() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, origin) = pushed_repo(&temp.path().canonicalize().unwrap());
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let script = |name: &str, text: &str| {
+            let file = temp.path().join(name);
+            std::fs::write(&file, text).unwrap();
+            format!("cat '{}'", file.display())
+        };
+        let short = |said: &str| assert!(said.chars().count() < 2100, "{said}");
+
+        // As GitHub words it: the commit and the file come last. The key it found is hidden,
+        // also where a colour code splits it.
+        let key = concat!("ghp_", "0123456789abcdefghijABCDEFGHIJ012345");
+        let commit = "8728dbe67a2f0a3e5d5f1c9b7a6e4d3c2b1a0f9e";
+        let sent = format!(
+            "\x1b[31merror: GH013: Repository rule violations found\x1b(B\x1b[m\n\n- Push cannot contain secrets\n{}\n  found ghp_\x1b[1m{}\n   - commit: {commit}\n     path: config/keys.md:4\n",
+            "  a line about the rule\n".repeat(200),
+            &key[4..],
+        );
+        hook(
+            &origin,
+            "pre-receive",
+            &format!("{} >&2; exit 1", script("server", &sent)),
+        );
+        let said = push_dir(&repo).await.unwrap_err();
+        assert!(
+            said.starts_with("push_refused; git: [remote rejected]"),
+            "{said}"
+        );
+        for part in [
+            "\nerror: GH013: Repository rule violations found\n",
+            "- Push cannot contain secrets",
+            &format!("\n   - commit: {commit}\n     path: config/keys.md:4"),
+        ] {
+            assert!(said.contains(part), "{part:?} in {said}");
+        }
+        assert!(!said.contains("0123456789abc"), "{said}");
+        assert!(!said.contains('\x1b'), "{said}");
+        short(&said);
+        std::fs::remove_file(origin.join("hooks/pre-receive")).unwrap();
+
+        // Tests run by a hook: what failed is at the end, on either stream.
+        let out = format!(
+            "{}10%\r100%\r\nFAILED adds_up\n",
+            "test some_test ... ok\n".repeat(1000)
+        );
+        let err = format!(
+            "{}error: test failed\n",
+            "   Compiling some_crate\n".repeat(1000)
+        );
+        hook(
+            &repo.join(".git"),
+            "pre-push",
+            &format!(
+                "{}; {} >&2; exit 1",
+                script("out", &out),
+                script("err", &err)
+            ),
+        );
+        run(&repo, &["config", "core.hooksPath", ".git/hooks"]);
+        let said = push_dir(&repo).await.unwrap_err();
+        assert!(said.starts_with("push_hook; git: "), "{said}");
+        assert!(said.contains("\n100%\nFAILED adds_up\n"), "{said}");
+        assert!(said.ends_with("\nerror: test failed"), "{said}");
+        short(&said);
+
+        // One that prints a lot and lets the push through does not hide a refusal after it.
+        hook(
+            &repo.join(".git"),
+            "pre-push",
+            "head -c 3000000 /dev/zero | tr '\\0' 'x'; echo",
+        );
+        run(&repo, &["config", "core.hooksPath", ".git/hooks"]);
+        hook(
+            &origin,
+            "pre-receive",
+            "echo 'GitLab: not allowed' >&2; exit 1",
+        );
+        let said = push_dir(&repo).await.unwrap_err();
+        assert!(said.starts_with("push_refused; git: "), "{said}");
+        assert!(said.ends_with("\nGitLab: not allowed"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_push_sends_the_commit_and_no_uncommitted_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, origin) = pushed_repo(temp.path());
+        std::fs::write(repo.join("f"), "two\n").unwrap();
+        run(&repo, &["commit", "-qam", "two"]);
+        std::fs::write(repo.join("f"), "edited\n").unwrap();
+        std::fs::write(repo.join("staged"), "staged\n").unwrap();
+        run(&repo, &["add", "staged"]);
+        std::fs::write(repo.join("new"), "new\n").unwrap();
+        let status = git(&repo, &["status", "--porcelain"]).await.unwrap();
+        push_dir(&repo).await.unwrap();
+        assert_eq!(
+            git(&origin, &["rev-parse", "main"]).await.unwrap(),
+            git(&repo, &["rev-parse", "HEAD"]).await.unwrap()
+        );
+        assert_eq!(git(&origin, &["show", "main:f"]).await.unwrap(), b"two\n");
+        assert_eq!(
+            git(&origin, &["ls-tree", "--name-only", "main"])
+                .await
+                .unwrap(),
+            b"f\n"
+        );
+        assert_eq!(
+            git(&repo, &["status", "--porcelain"]).await.unwrap(),
+            status
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_finished_pull_request_knows_of_commits_after_it() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let (repo, _) = pushed_repo(&home);
+        // A stand-in for `gh`, found before any real one, which answers from a file.
+        let gh = home.join(".local/bin/gh");
+        std::fs::create_dir_all(gh.parent().unwrap()).unwrap();
+        let text = "#!/bin/sh\n[ \"$1 $2\" = 'pr view' ] || exit 1\ncat \"$HOME/pr.json\"\n";
+        std::fs::write(&gh, text).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let head = async || {
+            let head = git(&repo, &["rev-parse", "HEAD"]).await.unwrap();
+            String::from_utf8(head).unwrap().trim().to_owned()
+        };
+        let new_commits = async |state: &str, last: &str, commits: &[&str]| {
+            let commits: Vec<_> = commits
+                .iter()
+                .map(|oid| serde_json::json!({ "oid": oid }))
+                .collect();
+            let pr = serde_json::json!({ "number": 7, "title": "t", "state": state, "url": "u",
+                "headRefOid": last, "baseRefName": "main", "commits": commits });
+            std::fs::write(home.join("pr.json"), pr.to_string()).unwrap();
+            let status = git_status_dir(repo.to_str().unwrap()).await.unwrap();
+            let pr = serde_json::to_value(status.pr.unwrap()).unwrap();
+            assert_eq!(pr["state"], state);
+            pr["new_commits"].clone()
+        };
+        run(&repo, &["switch", "-qc", "develop"]);
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        let merged = head().await;
+        for state in ["OPEN", "MERGED", "CLOSED"] {
+            assert_eq!(new_commits(state, &merged, &[&merged]).await, false);
+        }
+        // GitHub added one that was never fetched ("Update branch").
+        let unknown = "1".repeat(40);
+        assert_eq!(
+            new_commits("MERGED", &unknown, &[&merged, &unknown]).await,
+            false
+        );
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        for state in ["MERGED", "CLOSED"] {
+            assert_eq!(new_commits(state, &merged, &[&merged]).await, true);
+            let commits = [merged.as_str(), &unknown];
+            assert_eq!(new_commits(state, &unknown, &commits).await, true);
+        }
+        // Squashed into `main`, and the branch then moved on to that.
+        run(&repo, &["switch", "-q", "main"]);
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "squashed"]);
+        run(&repo, &["push", "-q", "origin", "main"]);
+        run(&repo, &["switch", "-q", "develop"]);
+        run(&repo, &["reset", "-q", "--hard", "main"]);
+        assert_eq!(new_commits("MERGED", &merged, &[&merged]).await, false);
+    }
+
     #[tokio::test]
     async fn push_keeps_an_unmapped_upstream_and_ignores_other_branches() {
         let dir = std::env::temp_dir().join(format!("seeagents-push-{}", uuid::Uuid::new_v4()));
@@ -1997,8 +2684,9 @@ mod tests {
             std::fs::write(dir.join(format!("{i:02}.txt")), "new").unwrap();
         }
         let r = review_dir(dir.to_str().unwrap()).await.unwrap();
+        // Left out at that file only: the diff itself is whole.
         assert!(
-            r.truncated && r.diff.contains("b/20.txt") && r.diff.contains("new file count limit")
+            !r.truncated && r.diff.contains("b/20.txt") && r.diff.contains("new file count limit")
         );
         std::fs::write(dir.join("00.txt"), "0123456789\n".repeat(MAX_DIFF / 8)).unwrap();
         run(&dir, &["add", "00.txt"]);
@@ -2049,7 +2737,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(".git/info")).unwrap();
         std::fs::write(dir.join(".git/info/attributes"), "* filter=evil\n").unwrap();
         let r = review_dir(&dir.display().to_string()).await.unwrap();
-        assert!(r.repo && r.truncated);
+        assert!(r.repo && !r.truncated);
         assert!(r.diff.contains("-two\n+TWO"), "{}", r.diff);
         assert!(
             r.diff

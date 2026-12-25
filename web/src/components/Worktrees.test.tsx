@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { cleanupCandidate, lastActivity, sessionsForWorktree, WorktreeRows, LostWorkNote } from './Worktrees';
+import { cleanupCandidate, lastActivity, sessionsForWorktree, WorktreeRows, WorktreeSetup, LostWorkNote } from './Worktrees';
 import type { BoardSession, WorktreeEntry, WorktreeListing } from '../types';
 
 const now = 2_000_000_000_000;
@@ -57,6 +57,14 @@ describe('worktree management rows', () => {
     expect(desktop).toContain('type="checkbox"');
     expect(desktop).toContain('aria-label="Remove · feature"');
   });
+});
+
+it('tells how to get the content of Git LFS files', () => {
+  const setup = { sources: [], copy: [], run: [], trusted: false, error: null };
+  const skipped = ['not_ignored', 'lfs_pointer'].map(reason => ({ path: 'a.bin', reason }));
+  const html = renderToStaticMarkup(<WorktreeSetup cwd="/r" created={{ path: '/w', branch: 'x', copied: [], skipped, setup }} />);
+  expect(html).toContain('a.bin — Git LFS files like this one');
+  expect(html).toContain('`git lfs pull`');
 });
 
 it('names what only the worktree has before it is removed by force', () => {

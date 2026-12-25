@@ -116,6 +116,10 @@ fn reaped(mut child: std::process::Child) -> bool {
 /// Windows, a POSIX shell line elsewhere) and stays open afterwards, so the user
 /// can follow an interactive sign-in. Returns false when no terminal could start.
 pub fn open_terminal(command: &str) -> bool {
+    // A test never opens a window, nor starts a real sign-in in one.
+    if cfg!(test) {
+        return false;
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -359,34 +363,172 @@ pub fn find_in_dirs(name: &str, dirs: &[PathBuf], windows: bool) -> Option<PathB
     None
 }
 
-/// Locate a CLI (`claude`, `codex`, `agy`) in the well-known install dirs, then PATH.
+/// Locate a CLI (`claude`, `codex`, `agy`) in the well-known install dirs, then PATH,
+/// then where Node version managers keep theirs. The path set in Settings comes before
+/// all of these: `Settings::find_cli`.
 pub fn find_cli_binary(name: &str) -> Option<PathBuf> {
     let mut dirs_all = extra_bin_dirs();
     if let Some(path) = std::env::var_os("PATH") {
         dirs_all.extend(std::env::split_paths(&path));
     }
-    find_in_dirs(name, &dirs_all, cfg!(windows)).or_else(|| {
-        // On macOS `agy` ships inside the app bundle and is often not linked on PATH.
-        (name == "agy" && cfg!(target_os = "macos"))
-            .then(|| {
-                let home_apps = dirs::home_dir().map(|h| h.join("Applications"));
-                [Some(PathBuf::from("/Applications")), home_apps]
-                    .into_iter()
-                    .flatten()
-                    .map(|apps| apps.join("Gemini.app/Contents/Helpers/agy"))
-                    .find(|p| is_cli_file(p, cfg!(windows)))
-            })
+    find_in_dirs(name, &dirs_all, cfg!(windows))
+        .or_else(|| {
+            // On macOS `agy` ships inside the app bundle and is often not linked on PATH.
+            (name == "agy" && cfg!(target_os = "macos"))
+                .then(|| {
+                    let home_apps = dirs::home_dir().map(|h| h.join("Applications"));
+                    [Some(PathBuf::from("/Applications")), home_apps]
+                        .into_iter()
+                        .flatten()
+                        .map(|apps| apps.join("Gemini.app/Contents/Helpers/agy"))
+                        .find(|p| is_cli_file(p, cfg!(windows)))
+                })
+                .flatten()
+        })
+        .or_else(|| find_in_dirs(name, &manager_bin_dirs(), cfg!(windows)))
+}
+
+/// Where Node version managers put commands. They add these folders to the PATH in the
+/// shell's startup files, which an app opened from the Dock never sees.
+fn manager_bin_dirs() -> Vec<PathBuf> {
+    let var = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    if cfg!(windows) {
+        let volta = dirs::data_local_dir().map(|d| d.join("Volta"));
+        return [var("VOLTA_HOME"), volta]
+            .into_iter()
             .flatten()
-    })
+            .map(|volta| volta.join("bin"))
+            // nvm-windows: the link to the version in use.
+            .chain(var("NVM_SYMLINK"))
+            .collect();
+    }
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let data = var("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
+    let mut found = Vec::new();
+    for nvm in [
+        var("NVM_DIR"),
+        Some(home.join(".nvm")),
+        Some(home.join(".config/nvm")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let versions = nvm.join("versions/node");
+        let mut names = node_versions(&versions);
+        if let Some(default) = nvm_default(&nvm.join("alias"), &names) {
+            names[..=default].rotate_right(1);
+        }
+        found.extend(names.iter().map(|(_, v)| versions.join(v).join("bin")));
+    }
+    for fnm in [
+        var("FNM_DIR"),
+        Some(home.join("Library/Application Support/fnm")),
+        Some(data.join("fnm")),
+        Some(home.join(".fnm")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        found.push(fnm.join("aliases/default/bin"));
+        let versions = fnm.join("node-versions");
+        let names = node_versions(&versions);
+        found.extend(
+            names
+                .iter()
+                .map(|(_, v)| versions.join(v).join("installation/bin")),
+        );
+    }
+    found.push(var("VOLTA_HOME").unwrap_or_else(|| home.join(".volta")));
+    if let Some(volta) = found.last_mut() {
+        volta.push("bin");
+    }
+    let asdf = var("ASDF_DATA_DIR").unwrap_or_else(|| home.join(".asdf"));
+    let mise = var("MISE_DATA_DIR").unwrap_or_else(|| data.join("mise"));
+    found.extend([asdf.join("shims"), mise.join("shims")]);
+    for pnpm in [
+        var("PNPM_HOME"),
+        Some(home.join("Library/pnpm")),
+        Some(data.join("pnpm")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        found.push(pnpm.join("bin"));
+        found.push(pnpm);
+    }
+    found
+}
+
+/// The `v1.2.3` folders in `dir`, the newest first.
+fn node_versions(dir: &Path) -> Vec<([u32; 3], String)> {
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let version = version_parts(&name)?.try_into().ok()?;
+            Some((version, name))
+        })
+        .collect();
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    found
+}
+
+fn version_parts(name: &str) -> Option<Vec<u32>> {
+    let name = name.strip_prefix('v').unwrap_or(name);
+    name.split('.').map(|part| part.parse().ok()).collect()
+}
+
+/// Which of `versions` nvm's `default` alias names. It may name another alias (`lts/*`),
+/// or only the start of a version (`24`), which stands for the newest such one.
+fn nvm_default(aliases: &Path, versions: &[([u32; 3], String)]) -> Option<usize> {
+    let mut name = "default".to_owned();
+    for _ in 0..8 {
+        let inside = Path::new(&name)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        match std::fs::read_to_string(aliases.join(&name)) {
+            Ok(to) if inside => name = to.trim().to_owned(),
+            _ => break,
+        }
+    }
+    let wanted = version_parts(&name)?;
+    versions
+        .iter()
+        .position(|(version, _)| version.starts_with(&wanted))
 }
 
 /// PATH for spawned CLIs: well-known install dirs + the inherited PATH,
 /// joined with the platform separator.
 pub fn enriched_path() -> String {
     let mut parts = extra_bin_dirs();
-    if let Some(existing) = std::env::var_os("PATH") {
-        parts.extend(std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
-    }
+    parts.extend(inherited_path());
+    join_dirs(parts)
+}
+
+/// The same folders with the inherited PATH first, so that the user's own choice of a
+/// tool (`node` from nvm) wins.
+pub fn inherited_path_first() -> String {
+    let mut parts = inherited_path();
+    parts.extend(extra_bin_dirs());
+    join_dirs(parts)
+}
+
+fn inherited_path() -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
+fn join_dirs(mut parts: Vec<PathBuf>) -> String {
     let mut seen = std::collections::HashSet::new();
     parts.retain(|p| seen.insert(p.clone()));
     std::env::join_paths(parts)
@@ -424,11 +566,49 @@ pub fn npm_shim_target(shim_text: &str, shim_dir: &Path) -> Option<PathBuf> {
 /// On Windows an npm `.cmd` shim goes through `cmd.exe`, whose quoting rules
 /// make arbitrary prompt text unsafe as an argument, so the shim is resolved
 /// to the real executable (or `node <script>`) first whenever possible.
-/// The command starts without a console window ([`Hidden`]).
+/// The command starts without a console window ([`Hidden`]), with a PATH on which it finds
+/// what it needs ([`path_for`]).
 pub fn cli_command(bin: &Path) -> Command {
     let mut cmd = cli_command_for(bin);
-    cmd.hidden();
+    cmd.hidden().env("PATH", path_for(bin));
     cmd
+}
+
+/// [`enriched_path`] and, last, the folder of `bin`: a script from a Node version manager
+/// needs the `node` there. Last, so that every tool the CLI starts stays the same one.
+fn path_for(bin: &Path) -> String {
+    let mut parts = extra_bin_dirs();
+    parts.extend(inherited_path());
+    let folder = bin.parent().filter(|dir| dir.is_absolute());
+    // One with a separator in its name cannot be on a PATH.
+    let folder = folder.filter(|dir| std::env::join_paths([dir]).is_ok());
+    parts.extend(folder.map(Path::to_path_buf));
+    // pnpm's commands are scripts too, but there is no `node` beside them.
+    if find_in_dirs("node", &parts, cfg!(windows)).is_none()
+        && let Some(node) = find_in_dirs("node", &manager_bin_dirs(), cfg!(windows))
+    {
+        parts.extend(node.parent().map(Path::to_path_buf));
+    }
+    join_dirs(parts)
+}
+
+/// The `node` beside a script that asks for one, when its folder is not on the PATH
+/// anyway: an older one that comes first there may not run it.
+fn own_node(bin: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    const ASKS: &[u8] = b"#!/usr/bin/env node\n";
+    let folder = bin.parent()?;
+    let node = folder.join("node");
+    let mut start = [0; ASKS.len()];
+    let asks = !cfg!(windows)
+        && is_cli_file(&node, false)
+        && !extra_bin_dirs()
+            .into_iter()
+            .chain(inherited_path())
+            .any(|dir| dir == folder)
+        && std::fs::File::open(bin).is_ok_and(|mut f| f.read_exact(&mut start).is_ok())
+        && start == ASKS;
+    asks.then_some(node)
 }
 
 fn cli_command_for(bin: &Path) -> Command {
@@ -461,6 +641,11 @@ fn cli_command_for(bin: &Path) -> Command {
         let mut cmd = Command::new(&native.binary);
         cmd.env("CODEX_MANAGED_BY_NPM", "1")
             .env("CODEX_MANAGED_PACKAGE_ROOT", &native.package_root);
+        return cmd;
+    }
+    if let Some(node) = own_node(bin) {
+        let mut cmd = Command::new(node);
+        cmd.arg(bin);
         return cmd;
     }
     Command::new(bin)
@@ -631,6 +816,106 @@ mod tests {
 
         assert!(npm_shim_target("@echo off\r\necho hi", dir).is_none());
         assert!(npm_shim_target("\"%dp0%\\..\\..\\evil.exe\" %*", dir).is_none());
+    }
+
+    #[cfg(unix)]
+    fn tool(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_from_a_node_version_manager_is_found_and_runs() {
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let bin = |version: &str| home.join(".nvm/versions/node").join(version).join("bin");
+        for version in ["v9.9.0", "v24.1.0", "v24.10.0"] {
+            tool(&bin(version).join("sa-all"), "#!/usr/bin/env node\n");
+        }
+        tool(&bin("v9.9.0").join("sa-both"), "");
+        tool(&bin("v24.10.0").join("sa-both"), "");
+        tool(&bin("v9.9.0").join("sa-old"), "");
+        // No default: the newest that has it, by number and not by text.
+        assert_eq!(
+            find_cli_binary("sa-all"),
+            Some(bin("v24.10.0").join("sa-all"))
+        );
+        // The default as `nvm alias default 'lts/*'` leaves it, through other aliases.
+        for (alias, to) in [
+            ("default", "lts/*"),
+            ("lts/*", "lts/krypton"),
+            ("lts/krypton", "v24.1.0"),
+        ] {
+            let alias = home.join(".nvm/alias").join(alias);
+            std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+            std::fs::write(alias, format!("{to}\n")).unwrap();
+        }
+        let found = find_cli_binary("sa-all").unwrap();
+        assert_eq!(found, bin("v24.1.0").join("sa-all"));
+        assert_eq!(
+            find_cli_binary("sa-both"),
+            Some(bin("v24.10.0").join("sa-both"))
+        );
+        assert_eq!(
+            find_cli_binary("sa-old"),
+            Some(bin("v9.9.0").join("sa-old"))
+        );
+        // A default that names only the start of a version, or itself.
+        for (named, version) in [("9", "v9.9.0"), ("24", "v24.10.0"), ("default", "v24.10.0")] {
+            std::fs::write(home.join(".nvm/alias/default"), named).unwrap();
+            assert_eq!(
+                find_cli_binary("sa-all"),
+                Some(bin(version).join("sa-all")),
+                "{named}"
+            );
+        }
+
+        // The script runs on the `node` beside it, whichever is first on the PATH.
+        tool(
+            &bin("v24.1.0").join("node"),
+            "#!/bin/sh\necho mine \"$@\"\n",
+        );
+        let run = |bin: &Path| {
+            let out = cli_command(bin).arg("x").as_std_mut().output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        assert_eq!(run(&found), format!("mine {} x", found.display()));
+        // Its folder is on the PATH, after every other: the tools of the user stay first.
+        let shows = bin("v24.1.0").join("sa-path");
+        tool(&shows, "#!/bin/sh\nprintf %s \"$PATH\"\n");
+        let folder = bin("v24.1.0").display().to_string();
+        assert_eq!(run(&shows), format!("{}:{folder}", enriched_path()));
+
+        // The other managers.
+        for folder in [
+            ".local/share/fnm/aliases/default/bin",
+            ".fnm/node-versions/v22.0.0/installation/bin",
+            ".volta/bin",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            "Library/pnpm",
+            ".local/share/pnpm",
+        ] {
+            let name = format!("sa{}", folder.replace(['/', '.'], "-"));
+            assert_eq!(find_cli_binary(&name), None);
+            tool(&home.join(folder).join(&name), "");
+            assert_eq!(
+                find_cli_binary(&name),
+                Some(home.join(folder).join(&name)),
+                "{folder}"
+            );
+            // What was found before is still found there first.
+            tool(&home.join(".local/bin").join(&name), "");
+            assert_eq!(
+                find_cli_binary(&name),
+                Some(home.join(".local/bin").join(&name))
+            );
+        }
     }
 
     #[test]

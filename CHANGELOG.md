@@ -5,19 +5,70 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- Open a dev server of the computer (`http://localhost:…`) on a paired phone. Allow its port for 1, 8 or 24 hours in the port menu of a session or in Settings › Phone, then tap the link in the chat on the phone. The phone must be in the same Tailscale network, or on the same Wi-Fi with that access allowed; the relay does not carry these pages.
+- Codex and Claude can recover quota through a verified local login, and the account then shows that its own login needs reconnecting. Failed checks keep the last reading and its age, except for a limit that has reset since, which shows no data. Accounts of a provider switched off in Settings count nowhere until it is switched on again, and stay listed under Accounts, where the card says that the service is off. A refused login leaves Cook Order and quota totals at once, a temporary failure after 3 hours, and a local login whose app has not run for a while when its limit resets. Automatic delegation prefers an account with a current reading. Automatic delegation passes over a login that needs reconnecting only when it would run on it. Automatic handoff uses only the account chosen in Account limits, if there is one. Neither it nor “Continue on another account” picks the account the session just stopped on. One that hit its limit earlier in the chain can be used again once a newer check measures quota. Scripts can name either in `account` after such a check, even while the limit of a single model is used up. The new session keeps the model, effort and speed chosen for the old one, except a model whose own limit is used up on that account. The button and the setting say that it starts in plan mode when no permission mode was chosen. A continuation the limit banner had scheduled for the old session is then not sent and cannot be switched on again; the banner and Scheduled say why. “Run now” or a message in the old session still goes on there. Sessions run on the account chosen in Account limits even while it is not tracked.
+- Claude profiles now show when Credential store access prevents SeeAgents from checking a Keychain login.
+- Scripts can use `GET /api/search` with `refresh=false` to check an index update without requesting another one.
+- Review shows the commit ID alongside the branch. Scripts can send both values from the diff when committing.
+- A queued `/fork` stays with its first message. Copying an unconfirmed fork into an empty composer restores the fork choice.
+- Where the browser supports Web Locks, only one tab at a time can start a session from the same draft.
+- While Antigravity is sending a draft, you can queue an edit without sending the original twice, even after reopening the conversation.
+- The desktop waits past the relay’s 10-second window between pushes to each phone, even after reconnecting. It groups pending approvals and sends them first. Up to three recent ordinary notices wait for the next free slot.
+- Scheduled shows “Waiting for delivery” while a message is waiting to reach its session.
+- The desktop terminal ticket identifies a running native CLI. Reopening the drawer reconnects or returns an unsent direct command to the message box if the CLI ended. Open again restarts the CLI and offers the command for you to send.
+- Scripts can share or unshare a single conversation through `PATCH /api/settings` without replacing the phone list.
+- Desktop chat previews up to four images from the session folder when an agent mentions their paths in a reply. An image that cannot be shown, on a phone for example, leaves its description or file name in the text.
+- Reopen the last 10 pull requests you opened on desktop from the command palette. Search by number, repository or title.
+- Chat shows the latest progress message for running Codex MCP tools and elapsed time for Claude tools that report it.
+- Markdown exports include earlier agents’ turns after a handoff, also from a rewind or branch, show attachment names, and group answers, shell commands and web searches as in chat.
+- Keep-awake also covers temporary chats and standalone CLI and MCP delegations.
+- The composer shows where an open Codex conversation will queue messages and warns when another process can write to a conversation SeeAgents runs.
+- Export a whole conversation as a Markdown file from the session menu.
+- On macOS and Windows, you can keep the computer awake while SeeAgents runs agents and still let the display sleep.
+- Choose Enter, Shift+Enter or Cmd/Ctrl+Enter to send messages in General settings.
 - Review notes stay after a restart or a change of agent until they are put in a message.
 - Handing a conversation to another agent shows the folder, branch and number of uncommitted files first.
 - After a Claude turn, a likely next message is offered above the message box (Tab puts it in the box).
+- `Ctrl`/`Cmd`+`Shift`+`J` also opens the next session waiting for an answer; the command palette lists it too.
+- List prices and context windows for Claude Opus 5.6, Claude Sonnet 5.6 and GPT-6.3 Astra. Claude cache writes kept for an hour count at their own, higher price, and Codex cache writes are no longer counted as input as well.
 
 ### Changed
 - The app comes with the licence texts of the software it is built with (`THIRD-PARTY-NOTICES.txt`).
-- A new installation looks for logins on this computer only after you ask for it.
-- Push shows the commit and the remote branch first, and pushes only that.
+- A new installation looks for logins on this computer only after you ask for it. The answer also says how many logins were found but could not be added, why, and what to do.
+- Push shows the commit and the remote branch first, and pushes only that. Push and pull requests no longer wait until everything is committed: the question says that uncommitted changes stay on the computer. When the remote branch has commits you do not have, or the server or a hook refuses the push, a sentence says so. Below it is what they reported, line by line and with secrets hidden: the start and end of a long server message, the end of a hook’s output. After a pull request was merged or closed, Review offers another one once the branch has commits that are not in it.
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
+- Subscription renewal and Codex reset forecast notifications each have a switch in Settings. The notice of a recovered 5-hour limit follows the limit reset switch, which is off by default, and is not sent for a reset already announced.
+- Settings no longer shows the usage statistics switch, which could not be turned on. SeeAgents sends no usage statistics.
 
 ### Fixed
+- Launch at login works again after the app was moved: at its next start it writes the new path (on macOS from an Applications folder). An item turned off in Task Manager stays off.
+- In Settings, Escape that cancels a conversion while typing Japanese or Chinese no longer closes the screen.
+- A search result opens its conversation at the message that matched, also in a part from before a switch to another agent, and search says when more sessions match than the 40 it lists. If you scroll, type, send, use another pane or open Review or the changes while earlier parts are still loading, it stays where you are. When indexing finishes, search updates snippets and counts, removes stale results and adds new matches below the remaining results in their original order.
+- The board is ready much sooner with many sessions, and a refresh reads only the logs that changed, also with thousands of recent sessions. What it kept of deleted logs is dropped. While nothing runs, waits or is on screen, the tray and notices have the board rebuilt every 10 seconds instead of 2, and still report a turn that began with your message and ended in between.
+- On macOS, Claude sign-in stops waiting when Credential store access is off. Existing sessions can still resume in their original profile when the saved email matches. When the login of such a session expires, the conversation shows the command that signs in to that profile. For the account chosen in Account limits it names what renews or replaces that login: `/login`, the command of the profile it is read from, or the buttons in Accounts · limits. Signing in again to an account whose saved login was refused or has expired renews that account in place, with its name, settings and choice in Account limits.
+- Review loads the changes again when a turn ends or you return to the window, and keeps your place, notes and commit message. A commit message, pull request text or note you are still writing, and a draft the agent is still answering, also stay when you close Review and open it again, and a commit or push that is still running then goes on showing there, with its result. Discarding a file acts only on the changes shown when you were asked; if the file changed since, also one whose content is not shown, nothing is discarded and Review says so. If the branch or commit changes meanwhile, Commit refreshes the changes without staging or committing anything. New files that are too large, too many or not text no longer hide tracked changes or the actions on single blocks, and a refused action says why.
+- Commit staged no longer leaves the reverse of a formatter’s edits staged. Folder checks and updates after hooks include staged submodule changes even when Git hides them. Changes staged while hooks run are preserved.
+- Email masking now covers desktop notifications, the tray recommendation, session and folder names, and refresh errors, including while settings load and until the tray has checked them again when it reopens.
+- Open windows, the tray and paired phones follow settings changed in another window within about 15 seconds. Unsaved changes and a field being edited stay as they are.
+- Notifications about limits, Banked Resets, renewals and Codex reset forecasts are in the app language.
+- New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. New session checks for changes from other tabs before creating a worktree and again before sending. The first message takes pasted, dropped and picked files, as later ones do. A session in a new worktree starts in the folder you chose, or says that this folder was never committed and starts at the top. A branch name made from the message gets a number when it is taken; for one you typed, the form says so. Sessions can be dropped on a New session pane or beside it; a pane with text, attachments or a worktree is never replaced by opening another session.
+- Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
+- Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps the CLI running and returns unsent queued commands to the queue for retry or removal. × ends the CLI. The drawer’s shell also reconnects after its session moved to another folder. Up to 64 terminals can run at once, hidden ones included.
+- On phones, New session reopens the draft for that desktop with its attachments, options and sending status. Choose a folder before sending if none was saved or the saved folder is unavailable. A computer can be removed from the phone’s list; that forgets it on this phone only and ends its notifications there, while the other computers keep theirs.
+- Phone creation and history controls follow changes to Local session mode without a reload. If the phone detects this mode before sending a fork, it keeps the draft. If the desktop refuses a send, the outbox shows why and lets you retry the original message or fork, or copy it to the composer when an attachment is gone.
+- Sharing a conversation with a phone in one window no longer undoes sharing changes made in another.
+- Selecting a conversation in the sidebar brings its pane back into view even if it already has focus. The tray and the phone list leave out what the sidebar leaves out: archived sessions, hidden folders and the earlier parts of a conversation that was switched to another agent. Finished conversations stay unread until at least part of their focused pane is on screen. Desktop completion notifications follow the same rule.
+- Reconnecting to the relay respects current sharing, privacy and notification settings and keeps the original notification time.
+- Codex logins for different people in the same ChatGPT workspace now keep separate credentials, billing and quota. A login renewed while the disk is full stays in use and is saved once there is space.
+- Overlapping quota checks and account searches keep the latest reading. Codex credit updates no longer make old percentages look current, and reconnecting clears limits Codex explicitly removed.
+- Claude messages with shell output and attachments leave the queue. A message written during a Claude turn waits for the next one when another model, effort, speed or permission was chosen since, as with Codex, unless you tell it to join now. While Claude's background tasks, such as a build or a dev server, still run after a turn, such a message waits for them and says so; you can also end them and send it at once. Their session is not ended for being idle or to make room for another. When the folder of a session is gone, a refused message names it and says what helps. A branch, a session taken over from another app and one started by a schedule keep the model and effort they were started with, and a continuation scheduled in the limit banner runs with the model, effort and speed chosen for its session when it is sent, unless you set others for it in Scheduled. A message that was refused before it was sent says so instead of “delivery not confirmed”. Codex goes back to standard speed when you choose it, also in a session that was opened fast, and a turn in workspace-write keeps the network access and folders your Codex config allows, also when you switch to it later. Fork delivery warnings follow the message, queued Codex turns show their own result, and Usage rolls over at local midnight.
+- A web address in a reply ends where full-width punctuation follows it, a word follows its host or port, as in `http://localhost:3000에서`, or a Korean particle ends the word after its path. Behind a path a Japanese particle such as `を` or a Chinese word such as `查看` ends it also when the sentence goes on. Marks of bold, italic or struck text that opened earlier on the line are not a part of it. An address in a link or in `<…>` is taken as written.
+- `--help` after a `seeagents` command shows usage without running it. An unknown option, a value that cannot be read or a number of days outside 1 to 120 is named and ends the command with exit code 2 instead of being ignored. Long options also take `--name=value`.
+- Failed quota refreshes show when the displayed values were last confirmed, or say when that time is unknown.
+  The tray and the account list show the weekly limit, with its reset, once that one is used up, instead of what is left of five hours.
+  If Codex OAuth authentication fails, SeeAgents can read usage from a CLI login with the same account ID and email.
 - Removing a worktree asks again, and names them, when ignored files or folders exist only there; files that could not be
-  read count too.
+  read count too. It also asks again when the worktree has submodules, whose commits are lost with it.
 - A draft or review note saved earlier is not written over when the app opened before it could read it.
 - With a session open in two windows, a queued `/new` or `/fork` applies to the messages behind it whichever window sends them.
 - A one-time schedule whose prompt may already have been received is not run again; relative folders are stored as
@@ -28,13 +79,14 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Cancelling a Claude sign-in never deletes a profile that has been used.
 - Unsent drafts, queued messages, review notes and schedule edits are kept in more cases.
 - Relay: replaced connections, unpaired phones and failed saves are handled; relay addresses are stored in one form.
+- The app finds `claude`, `codex` and `agy` also where Node version managers (nvm, fnm, Volta, asdf, mise, pnpm) put them, and gives them the `node` they need. Adding a Claude account, too, uses the path set in Settings. When a CLI is not found, the message says where its path can be given.
 - `serve` in the installed app finds the bundled web UI.
 - A damaged `chat-recovery.sqlite3` no longer blocks sending and new sessions: it is kept as a copy and replaced, the app
   says so, and what may have been sent before is not sent a second time by itself.
 - A queued message whose sending broke off is shown in the session a conversation was handed to, to send again or remove.
 - The side-by-side diff gives the line numbers a narrow column.
 - An account you removed is not added again by the background search for local logins.
-- Schedules that could not be read are reported instead of shown as none.
+- Schedules that could not be read are reported instead of shown as none. The limit banner says why a continuation it scheduled was not sent, and that the limit has reset once its time has passed.
 - Deleting, turning off or changing a schedule also takes back its message that still waits behind a running turn.
 - Saved chats and drafts stay readable when the API token is replaced.
 - Phones limited to shared sessions stay limited when the settings file is lost.
@@ -53,7 +105,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - A commit whose hook takes too long no longer leaves Git's lock files or everything staged.
 - A commit or scheduled run goes on when the window that started it is closed.
 - Deleting an account typed in by hand keeps the workspaces found under the same address.
-- Handoff and Trash questions say everything that is passed on or deleted.
+- Handoff and Trash questions say everything that is passed on or deleted, and what becomes of the earlier part of a conversation that was switched to another agent. The app says when file checkpoints may still be in a repository it could not find within a few seconds.
 - After a permission change that failed or was made on another device, the session shows what really holds.
 - A conversation that is no longer shared disappears from the phone, with its saved copy.
 - Limiting phones to shared sessions takes effect with the save, also when the request was cut off.
@@ -62,7 +114,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - A scheduled message no longer opens the provider's app or uses the clipboard when its CLI is missing.
 - `/new` and `/fork` picked for a draft are still set after a restart or a handoff (with the permissions for `/new`, except in another provider), and a draft never joins a shell command.
 - A handoff takes along only the queued messages its question named, not one added while it was open.
-- Search finds messages typed while Claude was working; History shows the newest copy of a session.
+- Search finds messages typed while Claude was working; History shows the newest copy of a session. An archived Claude or Codex session whose log was deleted leaves the archive when you open it. When the log only cannot be reached, as on a drive that is not connected, the session stays and says so. The sidebar, History, the command palette, the add-tab menu and `project:` find folder names whose letters are stored decomposed, as macOS can do with Hangul.
 
 ## [1.0.0] - 2026-11-29
 

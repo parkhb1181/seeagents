@@ -3,8 +3,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
-import { useT } from '../i18n';
-import { accountName, maskEmail, maskEmails } from '../lib/format';
+import { useT, type TFn } from '../i18n';
+import { quotaEligible, accountName, maskEmail, maskEmails } from '../lib/format';
 import { useDashboard, useSettings } from '../state/app';
 import type { AccountProfile, BoardProvider, PublicAccount, DashboardResponse } from '../types';
 import { CopyButton } from './ui';
@@ -58,8 +58,13 @@ export function useProfiles(): AccountProfile[] | null {
   return list;
 }
 
-/** Accounts of `provider` whose profile is signed in, best recommendation first. */
-type ReadyAccount = PublicAccount & { profileRank?: number };
+/** Accounts of `provider` whose profile is signed in, best recommendation first.
+ *  `reconnect`: a session on it would run on the saved login, which was refused. */
+type ReadyAccount = PublicAccount & { profileRank?: number; reconnect?: boolean };
+
+export function profileError(t: TFn, message: string) {
+  return message === 'credential_vault_disabled' ? t('add.claudeCliVault', { setting: t('set.vault') }) : message;
+}
 
 export function useReadyAccounts(provider: BoardProvider): ReadyAccount[] | undefined {
   const profiles = useProfiles();
@@ -71,11 +76,14 @@ export function useReadyAccounts(provider: BoardProvider): ReadyAccount[] | unde
 
 export function readyAccounts(provider: BoardProvider, profiles: AccountProfile[] | null, dash: DashboardResponse | null | undefined): ReadyAccount[] {
   if (provider !== 'claude' || !profiles || !dash) return [];
-  const ready = new Set(profiles.filter((p) => p.state === 'ready').map((p) => p.account_id));
+  const ready = new Map(profiles.filter((p) => p.state === 'ready').map((p) => [p.account_id, p]));
   const rank = new Map(dash.recommendations.map((r) => [r.account_id, r.rank]));
   return dash.accounts
     .filter((a) => a.provider === provider && a.enabled && ready.has(a.id))
-    .map((a) => ({ ...a, profileRank: rank.get(a.id) }))
+    .map((a) => {
+      const reconnect = !!a.needs_reconnect && !!ready.get(a.id)?.uses_saved_login;
+      return { ...a, reconnect, profileRank: quotaEligible(a) && !reconnect ? rank.get(a.id) : undefined };
+    })
     .sort((a, b) => (a.profileRank ?? Infinity) - (b.profileRank ?? Infinity));
 }
 
@@ -114,7 +122,7 @@ export function ProfileSection({ account }: { account: PublicAccount }) {
       <p className="profile-head">
         <KeyRound size={13} aria-hidden="true" />
         <span>{t('profile.title')}</span>
-        <span className={`profile-state profile-${state}`}>{t(`profile.state.${state}`)}</span>
+        <span className={`profile-state profile-${state}`}>{state === 'credential_vault_disabled' ? profileError(t, state) : t(`profile.state.${state}`)}</span>
       </p>
       {state === 'none' && (
         <>
@@ -188,6 +196,7 @@ export function AccountField({
           <option key={a.id} value={a.id}>
             {maskEmails(accountName(a), settings.privacy.mask)}
             {i === 0 && a.profileRank !== undefined ? ` · ${t('profile.topPick')}` : ''}
+            {a.reconnect ? ` · ${t('gpt.reconnect')}` : ''}
           </option>
         ))}
         <option value="">{t('profile.defaultLogin')}</option>

@@ -105,6 +105,8 @@ export interface BoardSession {
   subagents: SubagentSummary[];
   subagent_counts: StatusCounts;
   orphan_subagent: boolean;
+  /** Set for a phone: the work screen of the desktop does not list it. */
+  unlisted?: boolean;
   non_interactive?: boolean;
   /** Stopped on a usage limit (`reset_at` when the error said). */
   limit?: { reset_at: string | null };
@@ -112,6 +114,7 @@ export interface BoardSession {
   managed?: boolean;
   /** Additive, optional: "terminal" | "desktop" | free-form name of the external writer. */
   writer_app?: string | null;
+  queue_unavailable?: boolean;
 }
 
 export interface BoardSnapshot {
@@ -194,6 +197,7 @@ export interface Settings {
   theme: ThemeSetting;
   launchAtLogin: boolean;
   defaultView: 'split' | 'single' | 'accounts';
+  sendKey: 'enter' | 'shiftEnter' | 'modEnter';
   trayIcon: 'faceAndPercent' | 'face' | 'percent';
   clock: '24h' | '12h';
   providers: { codex: boolean; claude: boolean; antigravity: boolean };
@@ -228,6 +232,7 @@ export interface Settings {
     doneHideMinutes: number;
     boardHours: number;
     processProbe: boolean;
+    keepAwake: boolean;
     ownedIdleMinutes?: number;
     autoCompact?: boolean;
     compactIdleMinutes?: number;
@@ -246,6 +251,8 @@ export interface Settings {
     limitLow: boolean;
     limitLowLevels: number[];
     bankedExpiry: boolean;
+    renewal: boolean;
+    codexForecast: boolean;
     resetCountdown: boolean;
     quotaEvaporation: boolean;
     quietHours: { enabled: boolean; start: string; end: string };
@@ -415,11 +422,15 @@ export interface GitStatus {
     state: string;
     url: string;
     checks: { name: string; bucket: string; link: string; run_id: string | null }[];
+    /** Merged or closed, and the branch has commits that are not in it. */
+    new_commits?: boolean;
   } | null;
 }
 
 /** `GET /api/sessions/{provider}/{id}/diff` */
 export interface ReviewResp {
+  branch: string;
+  commit: string;
   cwd: string;
   repo: boolean;
   diff: string;
@@ -436,6 +447,8 @@ export interface GitFileState {
   staged: string;
   unstaged: string;
   untracked: boolean;
+  /** Another value once the file is saved again; given back with a discard. */
+  stamp?: string;
 }
 
 export type ReviewArea = 'all' | 'unstaged' | 'staged';
@@ -491,6 +504,13 @@ export interface NoticesPage {
   last: number;
 }
 
+/** One message of a session, by its key (`offset:index`) in the transcript. */
+export interface MessageTarget {
+  /** `provider:id` */
+  session: string;
+  message: string;
+}
+
 /** `GET /api/search`: sessions whose messages contain every word of the query. */
 export interface SearchHit {
   provider: BoardProvider;
@@ -501,10 +521,14 @@ export interface SearchHit {
   role: 'user' | 'assistant';
   snippet: string;
   matches: number;
+  /** The first of them by its key (`offset:index`) in the transcript, when it is known. */
+  message?: string;
 }
 export interface SearchPage {
   hits: SearchHit[];
   partial: boolean;
+  /** More sessions match than were asked for. */
+  more?: boolean;
   indexing?: boolean;
 }
 
@@ -519,6 +543,14 @@ export interface Artifact {
   session_title: string;
   cwd: string;
   at: string;
+}
+/** `GET /api/artifacts?page=true` */
+export interface ArtifactPage {
+  items: Artifact[];
+  /** Matching files before the limit. */
+  total: number;
+  /** Older session records were left out. */
+  partial: boolean;
 }
 
 /** `GET /api/extensions`: a skill or plugin installed for an agent. */
@@ -546,6 +578,8 @@ export interface ScheduleInput {
   prompt: string;
   model?: string | null;
   effort?: string | null;
+  /** Speed tier. */
+  fast?: string | null;
   when: ScheduleWhen;
   enabled: boolean;
   /** Continue this session instead of starting a new one. */
@@ -556,8 +590,10 @@ export interface ScheduleInput {
 export interface Schedule extends ScheduleInput {
   id: string;
   created_at: string;
+  claimed_at?: string;
   last_run: string | null;
   last_error: string | null;
+  failed_at?: string;
   runs: number;
   next_run: string | null;
 }

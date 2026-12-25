@@ -34,7 +34,9 @@ setting on:
   ignore. With an untracked file over 20 MiB in the folder, no snapshot is taken.
   It stores commits in the project's own `.git` under `refs/seeagents/checkpoints/<provider>/<session>/<n>`.
   It keeps the latest 50 per session with no time limit. Use **Move to Trash** in SeeAgents to remove the
-  session's checkpoint refs. Cleanup depends on SeeAgents being able to find and update the repository.
+  session's checkpoint refs. Cleanup depends on SeeAgents being able to find and update the repository. When the
+  session's folder is gone, as after its worktree was removed, SeeAgents looks in the repositories it knows. It
+  tells you when checkpoints may have stayed.
 - **Automatic cross-model delegation** (off by default) puts a skill file in `~/.claude/skills` and
   `~/.codex/skills`, and removes it when turned off.
 - **Phone approvals** (off by default) adds a permission hook to `~/.claude/settings.json`, and removes it when
@@ -88,7 +90,7 @@ and error logs. The index contains user/assistant message text for enabled trans
 in the background, and applies the current secret-redaction setting when displaying search results. Logs contain error types, code locations, and in some errors the message of the failed tool or a project folder's
 path — not conversation text, tokens or emails.
 
-For chat recovery, `chat-recovery.sqlite3` records send receipts and the last saved reply. Pending message and reply bodies are encrypted with a key from `recovery-key` in the same folder. If that file is damaged, it is kept beside the new one as `chat-recovery.sqlite3.corrupt-<time>` until you delete it. `conversation-links.json` associates the provider session IDs that make up a continued chat. The web UI also keeps local drafts so it can restore an unfinished message after a restart. A paired phone keeps the last session list and the most recent part of one conversation (up to 512 KiB), encrypted with a key from the pairing, to show them while it reconnects; it stops using them after 24 hours and deletes them when the computer no longer accepts the phone. Provider-managed transcripts remain in the provider’s own log folders.
+For chat recovery, `chat-recovery.sqlite3` records send receipts and the last saved reply. Pending message and reply bodies are encrypted with a key from `recovery-key` in the same folder. If that file is damaged, it is kept beside the new one as `chat-recovery.sqlite3.corrupt-<time>` until you delete it. `conversation-links.json` associates the provider session IDs that make up a continued chat. `conversation-branches.json` does the same for a rewind or branch of one. The web UI also keeps local drafts so it can restore an unfinished message after a restart. A paired phone keeps the last session list and the most recent part of one conversation (up to 512 KiB), encrypted with a key from the pairing, to show them while it reconnects; it stops using them after 24 hours and deletes them when the computer no longer accepts the phone. Provider-managed transcripts remain in the provider’s own log folders.
 
 Each scheduled run's prompt is stored as plain text in `schedules.json` in the app data folder until you
 edit the prompt or delete the schedule. Disabling a schedule keeps its prompt.

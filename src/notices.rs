@@ -7,7 +7,7 @@
 //! computer right now.
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Mutex, OnceLock},
@@ -18,7 +18,7 @@ const KEEP: usize = 50;
 /// The same session (or prompt) does not push twice within this long.
 pub const COOLDOWN: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     /// A session waits for the user (input or a choice in its own window).
@@ -29,7 +29,7 @@ pub enum Kind {
     Done,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Notice {
     /// Increases by one per notice (per process run).
     pub seq: u64,
@@ -45,6 +45,15 @@ pub struct Notice {
     pub approval: Option<String>,
     #[serde(skip)]
     is_question: bool,
+}
+
+impl Notice {
+    pub(crate) fn protect_text(&mut self, privacy: crate::settings::PrivacySettings) {
+        crate::board::redact::phone_text(&mut self.title, privacy);
+        if let Some(project) = &mut self.project {
+            crate::board::redact::phone_text(project, privacy);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -95,10 +104,14 @@ fn record_with(
 /// Notices after `since` (oldest first), and the newest sequence number.
 pub fn since(since: u64) -> (Vec<Notice>, u64) {
     let l = log().lock().unwrap_or_else(|e| e.into_inner());
-    (
-        l.list.iter().filter(|n| n.seq > since).cloned().collect(),
-        l.seq,
-    )
+    let mut notices: Vec<_> = l.list.iter().filter(|n| n.seq > since).cloned().collect();
+    let last = l.seq;
+    drop(l);
+    let privacy = crate::settings::current().privacy;
+    for n in &mut notices {
+        n.protect_text(privacy);
+    }
+    (notices, last)
 }
 
 /// Whether this kind of notice should wake the phone, by the user's choices.
@@ -191,12 +204,15 @@ pub fn subscribe() -> tokio::sync::broadcast::Receiver<Update> {
     channel().subscribe()
 }
 
-fn new_session_state(
-    previous: Option<&HashMap<String, (crate::desktop::SessionState, Instant)>>,
-    key: &str,
-    state: crate::desktop::SessionState,
-) -> bool {
-    previous.is_some_and(|states| states.get(key).map(|(state, _)| *state) != Some(state))
+/// Each session's last observed state, its newest finished turn then (or when it was
+/// first seen without one), and when that was.
+type Seen = HashMap<String, (crate::desktop::SessionState, Option<DateTime<Utc>>, Instant)>;
+
+fn new_session_state(previous: Option<&Seen>, session: &crate::desktop::SessionBrief) -> bool {
+    previous.is_some_and(|seen| {
+        seen.get(&session.key())
+            .is_none_or(|(state, turn, _)| *state != session.state || session.ended_since(*turn))
+    })
 }
 
 fn watcher() -> &'static Mutex<Option<tokio::task::JoinHandle<()>>> {
@@ -224,9 +240,9 @@ pub fn ensure_watcher() {
     }
     *task = Some(tokio::spawn(async {
         use crate::desktop::SessionState as S;
-        let mut last_states: Option<HashMap<String, S>> = None;
+        let mut last_states = None;
         // Keep the last observed state when a session is temporarily hidden.
-        let mut seen = HashMap::<String, (S, Instant)>::new();
+        let mut seen = Seen::new();
         let mut last_filters: Option<std::sync::Arc<crate::settings::Settings>> = None;
         let mut last_approvals: std::collections::HashSet<String> = Default::default();
         let mut first = true;
@@ -245,8 +261,11 @@ pub fn ensure_watcher() {
                         || old.sessions.extra_claude_roots != filters.sessions.extra_claude_roots
                         || old.sessions.extra_codex_roots != filters.sessions.extra_codex_roots
                 });
-                let now: HashMap<String, S> =
-                    brief.sessions.iter().map(|s| (s.key(), s.state)).collect();
+                let now: HashMap<_, _> = brief
+                    .sessions
+                    .iter()
+                    .map(|s| (s.key(), (s.state, s.turn_at)))
+                    .collect();
                 if last_states.as_ref() != Some(&now) {
                     changed = true;
                     for s in &brief.sessions {
@@ -257,11 +276,7 @@ pub fn ensure_watcher() {
                             _ => continue,
                         };
                         if (!filter_changed || seen.contains_key(&s.key()))
-                            && new_session_state(
-                                last_states.as_ref().map(|_| &seen),
-                                &s.key(),
-                                s.state,
-                            )
+                            && new_session_state(last_states.as_ref().map(|_| &seen), s)
                         {
                             fresh.push(record(
                                 kind,
@@ -277,11 +292,13 @@ pub fn ensure_watcher() {
                 let at = Instant::now();
                 // The maximum board history is 30 days. Keep observations through
                 // that window, including temporarily disabled providers.
-                seen.retain(|_, (_, last)| {
+                seen.retain(|_, (_, _, last)| {
                     at.duration_since(*last) < Duration::from_secs(30 * 86400)
                 });
                 for s in &brief.sessions {
-                    seen.insert(s.key(), (s.state, at));
+                    let before = seen.get(&s.key()).and_then(|(_, turn, _)| *turn);
+                    let turn = s.turn_at.or(before).or(brief.generated_at);
+                    seen.insert(s.key(), (s.state, turn, at));
                 }
             }
             let pending = crate::approvals::pending();
@@ -431,25 +448,64 @@ pub async fn user_away() -> bool {
 mod tests {
     use super::*;
 
+    fn brief(state: crate::desktop::SessionState, turn: i64) -> crate::desktop::SessionBrief {
+        crate::desktop::SessionBrief {
+            provider: "claude".into(),
+            id: "one".into(),
+            state,
+            project: None,
+            title: None,
+            turn_at: DateTime::from_timestamp(turn, 0),
+            folder: String::new(),
+            updated_at: None,
+        }
+    }
+
+    fn seen(s: &crate::desktop::SessionBrief) -> Seen {
+        HashMap::from([(s.key(), (s.state, s.turn_at, Instant::now()))])
+    }
+
     #[test]
     fn the_first_board_is_quiet_and_new_sessions_then_notify_once() {
         use crate::desktop::SessionState::*;
         for state in [Needs, Failed, Done] {
-            assert!(!new_session_state(None, "new", state));
-            assert!(new_session_state(Some(&HashMap::new()), "new", state));
-            let previous = HashMap::from([("new".to_owned(), (state, Instant::now()))]);
-            assert!(!new_session_state(Some(&previous), "new", state));
+            let session = brief(state, 1);
+            assert!(!new_session_state(None, &session));
+            assert!(new_session_state(Some(&HashMap::new()), &session));
+            assert!(!new_session_state(Some(&seen(&session)), &session));
         }
+    }
+
+    #[test]
+    fn a_turn_that_came_and_went_between_two_looks_is_told() {
+        use crate::desktop::SessionState::*;
+        for state in [Failed, Done] {
+            let before = seen(&brief(state, 1));
+            assert!(new_session_state(Some(&before), &brief(state, 2)));
+            // An older or unknown turn is not a new one.
+            assert!(!new_session_state(Some(&before), &brief(state, 0)));
+            let mut unknown = brief(state, 2);
+            unknown.turn_at = None;
+            assert!(!new_session_state(Some(&before), &unknown));
+            assert!(!new_session_state(Some(&seen(&unknown)), &brief(state, 2)));
+        }
+        // A message sent into a turn that still waits is not a second question.
+        assert!(!new_session_state(
+            Some(&seen(&brief(Needs, 1))),
+            &brief(Needs, 2)
+        ));
     }
 
     #[test]
     fn returning_hidden_session_does_not_notify_until_its_state_changes() {
         use crate::desktop::SessionState::*;
-        let seen = HashMap::from([("hidden".to_owned(), (Done, Instant::now()))]);
         // The visible snapshot may be empty while the observation survives.
-        assert!(!new_session_state(Some(&seen), "hidden", Done));
-        assert!(new_session_state(Some(&seen), "hidden", Failed));
-        assert!(new_session_state(Some(&seen), "new", Needs));
+        let hidden = seen(&brief(Done, 1));
+        assert!(!new_session_state(Some(&hidden), &brief(Done, 1)));
+        assert!(new_session_state(Some(&hidden), &brief(Failed, 1)));
+        let mut new = brief(Needs, 1);
+        new.id = "new".into();
+        assert!(new_session_state(Some(&hidden), &new));
     }
 
     #[test]

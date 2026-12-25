@@ -1,14 +1,16 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
+import { buildBoard } from '../mock/fixtures';
 import { PhoneWorkspace } from './PhoneWorkspace';
 
+const poll = vi.hoisted(() => ({ data: undefined as unknown, error: null, loading: true, refresh: () => {} }));
+const quotas = vi.hoisted(() => ({ data: undefined, error: null, loading: true, refresh: () => {} }));
 vi.mock('../state/app', async () => {
   const { DEFAULT_SETTINGS } = await import('../state/defaults');
-  const poll = { data: undefined, error: null, loading: true, refresh: () => {} };
   return {
-    useData: () => ({ board: poll, dashboard: poll }),
+    useData: () => ({ board: poll, dashboard: quotas }),
     useBoard: () => poll,
-    useDashboard: () => poll,
+    useDashboard: () => quotas,
     usePhoneApprovals: () => ({ approvals: [], verified: false }),
     useSettings: () => ({ settings: DEFAULT_SETTINGS, loaded: false }),
     useSessionMeta: () => ({ meta: {}, update: () => {} }),
@@ -32,4 +34,16 @@ it('shows a back action and only one conversation area on a deep link', () => {
   expect(html).toContain('phone-back');
   expect(html).not.toContain('tab-strip');
   expect(html).not.toContain('pane-col');
+});
+
+it('leaves out the sessions the desktop marks as not listed', () => {
+  const board = buildBoard();
+  const row = (id: string, unlisted?: boolean) => ({ ...board.groups.needs[0], id, title: `Title ${id}`, unlisted });
+  poll.data = { ...board, groups: { ...board.groups, needs: [row('shown'), row('archived', true)] } };
+  poll.loading = false;
+  try {
+    const html = renderToStaticMarkup(<PhoneWorkspace openParam={null} />);
+    expect(html).toContain('Title shown');
+    expect(html).not.toContain('Title archived');
+  } finally { poll.data = undefined; poll.loading = true; }
 });

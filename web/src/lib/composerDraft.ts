@@ -28,7 +28,7 @@ const ARRIVAL_MS = 10_000;
 const arrivals = (key: string): Arrival[] => [savedValue<SavedDraft>(slotOf(key))?.moved ?? []].flat();
 
 const slotOf = (key: string) => 'draft:' + key;
-const sameDraft = (a: ComposerDraft, b: ComposerDraft) => a.text === b.text
+export const sameDraft = (a: ComposerDraft, b: ComposerDraft) => a.text === b.text
   && a.images.length === b.images.length && a.images.every((image, i) => image.path === b.images[i].path);
 const withoutPreviews = (images: DraftImage[]) => images.map(({ id, path }) => ({ id, path, preview: '' }));
 export const joinDraft = (...parts: (string | undefined)[]) => parts.filter(part => part?.trim()).join('\n\n');

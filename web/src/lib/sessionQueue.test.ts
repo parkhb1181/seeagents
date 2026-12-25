@@ -110,6 +110,10 @@ it('names what the first queued item is waiting for', () => {
   expect(queueWait({ ...idle, pendingMessages: true, waitingForTurn: true })).toBe('pending');
   expect(queueWait({ ...idle, running: true, pendingMessages: true, waitingForTurn: true })).toBe('turn');
   expect(queueWait({ ...idle, childRunning: true, waitingForTurn: true })).toBe('child');
+  const behindTasks = { ...idle, head: { ...message('one'), id: 'a', at: 1, phase: 'waiting', tasks: true } as QueueEntry };
+  expect(queueWait(behindTasks)).toBe('tasks');
+  expect(queueWait({ ...behindTasks, running: true })).toBe('turn');
+  expect(handedOff(behindTasks.head, { provider: 'codex', id: 'b' })).not.toHaveProperty('tasks');
   expect(queueWait({ ...idle, locked: true, running: true })).toBe('locked');
   expect(queueWait({ ...idle, ready: false })).toBe('offline');
   expect(queueWait({ ...idle, head: { ...head, phase: 'claimed' } })).toBe('check');

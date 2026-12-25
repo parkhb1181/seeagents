@@ -1,5 +1,7 @@
 import { useT, type I18n } from '../i18n';
 import { api } from '../api';
+import { downloadBlob } from '../lib/actions';
+import { errorText } from '../lib/apiError';
 import { archiveChange, restoreArchive, type ArchiveSession } from '../lib/archive';
 import type { SessionMeta } from '../types';
 import { useRef } from 'react';
@@ -8,20 +10,26 @@ import type { MenuItem } from './Menu';
 type Actions = {
   update: (change: SessionMeta) => void;
   rename: () => void;
-  openFolder?: () => void;
+  reportLocalError?: (message: string) => void;
 };
 
 /** Same metadata actions for recent sessions, history and open tabs. */
 export function sessionMenuItems(
   t: I18n['t'], session: ArchiveSession, meta: SessionMeta, actions: Actions,
 ): MenuItem[] {
+  const report = actions.reportLocalError;
   return [
     {
       key: 'pin', label: t(meta.pinned ? 'sidebar.unpin' : 'sidebar.pin'), shortcut: 'p',
       onSelect: () => actions.update(meta.pinned ? { pinned: false } : { pinned: true, archived: false, pinOrder: Date.now() }),
     },
     { key: 'rename', label: t('sidebar.rename'), shortcut: 'r', onSelect: actions.rename },
-    ...(actions.openFolder ? [{ key: 'folder', label: t('sidebar.openFolder'), onSelect: actions.openFolder }] : []),
+    ...(report ? [
+      { key: 'folder', label: t('sidebar.openFolder'), onSelect: () => {
+        void api.openSessionFolder(session.provider, session.id).catch(e => report(errorText(t, e)));
+      } },
+      exportSessionItem(t, session, report),
+    ] : []),
     {
       key: 'archive', separator: true, label: t(meta.archived ? 'sidebar.unarchive' : 'sidebar.archive'), shortcut: 'h',
       onSelect: () => actions.update(meta.archived ? restoreArchive() : archiveChange(session)),
@@ -29,8 +37,13 @@ export function sessionMenuItems(
   ];
 }
 
-export function openSessionFolder(session: ArchiveSession, report: (message: string) => void) {
-  void api.openSessionFolder(session.provider, session.id).catch(e => report(e instanceof Error ? e.message : String(e)));
+export function exportSessionItem(t: I18n['t'], session: ArchiveSession, report: (message: string) => void): MenuItem {
+  return {
+    key: 'export', label: t('sidebar.exportMarkdown'),
+    onSelect: () => api.exportSession(session.provider, session.id)
+      .then(({ blob, filename }) => downloadBlob(blob, filename))
+      .catch(e => report(errorText(t, e))),
+  };
 }
 
 export function SessionNameInput({ name, onSave, onClose }: {

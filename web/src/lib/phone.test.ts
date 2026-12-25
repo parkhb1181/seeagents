@@ -317,6 +317,101 @@ it('reopens a relay stream the browser gave up on, but leaves a retrying one alo
   }
 });
 
+describe('forgetting a computer that is still connected', () => {
+  const via = 'https://relay.example';
+  const serverKey = new Uint8Array(65).fill(2);
+  const host = (id: string, over = via) => ({ desktop: 'd_' + id, device: 'p_' + id, key: b64(new Uint8Array(32).fill(1)), via: over, name: 'Phone' });
+
+  /** A phone whose notices are on, showing the first computer. */
+  async function phone(hosts: ReturnType<typeof host>[], unsubscribe: () => Promise<boolean>) {
+    const { vi } = await import('vitest');
+    const rows = new Map([['seeagents.phone.hosts', JSON.stringify({ active: hosts[0].desktop, hosts })]]);
+    let made = 0;
+    const push = { sub: null as null | object, sent: [] as string[], asked: vi.fn(async () => 'granted') };
+    const subscribe = async () => {
+      const endpoint = `https://push.example/${++made}`;
+      push.sub = { endpoint, options: { applicationServerKey: serverKey.buffer }, toJSON: () => ({ endpoint }),
+        unsubscribe: async () => { const ok = await unsubscribe(); if (ok) push.sub = null; return ok; } };
+      return push.sub;
+    };
+    await subscribe();
+    const reg = { pushManager: { getSubscription: async () => push.sub, subscribe } };
+    vi.stubGlobal('localStorage', { getItem: (k: string) => rows.get(k) ?? null, setItem: (k: string, v: string) => rows.set(k, v), removeItem: (k: string) => rows.delete(k) });
+    vi.stubGlobal('indexedDB', { open: () => {
+      const tx = { oncomplete: () => {}, objectStore: () => ({ put: () => {}, delete: () => {} }) };
+      const req = { result: { transaction: () => tx, close: () => {} }, onsuccess: () => {} };
+      queueMicrotask(() => { req.onsuccess(); queueMicrotask(() => tx.oncomplete()); });
+      return req;
+    } });
+    vi.stubGlobal('window', { PushManager: class {} });
+    vi.stubGlobal('navigator', { serviceWorker: { ready: Promise.resolve(reg), getRegistration: async () => reg } });
+    vi.stubGlobal('Notification', { permission: 'granted', requestPermission: push.asked });
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { body: string }) => {
+      if (url.endsWith('/v1/vapid')) return { ok: true, json: async () => ({ public_key: b64(serverKey) }) };
+      push.sent.push(`${url.split('/').at(-1)} ${JSON.parse(init!.body).subscription.endpoint}`);
+      return { ok: true };
+    }));
+    /** The page as it is loaded (again). */
+    const load = async () => { vi.resetModules(); return import('./phone'); };
+    return { push, load, left: () => JSON.parse(rows.get('seeagents.phone.hosts')!).hosts.map((h: PhoneCreds) => h.desktop), end: () => vi.unstubAllGlobals() };
+  }
+
+  it.each([['the relay', via], ['the local network', 'lan']])('ends its notices, and those that stay get a new subscription (first one left over %s)', async (_, first) => {
+    const p = await phone([host('gone'), host('a', first), host('b'), host('c')], async () => true);
+    try {
+      await (await p.load()).forgetCreds();
+      expect(p.push.sub).toBeNull();
+      const app = await p.load();
+      expect(app.loadCreds()?.desktop).toBe('d_a');
+      expect(app.pushWanted()).toBe(true);
+      expect(await app.enablePush()).toBe(true);
+      const relayed = first === 'lan' ? ['d_b', 'd_c'] : ['d_a', 'd_b', 'd_c'];
+      expect(p.push.sent).toEqual(relayed.map(d => `${d} https://push.example/2`));
+    } finally { p.end(); }
+  });
+
+  it('forgets it all the same when the subscription cannot be ended', async () => {
+    const { vi } = await import('vitest');
+    for (const unsubscribe of [async () => false, async () => { throw new Error('offline'); }, () => new Promise<boolean>(() => {})]) {
+      const p = await phone([host('gone'), host('a')], unsubscribe);
+      vi.useFakeTimers();
+      try {
+        const forgotten = (await p.load()).forgetCreds();
+        await vi.advanceTimersByTimeAsync(10_000);
+        await forgotten;
+        expect(p.left()).toEqual(['d_a']);
+      } finally { vi.useRealTimers(); p.end(); }
+    }
+  });
+
+  it('leaves the notices of the others alone when it was reached over the local network', async () => {
+    const p = await phone([host('gone', 'lan'), host('a')], async () => true);
+    try {
+      await (await p.load()).forgetCreds();
+      expect(p.left()).toEqual(['d_a']);
+      expect(p.push.sub).not.toBeNull();
+    } finally { p.end(); }
+  });
+
+  it('does not switch notices on where they are off, or where no computer uses the relay', async () => {
+    const { vi } = await import('vitest');
+    const p = await phone([host('a', 'lan'), host('b')], async () => true);
+    try {
+      for (const permission of ['default', 'denied']) {
+        vi.stubGlobal('Notification', { permission, requestPermission: p.push.asked });
+        expect((await p.load()).pushWanted()).toBe(false);
+      }
+    } finally { p.end(); }
+    const lan = await phone([host('a', 'lan')], async () => true);
+    try {
+      const app = await lan.load();
+      expect(app.pushWanted()).toBe(false);
+      expect(await app.enablePush()).toBe(false);
+      expect(lan.push.asked).not.toHaveBeenCalled();
+    } finally { lan.end(); }
+  });
+});
+
 it('keeps a push subscription that was made for the same relay key', async () => {
   const { vi } = await import('vitest');
   const a = { desktop: 'd_a', device: 'p_a', key: b64(new Uint8Array(32).fill(1)), via: 'https://relay.example', name: 'Phone' };

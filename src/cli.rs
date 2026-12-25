@@ -4,6 +4,46 @@
 use crate::{board, delegate, mcp, platform, server, updater};
 use std::process::ExitCode;
 
+/// Run to the end, or drop the run (and the agents it started) when this process is told
+/// to end: Ctrl+C, and on Unix also SIGTERM (a tool's time limit, an MCP host closing)
+/// and SIGHUP (a closed terminal). `Err` is the exit code, 128 plus the signal.
+pub(crate) async fn interruptible<T>(run: impl Future<Output = T>) -> Result<T, u8> {
+    #[cfg(unix)]
+    let (terminate, hang_up) = (signalled(libc::SIGTERM), signalled(libc::SIGHUP));
+    #[cfg(not(unix))]
+    let (terminate, hang_up) = (std::future::pending(), std::future::pending());
+    tokio::select! {
+        result = run => Ok(result),
+        Ok(()) = tokio::signal::ctrl_c() => Err(130),
+        () = terminate => Err(143),
+        () = hang_up => Err(129),
+    }
+}
+
+/// Completes when this process gets `signal`, which is listened for from this call on.
+/// One the caller had ignored (`nohup`) stays ignored.
+#[cfg(unix)]
+fn signalled(signal: libc::c_int) -> impl Future<Output = ()> {
+    use tokio::signal::unix::{SignalKind, signal as listen};
+    // SAFETY: only reads the current action into a zeroed struct of its type.
+    let ignored = unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut now) == 0
+            && now.sa_sigaction == libc::SIG_IGN
+    };
+    let listener = (!ignored)
+        .then(|| listen(SignalKind::from_raw(signal)).ok())
+        .flatten();
+    async move {
+        match listener {
+            Some(mut listener) => {
+                listener.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
 /// Commands shared by the standalone executable and the desktop app's CLI link.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command<'a> {
@@ -31,64 +71,143 @@ pub enum Command<'a> {
     Mcp,
     Version,
     Help,
+    /// A usage error, with the command and the argument it is about.
+    Invalid(String),
+}
+
+/// `--name=value` as name and value, for the options in `names` that take one.
+/// Everything else stays whole.
+fn split_value<'a>(arg: &'a str, names: &[&str]) -> (&'a str, Option<&'a str>) {
+    match arg.split_once('=') {
+        Some((name, value)) if names.contains(&name) => (name, Some(value)),
+        _ => (arg, None),
+    }
+}
+
+/// The value of an option: the part after `=`, else the next argument. Another option
+/// in its place means that the value was left out.
+fn value_of<'a>(
+    name: &str,
+    joined: Option<&'a str>,
+    options: &mut impl Iterator<Item = &'a str>,
+) -> Result<&'a str, String> {
+    joined
+        .or_else(|| options.next())
+        .filter(|value| !value.starts_with('-'))
+        .ok_or_else(|| format!("{name} requires a value"))
+}
+
+fn unknown(arg: &str) -> String {
+    if arg.starts_with('-') {
+        format!("unknown option `{arg}`")
+    } else {
+        format!("unexpected argument `{arg}`")
+    }
+}
+
+/// Arguments that are not blank (an unset shell variable in quotes).
+fn given(args: &[String]) -> impl Iterator<Item = &str> {
+    args.iter()
+        .map(String::as_str)
+        .filter(|a| !a.trim().is_empty())
+}
+
+/// Was one of `names` given to a command that takes nothing else?
+fn flag(args: &[String], names: &[&str]) -> Result<bool, String> {
+    let mut found = false;
+    for arg in given(args) {
+        if !names.contains(&arg) {
+            return Err(unknown(arg));
+        }
+        found = true;
+    }
+    Ok(found)
 }
 
 impl<'a> Command<'a> {
     /// Parse arguments after argv[0]. Each executable owns its default startup path.
     pub fn parse(args: &'a [String]) -> Option<Self> {
         let (name, args) = args.split_first()?;
-        Some(match name.as_str() {
-            "cook" | "status" | "refresh" => {
-                let mut task = None;
-                let mut json = false;
-                let mut lang = None;
-                let mut refresh = name == "refresh";
-                let mut options = args.iter().map(String::as_str).peekable();
-                while let Some(arg) = options.next() {
-                    match arg {
-                        "--task" | "-t" if options.peek().is_some() => task = options.next(),
-                        "--lang" | "-l" if options.peek().is_some() => lang = options.next(),
-                        "--json" => json = true,
-                        "--ko" => lang = Some("ko"),
-                        "--refresh" | "-r" => refresh = true,
-                        _ => {}
+        let help = args.iter().any(|a| a == "--help" || a == "-h");
+        let command = match name.as_str() {
+            "delegate" => Ok(Self::Delegate(args)),
+            // Lenient: Claude Code takes exit code 2 of a permission hook as a refusal.
+            "approve-hook" => Ok(Self::ApproveHook),
+            "--help" | "-h" | "help" => Ok(Self::Help),
+            "cook" | "status" | "refresh" | "usage" | "open" | "board" | "update" | "skill"
+            | "--mcp" | "mcp" | "--version" | "-V" | "version" | "serve"
+                if help =>
+            {
+                Ok(Self::Help)
+            }
+            "cook" | "status" | "refresh" => Self::parse_cook(name, args),
+            "usage" => Self::parse_usage(args),
+            "open" => flag(args, &[]).map(|_| Self::Open),
+            "board" => flag(args, &["--all"]).map(|all| Self::Board { all }),
+            "update" => flag(args, &["--check", "-c"]).map(|check| Self::Update { check }),
+            "skill" => flag(args, &[]).map(|_| Self::Skill),
+            "--mcp" | "mcp" => flag(args, &[]).map(|_| Self::Mcp),
+            "--version" | "-V" | "version" => flag(args, &[]).map(|_| Self::Version),
+            _ => return None,
+        };
+        Some(command.unwrap_or_else(|problem| Self::Invalid(format!("{name}: {problem}"))))
+    }
+
+    fn parse_cook(name: &str, args: &'a [String]) -> Result<Self, String> {
+        let (mut task, mut lang, mut json) = (None, None, false);
+        let mut refresh = name == "refresh";
+        let mut options = args.iter().map(String::as_str);
+        while let Some(arg) = options.next() {
+            let (option, joined) = split_value(arg, &["--task", "--lang"]);
+            match option {
+                "--task" | "-t" => task = Some(value_of(option, joined, &mut options)?),
+                "--lang" | "-l" => lang = Some(value_of(option, joined, &mut options)?),
+                "--json" => json = true,
+                "--ko" => lang = Some("ko"),
+                "--refresh" | "-r" => refresh = true,
+                _ if arg.trim().is_empty() => {}
+                _ => return Err(unknown(arg)),
+            }
+        }
+        Ok(Self::Cook {
+            full: name == "status",
+            json,
+            refresh,
+            task,
+            lang,
+        })
+    }
+
+    fn parse_usage(args: &[String]) -> Result<Self, String> {
+        let (mut days, mut json) = (30, false);
+        let mut options = given(args);
+        while let Some(arg) = options.next() {
+            match split_value(arg, &["--days"]) {
+                ("--days", joined) => {
+                    let value = joined
+                        .or_else(|| options.next())
+                        .ok_or("--days requires a value")?;
+                    days = value
+                        .parse()
+                        .map_err(|_| format!("invalid --days value `{value}`"))?;
+                    if !crate::usage::DAYS.contains(&days) {
+                        let (first, last) = (crate::usage::DAYS.start(), crate::usage::DAYS.end());
+                        return Err(format!("--days takes a number from {first} to {last}"));
                     }
                 }
-                Self::Cook {
-                    full: name == "status",
-                    json,
-                    refresh,
-                    task,
-                    lang,
-                }
+                ("--json", _) => json = true,
+                _ => return Err(unknown(arg)),
             }
-            "usage" => Self::Usage {
-                days: args
-                    .windows(2)
-                    .find(|a| a[0] == "--days")
-                    .and_then(|a| a[1].parse().ok())
-                    .unwrap_or(30),
-                json: args.iter().any(|a| a == "--json"),
-            },
-            "delegate" => Self::Delegate(args),
-            "approve-hook" => Self::ApproveHook,
-            "open" => Self::Open,
-            "board" => Self::Board {
-                all: args.iter().any(|a| a == "--all"),
-            },
-            "update" => Self::Update {
-                check: args.iter().any(|a| a == "--check" || a == "-c"),
-            },
-            "skill" => Self::Skill,
-            "--mcp" | "mcp" => Self::Mcp,
-            "--version" | "-V" | "version" => Self::Version,
-            "--help" | "-h" | "help" => Self::Help,
-            _ => return None,
-        })
+        }
+        Ok(Self::Usage { days, json })
     }
 
     pub async fn run(self) -> ExitCode {
         match self {
+            Self::Invalid(problem) => {
+                eprintln!("seeagents {problem}");
+                return ExitCode::from(2);
+            }
             Self::Cook {
                 full,
                 json,
@@ -123,10 +242,7 @@ impl<'a> Command<'a> {
                     }
                 }
             }
-            Self::Delegate(args) => {
-                load_saved_settings().await;
-                return delegate(args).await;
-            }
+            Self::Delegate(args) => return delegate(args).await,
             Self::ApproveHook => return approve_hook().await,
             Self::Open => {
                 if let Err(message) = open_dashboard().await {
@@ -143,19 +259,61 @@ impl<'a> Command<'a> {
             Self::Skill => skill_guide(),
             Self::Mcp => {
                 load_saved_settings().await;
-                mcp_stdio().await;
+                if let Err(code) = interruptible(mcp_stdio()).await {
+                    // Pending runs have dropped. Tokio's blocking stdin read can otherwise
+                    // keep the standalone runtime alive until the client closes its pipe.
+                    std::process::exit(code.into());
+                }
             }
             Self::Version => println!("{}", version_line()),
             Self::Help => println!(
                 "seeagents [serve] [--port N] [--no-port-fallback] [--static-dir DIR] [--data-dir DIR] [--no-background]   (standalone build; the desktop app opens its window instead)\n\
                  seeagents cook | status | refresh [--lang ko|en|ja|zh-CN] [--refresh] [--json]   (--task T: filter Cook Order)\n\
-                 seeagents usage [--days N] [--json]\n\
+                 seeagents usage [--days N] [--json]   (N: 1 to 120, default 30)\n\
                  seeagents delegate [--to auto|codex|claude|agy] [--write] [--fresh] [--cd DIR] [--max-chars N] [--timeout SECS] [--json] TASK...\n\
                  seeagents board [--all] | open | update [--check] | skill | --mcp | version"
             ),
         }
         ExitCode::SUCCESS
     }
+}
+
+/// Options of `seeagents [serve]`, for both executables. Words are ignored: whatever is
+/// no command has always started the server.
+pub fn server_options(args: &[String]) -> Result<crate::ServerOptions, String> {
+    let env = |name: &str| std::env::var(name).ok();
+    let mut opts = crate::ServerOptions::default();
+    let mut port = None;
+    let mut options = args.iter().map(String::as_str);
+    while let Some(arg) = options.next() {
+        let (option, joined) = split_value(arg, &["--port", "--static-dir", "--data-dir"]);
+        match option {
+            "--port" | "-p" => port = Some(value_of(option, joined, &mut options)?.to_owned()),
+            "--static-dir" => {
+                opts.static_dir = Some(value_of(option, joined, &mut options)?.into());
+            }
+            "--data-dir" => opts.data_dir = Some(value_of(option, joined, &mut options)?.into()),
+            "--no-port-fallback" => opts.port_fallback = false,
+            // Routes only: no account discovery, quota refresh, news or update checks.
+            "--no-background" => opts.background_tasks = false,
+            // The desktop app's login item passes it; the server has no window to hide.
+            "--background" => {}
+            _ if arg.starts_with('-') => return Err(unknown(arg)),
+            _ => {}
+        }
+    }
+    if let Some(raw) = port.or_else(|| env("SEEAGENTS_PORT")) {
+        opts.port = raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid port: {raw}"))?;
+    }
+    if opts.data_dir.is_none() {
+        opts.data_dir = env("SEEAGENTS_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(Into::into);
+    }
+    Ok(opts)
 }
 
 /// The settings saved by the app (custom agent CLI paths, enabled providers) for the
@@ -249,91 +407,109 @@ pub async fn running_server() -> Option<String> {
     server::verified_local_server(&http, &token).await.ok()
 }
 
-/// `seeagents delegate [options] TASK...`: run one task on another company's agent
-/// and print only its (capped) final answer. `-` as the task reads it from stdin.
-pub async fn delegate(args: &[String]) -> ExitCode {
-    let mut to = None;
-    let mut write = false;
-    let mut fresh = false;
+const DELEGATE_HELP: &str = "Usage: seeagents delegate [OPTIONS] TASK...
+Use - as the task to read it from stdin.
+
+  -t, --to auto|codex|claude|agy  Choose an agent (default auto)
+  -w, --write                     Allow file edits (required for agy)
+      --fresh                     Start a new session instead of resuming one
+  -C, --cd DIR                    Work in DIR (default current directory)
+      --max-chars N               Limit answer length (500–100000, default 6000)
+      --timeout SECS              Stop after SECS seconds (30–7200, default 1200)
+      --json                      Print the result as JSON
+  -h, --help                      Show this help before the task
+      --                          Treat all remaining arguments as task text";
+
+/// None requests help. Leave path resolution and stdin to the caller.
+fn parse_delegate(args: &[String]) -> Result<Option<(delegate::DelegateReq, bool)>, String> {
+    let mut req = delegate::DelegateReq {
+        to: None,
+        task: String::new(),
+        cwd: ".".into(),
+        write: false,
+        fresh: false,
+        max_chars: 6000,
+        timeout: std::time::Duration::from_secs(1200),
+    };
     let mut json = false;
-    let mut cwd = absolute_dir(".");
-    let mut max_chars = 6000usize;
-    let mut timeout = 1200u64;
-    let mut words: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let next = args.get(i + 1);
-        match a {
-            "--to" | "-t" if next.is_some() => {
-                let v = next.unwrap();
+    let mut words: Vec<&str> = Vec::new();
+    let mut options = args.iter().map(String::as_str);
+    while let Some(arg) = options.next() {
+        let before_task =
+            words.is_empty() || matches!(words.as_slice(), [word] if word.trim() == "-");
+        let (option, joined) = split_value(arg, &["--to", "--cd", "--max-chars", "--timeout"]);
+        let mut value = || {
+            joined
+                .or_else(|| options.next())
+                .ok_or_else(|| format!("{option} requires a value"))
+        };
+        match option {
+            "--help" | "-h" if before_task => return Ok(None),
+            "help" if args.len() == 1 => return Ok(None),
+            "--to" | "-t" => {
+                let v = value()?;
                 if v != "auto" {
-                    match delegate::Target::parse(v) {
-                        Some(t) => to = Some(t),
-                        None => {
-                            eprintln!(
-                                "seeagents delegate: unknown agent `{v}` (auto, codex, claude, agy)"
-                            );
-                            return ExitCode::from(2);
-                        }
-                    }
+                    req.to = Some(delegate::Target::parse(v).ok_or_else(|| {
+                        format!("unknown agent `{v}` (auto, codex, claude, agy)")
+                    })?);
                 }
-                i += 2;
             }
-            "--cd" | "-C" if next.is_some() => {
-                cwd = absolute_dir(next.unwrap());
-                i += 2;
-            }
-            "--max-chars" if next.is_some() => {
-                max_chars = next
-                    .unwrap()
-                    .parse()
-                    .unwrap_or(max_chars)
+            "--cd" | "-C" => req.cwd = value()?.into(),
+            "--max-chars" => {
+                req.max_chars = value()?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --max-chars value")?
                     .clamp(500, 100_000);
-                i += 2;
             }
-            "--timeout" if next.is_some() => {
-                timeout = next.unwrap().parse().unwrap_or(timeout).clamp(30, 7200);
-                i += 2;
+            "--timeout" => {
+                let secs = value()?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --timeout value")?
+                    .clamp(30, 7200);
+                req.timeout = std::time::Duration::from_secs(secs);
             }
-            "--write" | "-w" => {
-                write = true;
-                i += 1;
-            }
-            "--fresh" => {
-                fresh = true;
-                i += 1;
-            }
-            "--json" => {
-                json = true;
-                i += 1;
-            }
+            "--write" | "-w" => req.write = true,
+            "--fresh" => req.fresh = true,
+            "--json" => json = true,
             "--" => {
-                words.extend(args[i + 1..].iter().cloned());
+                words.extend(options);
                 break;
             }
-            _ => {
-                words.push(args[i].clone());
-                i += 1;
+            _ if before_task && arg.trim().is_empty() => continue,
+            _ if before_task && arg.starts_with('-') && arg != "-" => {
+                return Err(format!("unknown option `{arg}`"));
             }
+            _ => words.push(arg),
         }
     }
-    let mut task = words.join(" ");
-    if task.trim() == "-" {
-        use std::io::Read;
-        task.clear();
-        let _ = std::io::stdin().read_to_string(&mut task);
-    }
-    let req = delegate::DelegateReq {
-        to,
-        task,
-        cwd,
-        write,
-        fresh,
-        max_chars,
-        timeout: std::time::Duration::from_secs(timeout),
+    req.task = words.join(" ");
+    Ok(Some((req, json)))
+}
+
+pub async fn delegate(args: &[String]) -> ExitCode {
+    let (mut req, json) = match parse_delegate(args) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => {
+            println!("{DELEGATE_HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("seeagents delegate: {e}");
+            return ExitCode::from(2);
+        }
     };
-    match delegate::run(req).await {
+    load_saved_settings().await;
+    req.cwd = absolute_dir(req.cwd);
+    if req.task.trim() == "-" {
+        use std::io::Read;
+        req.task.clear();
+        let _ = std::io::stdin().read_to_string(&mut req.task);
+    }
+    let result = match interruptible(delegate::run(req)).await {
+        Ok(result) => result,
+        Err(code) => return ExitCode::from(code),
+    };
+    match result {
         Ok(result) => {
             if json {
                 println!(
@@ -354,8 +530,8 @@ pub async fn delegate(args: &[String]) -> ExitCode {
 
 /// `--cd` as one stable absolute path: delegated sessions are remembered per folder,
 /// so `--cd .` from two projects must not share one key.
-fn absolute_dir(raw: &str) -> std::path::PathBuf {
-    let path = std::path::PathBuf::from(raw);
+fn absolute_dir(raw: impl Into<std::path::PathBuf>) -> std::path::PathBuf {
+    let path = raw.into();
     // Windows: no `\\?\` verbatim prefix (some agent CLIs reject it); `absolute`
     // already resolves `.` and `..` there.
     #[cfg(unix)]
@@ -522,6 +698,96 @@ mod tests {
     }
 
     #[test]
+    fn option_values_can_follow_an_equals_sign() {
+        let parse = |line: &'static str| {
+            let args: Vec<String> = delegate_args(line);
+            format!("{:?}", Command::parse(&args))
+        };
+        for (joined, spaced) in [
+            ("usage --days=7", "usage --days 7"),
+            ("cook --task=coding", "cook --task coding"),
+            ("status --lang=ja --json", "status --lang ja --json"),
+        ] {
+            assert_eq!(parse(joined), parse(spaced));
+        }
+        let input = "--to=codex --cd=a=b --max-chars=900 read --timeout=60 this";
+        let (req, _) = parse_delegate(&delegate_args(input)).unwrap().unwrap();
+        assert_eq!(req.to, Some(delegate::Target::Codex));
+        assert_eq!(req.cwd, std::path::Path::new("a=b"));
+        assert_eq!((req.max_chars, req.timeout.as_secs()), (900, 60));
+        assert_eq!(req.task, "read this");
+    }
+
+    #[test]
+    fn unknown_options_and_unreadable_values_are_named() {
+        for (line, named) in [
+            ("usage --days 7d", "`7d`"),
+            ("usage --days=-1", "`-1`"),
+            ("usage --days 0", "from 1 to 120"),
+            ("usage --days 121", "from 1 to 120"),
+            ("usage --days", "--days"),
+            ("usage --day 7", "`--day`"),
+            ("usage 7", "`7`"),
+            ("cook --taks coding", "`--taks`"),
+            ("cook --task --json", "--task"),
+            ("cook --json=1", "`--json=1`"),
+            ("status --lang", "--lang"),
+            ("board --everything", "`--everything`"),
+            ("update --chek", "`--chek`"),
+            ("open --now", "`--now`"),
+            ("skill -x", "`-x`"),
+            ("version --json", "`--json`"),
+            ("--mcp --port", "`--port`"),
+        ] {
+            let args = delegate_args(line);
+            let Some(Command::Invalid(problem)) = Command::parse(&args) else {
+                panic!("{line} was accepted");
+            };
+            let command = line.split(' ').next().unwrap();
+            assert!(problem.starts_with(&format!("{command}: ")), "{problem}");
+            assert!(problem.contains(named), "{problem}");
+        }
+        for line in ["cook --help", "update -h", "serve --help", "help cook"] {
+            assert_eq!(Command::parse(&delegate_args(line)), Some(Command::Help));
+        }
+        for (line, command) in [
+            ("board --all", Command::Board { all: true }),
+            ("update -c", Command::Update { check: true }),
+            ("approve-hook --any", Command::ApproveHook),
+        ] {
+            assert_eq!(Command::parse(&delegate_args(line)), Some(command));
+        }
+        // An empty variable in quotes is no argument.
+        let blank = ["board".to_owned(), String::new()];
+        assert_eq!(Command::parse(&blank), Some(Command::Board { all: false }));
+    }
+
+    #[test]
+    fn server_options_name_what_they_cannot_read() {
+        for line in [
+            "serve --data-dir",
+            "--data-dir --port 5000",
+            "--static-dir",
+            "serve -p",
+            "--port 80a",
+            "--prot 5000",
+            "serve --no-fallback",
+        ] {
+            assert!(server_options(&delegate_args(line)).is_err(), "{line}");
+        }
+        for line in [
+            "serve --data-dir /tmp/x --port 5000 --no-background",
+            "--data-dir=/tmp/x --port=5000 --no-background --background",
+        ] {
+            let opts = server_options(&delegate_args(line)).unwrap();
+            assert_eq!(opts.data_dir, Some("/tmp/x".into()));
+            assert_eq!((opts.port, opts.background_tasks), (5000, false));
+            assert!(opts.port_fallback);
+        }
+        assert!(server_options(&delegate_args("whatever")).is_ok());
+    }
+
+    #[test]
     fn recognizes_open_and_cli_aliases() {
         for (arg, command) in [
             ("open", Command::Open),
@@ -551,6 +817,89 @@ mod tests {
         ] {
             assert_eq!(Command::parse(&[first.to_owned(), "cook".to_owned()]), None);
         }
+    }
+
+    fn delegate_args(input: &str) -> Vec<String> {
+        input.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn delegate_help_only_before_the_task() {
+        for input in [
+            "--help",
+            "-h",
+            "help",
+            "--write -h task",
+            "--to claude --help",
+            "- --help",
+        ] {
+            assert!(parse_delegate(&delegate_args(input)).unwrap().is_none());
+        }
+        for (input, task) in [
+            ("explain the --help flag", "explain the --help flag"),
+            ("explain -h --unknown", "explain -h --unknown"),
+            ("- explain --timout 60", "- explain --timout 60"),
+            ("help me", "help me"),
+            ("--fresh help", "help"),
+            ("-- --help -h --write --to", "--help -h --write --to"),
+            ("--cd --help task", "task"),
+        ] {
+            let (req, _) = parse_delegate(&delegate_args(input)).unwrap().unwrap();
+            assert_eq!(req.task, task);
+            assert!(!req.write);
+        }
+    }
+
+    #[test]
+    fn delegate_blank_arguments_do_not_start_the_task() {
+        for prefix in ["", "  ", "-"] {
+            let mut args = vec![prefix.into(), " \t".into(), "--help".into()];
+            assert!(parse_delegate(&args).unwrap().is_none());
+            args[2] = "--timout".into();
+            assert!(parse_delegate(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn delegate_rejects_bad_options_and_values() {
+        for input in [
+            "--oops task",
+            "- --timout 60",
+            "-x",
+            "--fresh --oops",
+            "--to",
+            "task -t",
+            "--cd",
+            "-C",
+            "--max-chars",
+            "--timeout",
+            "--to other",
+            "-t -h",
+            "--max-chars x",
+            "task --timeout -1",
+            "--timeout --help",
+        ] {
+            assert!(parse_delegate(&delegate_args(input)).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn delegate_options_can_follow_words_and_stdin() {
+        let input = "-t codex read -C src -w this --fresh --max-chars 42 --timeout 9999 --json";
+        let (req, json) = parse_delegate(&delegate_args(input)).unwrap().unwrap();
+        assert_eq!(req.task, "read this");
+        assert_eq!(req.to, Some(delegate::Target::Codex));
+        assert_eq!(req.cwd, std::path::Path::new("src"));
+        assert!(req.write && req.fresh && json);
+        assert_eq!((req.max_chars, req.timeout.as_secs()), (500, 7200));
+
+        let input = "--to auto - --write --cd -h";
+        let (req, json) = parse_delegate(&delegate_args(input)).unwrap().unwrap();
+        assert_eq!(req.task, "-");
+        assert_eq!(req.to, None);
+        assert_eq!(req.cwd, std::path::Path::new("-h"));
+        assert!(req.write && !req.fresh && !json);
+        assert_eq!((req.max_chars, req.timeout.as_secs()), (6000, 1200));
     }
 
     #[test]

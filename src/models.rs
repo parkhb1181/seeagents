@@ -43,7 +43,7 @@ pub enum AccountSource {
     Manual,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountCredentials {
     #[serde(default)]
     pub access_token: Option<String>,
@@ -175,11 +175,58 @@ pub struct AccountRecord {
     pub extra_credits_balance: Option<f64>,
     #[serde(default)]
     pub profile_stats: Option<UsageProfileStats>,
+    /// When quota was last read successfully, even if a later refresh failed.
     pub last_synced_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    /// Failures have no reading time. Order them by request start, even across processes.
+    #[serde(default)]
+    pub failed_sync_started_at: Option<DateTime<Utc>>,
+    /// The saved login was refused and quota was read with another one: sessions cannot
+    /// start on it until its own login works again.
+    #[serde(default)]
+    pub needs_reconnect: bool,
     pub enabled: bool,
     #[serde(default)]
     pub credentials: Option<AccountCredentials>,
+}
+
+impl AccountRecord {
+    /// Added as a Claude Code login found on this computer.
+    pub(crate) fn found_claude_login(&self) -> bool {
+        self.provider == ProviderKind::Claude && self.id.starts_with("claude-local-")
+    }
+
+    pub fn quota_attempt_at(&self) -> Option<DateTime<Utc>> {
+        self.last_synced_at.max(self.failed_sync_started_at)
+    }
+
+    pub fn older_quota_than(&self, saved: &Self) -> bool {
+        self.quota_attempt_at()
+            .is_some_and(|at| Some(at) < saved.quota_attempt_at())
+    }
+
+    /// Take the later reading and the later failure, each ordered against its own kind:
+    /// a failure must not discard the reading before it. It shows only after that reading.
+    pub fn merge_quota(&mut self, new: &Self) {
+        if new.last_error.is_none() && new.last_synced_at > self.last_synced_at {
+            self.windows.clone_from(&new.windows);
+            self.last_synced_at = new.last_synced_at;
+            self.needs_reconnect = new.needs_reconnect;
+            if self.failed_sync_started_at.is_none() {
+                self.last_error = None;
+            }
+        }
+        if new.last_error.is_some() && new.failed_sync_started_at > self.failed_sync_started_at {
+            self.last_error.clone_from(&new.last_error);
+            self.failed_sync_started_at = new.failed_sync_started_at;
+        }
+        if self.failed_sync_started_at.is_some()
+            && self.failed_sync_started_at <= self.last_synced_at
+        {
+            self.last_error = None;
+            self.failed_sync_started_at = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -244,6 +291,10 @@ pub struct PublicAccount {
     pub last_error: Option<String>,
     pub has_credentials: bool,
     pub enabled: bool,
+    /// Its provider is on in Settings. An account of one that is off is only listed.
+    pub provider_enabled: bool,
+    pub quota_eligible: bool,
+    pub needs_reconnect: bool,
     pub burn_score: f64,
     pub burn_reasons: Vec<String>,
 }
@@ -371,6 +422,8 @@ pub struct DashboardResponse {
 #[serde(default)]
 pub struct PersistedStore {
     pub accounts: Vec<AccountRecord>,
+    #[serde(default)]
+    pub sync_times_corrected: bool,
     /// Account id to private CLI profile folder name (not credentials).
     pub account_profiles: std::collections::BTreeMap<String, String>,
     pub promo_events: Vec<PromoEvent>,
@@ -391,6 +444,9 @@ pub struct RemovedLogin {
     pub email: Option<String>,
     #[serde(default)]
     pub external_account_id: Option<String>,
+    // The original ID token is gone after deletion. Email alone may be shared or absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_user_id: Option<String>,
 }
 
 impl RemovedLogin {
@@ -399,6 +455,7 @@ impl RemovedLogin {
             id: account.id.clone(),
             provider: account.provider,
             email: account.email.clone().filter(|e| e.contains('@')),
+            codex_user_id: crate::providers::codex::user_id(account),
             external_account_id: account
                 .credentials
                 .as_ref()
@@ -415,7 +472,13 @@ impl RemovedLogin {
             return false;
         }
         if let (Some(a), Some(b)) = (&self.external_account_id, &other.external_account_id) {
-            return a == b;
+            return a == b
+                && (self.provider != ProviderKind::Codex
+                    || crate::providers::codex::person_matches(
+                        account,
+                        self.codex_user_id.as_deref(),
+                        self.email.as_deref(),
+                    ) != Some(false));
         }
         if let (Some(a), Some(b)) = (&self.email, &other.email) {
             return a.trim().to_lowercase() == b.trim().to_lowercase();
@@ -449,7 +512,13 @@ pub(crate) fn same_login(a: &AccountRecord, b: &AccountRecord) -> bool {
             .filter(|s| !s.is_empty())
     }
     if let (Some(left), Some(right)) = (external_id(a), external_id(b)) {
-        return left == right;
+        return left == right
+            && (a.provider != ProviderKind::Codex
+                || crate::providers::codex::person_matches(
+                    a,
+                    crate::providers::codex::user_id(b).as_deref(),
+                    b.email.as_deref(),
+                ) != Some(false));
     }
 
     a.email
@@ -460,14 +529,19 @@ pub(crate) fn same_login(a: &AccountRecord, b: &AccountRecord) -> bool {
         })
 }
 
-/// Whether a locally discovered login is also present as an OAuth or manual account.
+/// Whether a locally discovered login is also present as an OAuth or manual account, or
+/// as one that was one and has the CLI's login since (`Store::merge_signed_in_account`).
 /// An older local Antigravity login (desktop RPC / Keychain) also counts as one while
 /// the official `agy` CLI account reads the quota.
 pub fn is_duplicate_login(acc: &AccountRecord, all: &[AccountRecord]) -> bool {
     acc.source == AccountSource::LocalAuto
         && all.iter().any(|other| {
             other.id != acc.id
-                && (other.source != AccountSource::LocalAuto && same_login(acc, other)
+                && ((other.source != AccountSource::LocalAuto
+                    || acc.found_claude_login()
+                        && other.provider == ProviderKind::Claude
+                        && !other.found_claude_login())
+                    && same_login(acc, other)
                     || superseded_by_agy(acc, other))
         })
 }

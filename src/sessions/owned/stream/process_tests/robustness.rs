@@ -126,6 +126,120 @@ printf '%s\n' "$interrupt" > interrupt
 }
 
 #[tokio::test]
+async fn a_message_joins_only_a_turn_with_its_own_settings() {
+    let fake = FakeClaude::new(
+        r#"
+IFS= read -r first
+printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"running"}'
+while [ -d "$PWD" ] && [ ! -f go ]; do sleep 0.02; done
+printf '%s\n' '{"type":"result","is_error":false}'
+printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"idle"}'
+IFS= read -r finish
+"#,
+    );
+    let p = ProviderKind::Claude;
+    fake.start("first").await;
+    let joins = async |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        fits_turn(&fake.id, &args).await
+    };
+    let different: [&[&str]; 4] = [
+        &["--model=other"],
+        &["--effort", "high"],
+        &["--settings", r#"{"fastMode":true}"#],
+        // Claude takes this one only when it starts.
+        &["--permission-mode=bypassPermissions"],
+    ];
+    assert!(joins(&[]).await);
+    // Switched in place, or no setting of the turn at all.
+    assert!(joins(&["--permission-mode=plan", "--add-dir=/found/later"]).await);
+    for args in different {
+        assert!(!joins(args).await, "{args:?}");
+    }
+    fs::write(fake.dir.join("go"), "").unwrap();
+    wait_for("the turn to end", || !is_busy(p, &fake.id)).await;
+    for args in different {
+        assert!(
+            joins(args).await,
+            "{args:?}: the next turn starts with them"
+        );
+    }
+    fake.send("finish").await;
+    fake.wait_exit().await;
+}
+
+#[tokio::test]
+async fn what_a_message_does_not_name_is_no_difference() {
+    let fake = FakeClaude::new(
+        r#"
+echo run >> runs
+IFS= read -r first
+printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"running"}'
+while [ -d "$PWD" ] && [ ! -f go ]; do sleep 0.02; done
+printf '%s\n' '{"type":"result","is_error":false}'
+printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"idle"}'
+IFS= read -r finish
+"#,
+    );
+    let p = ProviderKind::Claude;
+    let args = |model: Option<&str>, effort: Option<&str>, fast: Option<&str>| {
+        crate::sessions::model_args(p, model, effort, fast)
+    };
+    *fake.slot.lock().unwrap() = Some(crate::sessions::owned::test_gate::slot().await);
+    start_claude(
+        &fake.dir.join("claude"),
+        &fake.dir,
+        &fake.id,
+        "first",
+        args(Some("opus"), Some("high"), Some("fast")),
+        &perm::Picks::new(),
+    )
+    .await
+    .unwrap();
+    fake.wait_started().await;
+    // As a request says it: absent, or empty for the default.
+    let kept = async |model: Option<&str>, effort: Option<&str>, fast: Option<&str>| {
+        let mut args = args(model, effort, fast);
+        let named = [model.is_some(), effort.is_some(), fast.is_some()];
+        keep_choice(Cli::Claude, &fake.id, &mut args, named).await;
+        args
+    };
+    for (model, effort, fast, joins) in [
+        (None, None, None, true),
+        (None, Some("high"), None, true),
+        (Some("opus"), None, Some("fast"), true),
+        (Some("haiku"), None, None, false),
+        (Some(""), None, None, false),
+        (None, Some(""), None, false),
+        (None, None, Some(""), false),
+    ] {
+        let args = kept(model, effort, fast).await;
+        assert_eq!(
+            fits_turn(&fake.id, &args).await,
+            joins,
+            "{model:?} {effort:?} {fast:?}"
+        );
+    }
+    fs::write(fake.dir.join("go"), "").unwrap();
+    wait_for("the turn to end", || !is_busy(p, &fake.id)).await;
+    // Idle: the same process goes on, not one with other settings.
+    send(
+        Cli::Claude,
+        &fake.dir.join("claude"),
+        Some(&fake.dir),
+        &fake.id,
+        "finish",
+        kept(None, None, None).await,
+        false,
+    )
+    .await
+    .unwrap();
+    fake.wait_exit().await;
+    let runs = fs::read_to_string(fake.dir.join("runs")).unwrap();
+    assert_eq!(runs.lines().count(), 1);
+}
+
+#[tokio::test]
 async fn an_interrupt_receipt_withdraws_what_it_left_queued() {
     let fake = FakeClaude::new(
         r#"
@@ -434,6 +548,11 @@ IFS= read -r finish
         rx.borrow().user.is_some()
     })
     .await;
+    // The naming deadline must leave an already registered turn alone.
+    tokio::time::pause();
+    tokio::time::advance(NAMING_WAIT + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    assert!(is_busy(p, &id));
     assert_eq!(rx.borrow().user.as_ref().unwrap().text, "hello");
     assert!(rx.borrow().running);
     assert_eq!(perm::get(p, &id), picks);
@@ -462,6 +581,69 @@ IFS= read -r finish
             .contains_key(&key(p, &id))
     })
     .await;
+}
+
+#[tokio::test]
+async fn an_unnamed_agy_ends_with_its_result_but_a_slow_start_goes_on() {
+    if crate::keep_awake::run_isolated() {
+        return;
+    }
+    let working = crate::sessions::working_turns;
+    let listed = |fake: &FakeClaude| {
+        registry::list()
+            .iter()
+            .any(|r| r.cwd.as_deref() == fake.dir.to_str())
+    };
+    let error = r#"echo '{"event":"result","result":{"status":"ERROR","error":"quota"}}'"#;
+    let fake = FakeClaude::new(&format!("read -r first; {error}; read -r more"));
+    let bin = fake.dir.join("claude");
+    let run = start(Cli::Agy, &bin, &fake.dir, "hi", vec![], perm::Picks::new());
+    let result = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+    assert_eq!(result, Err("quota".into()));
+    wait_for("the unnamed process to end", || {
+        !listed(&fake) && working() == 0
+    })
+    .await;
+
+    // Output extends the sleep hold, but not the start call.
+    let fake = FakeClaude::new(
+        r#"
+read -r first
+while [ ! -f go ]; do sleep 0.01; done
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"hello"}}'
+touch sent
+read -r more
+"#,
+    );
+    let bin = fake.dir.join("claude");
+    let run = start(Cli::Agy, &bin, &fake.dir, "hi", vec![], perm::Picks::new());
+    tokio::pin!(run);
+    tokio::select! {
+        _ = fake.wait_started() => (),
+        result = &mut run => panic!("early result: {result:?}"),
+    }
+    assert_eq!(working(), 1);
+    tokio::time::pause();
+    tokio::time::advance(NAMING_WAIT / 2).await;
+    tokio::time::resume();
+    fs::write(fake.dir.join("go"), "").unwrap();
+    wait_for("answer delta", || fake.dir.join("sent").exists()).await;
+    tokio::time::pause();
+    tokio::time::advance(NAMING_WAIT / 2 + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    let result = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+    assert_eq!(result, Ok(()));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(working(), 1, "the unnamed turn recently produced output");
+    tokio::time::pause();
+    tokio::time::advance(NAMING_WAIT / 2).await;
+    tokio::time::resume();
+    wait_for("the sleep hold to end", || working() == 0).await;
+    assert!(listed(&fake), "a slow start is not ended");
 }
 
 #[tokio::test]

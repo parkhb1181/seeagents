@@ -7,11 +7,6 @@ export function matchesSetting(terms: string[], section: string, text: string): 
   return terms.every(term => searchable.includes(term));
 }
 
-/** Another window's saved theme must not override this window's unsaved edits. */
-export function observedThemeUpdate(theme: Settings['theme'], pending: Patch | null, saving: Patch | null): Settings['theme'] | undefined {
-  return pending?.theme === undefined && saving?.theme === undefined ? theme : undefined;
-}
-
 /** Servers may return a path to an element of an array. Arrays are patched as a unit. */
 export function withoutInvalidField(patch: Patch, field?: string): Patch {
   if (!field) return {};
@@ -64,6 +59,7 @@ export function diagnostics(settings: Settings, meta: Meta | null, saveFailed: b
       language: settings.language,
       theme: settings.theme,
       defaultView: settings.defaultView,
+      sendKey: settings.sendKey,
       refresh: { quota: settings.refresh.quota },
       privacy: { mask: settings.privacy.mask, redactSecrets: settings.privacy.redactSecrets },
     },
@@ -96,6 +92,8 @@ export async function replayUnconfirmed(send: (patch: Patch) => Promise<unknown>
       let patch: Patch;
       try { patch = JSON.parse(raw); } catch { continue; }
       if (!patch || typeof patch !== 'object' || Array.isArray(patch)) continue;
+      // Older windows journaled whole share lists. Replaying one can undo a revocation.
+      delete patch.phoneSessions;
       while (Object.keys(patch).length) {
         try {
           await send(patch);

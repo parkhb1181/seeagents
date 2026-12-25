@@ -2,13 +2,14 @@ import { SegmentedControl, InlineError, Button } from './common';
 import { useMemo, useState } from 'react';
 import { Download } from 'lucide-react';
 import { api } from '../api';
+import { downloadBlob } from '../lib/actions';
 import { usePoll } from '../lib/poll';
 import { shareSnapshot } from '../lib/share';
 import { useT } from '../i18n';
 import type { UsageRow } from '../types';
-import { QuotaDetails } from './QuotaDetails';
+import { QuotaDetails, syncErrorText, syncTimeText } from './QuotaDetails';
 import { useDashboard, useSettings } from '../state/app';
-import { maskEmail, maskEmails, accountName, fmtRelative, fmtCompact as compact, numberFormat } from '../lib/format';
+import { accountInUse, allQuotaFailed, maskEmail, maskEmails, accountName, fmtCompact as compact, numberFormat } from '../lib/format';
 import { ProviderMark, Skeleton, SlowSkeleton, StateCard } from './ui';
 
 const tokensOf = (r: UsageRow) => r.input + r.output + r.cache_write + r.cache_read;
@@ -59,7 +60,7 @@ function CurrentQuotaSection() {
   const { t, lang } = useT();
   const dashboard = useDashboard();
   const { settings } = useSettings();
-  const accounts = (dashboard.data?.accounts ?? []).filter(a => a.enabled);
+  const accounts = (dashboard.data?.accounts ?? []).filter(accountInUse);
   const mask = settings.privacy.mask;
   return (
     <section className="usage-section quota-usage" aria-labelledby="usage-quota-title">
@@ -70,6 +71,7 @@ function CurrentQuotaSection() {
         </div>
       </header>
       {dashboard.error && <InlineError>{t('common.failed', { msg: dashboard.error.message })} <button type="button" className="link-btn" onClick={dashboard.refresh}>{t('common.retry')}</button></InlineError>}
+      {allQuotaFailed(accounts) && <p className="muted small" role="status">{t('acct.allFailed')}</p>}
       {!dashboard.data ? !dashboard.error && <Skeleton lines={3} /> : accounts.length === 0 ? (
         <p className="muted small">{t('usage.noActiveAccounts')}</p>
       ) : (
@@ -88,8 +90,8 @@ function CurrentQuotaSection() {
                   </div>
                 </div>
                 <span className="muted small">
-                  {a.last_error && <span className="quota-sync-warning" title={maskEmails(a.last_error, mask)}>{t('usage.syncFailed')} · </span>}
-                  {t('acct.synced', { when: fmtRelative(a.last_synced_at, lang) })}
+                  {a.last_error && <span className="quota-sync-warning" title={syncErrorText(a.last_error, t, mask)}>{t('usage.syncFailed')} · </span>}
+                  {syncTimeText(a, t, lang)}{a.last_error && ` · ${syncErrorText(a.last_error, t, mask)}`}
                 </span>
               </header>
               <QuotaDetails account={a} clock={settings.clock} compact />
@@ -101,16 +103,30 @@ function CurrentQuotaSection() {
   );
 }
 
+const TABLE_ROWS = 12;
+
+/** The largest groups, and all the others as one sum so that a table adds up to the total. */
+function topGroups(rows: UsageRow[], key: (r: UsageRow) => string) {
+  const all = group(rows, key);
+  const list = all.slice(0, TABLE_ROWS);
+  const top = new Set(list.map(([name]) => name));
+  return { list, hidden: all.length - list.length, others: group(rows.filter(r => !top.has(key(r))), () => '')[0]?.[1] };
+}
+
 export function UsageTables({ rows, money, mask }: { rows: UsageRow[]; money: Intl.NumberFormat; mask: boolean }) {
   const { t, lang } = useT();
-  const models = useMemo(() => group(rows, r => r.model), [rows]);
-  const projects = useMemo(() => group(rows, r => r.project), [rows]);
+  const models = useMemo(() => topGroups(rows, r => r.model), [rows]);
+  const projects = useMemo(() => topGroups(rows, r => r.project), [rows]);
+  const numbers = (e: ReturnType<typeof group>[number][1]) => <>
+    <td>{compact(e.tokens, lang)}</td>
+    <td title={e.estimated ? t("quota.estimated") : e.custom ? t("quota.custom") : undefined}>{e.estimated ? "≈ " : ""}{e.priced ? money.format(e.cost) : e.cost > 0 ? `${money.format(e.cost)}+` : '—'}</td>
+  </>;
   return (
     <div className="usage-tables">
       {[
-        { title: t('usage.byModel'), list: models, project: false },
-        { title: t('usage.byProject'), list: projects, project: true },
-      ].map(({ title, list, project }) => (
+        { title: t('usage.byModel'), ...models, project: false },
+        { title: t('usage.byProject'), ...projects, project: true },
+      ].map(({ title, list, hidden, others, project }) => (
         <div key={title} className="usage-table-card">
           <table className="usage-table">
             <caption>{title}</caption>
@@ -122,13 +138,13 @@ export function UsageTables({ rows, money, mask }: { rows: UsageRow[]; money: In
               </tr>
             </thead>
             <tbody>
-              {list.slice(0, 12).map(([name, e]) => (
+              {list.map(([name, e]) => (
                 <tr key={name}>
                   <td title={project ? maskEmails(name, mask) : undefined}>{project ? maskEmails(projectFolderName(name), mask) : name}</td>
-                  <td>{compact(e.tokens, lang)}</td>
-                  <td title={e.estimated ? t("quota.estimated") : e.custom ? t("quota.custom") : undefined}>{e.estimated ? "≈ " : ""}{e.priced ? money.format(e.cost) : e.cost > 0 ? `${money.format(e.cost)}+` : '—'}</td>
+                  {numbers(e)}
                 </tr>
               ))}
+              {others && <tr><td>{t('usage.others', { n: hidden })}</td>{numbers(others)}</tr>}
             </tbody>
           </table>
         </div>
@@ -143,7 +159,9 @@ function UsageStatistics() {
   const { settings, pricesApplied } = useSettings();
   const [days, setDays] = useState(30);
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
-  const { data, error, refresh } = usePoll(signal => api.getUsage(days, signal), 30_000, {
+  const { data, error, refresh } = usePoll(async signal => ({
+    ...await api.getUsage(days, signal), today: new Date().setHours(0, 0, 0, 0),
+  }), 30_000, {
     key: JSON.stringify([days, pricesApplied]), pauseWhenHidden: true, share: shareSnapshot,
   });
   const rows = data?.rows ?? null;
@@ -151,7 +169,8 @@ function UsageStatistics() {
   const count = skipped ? skipped.oversized + skipped.unparsable + skipped.unreadable_files : 0;
   const notice = count > 0 ? t('usage.partial', { n: count }) : '';
   const money = useMemo(() => new Intl.NumberFormat(lang, { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }), [lang]);
-  const byDay = useMemo(() => dailyTokens(rows, days), [rows, days]);
+  const today = data?.today;
+  const byDay = useMemo(() => dailyTokens(rows, days, new Date(today ?? Date.now())), [rows, days, today]);
 
   const { total, cost, unpriced } = useMemo(() => {
     const list = rows ?? [];
@@ -174,11 +193,7 @@ function UsageStatistics() {
       [csvText(r.day), csvText(r.provider), csvText(r.model), csvText(r.project), r.input, r.output, r.cache_write, r.cache_read, r.cost?.toFixed(4) ?? '', r.price_source ?? ''].join(','),
     );
     const blob = new Blob([notice ? `# ${notice}\n` : '', [head, ...body].join('\n')], { type: 'text/csv' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `seeagents-usage-${days}d.csv`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+    downloadBlob(blob, `seeagents-usage-${days}d.csv`);
   };
   const selectedIndex = byDay.findIndex(d => d.day === selectedDay);
   const selected = byDay[Math.max(0, selectedIndex)];

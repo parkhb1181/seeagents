@@ -31,6 +31,51 @@ fn fmt_local_time(dt: DateTime<Utc>, lang: Lang) -> String {
     local.format(format).to_string()
 }
 
+fn append_refresh_warning(out: &mut String, acc: &PublicAccount, lang: Lang) {
+    let Some(error) = &acc.last_error else { return };
+    // Never echo raw provider or process output in agent responses.
+    if let Some(app) = providers::asleep_app(error) {
+        out.push_str(&lang.fill(
+            [
+                "  {0}을(를) 한 번 열거나 실행하세요 ·",
+                "  Open or run {0} once ·",
+                "  {0} を一度開くか実行してください ·",
+                "  请打开或运行一次 {0} ·",
+            ],
+            &[&app],
+        ));
+    } else if let Some(code) = error.split_once("HTTP ").and_then(|(_, s)| s.get(..3))
+        && code.bytes().all(|c| c.is_ascii_digit())
+    {
+        out.push_str(&format!("  HTTP {code} ·"));
+    } else if providers::auth_failure(error) {
+        out.push_str(lang.pick([
+            "  로그인 필요 ·",
+            "  Sign-in required ·",
+            "  ログインが必要です ·",
+            "  需要登录 ·",
+        ]));
+    }
+    if let Some(at) = acc.last_synced_at {
+        out.push_str(&lang.fill(
+            [
+                "  새로고침 실패 · 표시된 값은 {0}에 마지막으로 확인했습니다.\n",
+                "  Refresh failed · Values last confirmed at {0}.\n",
+                "  更新に失敗しました。表示中の値を最後に確認したのは {0} です。\n",
+                "  刷新失败。当前显示的数值上次确认于 {0}。\n",
+            ],
+            &[&fmt_local_time(at, lang)],
+        ));
+    } else {
+        out.push_str(lang.pick([
+            "  새로고침 실패 · 표시된 값을 마지막으로 확인한 시각을 알 수 없습니다.\n",
+            "  Refresh failed · The last confirmation time for these values is unknown.\n",
+            "  更新に失敗しました。表示中の値の最終確認時刻は不明です。\n",
+            "  刷新失败。当前显示的数值上次确认时间未知。\n",
+        ]));
+    }
+}
+
 fn fmt_countdown(dt: DateTime<Utc>, lang: Lang) -> String {
     let mins = (dt - Utc::now()).num_minutes().max(0);
     let days = mins / 1440;
@@ -60,6 +105,11 @@ fn fmt_countdown(dt: DateTime<Utc>, lang: Lang) -> String {
     }
 }
 
+/// The accounts of the providers that are on in Settings.
+fn shown_accounts(dash: &DashboardResponse) -> impl Iterator<Item = &PublicAccount> {
+    dash.accounts.iter().filter(|a| a.provider_enabled)
+}
+
 pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang: &str) -> String {
     let lang = Lang::parse(lang);
     let tz_label = Local::now().format("%Z").to_string();
@@ -76,9 +126,7 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
     };
 
     let mut out = String::new();
-    let stale_count = dash
-        .accounts
-        .iter()
+    let stale_count = shown_accounts(dash)
         .filter(|a| a.enabled && a.last_error.is_some())
         .count();
     if stale_count > 0 {
@@ -97,6 +145,34 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
                 "接続済みのアカウントがありません。{0} でこの端末のログインを検出するか、アカウントを追加してください。",
                 "还没有已连接的账号。请打开 {0} 检测本机登录或添加账号。",
             ], &[&server::local_server_url()])
+        } else if shown_accounts(dash).next().is_none() {
+            lang.pick([
+                "연결된 계정의 서비스가 모두 설정에서 꺼져 있습니다. 설정에서 서비스를 켜세요.",
+                "Every connected account belongs to a service that is turned off in Settings. Turn the service on there.",
+                "接続済みのアカウントのサービスは、すべて設定でオフになっています。設定でオンにしてください。",
+                "已连接账号所属的服务均已在设置中关闭。请在设置中开启。",
+            ])
+            .into()
+        } else if stale_count > 0
+            && task_clean.as_ref().is_none_or(|task| {
+                shown_accounts(dash).any(|a| {
+                    a.enabled && a.task_tags.iter().any(|tag| tag.eq_ignore_ascii_case(task))
+                })
+            })
+            && shown_accounts(dash).all(|a| !a.enabled || !a.quota_eligible)
+        {
+            if stale_count == 1
+                && let Some(a) = shown_accounts(dash).find(|a| a.enabled)
+            {
+                append_refresh_warning(&mut out, a, lang);
+            }
+            lang.pick([
+                "모든 계정의 한도 확인에 실패해 추천할 수 없습니다.",
+                "All quota checks failed. No account can be recommended.",
+                "すべてのアカウントで利用枠を確認できないため、おすすめはありません。",
+                "所有账号的额度检查均失败，暂无推荐账号。",
+            ])
+            .into()
         } else if task_clean.is_some() {
             lang.pick([
                 "이 작업에 맞는 추천 계정이 없습니다. 작업 필터를 지우고 다시 확인하세요.",
@@ -197,7 +273,11 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
                 rec.headline, rec.action_tip
             ));
         }
-        if let Some(acc) = dash.accounts.iter().find(|a| a.id == rec.account_id)
+        let account = dash.accounts.iter().find(|a| a.id == rec.account_id);
+        if let Some(acc) = account {
+            append_refresh_warning(&mut out, acc, lang);
+        }
+        if let Some(acc) = account
             && let Some((exp, first_br)) = acc
                 .banked_resets
                 .iter()
@@ -250,7 +330,7 @@ pub fn format_full_status_text(dash: &DashboardResponse, task: Option<&str>, lan
         &[&tz_label],
     ));
 
-    for acc in &dash.accounts {
+    for acc in shown_accounts(dash) {
         let tok = acc
             .token_estimate
             .total_available_tokens
@@ -267,6 +347,7 @@ pub fn format_full_status_text(dash: &DashboardResponse, task: Option<&str>, lan
             "\n• {} ({} · {}) — {score} {:.0} · {tok}{val}\n",
             acc.label, acc.provider_name, acc.token_estimate.tier_label, acc.burn_score
         ));
+        append_refresh_warning(&mut out, acc, lang);
         for w in &acc.windows {
             let pct = w
                 .remaining_percent
@@ -361,7 +442,7 @@ Use `seeagents` directly inside chat to tell the user which AI account (OpenAI C
 - `seeagents refresh [--lang ko|en|ja|zh-CN] [--json]` — Force-sync live provider quotas & feeds, then print the updated Cook Order.
 - `seeagents open` — Open the verified local dashboard.
 - `seeagents board [--all]` — Session counts.
-- `seeagents usage [--days N] [--json]` — Daily session usage.
+- `seeagents usage [--days N] [--json]` — Daily session usage of the last N days (1 to 120, default 30).
 - `seeagents update [--check]` — Check for or install updates.
 - `seeagents delegate --cd <folder> [--to auto|codex|claude|agy] TASK` — Request a second opinion.
 - `seeagents --mcp` — Run the stdio MCP server.
@@ -417,6 +498,7 @@ pub fn quota_json(dash: &DashboardResponse, task: Option<&str>, full: bool) -> s
         .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("all"));
     if full {
         let mut result = serde_json::json!(dash);
+        result["accounts"] = serde_json::json!(shown_accounts(dash).collect::<Vec<_>>());
         if let Some(task) = task {
             result["recommendations"] = serde_json::json!(
                 dash.recommendations
@@ -870,6 +952,47 @@ mod tests {
             assert!(full.contains(heading) && full.contains(warning));
             assert!(!full.contains("{0}"));
             store.accounts.clear();
+        }
+    }
+
+    #[test]
+    fn failed_refresh_dates_in_cook_and_status_are_localized() {
+        let mut store = PersistedStore::default();
+        store.accounts.push(serde_json::from_value(json!({
+            "id": "test", "label": "Test", "provider": "codex", "source": "manual",
+            "enabled": true, "last_error": "private error",
+            "windows": [{"id": "w", "label": "Weekly", "window_seconds": 604800, "remaining_percent": 95}]
+        })).unwrap());
+        let at = Utc::now() - chrono::Duration::days(3);
+        for (lang, failed, unknown) in [
+            ("ko", "새로고침 실패", "알 수 없습니다"),
+            ("en", "Refresh failed", "unknown"),
+            ("ja", "更新に失敗しました", "不明"),
+            ("zh-CN", "刷新失败", "未知"),
+        ] {
+            let mut dash = advisor::build_dashboard(&store, NewsSnapshot::default(), lang);
+            let local = fmt_local_time(at, Lang::parse(lang));
+            for (time, expected) in [(Some(at), local.as_str()), (None, unknown)] {
+                dash.accounts[0].last_synced_at = time;
+                let cook = format_cook_order_text(&dash, None, lang);
+                let full = format_full_status_text(&dash, None, lang);
+                for text in [&cook, full.split_once("• Test").unwrap().1] {
+                    assert!(
+                        text.lines()
+                            .any(|line| line.contains(failed) && line.contains(expected))
+                    );
+                    assert!(!text.contains("private error"));
+                }
+            }
+            dash.accounts[0].last_error = Some(providers::asleep_error(ProviderKind::Codex));
+            let asleep = format_full_status_text(&dash, None, lang);
+            assert!(
+                asleep
+                    .lines()
+                    .any(|l| l.starts_with("  ") && l.contains("Codex") && l.contains(failed))
+            );
+            dash.accounts[0].last_error = None;
+            assert!(!format_full_status_text(&dash, None, lang).contains(failed));
         }
     }
 

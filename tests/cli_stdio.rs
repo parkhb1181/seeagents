@@ -75,6 +75,17 @@ async fn delegate_usage_error_preserves_stderr_and_exit_code() {
 }
 
 #[tokio::test]
+async fn an_unknown_option_ends_a_command_with_one_line_and_code_2() {
+    let output = invoke(&["board", "--everything"], b"").await;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "seeagents board: unknown option `--everything`\n"
+    );
+}
+
+#[tokio::test]
 async fn mcp_ping_round_trips_over_stdio() {
     let output = invoke(
         &["--mcp"],

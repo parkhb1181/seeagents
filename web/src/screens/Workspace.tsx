@@ -1,5 +1,6 @@
+import { useDocumentVisible, useWindowFocused } from '../lib/useLive';
 import { useNarrowScreen } from '../lib/phoneViewport';
-import { conversationMap, type ConversationLink } from '../lib/conversations';
+import { conversationMap, headsOnly, type ConversationLink } from '../lib/conversations';
 import { usePoll, refreshErrorStatus } from '../lib/poll';
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode, type MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
@@ -14,15 +15,14 @@ import type { AgentTarget, OpenAgent } from '../components/AgentsButton';
 import { AgentPanel } from '../components/AgentPanel';
 import { Sidebar } from '../components/Sidebar';
 import { CommandPalette, isPaletteKey, PALETTE_KEY } from '../components/CommandPalette';
-import { ShortcutsDialog, hasWorkspaceModifier, isHelpKey } from '../components/Shortcuts';
+import { ShortcutsDialog, hasWorkspaceModifier, isHelpKey, isNextNeedsKey } from '../components/Shortcuts';
 import { RecoveryNotice } from '../components/RecoveryNotice';
 import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
-import { clearNewSessionDraft, isDraftPane, newDraftPane, setDraftFolder } from '../lib/draftPane';
+import { clearNewSessionDraft, draftHasWork, isDraftPane, newDraftPane, setDraftFolder } from '../lib/draftPane';
 import { focusedFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { columnsThatFit, splitterWidth, visibleColumns } from '../lib/paneWindow';
-import { readDraft } from '../lib/composerDraft';
 import { carryDraft } from '../lib/handoffCarry';
 import { maskEmails } from '../lib/format';
 import type { ApprovalOrigin } from '../components/Approvals';
@@ -34,10 +34,10 @@ import { useT } from '../i18n';
 import { EMPTY_LAYOUT, besideIndex, columnsOf, reduceLayout, paneKey, phoneLayout, startsWithoutLayout, type LayoutAction, type SplitSide } from '../lib/layout';
 import { parseHash, parseOpenKey, soloHash } from '../lib/route';
 import { api, ApiError } from '../api';
-import { allSessions, byUrgency, folderOf, projectKey, isUnseen, nextNeeds, sessionKey } from '../lib/status';
+import { allSessions, byUrgency, folderOf, isListed, isUnseen, nextNeeds, sessionKey } from '../lib/status';
 import { useData, useSessionMeta, useSettings } from '../state/app';
 import { NOT_APPLIED } from '../state/settings';
-import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef } from '../types';
+import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef, MessageTarget } from '../types';
 
 const Accounts = lazy(() => import('./Accounts').then(m => ({ default: m.Accounts })));
 const LibraryPanel = lazy(() => import('../components/Library').then((m) => ({ default: m.LibraryPanel })));
@@ -93,7 +93,7 @@ function Onboarding() {
           {t('acct.add')}
         </button>
       </div>
-      <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted'} role="status">
+      <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted'} style={{ whiteSpace: 'pre-line' }} role="status">
         {discover.result?.text}
       </p>
       <section className="onboard-explain" aria-label={t('onboard.readsTitle')}>
@@ -207,12 +207,9 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const titled = useRef(new WeakMap<BoardSession, BoardSession>());
   const sessions = useMemo(
     () =>
-      allSessions(board.data).filter(s => {
-        const chat = conversations.get(sessionKey(s));
-        return !chat || sessionKey(chat.head) === sessionKey(s);
-      }).map((s) => {
-        const chat = conversations.get(sessionKey(s));
-        const title = meta[sessionKey(s)]?.title?.trim() || (chat && (meta[sessionKey(chat.root)]?.title?.trim() || chat.title));
+      headsOnly(allSessions(board.data), conversations).map((s) => {
+        // The server already names a switched conversation by the title kept with its link.
+        const title = meta[sessionKey(s)]?.title?.trim();
         if (!title) return s;
         const kept = titled.current.get(s);
         if (kept && kept.title === title) return kept;
@@ -222,8 +219,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       }),
     [board.data, meta, conversations],
   );
-  const activeSessions = useMemo(() => sessions.filter(s => !meta[sessionKey(s)]?.archived &&
-    !settings.sidebarFolders?.[projectKey(s.cwd, folderOf(s))]), [sessions, meta, settings.sidebarFolders]);
+  const activeSessions = useMemo(() => sessions.filter(s => isListed(s, { sessionMeta: meta, sidebarFolders: settings.sidebarFolders })), [sessions, meta, settings.sidebarFolders]);
   const needsLogin = !phone && board.error instanceof ApiError && board.error.status === 401;
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
@@ -240,6 +236,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const focus = Math.min(layout.focus, Math.max(0, layout.panes.length - 1));
   const focusedRef: LayoutPane | undefined = layout.panes[focus];
   const focusedKey = focusedRef ? paneKey(focusedRef) : null;
+  // Selecting the focused pane again leaves the layout unchanged.
+  const [reselection, revealFocused] = useReducer(n => n + 1, 0);
 
   useLayoutEffect(() => {
     const strip = panesRef.current;
@@ -257,7 +255,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       if (cell.top < col.top) column.scrollTop += cell.top - col.top;
       else if (cell.bottom > col.bottom) column.scrollTop += cell.bottom - col.bottom;
     }
-  }, [focus, layout.panes, layout.sidebarOpen, narrow, libraryView, restored, board.loading, dashboard.loading, initialApprovals, initialNotices, startupExpired]);
+  }, [focus, reselection, layout.panes, layout.sidebarOpen, narrow, libraryView, restored, board.loading, dashboard.loading, initialApprovals, initialNotices, startupExpired]);
 
   // The split's width, for the columns that fit. The element mounts after the startup skeleton.
   const sizing = useRef<{ el: HTMLElement; observer: ResizeObserver } | null>(null);
@@ -277,11 +275,32 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   // Looking at a finished session in the focused pane marks it seen (blue dot → grey ring).
   // Keyed on the finish time only, so "Mark as unread" on the open session sticks.
   const focusedSession = focusedKey ? byKey.get(focusedKey) : undefined;
+  const visible = useDocumentVisible();
+  const windowFocused = useWindowFocused();
+  const starting = !startupPainted.current && !startupExpired &&
+    (!restored || board.loading || dashboard.loading || initialApprovals === null || initialNotices === null);
+  const covered = !solo && narrow && layout.sidebarOpen;
+  const [onScreen, setOnScreen] = useState<string | null>(null);
+  const observePane = useCallback((pane: HTMLElement | null) => {
+    if (!pane || typeof IntersectionObserver === 'undefined') return;
+    // Include clipping by the scrolling column. Edge contact alone has zero area.
+    const observer = new IntersectionObserver(entries => {
+      const { isIntersecting, intersectionRect } = entries[entries.length - 1];
+      setOnScreen(isIntersecting && intersectionRect.width > 0 && intersectionRect.height > 0 ? focusedKey : null);
+    }, { threshold: Number.EPSILON });
+    observer.observe(pane);
+    return () => { observer.disconnect(); setOnScreen(null); };
+  }, [focusedKey]);
+  const reading = visible && windowFocused && !starting && !libraryView && !covered && onScreen === focusedKey;
   const seenFor = useRef<string | null>(null);
   const metaRef = useRef(meta);
   metaRef.current = meta;
   useEffect(() => {
-    if (libraryView || !focusedSession || focusedSession.status !== 'done') return;
+    if (!focusedSession || focusedSession.status !== 'done') {
+      seenFor.current = null;
+      return;
+    }
+    if (!reading) return;
     const key = sessionKey(focusedSession);
     const mark = `${key}@${focusedSession.updated_at}`;
     if (seenFor.current === mark) return;
@@ -289,7 +308,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     if (isUnseen(focusedSession, metaRef.current[key], baseline)) {
       updateMeta(key, { unread: false, seenAt: new Date().toISOString() });
     }
-  }, [focusedSession, baseline, updateMeta, libraryView]);
+  }, [focusedSession, baseline, updateMeta, reading, reselection]);
 
   // Restore before paint, so a saved rail does not flash as a full sidebar.
   useLayoutEffect(() => {
@@ -389,6 +408,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       const key = paneKey(ref);
       if (isDraftPane(ref) || phoneMode() || byKeyRef.current.has(key)) return;
       setArriving((prev) => new Set(prev).add(key));
+      // A branch of a switched conversation has its earlier part from the start.
+      handoffs.refresh();
       setTimeout(refreshBoard, 700);
       setTimeout(refreshBoard, 2500);
       setTimeout(
@@ -401,7 +422,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         15000,
       );
     },
-    [refreshBoard],
+    [refreshBoard, handoffs.refresh],
   );
 
   /** A window of its own for one session: the desktop app opens it; a browser opens a tab. */
@@ -418,11 +439,12 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const openKeeping = useCallback((ref: PaneRef): boolean => {
     const { panes, focus: at } = layoutRef.current;
     const here = panes[at];
-    // Closing a new-session tab deletes what was written in it.
-    const keep = panes.filter(pane => {
-      const draft = isDraftPane(pane) ? readDraft(pane.id) : undefined;
-      return Boolean(draft?.text.trim() || draft?.images.length);
-    }).map(paneKey);
+    if (here && paneKey(here) === paneKey(ref) && !phoneMode()) {
+      seenFor.current = null;
+      revealFocused();
+    }
+    // Closing a new-session tab deletes what was written in it and forgets its worktree.
+    const keep = panes.filter(pane => isDraftPane(pane) && draftHasWork(pane.id)).map(paneKey);
     const action: LayoutAction = { type: 'open', ref, keepFocused: Boolean(here && keep.includes(paneKey(here))), keep };
     const shown = panes.some(pane => paneKey(pane) === paneKey(ref));
     if (!shown && !phoneMode() && reduceLayout(paneLimit, layoutRef.current, action) === layoutRef.current) return false;
@@ -440,6 +462,19 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     },
     [expectArrival, openKeeping, openInWindow],
   );
+  // Not part of the pane: the saved layout keeps those. Gone once shown, or when another pane is used.
+  const [jump, setJump] = useState<MessageTarget | null>(null);
+  const jumped = useCallback(() => setJump(null), []);
+  const openFound = useCallback((ref: PaneRef, message?: string) => {
+    open(ref);
+    setJump(message ? { session: sessionKey(ref), message } : null);
+  }, [open]);
+  // An earlier part of a conversation is read above the session it goes on in.
+  const jumpHead = jump && conversations.get(jump.session)?.head;
+  const jumpPane = jumpHead ? sessionKey(jumpHead) : jump?.session;
+  useEffect(() => {
+    if (jump && focusedKey !== jumpPane && focusedKey !== jump.session) setJump(null);
+  }, [jump, jumpPane, focusedKey]);
   const approvalOrigin = useCallback((a: Approval): ApprovalOrigin | undefined => {
     const s = byKeyRef.current.get(`${a.provider}:${a.session_id}`);
     if (!s) return undefined;
@@ -576,8 +611,9 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       self,
       // Moving an open pane does not count against the limit.
       canSplit: panes.length < paneLimit || self >= 0,
-      // A terminal tab is never closed by a drop; it can only trade places.
-      canReplace: (i) => self >= 0 || !isTerminal(panes[i]),
+      // A terminal tab, or a new session with work in it, is never closed by a drop; it can
+      // only trade places.
+      canReplace: (i) => self >= 0 || !(isTerminal(panes[i]) || (isDraftPane(panes[i]) && draftHasWork(panes[i].id))),
     });
     const rect = hit && rects.find((r) => r.index === hit.index);
     return hit && rect ? { ...hit, rect } : null;
@@ -703,6 +739,12 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     setPalette(true);
   }, []);
 
+  const openNextNeeds = useCallback(() => {
+    const next = nextNeeds(activeSessions, focusedKey);
+    if (next) openRequest({ provider: next.provider, id: next.id });
+    else setAnnounce(t('state.noNeeds'));
+  }, [activeSessions, focusedKey, openRequest, t]);
+
   // ── keyboard shortcuts ──
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -750,7 +792,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
           e.preventDefault();
           setLibraryView(null);
           dispatch({ type: 'focus', index });
-          requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-pane="${index}"]`)?.focus());
+          // A new session puts the focus in its own form (see NewSessionPane).
+          if (!isDraftPane(layout.panes[index])) requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-pane="${index}"]`)?.focus());
         }
       } else if (key === 'w' && !e.shiftKey) {
         if (libraryView) {
@@ -760,22 +803,24 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
           e.preventDefault();
           dispatch({ type: 'close', index: focus });
         }
-      } else if (key === 'u' && e.shiftKey) {
+      } else if (isNextNeedsKey(e)) {
         e.preventDefault();
-        const next = nextNeeds(activeSessions, focusedKey);
-        if (next) openRequest({ provider: next.provider, id: next.id });
-        else setAnnounce(t('state.noNeeds'));
+        openNextNeeds();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [byKey, activeSessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openRequest, openNew, endDrag, openInWindow, t, palette, showPalette, libraryView]);
+  }, [byKey, activeSessions, paneNumbers, layout.panes, focus, openNextNeeds, open, openNew, endDrag, openInWindow, palette, showPalette, libraryView]);
 
   const focusPane = useCallback((index: number) => dispatch({ type: 'focus', index }), []);
   const closePane = useCallback((index: number) => {
     dispatch({ type: 'close', index });
   }, []);
-  const closeTrashed = useCallback((ref: PaneRef) => dispatch({ type: 'closeRef', ref }), []);
+  const closeTrashed = useCallback((ref: PaneRef) => {
+    dispatch({ type: 'closeRef', ref });
+    // The part before it is a session of its own again.
+    handoffs.refresh();
+  }, [handoffs.refresh]);
   const switchPane = useCallback((index: number, next: PaneRef) => { expectArrival(next); dispatch({ type: 'replace', index, ref: next }); }, [expectArrival]);
   useEffect(() => {
     if (!restored || !conversations.size) return;
@@ -825,7 +870,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         moves={paneMoves} />
     );
     if (isDraftPane(ref)) return <Suspense fallback={<Skeleton lines={2} />}>
-      <NewSessionPane key={ref.id} draftId={ref.id} folders={folders} initialCwd={draftFolders.current.get(ref.id)} initialProvider={ref.provider}
+      <NewSessionPane key={ref.id} draftId={ref.id} index={index} folders={folders} initialCwd={draftFolders.current.get(ref.id)} initialProvider={ref.provider}
         focused={index === focus} onFocus={() => focusPane(index)} onClose={() => closePane(index)} style={style}
         onOpen={next => {
           // While the launch was in flight its tab may have moved or closed.
@@ -847,7 +892,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         index={index}
         count={count}
         focused={index === focus}
-        reading={index === focus && !libraryView && !(narrow && layout.sidebarOpen)}
+        observePane={index === focus ? observePane : undefined}
+        reading={index === focus && reading}
         requestNavigation={queueKey === paneKey(ref) && nextRequest ?
           <button type="button" className="link-btn agent-queue-next" onClick={() => openRequest({ provider: nextRequest.provider, id: nextRequest.id })}>{t('agents.next')}</button> : undefined}
         showClose
@@ -861,6 +907,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         onSwitch={switchPane}
         onOpenBranch={openBranch}
         onAgent={openAgent}
+        jumpTo={jumpPane === paneKey(ref) ? jump : null}
+        onJumped={jumped}
         style={style}
       />
     );
@@ -959,7 +1007,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   }
 
   if (!startupPainted.current) {
-    if (!startupExpired && (!restored || board.loading || dashboard.loading || initialApprovals === null || initialNotices === null)) {
+    if (starting) {
       return <div className="center-state" aria-busy="true"><Skeleton lines={6} /></div>;
     }
     startupPainted.current = true;
@@ -1003,9 +1051,10 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
             onRequest={openRequest}
             onLibrary={toggleLibrary}
             onTrashed={closeTrashed}
+            conversations={conversations}
           />
         )}
-        <main id="main" className="panes-wrap" inert={!solo && narrow && layout.sidebarOpen}>
+        <main id="main" className="panes-wrap" inert={covered}>
           {blockedLink && <a className="banner" href={soloHash(blockedLink.provider, blockedLink.id)} target="_blank" rel="noopener"
             onClick={() => setBlockedLink(null)}>{t('sidebar.openWindow')} · {byKey.get(paneKey(blockedLink))?.title ?? blockedLink.id}</a>}
           {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} origin={approvalOrigin} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : visibleKeys)} />}
@@ -1030,7 +1079,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
                 view={libraryView}
                 folders={folders}
                 onClose={() => setLibraryView(null)}
-                onOpenSession={open}
+                onOpenSession={openFound}
               />}
             </Suspense>
           )}
@@ -1047,6 +1096,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
             onClose={() => setPalette(false)}
             onNew={showNewSession}
             onSession={open}
+            onNextNeeds={openNextNeeds}
             onSidebar={toggleSidebar}
             onPane={(command) => {
               setLibraryView(null);

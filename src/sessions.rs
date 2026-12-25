@@ -19,6 +19,7 @@ use std::{
 
 #[derive(Debug, Default)]
 struct RunTracker {
+    unnamed: usize,
     running: HashMap<String, bool>,
     pids: HashMap<String, u32>,
     cancelled: HashMap<String, bool>,
@@ -30,6 +31,51 @@ struct RunTracker {
 fn run_tracker() -> &'static Mutex<RunTracker> {
     static TRACKER: OnceLock<Mutex<RunTracker>> = OnceLock::new();
     TRACKER.get_or_init(|| Mutex::new(RunTracker::default()))
+}
+
+/// Schedules use the same tracker as interactive turns, including legacy resumes.
+/// Copy only active keys so we don't hold the tracker while consulting live state.
+pub(crate) fn working_turns() -> usize {
+    working_in(run_tracker())
+}
+
+fn working_in(tracker: &Mutex<RunTracker>) -> usize {
+    let tracker = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    let unnamed = tracker.unnamed;
+    let active: Vec<_> = tracker
+        .running
+        .iter()
+        .filter(|(_, running)| **running)
+        .map(|(key, _)| key.clone())
+        .collect();
+    drop(tracker);
+    unnamed
+        + active
+            .iter()
+            .filter(|key| !owned::live::waiting(key))
+            .count()
+}
+
+/// Count work without a session key until it registers or exits, including cancellation.
+pub(crate) struct UnnamedTurn(());
+
+impl UnnamedTurn {
+    pub(crate) fn start() -> Self {
+        run_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unnamed += 1;
+        Self(())
+    }
+}
+
+impl Drop for UnnamedTurn {
+    fn drop(&mut self) {
+        run_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unnamed -= 1;
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,13 +123,16 @@ pub struct SendSessionPromptReq {
     pub prompt: String,
     #[serde(default = "default_true")]
     pub auto_send: bool,
-    /// Model for this turn (`--model` / `-m`). None = the session's own.
+    /// Model for this turn (`--model` / `-m`). None = the session's own. Empty: Claude's
+    /// default was chosen.
     #[serde(default)]
     pub model: Option<String>,
-    /// Reasoning effort for this turn (`--effort` / `model_reasoning_effort`).
+    /// Reasoning effort for this turn (`--effort` / `model_reasoning_effort`). None and
+    /// empty as for `model`.
     #[serde(default)]
     pub effort: Option<String>,
     /// Fast mode: Claude `fast`, Codex a service tier id (`priority`, `ultrafast`).
+    /// Empty: standard speed. None = as the session runs.
     #[serde(default)]
     pub fast: Option<String>,
     /// `live`: hand the message to the program that has the session open (Codex
@@ -99,6 +148,16 @@ pub struct SendSessionPromptReq {
     /// `--resume-session-at`, Codex `lastTurnId`).
     #[serde(default)]
     pub resume_at: Option<String>,
+    /// Claude: join the running turn even when it runs with other settings (otherwise
+    /// refused as `turn_settings_differ`). How it goes out, not what is sent: a receipt
+    /// does not tell the two apart.
+    #[serde(default, skip_serializing)]
+    pub join: bool,
+    /// Claude: send now though the settings need a new process, which ends the background
+    /// tasks running in the present one (otherwise refused as `background_tasks_running`).
+    /// Like `join`, not part of what is sent.
+    #[serde(default, skip_serializing)]
+    pub end_tasks: bool,
 }
 
 /// A model or effort name is passed to the CLI as one argument: letters, digits
@@ -181,7 +240,11 @@ fn codex_choice(
     owned::codex::Choice {
         model: clean_choice(model.as_deref()),
         effort: clean_choice(effort.as_deref()),
-        service_tier: clean_choice(fast.as_deref()),
+        // Empty: standard speed was chosen, which clears the one set before.
+        service_tier: match fast.as_deref().map(str::trim) {
+            Some("") => Some(String::new()),
+            fast => clean_choice(fast),
+        },
         approval: policy.approval,
         reviewer: policy.reviewer,
         sandbox: policy.sandbox,
@@ -1264,7 +1327,8 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
         .iter()
         .rev()
         .find(|m| m.role == "user")
-        .map(|m| clean_snippet(&m.text, 140));
+        .and_then(|m| crate::library::typed_text(&m.text))
+        .map(|text| clean_snippet(&text, 140));
     let last_assistant = messages
         .iter()
         .rev()
@@ -1272,16 +1336,16 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
         .map(|m| clean_snippet(&m.text, 160));
 
     let project = project_basename(cwd.as_deref());
-    let desktop_title = resume_id
-        .as_deref()
-        .and_then(|rid| codex_title_for_path(path, rid));
+    let asked = first_user
+        .map(crate::board::plain_request)
+        .unwrap_or_default();
+    let desktop_title = crate::board::handed_title(&asked).or_else(|| {
+        resume_id
+            .as_deref()
+            .and_then(|rid| codex_title_for_path(path, rid))
+    });
     let title = desktop_title
-        .or_else(|| {
-            first_user
-                .map(crate::board::plain_request)
-                .map(|s| crate::board::prompt_title(&s))
-                .filter(|s| !s.is_empty())
-        })
+        .or_else(|| Some(crate::board::prompt_title(&asked)).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "Codex Session".into());
 
     let updated_at = last_message_timestamp(&messages, mtime);
@@ -1541,7 +1605,8 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
         .iter()
         .rev()
         .find(|m| m.role == "user")
-        .map(|m| clean_snippet(&m.text, 140));
+        .and_then(|m| crate::library::typed_text(&m.text))
+        .map(|text| clean_snippet(&text, 140));
     let last_assistant = messages
         .iter()
         .rev()
@@ -1561,19 +1626,18 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
         .unwrap_or("unknown")
         .to_owned();
 
+    let asked = first_user
+        .map(crate::board::plain_request)
+        .unwrap_or_default();
     let desktop_title = crate::board::provider_title(
         &crate::board::Roots::from_home(),
         crate::board::tokens::LogKind::Claude,
         path,
         &id,
+        crate::board::handed_title(&asked),
     );
     let title = desktop_title
-        .or_else(|| {
-            first_user
-                .map(crate::board::plain_request)
-                .map(|s| crate::board::prompt_title(&s))
-                .filter(|s| !s.is_empty())
-        })
+        .or_else(|| Some(crate::board::prompt_title(&asked)).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "Claude Session".into());
 
     let msg_count = messages.len();
@@ -1749,20 +1813,20 @@ fn parse_antigravity_file(
         .iter()
         .rev()
         .find(|m| m.role == "user")
-        .map(|m| clean_snippet(&m.text, 140));
+        .and_then(|m| crate::library::typed_text(&m.text))
+        .map(|text| clean_snippet(&text, 140));
     let last_assistant = messages
         .iter()
         .rev()
         .find(|m| m.role == "assistant")
         .map(|m| clean_snippet(&m.text, 160));
 
-    let title = crate::board::antigravity::native_title(path, id)
-        .or_else(|| {
-            first_user
-                .map(crate::board::plain_request)
-                .map(|s| crate::board::prompt_title(&s))
-                .filter(|s| !s.is_empty())
-        })
+    let asked = first_user
+        .map(crate::board::plain_request)
+        .unwrap_or_default();
+    let title = crate::board::handed_title(&asked)
+        .or_else(|| crate::board::antigravity::native_title(path, id))
+        .or_else(|| Some(crate::board::prompt_title(&asked)).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "Antigravity".into());
 
     let updated_at = last_message_timestamp(&messages, mtime);
@@ -2080,9 +2144,12 @@ fn cli_name(provider: ProviderKind) -> &'static str {
 
 /// `sessions.claudePath` / `sessions.codexPath` when set (and present), else auto-discovery.
 pub(crate) fn find_cli_binary(name: &str) -> Option<PathBuf> {
-    crate::settings::current()
-        .cli_override(name)
-        .or_else(|| crate::platform::find_cli_binary(name))
+    crate::settings::current().find_cli(name)
+}
+
+/// [`find_cli_binary`], or the error the app has words for (`apiError.cliMissing`).
+fn need_cli(name: &str) -> Result<PathBuf, String> {
+    find_cli_binary(name).ok_or_else(|| format!("cli_missing; cli: {name}"))
 }
 
 fn enriched_path() -> String {
@@ -2119,14 +2186,12 @@ fn format_cli_error(
 
 async fn try_codex_queue_fallback(
     bin: &Path,
-    path_env: &str,
     cwd: Option<&str>,
     resume_id: &str,
     prompt: &str,
 ) -> Result<String, String> {
     let mut qcmd = crate::platform::cli_command(bin);
-    qcmd.env("PATH", path_env)
-        .env("LANG", "en_US.UTF-8")
+    qcmd.env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -2186,7 +2251,7 @@ async fn send_to_live_session(
         .to_owned();
     match req.provider {
         ProviderKind::Codex => {
-            let bin = find_cli_binary("codex").ok_or("codex is not installed")?;
+            let bin = need_cli("codex")?;
             // The thread is named by id; a folder is only a hint, and never one that is
             // redacted, empty or gone (the queue would fail to start there).
             let cwd = req
@@ -2194,7 +2259,7 @@ async fn send_to_live_session(
                 .as_deref()
                 .map(str::trim)
                 .filter(|c| !c.contains(crate::board::redact::MASK) && Path::new(c).is_dir());
-            try_codex_queue_fallback(&bin, &enriched_path(), cwd, &id, prompt).await?;
+            try_codex_queue_fallback(&bin, cwd, &id, prompt).await?;
             Ok(SendSessionPromptResp {
                 ok: true,
                 mode: "live_queued".into(),
@@ -2209,6 +2274,10 @@ async fn send_to_live_session(
     }
 }
 
+const NATIVE_TIMED_OUT: &str = "native command timed out";
+const PASTED_NOT_SENT: &str =
+    "Another app came to the front · the message was pasted into Claude but not sent";
+
 #[cfg(target_os = "macos")]
 async fn native_output(cmd: &mut tokio::process::Command) -> std::io::Result<std::process::Output> {
     tokio::time::timeout(
@@ -2216,7 +2285,7 @@ async fn native_output(cmd: &mut tokio::process::Command) -> std::io::Result<std
         cmd.kill_on_drop(true).output(),
     )
     .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "native command timed out"))?
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, NATIVE_TIMED_OUT))?
 }
 
 /// The clipboard's text. `None` when it holds no text (an image or files, which
@@ -2354,7 +2423,7 @@ async fn paste_into_session_window(
 #[cfg(any(target_os = "macos", test))]
 fn live_paste_error(stderr: &str) -> &'static str {
     if stderr.contains("9002") {
-        "Another app came to the front · the message was pasted into Claude but not sent"
+        PASTED_NOT_SENT
     } else if stderr.contains("9001") {
         "Claude did not come to the front · the message is copied, paste it there with ⌘V"
     } else if stderr.contains("-1743") || stderr.contains("Not authorized") {
@@ -2414,6 +2483,14 @@ fn resolve_recorded_directory(
     supplied: Option<&str>,
     recorded: Option<PathBuf>,
 ) -> Result<Option<PathBuf>, String> {
+    // Named as the caller knows it: the board can have hidden a part of the recorded one.
+    let missing = supplied.map_or_else(
+        || {
+            let dir = recorded.as_deref().unwrap_or(Path::new(""));
+            crate::board::redact::redact(&dir.to_string_lossy())
+        },
+        str::to_owned,
+    );
     if let Some(dir) = recorded {
         // Only the path read from the session itself may be recreated.
         if provider == ProviderKind::Claude && workdirs::is_scratch(&dir) && !dir.exists() {
@@ -2426,7 +2503,7 @@ fn resolve_recorded_directory(
     } else if supplied.is_none() {
         return Ok(None);
     }
-    Err("The session directory is unavailable. Select its working folder and retry.".into())
+    Err(format!("folder_missing; folder: {missing}"))
 }
 
 fn cli_name_for_board(provider: ProviderKind) -> &'static str {
@@ -2481,8 +2558,7 @@ async fn finish_pipe(
 
 fn codex_exec_command(bin: &Path, cwd: Option<&Path>) -> tokio::process::Command {
     let mut cmd = crate::platform::cli_command(bin);
-    cmd.env("PATH", enriched_path())
-        .env("LANG", "en_US.UTF-8")
+    cmd.env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -2529,20 +2605,16 @@ async fn queue_codex(
         return Err(LOCAL_SESSION_REQUIRED.into());
     }
     check_wanted()?;
-    try_codex_queue_fallback(
-        bin,
-        &enriched_path(),
-        cwd.and_then(Path::to_str),
-        id,
-        prompt,
-    )
-    .await
-    .map_err(|e| StartFailed {
-        message: format!("CODEX_ACTIVE_WRITER: The thread is in use and queueing failed ({e})."),
-        // It may have queued the message before it hung: not to be sent again by itself.
-        uncertain: e == QUEUE_TIMED_OUT,
-        stopped: false,
-    })?;
+    try_codex_queue_fallback(bin, cwd.and_then(Path::to_str), id, prompt)
+        .await
+        .map_err(|e| StartFailed {
+            message: format!(
+                "CODEX_ACTIVE_WRITER: The thread is in use and queueing failed ({e})."
+            ),
+            // It may have queued the message before it hung: not to be sent again by itself.
+            uncertain: e == QUEUE_TIMED_OUT,
+            stopped: false,
+        })?;
     Ok(codex_delivery("native_cli_queued"))
 }
 
@@ -2731,6 +2803,7 @@ async fn monitor_new_codex(
     dir: PathBuf,
     picks: perm::Picks,
 ) -> Result<Option<String>, String> {
+    let turn = UnnamedTurn::start();
     let stderr = child.stderr.take().expect("piped stderr");
     let stdout = child.stdout.take().expect("piped stdout");
     let errors = tokio::spawn(read_capped(stderr, 64 * 1024));
@@ -2740,6 +2813,7 @@ async fn monitor_new_codex(
     let (status, written) = tokio::join!(child.wait(), async move {
         stdin.write_all(prompt.as_bytes()).await
     });
+    drop(turn);
     let status = status.and_then(|s| {
         if s.success() {
             written.map(|_| s)
@@ -2880,8 +2954,7 @@ pub async fn native_terminal(provider: ProviderKind, id: &str) -> Result<Value, 
                         );
                     }
                 }
-                let bin =
-                    find_cli_binary(cli_name(provider)).ok_or("Provider CLI is not installed")?;
+                let bin = need_cli(cli_name(provider))?;
                 let native = crate::platform::cli_command(&bin);
                 let native = native.as_std();
                 let mut cmd = portable_pty::CommandBuilder::new(native.get_program());
@@ -2899,9 +2972,7 @@ pub async fn native_terminal(provider: ProviderKind, id: &str) -> Result<Value, 
                         cmd.env_remove(k);
                     }
                 }
-                cmd.env("PATH", enriched_path());
-                cmd.env("TERM", "xterm-256color");
-                cmd.env("COLORTERM", "truecolor");
+                crate::terminal::terminal_env(&mut cmd);
                 // As a message from chat would run (`send_verified`).
                 let picks = session_picks(provider, &id, &legacy);
                 match provider {
@@ -2970,7 +3041,7 @@ pub async fn codex_goal(id: &str, command: GoalCommand) -> Result<Value, String>
     if !matches!(command, GoalCommand::Get) && crate::terminal::native_open("codex", &recorded) {
         return Err("End this session's native CLI before changing its goal in chat".into());
     }
-    let bin = find_cli_binary("codex").ok_or("Codex CLI not found")?;
+    let bin = need_cli("codex")?;
     let cwd = resume_directory(ProviderKind::Codex, id, None).await?;
     owned::codex::goal(&bin, &recorded, cwd.as_deref(), &command).await
 }
@@ -3003,14 +3074,7 @@ pub(crate) fn check_wanted() -> Result<(), StartFailed> {
 /// the process SeeAgents holds for them (`owned`); a Codex thread another program is
 /// writing (Codex Desktop) gets it through `codex queue`. Without an app-server Codex
 /// uses `codex exec resume`; without the CLI it falls back to native GUI app
-/// activation + safe copy.
-pub async fn send_prompt_to_session(
-    req: SendSessionPromptReq,
-) -> Result<SendSessionPromptResp, String> {
-    try_send_prompt(req).await.map_err(String::from)
-}
-
-/// [`send_prompt_to_session`], telling a message that may have been taken from one
+/// activation + safe copy. A failure tells a message that may have been taken from one
 /// that was not.
 pub(crate) async fn try_send_prompt(
     mut req: SendSessionPromptReq,
@@ -3053,6 +3117,18 @@ async fn send_verified(
     let picks = session_picks(provider, &session, legacy.unwrap_or(&session));
     let resp = send_prompt_inner(req, picks).await;
     crate::checkpoint::after_send(checkpoint, provider, &session, &resp).await;
+    if let Ok(resp) = &resp
+        && let Some(branch) = &resp.session_id
+        && let Some(dir) = owned::registry::data_dir()
+    {
+        let of = crate::conversations::Segment {
+            provider,
+            id: session,
+        };
+        if let Err(e) = crate::conversations::branched(&dir, &of, legacy, branch) {
+            tracing::warn!(error = %e, "a branch is shown without the earlier part");
+        }
+    }
     resp
 }
 
@@ -3089,7 +3165,16 @@ async fn send_prompt_inner(
         && !req.fork
         && !(req.provider == ProviderKind::Codex && crate::gpt_accounts::customized()?)
     {
-        return Ok(send_to_live_session(&req, &prompt).await?);
+        return send_to_live_session(&req, &prompt)
+            .await
+            .map_err(|message| StartFailed {
+                // The other program may have it, or has it in its input already.
+                uncertain: message == QUEUE_TIMED_OUT
+                    || message == PASTED_NOT_SENT
+                    || message == NATIVE_TIMED_OUT,
+                stopped: false,
+                message,
+            });
     }
 
     let resume_id = req
@@ -3143,6 +3228,8 @@ async fn send_prompt_inner(
                 req.effort.as_deref(),
                 fast,
             );
+            let named = [&req.model, &req.effort, &req.fast].map(Option::is_some);
+            owned::stream::keep_choice(cli, resume_id, &mut args, named).await;
             args.extend(perm::cli_args(req.provider, &picks));
             // The projects a scratch-workspace session really worked in, connected
             // again so the resumed or forked session does not ask for them.
@@ -3165,8 +3252,19 @@ async fn send_prompt_inner(
             if let Some(at) = req.resume_at.as_deref().filter(|_| req.fork) {
                 args.push(format!("--resume-session-at={at}"));
             }
-            let sent =
-                owned::stream::send(cli, &bin, cwd, resume_id, &prompt, args, req.fork).await?;
+            if req.provider == ProviderKind::Claude
+                && !req.fork
+                && !req.join
+                && !owned::stream::fits_turn(resume_id, &args).await
+            {
+                return Err(owned::stream::TURN_SETTINGS.into());
+            }
+            let how = owned::stream::How {
+                fork: req.fork,
+                join: req.join,
+                end_tasks: req.end_tasks,
+            };
+            let sent = owned::stream::send(cli, &bin, cwd, resume_id, &prompt, args, how).await?;
             let forked = sent.session_id != resume_id;
             if forked {
                 perm::remember(req.provider, &sent.session_id, picks.clone()).await;
@@ -3235,23 +3333,14 @@ async fn send_prompt_inner(
         args.extend(perm::codex_args(&picks, true));
         return legacy_codex_resume(&bin, cwd, resume_id, &prompt, args).await;
     }
-    if crate::provider_login::selection(req.provider)?.is_some() {
-        return Err("The selected account requires its local CLI.".into());
-    }
-    if req.provider == ProviderKind::Codex && crate::gpt_accounts::customized()? {
-        return Err("The selected GPT account requires a local Codex CLI.".into());
-    }
-    if req.fork {
-        return Err("Forking a session requires a CLI that supports it.".into());
-    }
-
-    // Nobody is there to paste it: a schedule must not take over the clipboard.
-    if WANTED.try_with(|_| ()).is_ok() {
-        return Err(format!(
-            "{} needs its CLI for a scheduled message",
-            req.provider.display_name()
-        )
-        .into());
+    // An account chosen for it, or a fork, needs the CLI. And nobody is there to paste a
+    // scheduled message: that must not take over the clipboard.
+    if crate::provider_login::selection(req.provider)?.is_some()
+        || (req.provider == ProviderKind::Codex && crate::gpt_accounts::customized()?)
+        || req.fork
+        || WANTED.try_with(|_| ()).is_ok()
+    {
+        return Err(format!("cli_missing; cli: {}", cli_name(req.provider)).into());
     }
     // Fallback when the CLI is missing (Antigravity without `agy`): copy to clipboard & focus app ONLY.
     // Never auto-paste or press Enter into an unverified conversation window (prevents context pollution).
@@ -3383,9 +3472,7 @@ pub(crate) async fn try_start_session(
         GoalCommand::for_new_session(&prompt)?;
     }
     let mut dir = session_directory(req.cwd.as_deref())?;
-    let bin_name = cli_name(req.provider);
-    let bin = find_cli_binary(bin_name)
-        .ok_or_else(|| format!("'{bin_name}' CLI binary not found on this machine"))?;
+    let bin = need_cli(cli_name(req.provider))?;
 
     let worktree = req
         .worktree
@@ -3393,7 +3480,8 @@ pub(crate) async fn try_start_session(
         .map(str::trim)
         .filter(|n| !n.is_empty());
     if let Some(name) = worktree {
-        dir = crate::worktree::create(&dir, name, req.worktree_base.as_deref()).await?;
+        let top = crate::worktree::create(&dir, name, req.worktree_base.as_deref()).await?;
+        (dir, _) = crate::worktree::start_folder(&dir, &top).await;
     }
     let created = worktree.map(|_| dir.clone());
     start_session_in(req, &bin, dir, &prompt).await.map_err(|mut e| {
@@ -3461,9 +3549,7 @@ pub(crate) async fn start_handoff(
 ) -> Result<String, StartFailed> {
     handoff_target_enabled(&crate::settings::current(), provider)?;
     let _login = crate::provider_login::reading(provider).await;
-    let cli = cli_name(provider);
-    // `find_cli_binary` honours `sessions.<cli>Path` before discovery.
-    let bin = find_cli_binary(cli).ok_or_else(|| format!("'{cli}' CLI not found"))?;
+    let bin = need_cli(cli_name(provider))?;
     let picks = perm::Picks::new();
     let checkpoint =
         crate::checkpoint::begin((provider != ProviderKind::Codex).then_some(cwd), prompt).await;
@@ -3601,6 +3687,27 @@ async fn start_session_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_awake_counts_work_but_skips_idle_and_waiting_sessions() {
+        use owned::live::{self, Ev};
+        let tracker = Mutex::new(RunTracker::default());
+        let id = "keep-awake-waiting";
+        let claude = ProviderKind::Claude;
+        tracker.lock().unwrap().running = HashMap::from([
+            (owned::key(claude, id), true),
+            ("codex:idle".into(), false),
+            ("antigravity:tool".into(), true),
+        ]);
+        assert_eq!(working_in(&tracker), 2);
+        live::apply(claude, id, Ev::RequiresAction);
+        assert_eq!(working_in(&tracker), 1);
+        tracker.lock().unwrap().running.remove("antigravity:tool");
+        assert_eq!(working_in(&tracker), 0);
+        tracker.lock().unwrap().unnamed = 1;
+        assert_eq!(working_in(&tracker), 1);
+        live::ended(claude, id);
+    }
 
     #[tokio::test]
     async fn a_prompt_taken_back_while_it_waited_is_not_sent() {
@@ -3863,12 +3970,40 @@ pub struct ModelsResp {
     pub antigravity: ProviderModels,
 }
 
-/// `GET /api/models`: what the model and effort pickers offer. Claude takes
-/// aliases for its latest models; Codex lists what its own model cache says.
+/// The models, efforts and speeds Claude is offered with: aliases for its latest models.
+/// The defaults are not filled in.
+pub(crate) fn claude_models() -> ProviderModels {
+    ProviderModels {
+        models: [
+            ("fable", "Fable"),
+            ("opus", "Opus"),
+            ("sonnet", "Sonnet"),
+            ("haiku", "Haiku"),
+        ]
+        .into_iter()
+        .map(|(id, label)| ModelChoice {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            efforts: Vec::new(),
+            fast: Vec::new(),
+        })
+        .collect(),
+        efforts: ["low", "medium", "high", "xhigh", "max"]
+            .map(str::to_owned)
+            .to_vec(),
+        fast: vec![FastTier {
+            id: "fast".into(),
+            name: "Fast".into(),
+            description: "Faster output, uses more of the plan".into(),
+        }],
+        default_model: None,
+        default_effort: None,
+    }
+}
+
+/// `GET /api/models`: what the model and effort pickers offer. Codex lists what its own
+/// model cache says.
 pub fn available_models() -> ModelsResp {
-    let claude_efforts: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
-        .map(str::to_owned)
-        .to_vec();
     let config_dir = |variable, fallback| {
         std::env::var_os(variable)
             .filter(|p| !p.is_empty())
@@ -3886,31 +4021,12 @@ pub fn available_models() -> ModelsResp {
             .map(str::to_owned)
     };
     let claude = ProviderModels {
-        models: [
-            ("fable", "Fable"),
-            ("opus", "Opus"),
-            ("sonnet", "Sonnet"),
-            ("haiku", "Haiku"),
-        ]
-        .into_iter()
-        .map(|(id, label)| ModelChoice {
-            id: id.to_owned(),
-            label: label.to_owned(),
-            efforts: Vec::new(),
-            fast: Vec::new(),
-        })
-        .collect(),
-        efforts: claude_efforts,
-        fast: vec![FastTier {
-            id: "fast".into(),
-            name: "Fast".into(),
-            description: "Faster output, uses more of the plan".into(),
-        }],
         default_model: std::env::var("ANTHROPIC_MODEL")
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| claude_value("model")),
         default_effort: claude_value("effortLevel"),
+        ..claude_models()
     };
 
     let codex_dir = config_dir("CODEX_HOME", ".codex");
@@ -4105,10 +4221,19 @@ pub struct ShellResp {
 const SHELL_OUTPUT_CAP: usize = 30_000;
 const SHELL_TIMEOUT_SECS: u64 = 120;
 
-fn cap_output(bytes: &[u8]) -> (String, bool) {
-    let text = String::from_utf8_lossy(bytes);
+/// `cut`: reading stopped at the cap, maybe inside a character.
+fn cap_output(mut bytes: &[u8], cut: bool) -> (String, bool) {
+    // That half character must not make Windows read all of it in the console code page.
+    if cfg!(windows)
+        && cut
+        && let Err(e) = std::str::from_utf8(bytes)
+        && e.error_len().is_none()
+    {
+        bytes = &bytes[..e.valid_up_to()];
+    }
+    let text = crate::worktree_setup::decode(bytes);
     if text.len() <= SHELL_OUTPUT_CAP {
-        return (text.into_owned(), false);
+        return (text, cut);
     }
     let mut end = SHELL_OUTPUT_CAP;
     while !text.is_char_boundary(end) {
@@ -4141,11 +4266,7 @@ pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
         None => session_directory(None)?,
     };
     #[cfg(windows)]
-    let mut cmd = {
-        let mut c = tokio::process::Command::new("cmd");
-        c.args(["/C", &command]);
-        c
-    };
+    let mut cmd = crate::worktree_setup::shell(&command);
     #[cfg(not(windows))]
     let mut cmd = {
         let shell = std::env::var("SHELL")
@@ -4197,13 +4318,13 @@ pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
         }
         Ok(Err(e)) => Err(e.to_string()),
         Ok(Ok(((out, out_extra), (err, err_extra), status))) => {
-            let (stdout, cut_out) = cap_output(&out);
-            let (stderr, cut_err) = cap_output(&err);
+            let (stdout, cut_out) = cap_output(&out, out_extra);
+            let (stderr, cut_err) = cap_output(&err, err_extra);
             Ok(ShellResp {
                 exit_code: status.code(),
                 stdout,
                 stderr,
-                truncated: cut_out || cut_err || out_extra || err_extra,
+                truncated: cut_out || cut_err,
                 timed_out: false,
                 cwd: cwd_text,
             })
@@ -4214,6 +4335,26 @@ pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
 #[cfg(test)]
 mod shell_tests {
     use super::*;
+
+    #[test]
+    fn output_cut_inside_a_character_stays_readable() {
+        let text = "가".repeat(SHELL_OUTPUT_CAP);
+        let (out, cut) = cap_output(&text.as_bytes()[..SHELL_OUTPUT_CAP - 1], true);
+        assert!(cut && out.starts_with("가가"));
+        assert!(out.trim_end_matches('\u{fffd}').chars().all(|c| c == '가'));
+        assert_eq!(cap_output("가".as_bytes(), false), ("가".into(), false));
+        assert!(cap_output(text.as_bytes(), false).1);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn quotes_reach_cmd_as_typed() {
+        let ran = run_shell(ShellReq {
+            cwd: Some(std::env::temp_dir().display().to_string()),
+            command: r#"echo "a b""#.into(),
+        });
+        assert_eq!(ran.await.unwrap().stdout.trim(), r#""a b""#);
+    }
 
     #[tokio::test]
     async fn runs_in_the_folder_and_reports_the_exit_code() {
@@ -4272,17 +4413,18 @@ pub struct SlashCommand {
 fn front_matter(text: &str) -> (Option<String>, String) {
     let mut name = None;
     let mut desc = String::new();
-    let mut lines = text.lines();
+    let mut lines = text.lines().peekable();
     if text.starts_with("---") {
         lines.next();
-        for line in lines.by_ref() {
+        while let Some(line) = lines.next() {
             if line.trim() == "---" {
                 break;
             }
             if let Some(v) = line.strip_prefix("name:") {
                 name = Some(v.trim().trim_matches('"').to_owned());
             } else if let Some(v) = line.strip_prefix("description:") {
-                desc = v.trim().trim_matches('"').to_owned();
+                desc = crate::library::yaml_block(v, &mut lines)
+                    .unwrap_or_else(|| v.trim().trim_matches('"').to_owned());
             }
         }
     }
@@ -4558,6 +4700,17 @@ mod slash_tests {
     }
 
     #[test]
+    fn a_description_written_as_a_yaml_block_is_read() {
+        let text =
+            "---\ndescription: >-\n  Review the diff\n  and say why\nname: review\n---\nBody\n";
+        let read = (Some("review".into()), "Review the diff and say why".into());
+        assert_eq!(front_matter(text), read);
+        // Nothing in the block: the first line of the text, as without a description.
+        let text = "---\ndescription: |\n---\nBody\n";
+        assert_eq!(front_matter(text), (None, "Body".into()));
+    }
+
+    #[test]
     fn antigravity_lists_workspace_skills_and_workflows() {
         let dir = std::env::temp_dir().join(format!("seeagents-slash-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join(".agents/skills/deploy")).unwrap();
@@ -4651,11 +4804,19 @@ mod session_id_tests {
         let gone = std::env::temp_dir().join(format!("seeagents-gone-{}", uuid::Uuid::new_v4()));
         assert!(session_directory(gone.to_str()).is_err());
         // A recorded folder that is gone is an error, not "no folder".
-        assert!(
-            resolve_recorded_directory(ProviderKind::Codex, Some("/x"), Some(gone.clone()))
-                .is_err()
+        // It names the folder, as the pane shows it when it was sent along.
+        assert_eq!(
+            resolve_recorded_directory(ProviderKind::Codex, Some("/x"), Some(gone.clone())),
+            Err("folder_missing; folder: /x".into())
         );
-        assert!(resolve_recorded_directory(ProviderKind::Codex, Some("/x"), None).is_err());
+        assert_eq!(
+            resolve_recorded_directory(ProviderKind::Codex, Some("/x"), None),
+            Err("folder_missing; folder: /x".into())
+        );
+        assert_eq!(
+            resolve_recorded_directory(ProviderKind::Claude, None, Some(gone.clone())),
+            Err(format!("folder_missing; folder: {}", gone.display()))
+        );
         assert_eq!(
             resolve_recorded_directory(ProviderKind::Codex, None, None).unwrap(),
             None
@@ -4724,9 +4885,11 @@ mod session_id_tests {
             route: None,
             fork: false,
             resume_at: None,
+            join: false,
+            end_tasks: false,
         };
         assert_eq!(
-            send_prompt_to_session(req).await.unwrap_err(),
+            try_send_prompt(req).await.unwrap_err().message,
             "Invalid session id"
         );
     }

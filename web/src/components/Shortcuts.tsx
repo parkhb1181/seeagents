@@ -1,24 +1,30 @@
 import { useT, type TKey } from '../i18n';
+import { MOD, SEND_KEYS } from '../lib/sendKey';
+import { isTextField } from '../lib/textField';
+import { useSettings } from '../state/app';
+import type { Settings } from '../types';
 import { Dialog } from './ui';
 
-const MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
-export const MOD = MAC ? '⌘' : 'Ctrl';
+export { MOD, hasWorkspaceModifier } from '../lib/sendKey';
 
 export const paletteKeys = [MOD, 'Shift', 'P'];
 
-export function hasWorkspaceModifier(e: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey'>) {
-  return MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+export const nextNeedsKeys = [MOD, 'Shift', 'J'];
+
+/** Next session waiting for an answer: J as in the Claude app, U as before. */
+export function isNextNeedsKey(e: Pick<KeyboardEvent, 'key' | 'shiftKey'>) {
+  return e.shiftKey && /^[ju]$/i.test(e.key);
 }
 
 /** Every shortcut that exists, grouped; keys are shown as written on the keyboard. */
-const GROUPS: { title: TKey; rows: [TKey, string[]][] }[] = [
+const groups = (sendKey: Settings['sendKey']): { title: TKey; rows: [TKey, string[]][] }[] => [
   {
     title: 'keys.workspace',
     rows: [
       ['set.scSearch', [MOD, 'K']],
       ['palette.title', paletteKeys],
       ['set.scSplit', [MOD, '\\']],
-      ['set.scNeeds', [MOD, 'Shift', 'U']],
+      ['set.scNeeds', nextNeedsKeys],
       ['set.scFocus', [MOD, '1–9']],
       ['set.scClose', [MOD, 'W']],
       ['keys.help', ['?']],
@@ -28,8 +34,8 @@ const GROUPS: { title: TKey; rows: [TKey, string[]][] }[] = [
   {
     title: 'keys.composer',
     rows: [
-      ['keys.send', ['Enter']],
-      ['keys.newline', ['Shift', 'Enter']],
+      ['keys.send', SEND_KEYS[sendKey]],
+      ['keys.newline', sendKey === 'enter' ? SEND_KEYS.shiftEnter : SEND_KEYS.enter],
       ['keys.recall', ['↑', '↓']],
       ['keys.stop', ['Esc']],
       ['keys.slash', ['/']],
@@ -48,10 +54,11 @@ const GROUPS: { title: TKey; rows: [TKey, string[]][] }[] = [
 
 export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
   const { t } = useT();
+  const { settings } = useSettings();
   return (
     <Dialog title={t('keys.title')} onClose={onClose}>
       <div className="keys-help">
-        {GROUPS.map((g) => (
+        {groups(settings.sendKey).map((g) => (
           <section key={g.title}>
             <h3>{t(g.title)}</h3>
             <dl>
@@ -76,7 +83,5 @@ export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
 /** `?` outside a text field opens the shortcut list. */
 export function isHelpKey(e: KeyboardEvent): boolean {
   if (e.key !== '?' || e.ctrlKey || e.metaKey || e.altKey) return false;
-  const el = e.target as HTMLElement | null;
-  if (!el) return true;
-  return !(el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+  return !isTextField(e.target);
 }

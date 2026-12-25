@@ -8,7 +8,7 @@ import { I18nContext, translate, LANGS } from '../i18n';
 import type { AccountProfile } from '../types';
 
 describe('CLI account profiles', () => {
-  const accounts = buildAccounts();
+  const accounts = buildAccounts().map(a => ({ ...a, last_error: null }));
   const dash = buildDashboard(accounts, 'en');
   const claude = accounts.filter(a => a.provider === 'claude').map((a, i) => ({ ...a, profileRank: i + 1 }));
   const profiles: AccountProfile[] = accounts.map(a => ({
@@ -26,6 +26,30 @@ describe('CLI account profiles', () => {
     const unavailable = profiles.map(p => p.account_id === claude[0].id ? { ...p, state: 'needs_login' as const } : p);
     expect(readyAccounts('claude', unavailable, dash).map(a => a.id)).toEqual([claude[1].id]);
     expect(readyAccounts('claude', profiles, { ...dash, accounts: accounts.map(a => ({ ...a, enabled: false })) })).toEqual([]);
+  });
+
+  it('never defaults to a failed profile even if an older dashboard ranked it first', () => {
+    const failed = { ...dash, accounts: accounts.map(a => ({ ...a, last_error: 'HTTP 401' })) };
+    expect(selectedAccount(readyAccounts('claude', profiles, failed), null)).toBe('');
+  });
+
+  it('notes a login to reconnect, and does not default to it, only where a session would use it', () => {
+    const marked = { ...dash, accounts: accounts.map(a => a.id === claude[0].id ? { ...a, needs_reconnect: true } : a) };
+    const own = readyAccounts('claude', profiles, marked);
+    expect(selectedAccount(own, null)).toBe(claude[0].id);
+    expect(renderToStaticMarkup(h(AccountField, { ready: own, value: '', onChange: () => {} }))).not.toContain(translate('en', 'gpt.reconnect'));
+    const saved = profiles.map(p => ({ ...p, uses_saved_login: p.account_id === claude[0].id }));
+    const ready = readyAccounts('claude', saved, marked);
+    expect(ready.map(a => a.id)).toEqual([claude[1].id, claude[0].id]);
+    expect(selectedAccount(ready, null)).toBe(claude[1].id);
+    expect(selectedAccount(ready, claude[0].id)).toBe(claude[0].id);
+    for (const lang of LANGS) {
+      const html = renderToStaticMarkup(
+        h(I18nContext.Provider, { value: { lang, t: (key, params) => translate(lang, key, params) } },
+          h(AccountField, { ready, value: claude[1].id, onChange: () => {} })),
+      );
+      expect(html.split(` · ${translate(lang, 'gpt.reconnect')}`)).toHaveLength(2);
+    }
   });
 
   it('defaults to the first ranked profile and respects explicit selection', () => {

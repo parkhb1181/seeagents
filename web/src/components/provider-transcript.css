@@ -296,6 +296,7 @@
 .tx-activity-items .tx-tool { margin: 0; }
 .tx-thumbnails { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 4px; }
 .tx-thumbnail { display: grid; align-items: center; min-height: 32px; max-width: 100%; }
+.tx-thumbnail.tx-preview { display: inline-grid; vertical-align: middle; margin-block: 4px; margin-inline-end: 6px; }
 .tx-thumbnail img { display: block; max-width: min(100%, 220px); max-height: 160px; object-fit: contain; border-radius: 8px; }
 
 .tx-provider-boundary {

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { CornerDownLeft } from 'lucide-react';
 import { api, ApiError, type TemporaryMessage } from '../api';
 import { useT } from '../i18n';
+import { errorText } from '../lib/apiError';
+import { handleMessageEnter } from '../lib/sendKey';
 import { useSettings } from '../state/app';
 import { IconButton, InlineError } from './common';
 import { Markdown } from './Markdown';
@@ -44,7 +46,7 @@ export function TemporaryChat() {
     } catch (e) {
       if (!controller.signal.aborted) {
         const key = e instanceof ApiError ? e.message : '';
-        setError(t(e instanceof ApiError && e.status === 413 ? 'composer.tooLong'
+        setError(key.startsWith('cli_missing;') ? errorText(t, e) : t(e instanceof ApiError && e.status === 413 ? 'composer.tooLong'
           : key === 'temporary_cli_missing' ? 'temporary.missing'
           : key === 'temporary_account' ? 'temporary.account'
           : key === 'temporary_busy' ? 'temporary.busy'
@@ -75,10 +77,7 @@ export function TemporaryChat() {
         <textarea ref={field} autoFocus rows={1} value={pending ? '' : draft} readOnly={Boolean(pending)}
           aria-label={t('temporary.placeholder')} placeholder={t('temporary.placeholder')}
           onChange={e => setDraft(e.target.value)}
-          onKeyDown={e => {
-            if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-            e.preventDefault(); if (!e.repeat) void send();
-          }} />
+          onKeyDown={e => handleMessageEnter(e, settings.sendKey, send)} />
         <IconButton className="icon-act btn-send" label={t('composer.send')} disabled={!draft.trim() || Boolean(pending)} onClick={send}>
           <CornerDownLeft size={18} aria-hidden="true" />
         </IconButton>

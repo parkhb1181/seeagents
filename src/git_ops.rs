@@ -6,7 +6,7 @@
 //! folder right now, and a hunk must match the current diff exactly: the request
 //! picks among the changes, it never supplies a patch of its own.
 
-use crate::review::{gh_at, git, git_plain};
+use crate::review::{MAX_DIFF, gh_at, git, git_capped, git_plain};
 use serde::Serialize;
 use std::{
     path::{Path, PathBuf},
@@ -26,24 +26,56 @@ pub struct FileState {
     /// `git status` letter for the work tree (`' '` when nothing is left to stage).
     pub unstaged: char,
     pub untracked: bool,
+    /// Changes when the file is saved (nothing is read for it): what [`files`] compares for
+    /// a file whose content the diff leaves out. Only set by [`file_states`].
+    pub stamp: String,
 }
 
-/// Changed paths in (and under) `dir`.
-pub async fn file_states(dir: &Path) -> Result<Vec<FileState>, String> {
-    let raw = git(
-        dir,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-            "--",
-            ".",
-        ],
-    )
-    .await?;
-    Ok(parse_status(&raw))
+/// Size and modification time of `file` itself, as one opaque value.
+fn stamp(file: &Path) -> String {
+    let Ok(meta) = file.symlink_metadata() else {
+        return "missing".into();
+    };
+    let at = meta
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    format!("{:x}-{at:x}", meta.len())
+}
+
+const STATUS: [&str; 5] = [
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+    "--no-renames",
+];
+
+/// Changed paths in (and under) `dir`, and whether the list was cut. Git names the tracked
+/// ones first, so a folder with very many new files does not push them out.
+pub async fn file_states(dir: &Path) -> Result<(Vec<FileState>, bool), String> {
+    let args = [&STATUS[..], &["--", "."]].concat();
+    let (mut raw, cut) = git_capped(dir, &args, MAX_DIFF).await?;
+    if cut {
+        whole_records(&mut raw);
+    }
+    let mut files = parse_status(&raw);
+    let top = toplevel(dir).await?;
+    let files = tokio::task::spawn_blocking(move || {
+        for file in &mut files {
+            file.stamp = stamp(&top.join(&file.path));
+        }
+        files
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok((files, cut))
+}
+
+/// Drop what follows the last NUL of a cut list: half a path names another file.
+pub(crate) fn whole_records(list: &mut Vec<u8>) {
+    list.truncate(list.iter().rposition(|b| *b == 0).map_or(0, |p| p + 1));
 }
 
 fn parse_status(raw: &[u8]) -> Vec<FileState> {
@@ -76,6 +108,7 @@ fn parse_status(raw: &[u8]) -> Vec<FileState> {
             staged: if untracked { ' ' } else { x },
             unstaged: if untracked { '?' } else { y },
             untracked,
+            stamp: String::new(),
         });
     }
     out
@@ -126,13 +159,30 @@ pub struct Outcome {
     pub backups: Vec<String>,
 }
 
-/// The listed paths that `paths` names, or an error naming the first one that is not
-/// a current change of this folder.
+/// The current changes of this folder that `paths` names, or an error when one is not.
+/// Git is asked about these paths only: the list of all changes may be too long to read,
+/// and one that was cut does not tell what a path is.
 async fn pick(dir: &Path, paths: &[String]) -> Result<Vec<FileState>, String> {
     if paths.is_empty() || paths.len() > MAX_PATHS {
         return Err("bad_paths".into());
     }
-    let states = file_states(dir).await?;
+    let prefix = git(dir, &["rev-parse", "--show-prefix"]).await?;
+    let prefix = std::str::from_utf8(&prefix).map_err(|_| "invalid_git_path")?;
+    let prefix = prefix.strip_suffix('\n').unwrap_or(prefix);
+    let inside = |p: &String| {
+        !p.is_empty()
+            && p.starts_with(prefix)
+            && Path::new(p)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+    };
+    if !paths.iter().all(inside) {
+        return Err("not_changed".into());
+    }
+    let specs: Vec<String> = paths.iter().map(|p| spec(p)).collect();
+    let mut args = [&STATUS[..], &["--ignore-submodules=none", "--"]].concat();
+    args.extend(specs.iter().map(String::as_str));
+    let states = parse_status(&git(dir, &args).await?);
     let mut seen = std::collections::HashSet::new();
     paths
         .iter()
@@ -196,7 +246,7 @@ pub async fn files_dir(
         Action::Discard => {
             let top = toplevel(dir).await?;
             let trash = trash.ok_or("no_trash")?;
-            let mut restore = vec!["restore", "--worktree", "--"];
+            let mut restore = vec!["restore", "--worktree", "--no-recurse-submodules", "--"];
             // Refuse directories/submodules and symlinks rather than copying their targets.
             for s in &picked {
                 regular_inside(&top, &s.path)?;
@@ -216,7 +266,7 @@ pub async fn files_dir(
                     restore.push(p.as_str());
                 }
             }
-            if restore.len() > 3 {
+            if restore.len() > 4 {
                 // With the repository's filters, as `add` above: without its smudge
                 // filter a Git LFS file would be written back as pointer text.
                 git_plain(dir, &restore)
@@ -416,6 +466,7 @@ pub async fn hunk_dir(
     }
     let mut args = vec![
         "diff",
+        "--ignore-submodules=none",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
@@ -710,12 +761,51 @@ async fn discard_guard(
     Ok((session, repo))
 }
 
+/// The part of a diff that belongs to each file, from its `diff --git` line on.
+fn file_parts(diff: &str) -> Vec<&str> {
+    let mut at: Vec<usize> = diff
+        .match_indices("diff --git ")
+        .map(|(i, _)| i)
+        .filter(|i| *i == 0 || diff.as_bytes()[i - 1] == b'\n')
+        .collect();
+    at.push(diff.len());
+    at.windows(2).map(|w| &diff[w[0]..w[1]]).collect()
+}
+
+/// Refuse when the review of `area` no longer has the parts of files in `shown` as they
+/// were. Changes in other files do not matter.
+async fn still_shown(dir: &Path, area: crate::review::Area, shown: &str) -> Result<(), String> {
+    let now = crate::review::review_dir_area(dir.to_str().ok_or("bad_path")?, area).await?;
+    let now = file_parts(&now.diff);
+    if shown.starts_with("diff --git ") && file_parts(shown).iter().all(|p| now.contains(p)) {
+        Ok(())
+    } else {
+        Err("file_changed".into())
+    }
+}
+
+/// Refuse when one of `paths` was saved after the review that gave its stamp in `stamps`.
+async fn still_stamped(dir: &Path, paths: &[String], stamps: &Stamps) -> Result<(), String> {
+    let top = toplevel(dir).await?;
+    let same = |p: &String| stamps.get(p).is_none_or(|s| *s == stamp(&top.join(p)));
+    if paths.iter().all(same) {
+        Ok(())
+    } else {
+        Err("file_changed".into())
+    }
+}
+
+/// [`FileState::stamp`] by path.
+pub type Stamps = std::collections::HashMap<String, String>;
+
 /// `POST /api/sessions/{provider}/{id}/git/files`
 pub async fn files(
     provider: &str,
     id: &str,
     action: &str,
     paths: &[String],
+    shown: Option<(crate::review::Area, &str)>,
+    stamps: &Stamps,
 ) -> Result<Outcome, String> {
     let action = Action::parse(action)?;
     let dir = session_dir(provider, id).await?;
@@ -724,6 +814,14 @@ pub async fn files(
     } else {
         None
     };
+    if let Some((area, shown)) = shown {
+        still_shown(&dir, area, shown).await?;
+    }
+    if !stamps.is_empty() {
+        // Only changes of this folder: no other file is looked at.
+        pick(&dir, paths).await?;
+        still_stamped(&dir, paths, stamps).await?;
+    }
     let trash = discard_dir();
     files_dir(&dir, action, paths, trash.as_deref()).await
 }
@@ -961,6 +1059,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_what_was_shown_of_a_file_counts_as_unchanged() {
+        use crate::review::{Area, review_dir_area};
+        let dir = repo();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        write("a.txt", "one\n");
+        write("b.txt", "one\n");
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "base"]);
+        // A line that looks like the start of another file is not one.
+        write("a.txt", "two\ndiff --git a/x b/x\n");
+        write("b.txt", "two\n");
+        write("new.txt", "new\n");
+        for area in [Area::All, Area::Unstaged] {
+            let review = review_dir_area(dir.to_str().unwrap(), area).await.unwrap();
+            let parts = file_parts(&review.diff);
+            assert_eq!(parts.len(), 3, "{}", review.diff);
+            assert_eq!(parts.concat(), review.diff);
+            write("b.txt", "three\n");
+            still_shown(&dir, area, parts[0]).await.unwrap();
+            still_shown(&dir, area, parts[2]).await.unwrap();
+            for gone in [parts[1], &review.diff, "", "made up"] {
+                let refused = still_shown(&dir, area, gone).await;
+                assert_eq!(refused.unwrap_err(), "file_changed", "{gone}");
+            }
+            write("new.txt", "newer\n");
+            assert!(still_shown(&dir, area, parts[2]).await.is_err());
+            write("b.txt", "two\n");
+            write("new.txt", "new\n");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_file_left_out_of_the_diff_is_known_by_its_stamp() {
+        let dir = repo();
+        std::fs::write(dir.join("big.txt"), "one\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "base"]);
+        std::fs::write(dir.join("big.txt"), "0123456789\n".repeat(MAX_DIFF / 8)).unwrap();
+        std::fs::write(dir.join("sub/new.bin"), [0u8, 1]).unwrap();
+        let review = async || {
+            let review = crate::review::review_dir(dir.to_str().unwrap()).await;
+            serde_json::to_value(review.unwrap().files).unwrap()
+        };
+        let before = review().await;
+        assert!(before[0]["stamp"].is_string(), "{before}");
+        assert_eq!(before, review().await);
+        std::fs::write(dir.join("sub/new.bin"), [0u8, 1, 2]).unwrap();
+        let after = review().await;
+        assert_eq!(before[0], after[0]);
+        assert_ne!(before[1]["stamp"], after[1]["stamp"]);
+        let paths = ["big.txt".to_owned(), "sub/new.bin".to_owned()];
+        let given = |files: &serde_json::Value, at: usize| {
+            let stamp = files[at]["stamp"].as_str().unwrap().to_owned();
+            Stamps::from([(paths[at].clone(), stamp)])
+        };
+        for (stamps, same) in [
+            (given(&after, 1), true),
+            (given(&before, 0), true),
+            (Stamps::new(), true),
+            (given(&before, 1), false),
+        ] {
+            // A folder below the root: the paths are relative to the root all the same.
+            let answer = still_stamped(&dir.join("sub"), &paths, &stamps).await;
+            assert_eq!(answer.is_ok(), same, "{stamps:?} {answer:?}");
+        }
+        std::fs::remove_file(dir.join("sub/new.bin")).unwrap();
+        let gone = still_stamped(&dir, &paths, &given(&after, 1)).await;
+        assert_eq!(gone.unwrap_err(), "file_changed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A folder nobody ignored yet (`node_modules`), its paths longer than the output limit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_huge_new_folder_hides_no_tracked_change() {
+        use crate::review::{Area, review_dir_area};
+        let dir = repo();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "base"]);
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        std::fs::write(dir.join("zz.txt"), "new\n").unwrap();
+        let part = "many ".repeat(40);
+        let many = dir.join("m").join(&part).join(&part).join(&part);
+        std::fs::create_dir_all(&many).unwrap();
+        for n in 0..1400 {
+            std::fs::write(many.join(format!("{part}{n}")), "").unwrap();
+        }
+        run(&dir, &["init", "-q", "nested"]);
+        std::fs::write(dir.join("nested/f"), "x").unwrap();
+
+        let cwd = dir.to_str().unwrap();
+        let r = review_dir_area(cwd, Area::Unstaged).await.unwrap();
+        assert!(r.truncated && r.diff.contains("-one\n+two"));
+        assert_eq!(r.files[0].path, "a.txt");
+        // No half path at the cut.
+        let whole = |p: &str| !p.starts_with("m/") || p.ends_with(|c: char| c.is_ascii_digit());
+        assert!(r.files.iter().all(|f| whole(&f.path)));
+        // New files are no part of what is staged.
+        assert!(!review_dir_area(cwd, Area::Staged).await.unwrap().truncated);
+
+        // Only what is known to be changed is acted on, listed by the review or not.
+        for path in ["a.txt", "zz.txt"] {
+            files_dir(&dir, Action::Stage, &[path.into()], None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(staged_names(&dir).await, "a.txt\nzz.txt\n");
+        assert_eq!(pick(&dir, &["nested/".into()]).await.unwrap().len(), 1);
+        for path in ["nope", "", "../a.txt", "/a.txt", "sub/../a.txt", "nested"] {
+            assert_eq!(
+                files_dir(&dir, Action::Stage, &[path.into()], None)
+                    .await
+                    .unwrap_err(),
+                "not_changed",
+                "{path}"
+            );
+        }
+        assert!(pick(&dir, &["m".into()]).await.is_err());
+        assert_eq!(
+            pick(&dir.join("sub"), &["a.txt".into()]).await.unwrap_err(),
+            "not_changed"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn a_single_hunk_is_staged_unstaged_and_discarded() {
         let dir = repo();
         // As on Windows: the discarded hunk must not turn an LF file into CRLF.
@@ -1155,7 +1381,7 @@ mod tests {
     }
 
     async fn review_state(dir: &Path) -> (char, char) {
-        let s = file_states(dir).await.unwrap();
+        let (s, _) = file_states(dir).await.unwrap();
         (s[0].staged, s[0].unstaged)
     }
 }

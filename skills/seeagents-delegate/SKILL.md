@@ -2,7 +2,7 @@
 name: seeagents-delegate
 description: In SeeAgents sessions, handle cross-provider subagent requests with seeagents delegate. Use Orca workers only when Orca is explicitly requested. Hand a self-contained piece of work to another company's coding agent (OpenAI Codex or Claude Code) and get back its short answer and run summary, using the user's own logins. Use it on your own, without being asked, for an independent second opinion or code review of a change you just made, a cross-check of a risky fix, or an independent subtask you can describe in a few lines while you keep working — and whenever your own usage limit is running low. Also use it when the user says "ask Codex/Claude", "get a second opinion", "다른 모델한테 물어봐", "교차 검토", "코덱스한테 맡겨".
 metadata:
-  version: "1.2.0"
+  version: "1.2.1"
 ---
 
 # seeagents-delegate
@@ -19,7 +19,8 @@ seeagents delegate --cd "$PWD" "Review src/security.rs for bugs. List real probl
 - Read-only by default. Add `--write` only when the sub-agent should change files, and never let
   two agents edit the same files at once.
 - A remembered sub-session for this folder and target can be resumed for 12 hours, so follow-up
-  questions are cheap. `--fresh` starts over.
+  questions are cheap. `--fresh` starts over. While a run for this folder and target is still going,
+  another one starts a session of its own, which later runs do not resume.
 - A run can take many minutes (`--timeout`, default 1200 seconds). Your shell tool must wait
   longer than that, or it kills the run and the work is lost: set the tool's own timeout
   (Claude Code's Bash tool waits at most 600000 ms, so pass `--timeout 540` there, or run it in

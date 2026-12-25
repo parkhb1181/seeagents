@@ -111,6 +111,11 @@ export interface PublicAccount {
   token_estimate: TokenEstimate;
   last_synced_at: string | null;
   last_error: string | null;
+  /** Its provider is on in Settings; one that is off is shown only where accounts are managed. */
+  provider_enabled?: boolean;
+  quota_eligible?: boolean;
+  /** Quota was read with another login; sessions cannot start on the saved one. */
+  needs_reconnect?: boolean;
   has_credentials: boolean;
   enabled: boolean;
   burn_score: number;
@@ -346,6 +351,32 @@ export interface PairingOffer {
   via: 'lan' | 'relay';
 }
 
+// ── dev servers on a paired phone (src/previews.rs) ──
+export interface PreviewAddress {
+  kind: 'tailnet' | 'lan';
+  /** `ip:port` of the preview, not of the dev server. */
+  address: string;
+}
+
+export interface Preview {
+  port: number;
+  ends_at: string;
+  addresses: PreviewAddress[];
+}
+
+/** For a phone: opens one page of this port, once and within a minute. */
+export interface PreviewTicket extends Preview { ticket: string }
+
+export interface PreviewOverview {
+  phone_access: boolean;
+  phones: number;
+  /** How phones could reach this computer now. */
+  kinds: PreviewAddress['kind'][];
+  lan_blocked: boolean;
+  max: number;
+  previews: Preview[];
+}
+
 // ── worktrees (src/worktree_manage.rs) ──
 export interface WorktreeEntry {
   path: string;
@@ -380,6 +411,10 @@ export interface WorktreeListing {
 export interface WorktreeCreated {
   setup_job?: WorktreeSetupJob | null;
   path: string;
+  /** The folder in it to start in: the one it was made from, or its top. */
+  cwd?: string;
+  /** That folder's path in the repository when it is not in the new worktree. */
+  folder_missing?: string | null;
   branch: string;
   copied: string[];
   skipped: { path: string; reason: string }[];
@@ -398,12 +433,19 @@ export interface WorktreeSetupJob {
 export interface AccountProfile {
   account_id: string;
   provider: ProviderKind;
-  state: 'unsupported' | 'none' | 'needs_login' | 'ready' | 'mismatch';
+  state: 'unsupported' | 'none' | 'needs_login' | 'ready' | 'mismatch' | 'credential_vault_disabled';
   dir: string | null;
   login_command: string | null;
   logout_command: string | null;
   login_email: string | null;
+  /** A session on this profile would run on the account's saved login (Account limits). */
+  uses_saved_login?: boolean;
 }
+
+/** `GET /api/sessions/{provider}/{id}/login`: the login the session's next turn runs on. */
+export type SessionLogin =
+  | { login: 'default' | 'local' | 'saved' }
+  | { login: 'profile'; login_command: string };
 
 export interface HandoffResp {
   ok: boolean;

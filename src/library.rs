@@ -6,10 +6,12 @@
 //! to open arbitrary files (and none of it is on the phone allow-list).
 
 use crate::board::{
-    Roots,
+    Roots, codex_filename_id,
     history::{all_files, light},
     redact::{redact, summary},
+    subagents::subagent_files,
     tokens::LogKind,
+    transcript::{MessageKeys, message_key},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -41,12 +43,23 @@ pub(crate) enum RecordError {
 }
 
 pub(crate) fn transcript_records<R: BufRead>(
+    reader: R,
+    cap: usize,
+    expired: impl FnMut() -> bool,
+) -> impl Iterator<Item = Result<Vec<u8>, RecordError>> {
+    records_at(reader, cap, expired).map(|(_, record)| record)
+}
+
+/// The same with the byte offset of every record.
+fn records_at<R: BufRead>(
     mut reader: R,
     cap: usize,
     mut expired: impl FnMut() -> bool,
-) -> impl Iterator<Item = Result<Vec<u8>, RecordError>> {
+) -> impl Iterator<Item = (u64, Result<Vec<u8>, RecordError>)> {
     let mut done = false;
+    let mut next = 0;
     std::iter::from_fn(move || {
+        let start = next;
         let mut line = Vec::new();
         let mut oversized = false;
         loop {
@@ -55,7 +68,7 @@ pub(crate) fn transcript_records<R: BufRead>(
             }
             let Ok(buf) = reader.fill_buf() else {
                 done = true;
-                return Some(Err(RecordError::Unreadable));
+                return Some((start, Err(RecordError::Unreadable)));
             };
             if buf.is_empty() {
                 done = true;
@@ -70,16 +83,19 @@ pub(crate) fn transcript_records<R: BufRead>(
             if !oversized {
                 line.extend_from_slice(&buf[..n]);
             }
-            reader.consume(n + usize::from(newline.is_some()));
+            let taken = n + usize::from(newline.is_some());
+            reader.consume(taken);
+            next += taken as u64;
             if newline.is_some() {
                 break;
             }
         }
-        Some(if oversized {
+        let record = if oversized {
             Err(RecordError::Oversized)
         } else {
             Ok(line)
-        })
+        };
+        Some((start, record))
     })
 }
 
@@ -92,6 +108,13 @@ pub(crate) fn provider_name(kind: LogKind) -> &'static str {
 
 fn rfc3339(t: SystemTime) -> String {
     chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()
+}
+
+/// The words of the user in a "user" text. The summary SeeAgents wrote when a
+/// conversation was switched is none of theirs.
+pub(crate) fn typed_text(text: &str) -> Option<String> {
+    crate::sessions::visible_user_text(text)
+        .filter(|text| crate::conversations::handed_over(text).is_none())
 }
 
 /// Text a person or the agent wrote in one transcript record (no tool payloads).
@@ -114,7 +137,7 @@ pub(crate) fn message_texts(v: &Value) -> Vec<(&'static str, String)> {
     };
     let visible = |text: &str| {
         if role == "user" {
-            crate::sessions::visible_user_text(text)
+            typed_text(text)
         } else {
             Some(text.to_owned())
         }
@@ -156,6 +179,9 @@ pub struct SearchHit {
     pub snippet: String,
     /// Matching messages in this session.
     pub matches: usize,
+    /// The first of them by its key (`offset:index`) in the transcript, when it is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,8 +189,9 @@ pub struct SearchPage {
     pub hits: Vec<SearchHit>,
     /// `true` when the time or file budget ran out before every session was read.
     pub partial: bool,
-    /// The search index is still being built: these results come from the slower
-    /// scan of the transcripts (Antigravity is not searched until the index is ready).
+    /// More sessions match than `limit` lets through.
+    pub more: bool,
+    /// An index pass is due or running. Poll without requesting another pass.
     pub indexing: bool,
 }
 
@@ -207,16 +234,18 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
         return SearchPage {
             hits: Vec::new(),
             partial: false,
+            more: false,
             indexing: false,
         };
     }
     let started = Instant::now();
     let limit = limit.clamp(1, 100);
-    let mut hits = Vec::new();
+    let mut hits: Vec<SearchHit> = Vec::new();
     let mut seen = HashSet::new();
     let mut partial = false;
     for (kind, path, modified) in all_files(roots) {
-        if hits.len() >= limit {
+        // One more than asked for tells whether there are more.
+        if hits.len() > limit {
             break;
         }
         if started.elapsed() > budget {
@@ -245,35 +274,42 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
                 role: "user",
                 snippet: String::new(),
                 matches: 0,
+                message: None,
             });
             continue;
         }
         let Ok(file) = File::open(&path) else {
             continue;
         };
-        let mut first: Option<(&'static str, String)> = None;
+        let mut first: Option<(&'static str, String, Option<String>)> = None;
         let mut count = 0usize;
-        for line in transcript_lines(BufReader::new(file), LINE_CAP, || {
+        let mut keys = MessageKeys::default();
+        for (offset, line) in records_at(BufReader::new(file), LINE_CAP, || {
             partial = started.elapsed() > budget;
             partial
         }) {
+            let Ok(line) = line else {
+                continue;
+            };
             let Ok(line) = std::str::from_utf8(&line) else {
                 continue;
             };
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
+            let at = keys.see(offset, &v);
             for (role, text) in message_texts(&v) {
                 let t = text.to_lowercase();
                 if words.iter().all(|w| t.contains(w.as_str())) {
                     count += 1;
                     if first.is_none() {
-                        first = Some((role, snippet_of(&text, &words[0], 160)));
+                        let key = message_key(at, &v, role);
+                        first = Some((role, snippet_of(&text, &words[0], 160), key));
                     }
                 }
             }
         }
-        if let Some((role, snippet)) = first {
+        if let Some((role, snippet, message)) = first {
             hits.push(SearchHit {
                 provider: provider_name(kind),
                 id: info.id,
@@ -283,25 +319,39 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
                 role,
                 snippet,
                 matches: count,
+                message,
             });
         }
     }
+    let more = hits.len() > limit;
+    hits.truncate(limit);
     SearchPage {
         hits,
         partial,
+        more,
         indexing: false,
     }
 }
 
 /// `GET /api/search`: from the search index once it is built (`crate::search_index`),
 /// before that from a time-boxed scan of the transcripts.
-pub fn search(query: &str, limit: usize) -> SearchPage {
+pub fn search(query: &str, limit: usize, refresh: bool) -> SearchPage {
+    // A poll needs no results until the pass finishes.
+    if !refresh && crate::search_index::building() {
+        return SearchPage {
+            hits: Vec::new(),
+            partial: true,
+            more: false,
+            indexing: true,
+        };
+    }
     let roots = Roots::from_settings(&crate::settings::current());
-    if let Some(page) = crate::search_index::search(&roots, query, limit) {
+    if let Some(page) = crate::search_index::search(&roots, query, limit, refresh) {
         return page;
     }
+    let indexing = crate::search_index::building();
     let mut page = search_from(&roots, query, limit, Duration::from_secs(4));
-    page.indexing = crate::search_index::building();
+    page.indexing = indexing;
     page
 }
 
@@ -608,55 +658,129 @@ fn file_writes_cached(path: &Path, modified: SystemTime, cwd: &str) -> Arc<Vec<F
     writes
 }
 
-/// Files agents wrote in sessions changed within `days`, newest first, one row per path.
-pub fn artifacts_from(roots: &Roots, days: u64, limit: usize) -> Vec<Artifact> {
+/// What `GET /api/artifacts?page=true` answers.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ArtifactPage {
+    pub items: Vec<Artifact>,
+    /// Matching files before the limit.
+    pub total: usize,
+    /// More session records changed in the period than are read, so files may be missing.
+    pub partial: bool,
+}
+
+/// Transcripts read for one listing, newest first: this many sessions, as many Claude
+/// subagent records and as many Antigravity conversations.
+const RECORDS_READ: usize = 400;
+
+/// The last change of each file, by path.
+type Latest = HashMap<String, (chrono::DateTime<chrono::Utc>, Artifact)>;
+
+/// Take over the changes that are newer than what is known of their file, as those of
+/// the session given by provider, id, title and folder.
+fn keep_latest(
+    latest: &mut Latest,
+    writes: &[FileWrite],
+    (provider, id, title, cwd): (&'static str, &str, &str, &str),
+) {
+    let title = summary(title, 80);
+    for write in writes {
+        if latest
+            .get(&write.path)
+            .is_some_and(|(t, _)| *t > write.instant)
+        {
+            continue;
+        }
+        let name = Path::new(&write.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| write.path.clone());
+        let artifact = Artifact {
+            exists: false,
+            name,
+            path: write.path.clone(),
+            action: write.action,
+            provider,
+            session_id: id.to_owned(),
+            session_title: title.clone(),
+            cwd: cwd.to_owned(),
+            at: write.at.clone(),
+        };
+        latest.insert(write.path.clone(), (write.instant, artifact));
+    }
+}
+
+/// Files agents wrote in sessions changed within `days`, one row per path. The flag:
+/// more records changed in the period than `cap` allows to read.
+fn written_files(roots: &Roots, days: u64, cap: usize) -> (Latest, bool) {
     let since = SystemTime::now() - Duration::from_secs(days.clamp(1, 90) * 86_400);
-    let limit = limit.clamp(1, 1000);
-    let mut latest: HashMap<String, (chrono::DateTime<chrono::Utc>, Artifact)> = HashMap::new();
-    for (files, (kind, path, modified)) in all_files(roots).into_iter().enumerate() {
-        if modified < since || files >= 400 {
+    let mut latest = Latest::new();
+    let mut partial = false;
+    let files = all_files(roots);
+    let mut codex_paths: Option<HashMap<String, &Path>> = None;
+    for (read, (kind, path, modified)) in files.iter().enumerate() {
+        if *modified < since {
             break;
         }
-        let Some(info) = light(roots, kind, &path) else {
+        if read >= cap {
+            partial = true;
+            break;
+        }
+        let Some(mut info) = light(roots, *kind, path) else {
             continue;
         };
-        for write in file_writes_cached(&path, modified, &info.cwd).iter() {
-            let FileWrite {
-                instant,
-                at,
-                path: p,
-                action,
-            } = write;
-            let newer = latest.get(p).is_none_or(|(t, _)| t <= instant);
-            if !newer {
-                continue;
-            }
-            let name = Path::new(p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.clone());
-            latest.insert(
-                p.clone(),
-                (
-                    *instant,
-                    Artifact {
-                        exists: false,
-                        name,
-                        path: p.clone(),
-                        action,
-                        provider: provider_name(kind),
-                        session_id: info.id.clone(),
-                        session_title: summary(&info.title, 80),
-                        cwd: info.cwd.clone(),
-                        at: at.clone(),
-                    },
-                ),
-            );
+        let writes = file_writes_cached(path, *modified, &info.cwd);
+        if writes.is_empty() {
+            continue;
+        }
+        // A Codex subagent has a rollout of its own: list its files under the session
+        // that started it, as far up as the rollouts are still there.
+        let mut seen = HashSet::new();
+        while info.subagent && seen.insert(info.id.clone()) {
+            let paths = codex_paths.get_or_insert_with(|| {
+                let mut paths = HashMap::new();
+                for (_, path, _) in files.iter().filter(|f| f.0 == LogKind::Codex) {
+                    paths.entry(codex_filename_id(path)).or_insert(&**path);
+                }
+                paths
+            });
+            let Some(parent) = paths
+                .get(&info.parent)
+                .and_then(|path| light(roots, LogKind::Codex, path))
+            else {
+                break;
+            };
+            info = parent;
+        }
+        let session = (provider_name(*kind), &*info.id, &*info.title, &*info.cwd);
+        keep_latest(&mut latest, &writes, session);
+    }
+    // Claude subagents write beside their session, whose own transcript can be older.
+    let mut children: Vec<_> = files
+        .iter()
+        .filter(|f| f.0 == LogKind::Claude)
+        .flat_map(|(_, session, _)| {
+            subagent_files(session)
+                .into_iter()
+                .filter(|child| child.2 >= since)
+                .map(move |(_, path, modified)| (path, modified, session))
+        })
+        .collect();
+    children.sort_by_key(|(_, modified, _)| std::cmp::Reverse(*modified));
+    partial |= children.len() > cap;
+    for (path, modified, session) in children.into_iter().take(cap) {
+        let writes = file_writes_cached(&path, modified, "");
+        if !writes.is_empty()
+            && let Some(info) = light(roots, LogKind::Claude, session)
+        {
+            let session = ("claude", &*info.id, &*info.title, &*info.cwd);
+            keep_latest(&mut latest, &writes, session);
         }
     }
     let mut agy = crate::board::antigravity::transcripts_since(roots, since);
     agy.sort_by_key(|(_, modified, _)| std::cmp::Reverse(*modified));
-    for (path, modified, cwd) in agy.into_iter().take(400) {
+    partial |= agy.len() > cap;
+    let kept = crate::conversations::kept_titles(crate::board::antigravity::PROVIDER);
+    for (path, modified, cwd) in agy.into_iter().take(cap) {
         // `brain/<id>/.system_generated/logs/transcript.jsonl`
         let Some(id) = path
             .ancestors()
@@ -670,67 +794,58 @@ pub fn artifacts_from(roots: &Roots, days: u64, limit: usize) -> Vec<Artifact> {
         if writes.is_empty() {
             continue;
         }
-        let title = crate::board::antigravity::native_title(&path, &id).unwrap_or_default();
-        for FileWrite {
-            instant,
-            at,
-            path: p,
-            action,
-        } in writes.iter()
-        {
-            if latest.get(p).is_some_and(|(t, _)| t > instant) {
-                continue;
-            }
-            let name = Path::new(p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.clone());
-            latest.insert(
-                p.clone(),
-                (
-                    *instant,
-                    Artifact {
-                        exists: false,
-                        name,
-                        path: p.clone(),
-                        action,
-                        provider: crate::board::antigravity::PROVIDER,
-                        session_id: id.clone(),
-                        session_title: summary(&title, 80),
-                        cwd: cwd.clone(),
-                        at: at.clone(),
-                    },
-                ),
-            );
-        }
+        let (id, title) = crate::board::antigravity::main_conversation(&path, &id);
+        let title = kept.get(&id).cloned().unwrap_or(title);
+        let provider = crate::board::antigravity::PROVIDER;
+        keep_latest(&mut latest, &writes, (provider, &id, &title, &cwd));
     }
-    let mut list: Vec<_> = latest.into_values().collect();
+    (latest, partial)
+}
+
+/// The newest `limit` of the files whose path or session title contains `query`
+/// (case-insensitive; empty: every file).
+fn artifact_page(latest: Latest, query: &str, limit: usize) -> (Vec<Artifact>, usize) {
+    let query = query.trim().to_lowercase();
+    let mut list: Vec<_> = latest
+        .into_values()
+        .filter(|(_, a)| {
+            query.is_empty()
+                || a.path.to_lowercase().contains(&query)
+                || a.session_title.to_lowercase().contains(&query)
+        })
+        .collect();
+    let total = list.len();
     list.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    list.truncate(limit);
-    list.into_iter()
+    list.truncate(limit.clamp(1, 1000));
+    let items = list
+        .into_iter()
         .map(|(_, mut a)| {
             a.exists = Path::new(&a.path).is_file();
             a
         })
-        .collect()
+        .collect();
+    (items, total)
 }
 
 /// `GET /api/artifacts`
-pub fn artifacts(days: u64, limit: usize) -> Vec<Artifact> {
+pub fn artifacts(days: u64, query: &str, limit: usize) -> ArtifactPage {
     let roots = Roots::from_settings(&crate::settings::current());
-    listed_artifacts(&roots, days, limit)
+    listed_artifacts(&roots, days, query, limit)
 }
 
-fn listed_artifacts(roots: &Roots, days: u64, limit: usize) -> Vec<Artifact> {
-    let list = artifacts_from(roots, days, limit);
+fn listed_artifacts(roots: &Roots, days: u64, query: &str, limit: usize) -> ArtifactPage {
+    let (latest, partial) = written_files(roots, days, RECORDS_READ);
+    // Every file found, not only the page: a search in one window must not take away
+    // the files another window lists.
     if let Ok(mut allowed) = allowed().lock() {
-        allowed.artifacts = list
-            .iter()
-            .filter(|a| a.exists)
-            .map(|a| PathBuf::from(&a.path))
-            .collect();
+        allowed.artifacts = latest.keys().map(PathBuf::from).collect();
     }
-    list
+    let (items, total) = artifact_page(latest, query, limit);
+    ArtifactPage {
+        items,
+        total,
+        partial,
+    }
 }
 
 // ── skills and plugins ────────────────────────────────────────────────────────
@@ -750,14 +865,40 @@ pub struct Extension {
     pub ours: bool,
 }
 
+/// The text of a front matter value written as a YAML block: `value` is what follows the
+/// key (`>`, `>-`, `|`, `|2-`, …) and the indented lines are taken from `lines`. `None`:
+/// an ordinary value. Lists show it in a line or two, so blank lines and deeper
+/// indentation are not kept.
+pub(crate) fn yaml_block(
+    value: &str,
+    lines: &mut std::iter::Peekable<std::str::Lines>,
+) -> Option<String> {
+    let head = value.split(" #").next().unwrap_or_default().trim();
+    let (join, marks) = match head.strip_prefix('>') {
+        Some(marks) => (" ", marks),
+        None => ("\n", head.strip_prefix('|')?),
+    };
+    if !marks.chars().all(|c| matches!(c, '+' | '-' | '1'..='9')) {
+        return None;
+    }
+    let mut text = Vec::new();
+    while let Some(line) =
+        lines.next_if(|l| l.trim().is_empty() || l.starts_with(char::is_whitespace))
+    {
+        text.push(line.trim());
+    }
+    text.retain(|l| !l.is_empty());
+    Some(text.join(join))
+}
+
 /// `name` and `description` from a SKILL.md front matter.
 fn skill_meta(text: &str) -> (Option<String>, Option<String>) {
-    let mut lines = text.lines();
+    let mut lines = text.lines().peekable();
     if lines.next().map(str::trim) != Some("---") {
         return (None, None);
     }
     let (mut name, mut desc) = (None, None);
-    for line in lines {
+    while let Some(line) = lines.next() {
         if line.trim() == "---" {
             break;
         }
@@ -775,7 +916,7 @@ fn skill_meta(text: &str) -> (Option<String>, Option<String>) {
         if let Some(v) = line.strip_prefix("name:") {
             name = Some(unquote(v));
         } else if let Some(v) = line.strip_prefix("description:") {
-            desc = Some(unquote(v));
+            desc = Some(yaml_block(v, &mut lines).unwrap_or_else(|| unquote(v)));
         }
     }
     (name, desc)
@@ -897,7 +1038,8 @@ pub fn open_listed(path: &str, reveal: bool) -> Result<(), String> {
     let p = PathBuf::from(path);
     let listed = allowed()
         .lock()
-        .map(|a| a.artifacts.contains(&p) || a.extensions.contains(&p))
+        // Agents write files: a folder now at such a path (an app bundle) is not one.
+        .map(|a| (a.artifacts.contains(&p) && p.is_file()) || a.extensions.contains(&p))
         .unwrap_or(false);
     if !listed || !p.exists() {
         return Err("not_listed".into());
@@ -1076,9 +1218,10 @@ mod tests {
         let dir = tmp("artifacts-revoke");
         let roots = sample(&dir);
         let file = dir.join("work/main.rs");
-        listed_artifacts(&roots, 1, 50);
+        // Also a file the page itself leaves out.
+        listed_artifacts(&roots, 1, "theme.css", 1);
         assert!(allowed().lock().unwrap().artifacts.contains(&file));
-        listed_artifacts(&Roots::default(), 1, 50);
+        listed_artifacts(&Roots::default(), 1, "", 50);
         assert!(file.is_file());
         assert_eq!(
             open_listed(file.to_str().unwrap(), false),
@@ -1126,7 +1269,7 @@ mod tests {
     fn artifacts_list_files_agents_wrote() {
         let dir = tmp("artifacts");
         let roots = sample(&dir);
-        let list = artifacts_from(&roots, 3650, 50);
+        let list = files(&roots, 90);
         let by: HashMap<&str, &Artifact> = list.iter().map(|a| (a.name.as_str(), a)).collect();
         assert_eq!(by["main.rs"].action, "created");
         assert!(by["main.rs"].exists);
@@ -1143,6 +1286,124 @@ mod tests {
         assert!(!theme.path.contains('/'), "{}", theme.path);
         // 03:05Z is later than 10:01+09:00 on the same date.
         assert_eq!(list[0].name, "theme.css");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn files(roots: &Roots, days: u64) -> Vec<Artifact> {
+        artifact_page(written_files(roots, days, RECORDS_READ).0, "", 50).0
+    }
+
+    #[test]
+    fn a_cut_list_says_so_and_a_search_covers_what_it_leaves_out() {
+        let dir = tmp("artifacts-cut");
+        let roots = sample(&dir);
+        let page = |query: &str| {
+            let (latest, partial) = written_files(&roots, 14, RECORDS_READ);
+            assert!(!partial);
+            let (items, total) = artifact_page(latest, query, 1);
+            let names: Vec<_> = items.into_iter().map(|a| a.name).collect();
+            (names, total)
+        };
+        assert_eq!(page(""), (vec!["theme.css".to_owned()], 3));
+        assert_eq!(page(" OLD.rs "), (vec!["old.rs".to_owned()], 1));
+        // By session title too.
+        assert_eq!(page("로그인").1, 2);
+        assert_eq!(page("nothing"), (vec![], 0));
+        // Records past the cap are not read, and that is reported.
+        let (latest, partial) = written_files(&roots, 14, 1);
+        assert!(partial && latest.len() < 3);
+        for name in ["agent-a.jsonl", "agent-b.jsonl"] {
+            let path = dir.join("claude/-work/aaaa-1111/subagents").join(name);
+            write(&path, &claude_write("/w/x.rs", "2026-01-03T00:00:00Z"));
+        }
+        assert!(!written_files(&roots, 14, 2).1);
+        write(
+            &dir.join("claude/-work/aaaa-1111/subagents/agent-c.jsonl"),
+            &claude_write("/w/y.rs", "2026-01-03T00:00:00Z"),
+        );
+        assert!(written_files(&roots, 14, 2).1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// One confirmed Claude `Write` of `file` at `at`.
+    fn claude_write(file: &str, at: &str) -> [Value; 2] {
+        [
+            serde_json::json!({"type":"assistant","timestamp":at,"message":{"content":[
+                {"type":"tool_use","id":"w","name":"Write","input":{"file_path":file,"content":"x"}}]}}),
+            serde_json::json!({"type":"user","timestamp":at,"message":{"content":[
+                {"type":"tool_result","tool_use_id":"w","content":"ok"}]}}),
+        ]
+    }
+
+    #[test]
+    fn files_of_subagents_are_listed_under_their_parent_session() {
+        use serde_json::json;
+        let dir = tmp("artifacts-subagents");
+        let (claude, codex) = (dir.join("claude"), dir.join("codex"));
+        let session = claude.join("-work/main-1.jsonl");
+        let mut rows = vec![
+            json!({"type":"user","sessionId":"main-1","cwd":"/work","message":{"role":"user","content":"Build the parser"}}),
+        ];
+        rows.extend(claude_write("/work/both.rs", "2026-01-01T00:00:00Z"));
+        write(&session, &rows);
+        // The session itself was last written before the period; its subagent was not.
+        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        let file = fs::OpenOptions::new().write(true).open(&session).unwrap();
+        file.set_modified(old).unwrap();
+        let mut child = claude_write("/work/both.rs", "2026-01-02T00:00:00Z").to_vec();
+        child.extend(claude_write("/work/child.rs", "2026-01-01T12:00:00Z"));
+        write(
+            &claude.join("-work/main-1/subagents/agent-a1.jsonl"),
+            &child,
+        );
+        let rollout = |id: &str| codex.join(format!("rollout-2026-01-02T00-00-00-{id}.jsonl"));
+        let (parent, sub) = (
+            "0198f000-0000-7000-8000-000000000001",
+            "0198f000-0000-7000-8000-000000000002",
+        );
+        write(
+            &rollout(parent),
+            &[
+                json!({"type":"session_meta","payload":{"id":parent,"cwd":"/work"}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"Style the page"}}),
+            ],
+        );
+        write(
+            &rollout(sub),
+            &[
+                json!({"type":"session_meta","payload":{"id":sub,"cwd":"/work/sub","thread_source":"subagent","parent_thread_id":parent}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"Do the colors"}}),
+                json!({"type":"response_item","timestamp":"2026-01-02T00:05:00Z","payload":{"type":"custom_tool_call","call_id":"p","name":"apply_patch",
+                    "input":"*** Begin Patch\n*** Add File: theme.css\n+x\n*** End Patch"}}),
+                json!({"type":"event_msg","timestamp":"2026-01-02T00:05:01Z","payload":{"type":"patch_apply_end","call_id":"p","success":true}}),
+            ],
+        );
+        let roots = Roots {
+            claude_projects: Some(claude),
+            codex_sessions: Some(codex),
+            ..Roots::default()
+        };
+        let list = files(&roots, 14);
+        let rows: Vec<_> = list
+            .iter()
+            .map(|a| {
+                (
+                    a.name.as_str(),
+                    a.session_id.as_str(),
+                    a.session_title.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("theme.css", parent, "Style the page"),
+                ("both.rs", "main-1", "Build the parser"),
+                ("child.rs", "main-1", "Build the parser"),
+            ]
+        );
+        assert!(Path::new(&list[0].path).ends_with("work/sub/theme.css"));
+        assert_eq!(list[1].at, "2026-01-02T00:00:00Z");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1177,7 +1438,7 @@ mod tests {
             antigravity: vec![root],
             ..Roots::default()
         };
-        let list = artifacts_from(&roots, 3650, 50);
+        let list = files(&roots, 90);
         let names: Vec<_> = list.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["made.rs"], "{names:?}");
         assert_eq!(list[0].provider, "antigravity");
@@ -1274,6 +1535,32 @@ mod tests {
         assert_eq!(ours.description, "Hand work over \"quoted\"");
         assert!(list.iter().find(|e| e.name == "diff").unwrap().enabled);
         fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn a_description_written_as_a_yaml_block_is_read() {
+        let read = |head: &str, body: &str| {
+            let text = format!("---\ndescription: {head}\n{body}name: later\n---\nBody\n");
+            let (name, desc) = skill_meta(&text);
+            assert_eq!(name.as_deref(), Some("later"), "{text}");
+            desc.unwrap()
+        };
+        let body = "  Review: the diff.\n\n  --- and\n    more\n";
+        for head in [">", ">-", ">+", ">2-", "> # note"] {
+            assert_eq!(read(head, body), "Review: the diff. --- and more", "{head}");
+        }
+        for head in ["|", "|-", "|+", "|-2"] {
+            assert_eq!(
+                read(head, body),
+                "Review: the diff.\n--- and\nmore",
+                "{head}"
+            );
+        }
+        assert_eq!(read(">-", ""), "");
+        assert_eq!(read("|x| of a", ""), "|x| of a");
+        assert_eq!(read("Plain", ""), "Plain");
+        let windows = "---\r\ndescription: >-\r\n  One\r\n  two\r\n---\r\n";
+        assert_eq!(skill_meta(windows).1.as_deref(), Some("One two"));
     }
 
     #[test]

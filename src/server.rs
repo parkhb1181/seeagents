@@ -482,7 +482,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     });
     crate::schedules::init(&data_dir);
     crate::attachments::init(&data_dir);
-    crate::search_index::init(&data_dir);
+    crate::search_index::init(&data_dir, opts.background_tasks);
     crate::worktree_setup::init(&data_dir);
     owned::open();
     // Before anything can spawn an owned process: what the last run left behind.
@@ -668,8 +668,16 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     let checkpoints = state.checkpoints.clone();
     let checkpoint_lease = lease.clone();
     background.push(tokio::spawn(async move {
+        // Aborting this task on server shutdown (including desktop quit) drops
+        // the sleep hold before the task gives up its data directory lease.
+        let mut keep_awake = crate::keep_awake::monitor();
+        let mut last_check = Instant::now();
         loop {
             tokio::time::sleep(Duration::from_millis(400)).await;
+            if last_check.elapsed() >= Duration::from_secs(2) {
+                keep_awake();
+                last_check = Instant::now();
+            }
             if checkpoints.has_sessions() {
                 let checkpoints = checkpoints.clone();
                 let lease = checkpoint_lease.clone();
@@ -720,7 +728,8 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
     crate::notices::ensure_watcher();
 
     // Account profiles live in this data dir; limited sessions may go on elsewhere.
-    tasks.push(crate::handoff::spawn_watcher(Arc::clone(&state.store)));
+    let store = Arc::clone(&state.store);
+    tasks.push(crate::handoff::spawn_watcher(store, keep_choice(state)));
 
     // Owned sessions idle past `sessions.ownedIdleMinutes` are let go, once a minute.
     tasks.push(tokio::spawn(async {
@@ -734,10 +743,11 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
     tasks.push(crate::search_index::spawn(lease));
 
     // Scheduled sessions: start whatever is due, every 30 seconds.
-    tasks.push(tokio::spawn(async {
+    let keep = keep_choice(state);
+    tasks.push(tokio::spawn(async move {
         loop {
             tokio::time::sleep(crate::schedules::TICK).await;
-            crate::schedules::tick().await;
+            crate::schedules::tick(&keep).await;
         }
     }));
 
@@ -798,8 +808,8 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                 }
             }
             if may_search(&st).await {
-                let discovered = discover_enabled(&st, true, true).await;
-                let (added, updated, _) = merge_discovered(&st, discovered, false).await;
+                let (discovered, _) = discover_enabled(&st, true, true).await;
+                let (added, updated, ..) = merge_discovered(&st, discovered, false).await;
                 tracing::info!(added, updated, "startup login discovery");
             }
             refresh_all_accounts(&st).await;
@@ -817,7 +827,7 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                 if !may_search(&st).await {
                     continue;
                 }
-                let discovered = discover_enabled(&st, false, true).await;
+                let (discovered, _) = discover_enabled(&st, false, true).await;
                 let known = st.store.snapshot().await;
                 let new: Vec<AccountRecord> = discovered
                     .into_iter()
@@ -893,10 +903,11 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                 }
                 let persisted = st.store.snapshot().await;
                 let news_snap = st.news.read().await.clone();
-                let dash = advisor::build_dashboard(&persisted, news_snap, "en");
-                let mut notify = persisted.notifications.clone();
-                notify.banked_expiry_24h &= current.notifications.banked_expiry;
-                st.notifier.evaluate(&dash, &notify).await;
+                let lang = crate::desktop::language();
+                let dash = advisor::build_dashboard(&persisted, news_snap, lang.code());
+                let notify =
+                    crate::notifier::switched_on(persisted.notifications.clone(), &current);
+                st.notifier.evaluate(&dash, &notify, lang).await;
             }
         }));
     }
@@ -953,6 +964,8 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/notices", get(get_notices))
         .route("/usage", get(get_usage))
         .route("/ports", get(get_ports))
+        .route("/previews", get(get_previews).post(post_preview))
+        .route("/previews/{port}", delete(delete_preview))
         .route("/owned", get(get_owned))
         // Images up to 10 MB arrive base64-encoded: above axum's 2 MB default.
         .route(
@@ -984,12 +997,15 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             "/sessions/{provider}/{id}/permission-mode",
             get(get_session_permission).post(post_session_permission),
         )
+        .route("/sessions/{provider}/{id}/login", get(get_session_login))
         .route("/commands", get(get_commands))
         .route(
             "/sessions/{provider}/{id}/subagents/{agent_id}",
             get(get_subagent_events),
         )
         .route("/sessions/{provider}/{id}/events", get(get_session_events))
+        .route("/sessions/{provider}/{id}/export", get(get_session_export))
+        .route("/sessions/{provider}/{id}/image", get(get_session_image))
         .route(
             "/sessions/{provider}/{id}/open-folder",
             post(post_open_session_folder),
@@ -1024,7 +1040,11 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             get(get_push_target).post(post_git_push),
         )
         .route("/sessions/{provider}/{id}/git/pr", post(post_git_pr))
-        .route("/sessions/{provider}/{id}/git/files", post(post_git_files))
+        .route(
+            "/sessions/{provider}/{id}/git/files",
+            // It may carry the part of a diff (up to 1 MB, before JSON escapes it).
+            post(post_git_files).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         .route("/sessions/{provider}/{id}/git/hunk", post(post_git_hunk))
         .route(
             "/sessions/{provider}/{id}/git/pr-comments",
@@ -1076,6 +1096,10 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route(
             "/worktrees/remove",
             post(crate::worktree_manage::post_remove),
+        )
+        .route(
+            "/worktrees/pending/{id}",
+            get(crate::worktree_manage::get_pending),
         )
         .route("/worktrees/prune", post(crate::worktree_manage::post_prune))
         .route("/worktrees/setup", post(crate::worktree_manage::post_setup))
@@ -1635,20 +1659,26 @@ pub(crate) async fn save_account_refresh(
     before: &AccountRecord,
     refreshed: AccountRecord,
 ) -> std::result::Result<bool, String> {
-    Ok(store
+    let saved = store
         .update_account(&before.id, |current| {
             if let Some(merged) = merge_refresh(before, current, &refreshed) {
                 *current = merged;
             }
         })
-        .await?
-        .is_some())
+        .await;
+    match saved {
+        Ok(account) => Ok(account.is_some()),
+        Err(error) => {
+            // The refresh may have spent the old token: keep the new one for the next save.
+            store.assume_credentials(before, refreshed).await;
+            Err(error)
+        }
+    }
 }
 
-/// Three-way merge of a refresh: every field the refresh changed is taken unless the
-/// stored record changed that same field meanwhile (a label or billing edit keeps the
-/// rotated tokens and new quotas). Nothing is taken when the account was reconnected
-/// meanwhile (other credentials).
+/// Quota nobody else saved meanwhile is replaced whatever the clock says (it can be set
+/// back); otherwise the times decide. Other fields keep concurrent edits. A reconnect
+/// invalidates the request.
 fn merge_refresh(
     before: &AccountRecord,
     current: &AccountRecord,
@@ -1662,15 +1692,43 @@ fn merge_refresh(
     let Ok(serde_json::Value::Object(theirs)) = serde_json::to_value(refreshed) else {
         return None;
     };
-    if base.get("credentials") != mine.get("credentials") {
+    if base.get("credentials") != mine.get("credentials")
+        && theirs.get("credentials") != mine.get("credentials")
+    {
         return None;
     }
+    const QUOTA: [&str; 4] = [
+        "windows",
+        "last_synced_at",
+        "last_error",
+        "failed_sync_started_at",
+    ];
+    let asked = refreshed.last_synced_at != before.last_synced_at
+        || refreshed.failed_sync_started_at != before.failed_sync_started_at;
+    let untouched = QUOTA.iter().all(|key| base.get(*key) == mine.get(*key));
     for (key, value) in theirs {
-        if base.get(&key) == mine.get(&key) {
+        let take = if QUOTA.contains(&key.as_str()) {
+            asked && untouched
+        } else {
+            base.get(&key) == mine.get(&key)
+        };
+        if take {
             mine.insert(key, value);
         }
     }
-    serde_json::from_value(serde_json::Value::Object(mine)).ok()
+    let mut merged: AccountRecord = serde_json::from_value(serde_json::Value::Object(mine)).ok()?;
+    if asked && !untouched {
+        merged.needs_reconnect = current.needs_reconnect;
+        merged.merge_quota(refreshed);
+        // An older version saves a failure without its time. One that appeared meanwhile stays.
+        if merged.last_error.is_none()
+            && current.failed_sync_started_at.is_none()
+            && current.last_error != before.last_error
+        {
+            merged.last_error.clone_from(&current.last_error);
+        }
+    }
+    Some(merged)
 }
 
 // Phone access (src/remote.rs). These routes live on the loopback API, behind the
@@ -1790,6 +1848,41 @@ async fn delete_remote_device(
         ),
         Err(e) => e.into_response(),
     }
+}
+
+/// Dev servers opened to paired phones (src/previews.rs), and whether one could be.
+async fn get_previews(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(crate::previews::overview(&state.remote).await)
+}
+
+#[derive(Deserialize)]
+struct PreviewReq {
+    port: u16,
+    #[serde(default = "one_hour")]
+    hours: u64,
+}
+
+fn one_hour() -> u64 {
+    1
+}
+
+async fn post_preview(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PreviewReq>,
+) -> axum::response::Response {
+    match crate::previews::allow(&state.remote, req.port, req.hours).await {
+        Ok(()) => Json(crate::previews::overview(&state.remote).await).into_response(),
+        Err(e) => error_json(e.status(), e.code(), e.message()),
+    }
+}
+
+async fn delete_preview(
+    State(state): State<Arc<AppState>>,
+    Path(port): Path<u16>,
+) -> impl IntoResponse {
+    // Ended already (its time ran out) is as good.
+    state.remote.previews.end(port);
+    Json(crate::previews::overview(&state.remote).await)
 }
 
 /// `POST /api/auth/ticket` (token required): a single-use ticket for a browser URL.
@@ -1927,14 +2020,17 @@ struct DiscoverReq {
 /// Add newly found local logins and refresh the credentials of known ones, keeping
 /// what the user set by hand (label, billing, notes, banked resets).
 /// `asked`: the user started this search; otherwise accounts they removed stay out.
+/// Counts the logins added, updated, not saved, and left out because the list has the
+/// account in another way (or, unasked, because it was removed).
 async fn merge_discovered(
     state: &AppState,
     discovered: Vec<AccountRecord>,
     asked: bool,
-) -> (usize, usize, usize) {
+) -> (usize, usize, usize, usize) {
     let mut added = 0usize;
     let mut updated = 0usize;
     let mut unsaved = 0usize;
+    let mut known = 0usize;
     for acc in discovered {
         let merged = if asked {
             state.store.merge_discovered_account(acc).await
@@ -1944,14 +2040,62 @@ async fn merge_discovered(
         match merged {
             Ok(Some(true)) => added += 1,
             Ok(Some(false)) => updated += 1,
-            Ok(None) => {}
+            Ok(None) => known += 1,
             Err(error) => {
                 tracing::warn!(%error, "discovered account could not be saved");
                 unsaved += 1;
             }
         }
     }
-    (added, updated, unsaved)
+    (added, updated, unsaved, known)
+}
+
+/// The logins found but not read, counted by provider and reason. Nothing else about them
+/// leaves the server.
+fn skipped_logins(skipped: &[(ProviderKind, providers::SkipReason)]) -> Vec<serde_json::Value> {
+    let mut counts: Vec<(_, usize)> = Vec::new();
+    for login in skipped {
+        match counts.iter_mut().find(|(l, _)| *l == login) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((login, 1)),
+        }
+    }
+    counts
+        .into_iter()
+        .map(|((provider, reason), count)| {
+            serde_json::json!({ "provider": provider, "reason": reason, "count": count })
+        })
+        .collect()
+}
+
+/// Emails of the Claude accounts whose sign-in folder a search says nothing about: those
+/// removed from the list, whose folder stays, and those whose card asks for a new sign-in.
+fn settled_claude_logins(
+    accounts: &[AccountRecord],
+    removed: &[crate::models::RemovedLogin],
+) -> Vec<String> {
+    let claude = || {
+        accounts
+            .iter()
+            .filter(|a| a.provider == ProviderKind::Claude)
+    };
+    let listed = |email: &str| {
+        claude().any(|a| {
+            a.email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(email))
+        })
+    };
+    let gone = removed
+        .iter()
+        .filter(|r| r.provider == ProviderKind::Claude)
+        .filter_map(|r| r.email.clone())
+        .filter(|email| !listed(email));
+    claude()
+        .filter(|a| a.needs_reconnect)
+        .filter_map(|a| a.email.clone())
+        .chain(gone)
+        .collect()
 }
 
 /// Logins are only searched for in the background once the user connected an account or
@@ -1968,20 +2112,30 @@ async fn discover_enabled(
     state: &AppState,
     keychain: bool,
     skip_known: bool,
-) -> Vec<AccountRecord> {
+) -> (
+    Vec<AccountRecord>,
+    Vec<(ProviderKind, providers::SkipReason)>,
+) {
     let current = settings::current();
     let include_keychain = keychain && current.credential_vault;
     // A search the user asks for brings back accounts removed earlier; one on its own does not.
+    let saved = state.store.snapshot().await;
+    let settled = settled_claude_logins(&saved.accounts, &saved.removed_logins);
     let (known, removed) = if skip_known {
-        let saved = state.store.snapshot().await;
         (saved.accounts, saved.removed_logins)
     } else {
         Default::default()
     };
-    let mut found =
-        providers::discover_local_accounts(&state.http, include_keychain, &known, &removed).await;
+    let (mut found, skipped) = providers::discover_local_accounts(
+        &state.http,
+        include_keychain,
+        &known,
+        &removed,
+        &settled,
+    )
+    .await;
     found.retain(|acc| !removed.iter().any(|r| r.matches(acc)));
-    found
+    (found, skipped)
 }
 
 async fn post_discover(
@@ -1998,8 +2152,8 @@ async fn post_discover(
     // `credentialVault` off = never touch the OS credential store; `providers.*` off = skip.
     // The user asked for this search: agy may be asked again after a sign-in.
     providers::antigravity::allow_agy_retry();
-    let discovered = discover_enabled(&state, include_keychain, false).await;
-    let (added, updated, unsaved) = merge_discovered(&state, discovered, true).await;
+    let (discovered, skipped) = discover_enabled(&state, include_keychain, false).await;
+    let (added, updated, unsaved, known) = merge_discovered(&state, discovered, true).await;
 
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
@@ -2007,6 +2161,8 @@ async fn post_discover(
         "added": added,
         "updated": updated,
         "unsaved": unsaved,
+        "known": known,
+        "skipped": skipped_logins(&skipped),
         "dashboard": advisor::build_dashboard(&persisted, news_snap, lang),
     }))
 }
@@ -2081,6 +2237,8 @@ async fn post_manual_account(
         profile_stats: None,
         last_synced_at: Some(Utc::now()),
         last_error: None,
+        failed_sync_started_at: None,
+        needs_reconnect: false,
         enabled: true,
         credentials: None,
     };
@@ -2170,7 +2328,6 @@ async fn patch_account(
                         extra_note: None,
                     });
                 }
-                acc.last_synced_at = Some(Utc::now());
             }
             if req.weekly_remaining.is_some() || req.weekly_resets_at.is_some() {
                 let remaining = req.weekly_remaining.map(|r| r.clamp(0.0, 100.0));
@@ -2195,6 +2352,8 @@ async fn patch_account(
                         extra_note: None,
                     });
                 }
+            }
+            if req.session_remaining.is_some() || req.weekly_remaining.is_some() {
                 acc.last_synced_at = Some(Utc::now());
             }
         })
@@ -2404,7 +2563,7 @@ async fn patch_notifications(
 }
 
 async fn post_test_notification(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.notifier.send_test().await {
+    match state.notifier.send_test(crate::desktop::language()).await {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2469,7 +2628,7 @@ async fn post_claude_login() -> impl IntoResponse {
         }
     };
     let command = crate::profiles::command(&dir, "auth login");
-    let cli_found = crate::platform::find_cli_binary("claude").is_some();
+    let cli_found = sessions::find_cli_binary("claude").is_some();
     let opened = cli_found && crate::platform::open_terminal(&command);
     Json(serde_json::json!({
         "id": id,
@@ -2489,12 +2648,15 @@ async fn get_claude_login(
     let Some(dir) = crate::profiles::login_dir(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(email) = crate::profiles::login_email(&dir) else {
-        return Json(serde_json::json!({ "status": "waiting" })).into_response();
+    let email = match crate::profiles::login_email(&dir) {
+        Ok(Some(email)) => email,
+        Ok(None) => return Json(serde_json::json!({ "status": "waiting" })).into_response(),
+        Err(code) => return error_json(StatusCode::FORBIDDEN, code, "credentialVault is off"),
     };
     let keychain = settings::current().credential_vault;
     let mut found = Vec::new();
-    for mut acc in providers::claude::discover_local_all(keychain, &[]).await {
+    let (logins, _) = providers::claude::discover_local_all(keychain, &[], &[]).await;
+    for mut acc in logins {
         providers::sync_account(&state.http, &mut acc).await;
         found.push(acc);
     }
@@ -2506,7 +2668,7 @@ async fn get_claude_login(
             .is_some_and(|e| e.eq_ignore_ascii_case(&email));
         // An account of that name saved earlier proves nothing about this login.
         let merged = if signed_in {
-            state.store.merge_discovered_account(acc.clone()).await
+            state.store.merge_signed_in_account(acc.clone()).await
         } else {
             state.store.merge_found_account(acc.clone()).await
         };
@@ -2721,6 +2883,26 @@ async fn get_session_permission(
     }
 }
 
+/// Which login a session runs on (`profiles::SessionLogin`).
+async fn get_session_login(
+    State(state): State<Arc<AppState>>,
+    Path((provider, id)): Path<(String, String)>,
+) -> axum::response::Response {
+    let Some(provider) = parse_provider(&provider) else {
+        return error_json(StatusCode::BAD_REQUEST, "bad_provider", "Unknown provider");
+    };
+    use crate::provider_login::{Run, saved_login_of};
+    let accounts = state.store.snapshot().await.accounts;
+    let login = tokio::task::spawn_blocking(move || {
+        let saved = saved_login_of(Run::Session, provider);
+        crate::profiles::login_of(provider, &id, saved.as_deref(), &accounts)
+    });
+    match login.await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(login) => Json(login).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
 /// Pick a session's permission mode: the running process switches at once when the
 /// CLI can, else the next message runs with it.
 async fn post_session_permission(
@@ -2748,6 +2930,7 @@ async fn get_models() -> impl IntoResponse {
 #[derive(Deserialize, Default)]
 struct SearchQuery {
     q: Option<String>,
+    refresh: Option<bool>,
     limit: Option<usize>,
 }
 
@@ -2755,11 +2938,13 @@ struct SearchQuery {
 async fn get_search(Query(q): Query<SearchQuery>) -> impl IntoResponse {
     let query = q.q.unwrap_or_default();
     let limit = q.limit.unwrap_or(40);
-    let page = tokio::task::spawn_blocking(move || crate::library::search(&query, limit))
+    let refresh = q.refresh.unwrap_or(true);
+    let page = tokio::task::spawn_blocking(move || crate::library::search(&query, limit, refresh))
         .await
         .unwrap_or(crate::library::SearchPage {
             hits: Vec::new(),
             partial: true,
+            more: false,
             indexing: false,
         });
     Json(page)
@@ -2769,16 +2954,24 @@ async fn get_search(Query(q): Query<SearchQuery>) -> impl IntoResponse {
 struct ArtifactsQuery {
     days: Option<u64>,
     limit: Option<usize>,
+    q: Option<String>,
+    page: Option<bool>,
 }
 
-/// Files agents wrote recently.
-async fn get_artifacts(Query(q): Query<ArtifactsQuery>) -> impl IntoResponse {
+/// Files agents wrote recently: a plain array, or with `page=true` an object that also
+/// says whether the list is cut.
+async fn get_artifacts(Query(q): Query<ArtifactsQuery>) -> axum::response::Response {
     let days = q.days.unwrap_or(14);
     let limit = q.limit.unwrap_or(300);
-    let list = tokio::task::spawn_blocking(move || crate::library::artifacts(days, limit))
+    let query = q.q.unwrap_or_default();
+    let page = tokio::task::spawn_blocking(move || crate::library::artifacts(days, &query, limit))
         .await
         .unwrap_or_default();
-    Json(list)
+    if q.page == Some(true) {
+        Json(page).into_response()
+    } else {
+        Json(page.items).into_response()
+    }
 }
 
 /// Skills and plugins installed for each agent.
@@ -2822,15 +3015,40 @@ async fn get_attachment_preview(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> axum::response::Response {
-    static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let dir = state.data_dir.join("attachments");
+    image_response(move || crate::attachments::preview(&dir, &name)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageQuery {
+    path: PathBuf,
+}
+
+async fn get_session_image(
+    session: std::result::Result<Path<(String, String)>, axum::extract::rejection::PathRejection>,
+    query: std::result::Result<Query<ImageQuery>, axum::extract::rejection::QueryRejection>,
+) -> axum::response::Response {
+    let (Ok(Path((provider, id))), Ok(Query(query))) = (session, query) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(cwd) = remote::board_cwd(&provider.to_ascii_lowercase(), &id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    image_response(move || crate::attachments::session_preview(cwd.as_ref(), &query.path)).await
+}
+
+async fn image_response(
+    decode: impl FnOnce() -> Option<String> + Send + 'static,
+) -> axum::response::Response {
+    static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let permit = DECODERS
         .acquire()
         .await
         .expect("preview semaphore stays open");
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        crate::attachments::preview(&dir, &name)
+        decode()
     })
     .await
     {
@@ -2839,8 +3057,7 @@ async fn get_attachment_preview(
             Json(serde_json::json!({ "data": data })),
         )
             .into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -3005,6 +3222,9 @@ async fn get_lost_schedules() -> impl IntoResponse {
 async fn post_schedule(
     Json(input): Json<crate::schedules::ScheduleInput>,
 ) -> axum::response::Response {
+    if let Err(e) = crate::schedules::check_continued(&input).await {
+        return bad_request(e);
+    }
     schedule_result(
         tokio::task::spawn_blocking(move || crate::schedules::create(input))
             .await
@@ -3016,6 +3236,11 @@ async fn put_schedule(
     Path(id): Path<String>,
     Json(input): Json<crate::schedules::ScheduleInput>,
 ) -> axum::response::Response {
+    if input.enabled
+        && let Err(e) = crate::schedules::check_continued(&input).await
+    {
+        return bad_request(e);
+    }
     schedule_result(
         tokio::task::spawn_blocking(move || crate::schedules::update(&id, input))
             .await
@@ -3042,6 +3267,11 @@ async fn post_schedule_enabled(
     Path(id): Path<String>,
     Json(req): Json<EnabledReq>,
 ) -> axum::response::Response {
+    if req.enabled
+        && let Err(e) = crate::schedules::check_continued_saved(&id).await
+    {
+        return bad_request(e);
+    }
     schedule_result(
         tokio::task::spawn_blocking(move || crate::schedules::set_enabled(&id, req.enabled))
             .await
@@ -3049,9 +3279,31 @@ async fn post_schedule_enabled(
     )
 }
 
-async fn post_schedule_run(Path(id): Path<String>) -> axum::response::Response {
+/// Where the sessions started by a schedule or a handoff leave their model, effort and
+/// speed.
+fn keep_choice(state: &Arc<AppState>) -> crate::schedules::Keep {
+    let state = Arc::clone(state);
+    Arc::new(move |patch| {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let remote = Arc::clone(&state.remote);
+            let saved = state.store.update_settings_then(&patch, move |old, new| {
+                settings_saved(&remote, old, new);
+            });
+            if let Err(error) = saved.await {
+                tracing::warn!(?error, "could not save the model of a started session");
+            }
+        });
+    })
+}
+
+async fn post_schedule_run(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
     // On its own: a client that goes away must not leave it marked as starting.
-    let run = tokio::spawn(async move { crate::schedules::run_now(&id).await });
+    let keep = keep_choice(&state);
+    let run = tokio::spawn(async move { crate::schedules::run_now(&id, &keep).await });
     schedule_result(run.await.unwrap_or_else(|e| Err(e.to_string())))
 }
 
@@ -3220,21 +3472,41 @@ async fn recovery_ack(
     }
 }
 
+/// The refusal of a message whose attachments were removed since (`attachments::init`),
+/// before an agent gets their paths.
+async fn attachments_missing(state: &AppState, prompt: &str) -> Option<serde_json::Value> {
+    let (dir, prompt) = (state.data_dir.join("attachments"), prompt.to_owned());
+    let files = tokio::task::spawn_blocking(move || crate::attachments::missing(&dir, &prompt))
+        .await
+        .unwrap_or_default();
+    (!files.is_empty())
+        .then(|| serde_json::json!({ "error": "attachment_missing", "files": files }))
+}
+
 async fn send_tracked_prompt(
     state: &AppState,
     req: sessions::SendSessionPromptReq,
-) -> std::result::Result<sessions::SendSessionPromptResp, String> {
+) -> std::result::Result<sessions::SendSessionPromptResp, sessions::StartFailed> {
     let provider = req.provider;
     let session = req.session_id.clone();
     if owned::owns(provider, &session) {
         state.checkpoints.track(provider, &session);
     }
-    let response = sessions::send_prompt_to_session(req).await?;
+    let response = sessions::try_send_prompt(req).await?;
     let target = response.session_id.as_deref().unwrap_or(&session);
     if response.auto_sent && owned::owns(provider, target) {
         state.checkpoints.track(provider, target);
     }
     Ok(response)
+}
+
+/// `sent: false`: refused before the agent got it, so it may be sent again.
+fn send_failure(e: sessions::StartFailed) -> serde_json::Value {
+    let mut body = serde_json::json!({ "error": e.message });
+    if !e.uncertain {
+        body["sent"] = false.into();
+    }
+    body
 }
 
 async fn post_send_session_prompt(
@@ -3246,9 +3518,12 @@ async fn post_send_session_prompt(
     let error = |code, msg: &str| json(code, serde_json::json!({"error":msg}));
     let prompt = req.prompt;
     let Some(receipt) = req.receipt else {
+        if let Some(body) = attachments_missing(&state, &prompt.prompt).await {
+            return json(StatusCode::BAD_REQUEST, body);
+        }
         return match send_tracked_prompt(&state, prompt).await {
             Ok(resp) => Json(resp).into_response(),
-            Err(e) => error(StatusCode::BAD_REQUEST, &e),
+            Err(e) => json(StatusCode::BAD_REQUEST, send_failure(e)),
         };
     };
     if !sessions::is_session_id(&prompt.session_id) || prompt.prompt.trim().is_empty() {
@@ -3284,12 +3559,35 @@ async fn post_send_session_prompt(
                 body,
             );
         }
-        Err(_) => return error(StatusCode::CONFLICT, "could not reserve message receipt"),
+        Err(e) => {
+            let mut body = serde_json::json!({ "error": "could not reserve message receipt" });
+            // The id of another request says nothing about what became of that one.
+            if e != crate::chat_recovery::OTHER_REQUEST {
+                body["sent"] = false.into();
+            }
+            return json(StatusCode::CONFLICT, body);
+        }
         Ok(Claim::New) => {}
     }
     // A disconnected WebView must not cancel recording the provider's receipt.
     let task = tokio::spawn(async move {
-        let (code, body, target) = match send_tracked_prompt(&state, prompt).await {
+        // Only now: the files of a message that did go out may be gone since.
+        let sent = match attachments_missing(&state, &prompt.prompt).await {
+            Some(body) => Err((body, false)),
+            None => send_tracked_prompt(&state, prompt).await.map_err(|e| {
+                let uncertain = e.uncertain;
+                (send_failure(e), uncertain)
+            }),
+        };
+        let (code, body, target) = match sent {
+            // Certainly not handed over: nothing to confirm, and the id may be used again.
+            Err((body, false)) => {
+                let released = tokio::task::spawn_blocking(move || journal.release(id)).await;
+                if !matches!(released, Ok(Ok(()))) {
+                    tracing::warn!("could not release the receipt of a refused message");
+                }
+                return Some((StatusCode::BAD_REQUEST, body));
+            }
             Ok(r) => {
                 let target = r
                     .session_id
@@ -3298,11 +3596,7 @@ async fn post_send_session_prompt(
                     .unwrap_or(session);
                 (StatusCode::OK, serde_json::json!(r), target)
             }
-            Err(e) => (
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({"error":e}),
-                session,
-            ),
+            Err((body, _)) => (StatusCode::BAD_REQUEST, body, session),
         };
         let saved = tokio::task::spawn_blocking(move || {
             journal
@@ -3342,8 +3636,39 @@ struct TrashSessionReq {
 async fn post_trash_session(
     State(state): State<Arc<AppState>>,
     Json(req): Json<TrashSessionReq>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    // To the end, also when the page that asked is gone by then.
+    tokio::spawn(
+        async move { trash_session(&state.data_dir, state.checkpoints.clone(), req).await },
+    )
+    .await
+    .unwrap_or_else(|e| {
+        error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "trash_failed",
+            e.to_string(),
+        )
+    })
+}
+
+/// One request at a time moves a session: another one finds it whole or gone.
+fn trash_lock(provider: &str, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    type Locks = HashMap<String, Arc<tokio::sync::Mutex<()>>>;
+    static LOCKS: std::sync::LazyLock<std::sync::Mutex<Locks>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    locks.entry(format!("{provider}:{id}")).or_default().clone()
+}
+
+async fn trash_session(
+    data_dir: &std::path::Path,
+    checkpoints: Arc<crate::chat_recovery::ReplyCheckpoints>,
+    req: TrashSessionReq,
+) -> axum::response::Response {
     let (provider, id) = (req.provider.clone(), req.id.clone());
+    let lock = trash_lock(&provider, &id);
+    let _held = lock.lock().await;
     let prepared = match tokio::task::spawn_blocking(move || {
         board::prepare_session_trash(&req.provider, &req.id)
     })
@@ -3360,9 +3685,9 @@ async fn post_trash_session(
         }
     };
     let kind = parse_provider(&provider);
-    let repo = match kind {
+    let cleanup = match kind {
         Some(p) => crate::checkpoint::cleanup_location(p, &id).await,
-        None => None,
+        None => crate::checkpoint::Cleanup::Nothing,
     };
     // A session SeeAgents runs itself goes with its process (tree): a stop only
     // ends the turn and keeps the process for the next message.
@@ -3380,14 +3705,33 @@ async fn post_trash_session(
         .unwrap_or_else(|e| Err(e.to_string()));
     match result {
         Ok(moved) => {
-            if let (Some(p), Some(repo)) = (kind, repo) {
-                crate::checkpoint::forget(&repo, p, &id).await;
-            }
-            let checkpoints = state.checkpoints.clone();
+            use crate::checkpoint::Cleanup;
+            let checkpoints_left = match (kind, cleanup) {
+                (Some(p), Cleanup::At(repo)) => !crate::checkpoint::forget(&repo, p, &id).await,
+                (_, Cleanup::Lost) => true,
+                _ => false,
+            };
             let key = format!("{provider}:{id}");
-            let _ = tokio::task::spawn_blocking(move || checkpoints.forget(&key)).await;
+            let gone = kind.map(|provider| crate::conversations::Segment {
+                provider,
+                id: id.clone(),
+            });
+            let dir = data_dir.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                // Should this fail, `conversations::list` finds the log gone later.
+                if let Some(Err(e)) = gone.map(|gone| crate::conversations::release(&dir, &gone)) {
+                    tracing::warn!(error = %e, "the earlier part of a conversation is not free yet");
+                }
+                checkpoints.forget(&key)
+            })
+            .await;
             forget_board_session(&provider, &id);
-            Json(serde_json::json!({ "ok": true, "moved": moved.len() })).into_response()
+            Json(serde_json::json!({
+                "ok": true,
+                "moved": moved.len(),
+                "checkpoints_left": checkpoints_left,
+            }))
+            .into_response()
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -3620,10 +3964,12 @@ async fn start_new_session(
             }
         }
     }
-    // Only now: the account of a start that went well may be gone since.
+    // Only now: the account and files of a start that went well may be gone since.
+    let missing = attachments_missing(&state, &req.prompt).await;
     let account = req.account.clone();
     let account = crate::handoff::check_account(&state.store, req.provider, account.as_deref());
     let started = match account.await {
+        _ if missing.is_some() => Err("attachment_missing".into()),
         Ok(_) => sessions::try_start_session(req).await,
         Err(e) => Err(e.into()),
     };
@@ -3644,6 +3990,9 @@ async fn start_new_session(
         if !matches!(noted, Ok(Ok(()))) {
             tracing::warn!("the start of a new session could not be recorded");
         }
+    }
+    if let Some(body) = missing {
+        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
     }
     match started {
         Ok(resp) => Json(resp).into_response(),
@@ -3690,7 +4039,11 @@ async fn post_session_handoff(
     State(state): State<Arc<AppState>>,
     Json(req): Json<crate::handoff::HandoffReq>,
 ) -> axum::response::Response {
-    match crate::handoff::handoff(&state.store, req).await {
+    // On its own: a client that goes away must not leave the session started but not
+    // noted as the continuation.
+    let keep = keep_choice(&state);
+    let run = tokio::spawn(async move { crate::handoff::handoff(&state.store, req, &keep).await });
+    match run.await.unwrap_or_else(|e| Err(e.to_string())) {
         Ok(r) => Json(r).into_response(),
         Err(e) => bad_request(e),
     }
@@ -4155,14 +4508,47 @@ fn cached_board_with(
     cached.map(|(_, body)| body)
 }
 
+fn start_board_rebuild(index: usize) {
+    tokio::spawn(async move {
+        if let Err(e) = rebuild_board(index).await {
+            tracing::warn!(error = %e, "background board rebuild failed");
+        }
+    });
+}
+
 fn cached_board_for(index: usize) -> Option<CachedBoard> {
-    cached_board_with(&BOARD_CACHE, index, || {
-        tokio::spawn(async move {
-            if let Err(e) = rebuild_board(index).await {
-                tracing::warn!(error = %e, "background board rebuild failed");
-            }
-        });
-    })
+    cached_board_with(&BOARD_CACHE, index, || start_board_rebuild(index))
+}
+
+/// The oldest a watched board gets while nothing needs it, and how often it is looked at.
+const BOARD_IDLE: Duration = Duration::from_secs(10);
+const BOARD_LOOK: Duration = Duration::from_secs(2);
+
+fn watched_board_with(
+    cache: &std::sync::Mutex<BoardCache>,
+    needed: impl FnOnce(&Bytes) -> bool,
+    rebuild: impl FnOnce(),
+) -> Option<Bytes> {
+    let young = {
+        let cache = cache.lock().ok()?;
+        cache.last[0]
+            .as_ref()
+            .filter(|(built, _)| !cache.stale[0] && built.elapsed() + BOARD_LOOK <= BOARD_IDLE)
+            .map(|(_, board)| board.body.clone())
+    };
+    if let Some(body) = young
+        && !needed(&body)
+    {
+        return Some(body);
+    }
+    cached_board_with(cache, 0, rebuild).map(|board| board.body)
+}
+
+/// The default board for the loops that only watch it (tray, notices). Like the other
+/// readers they get the cached one; a rebuild starts at every look while `needed` says
+/// so of that board, and otherwise only every [`BOARD_IDLE`].
+pub(crate) fn watched_board(needed: impl FnOnce(&Bytes) -> bool) -> Option<Bytes> {
+    watched_board_with(&BOARD_CACHE, needed, || start_board_rebuild(0))
 }
 
 /// The default board for in-process callers: the cached body, refreshed in the
@@ -4354,6 +4740,8 @@ async fn get_failed_log(
 #[derive(Deserialize)]
 struct CommitReq {
     message: String,
+    branch: Option<String>,
+    commit: Option<String>,
     /// Commit only what is staged (default: everything in the folder).
     #[serde(default)]
     staged_only: bool,
@@ -4385,7 +4773,12 @@ async fn post_git_commit(
     // On its own: a client that goes away must not leave everything staged.
     let commit = tokio::spawn(async move {
         let provider = provider.to_ascii_lowercase();
-        crate::review::commit(&provider, &id, &req.message, req.staged_only).await
+        let from = match (req.branch.as_deref(), req.commit.as_deref()) {
+            (None, None) => None,
+            (Some(branch), Some(commit)) => Some((branch, commit)),
+            _ => return Err("branch_and_commit".into()),
+        };
+        crate::review::commit(&provider, &id, &req.message, req.staged_only, from).await
     });
     let made = commit.await.unwrap_or_else(|e| Err(e.to_string()));
     git_result(made.map(|sha| serde_json::json!({ "commit": sha })))
@@ -4450,6 +4843,13 @@ struct GitFilesReq {
     /// `stage` | `unstage` | `discard`
     action: String,
     paths: Vec<String>,
+    /// These files' part of the diff the user saw, and the `area` it was asked for with:
+    /// refused when it is no longer the same.
+    shown: Option<String>,
+    area: Option<String>,
+    /// `stamp` of files as `/diff` listed them, by path: refused when one was saved since.
+    #[serde(default)]
+    stamps: crate::git_ops::Stamps,
 }
 
 /// Stage, unstage or discard (a copy to the Trash first) whole files.
@@ -4457,9 +4857,16 @@ async fn post_git_files(
     Path((provider, id)): Path<(String, String)>,
     Json(req): Json<GitFilesReq>,
 ) -> axum::response::Response {
-    git_result(
-        crate::git_ops::files(&provider.to_ascii_lowercase(), &id, &req.action, &req.paths).await,
-    )
+    let area = crate::review::Area::parse(req.area.as_deref());
+    let shown = req.shown.as_deref().map(|shown| (area, shown));
+    let provider = provider.to_ascii_lowercase();
+    let GitFilesReq {
+        action,
+        paths,
+        stamps,
+        ..
+    } = &req;
+    git_result(crate::git_ops::files(&provider, &id, action, paths, shown, stamps).await)
 }
 
 #[derive(Deserialize)]
@@ -4525,18 +4932,33 @@ async fn post_open_session_folder(
 async fn post_terminal_ticket(
     Path((provider, id)): Path<(String, String)>,
 ) -> axum::response::Response {
+    let provider = provider.to_ascii_lowercase();
+    // Legacy Codex drawers can name a rollout instead of its recorded thread.
+    let mut native = crate::terminal::native_ticket(&provider, &id);
+    if native.is_none()
+        && provider == "codex"
+        && sessions::is_session_id(&id)
+        && crate::terminal::has_native_codex()
+    {
+        let alias = id.clone();
+        if let Ok(Ok(recorded)) = tokio::task::spawn_blocking(move || {
+            sessions::recorded_session_id(ProviderKind::Codex, &alias)
+        })
+        .await
+        {
+            native = crate::terminal::native_ticket(&provider, &recorded);
+        }
+    }
+    if let Some((ticket, term)) = native {
+        return Json(serde_json::json!({ "ticket": ticket, "term": term })).into_response();
+    }
     // Canonical folder: the board cache and the transcript fallback can spell the
     // same folder differently (casing, `\\?\` prefix, separators), and the shell
     // already running under this id must match it on the next attach.
-    let cwd = crate::remote::board_cwd(&provider.to_ascii_lowercase(), &id).await;
-    match cwd.as_deref().and_then(crate::terminal::checked_dir) {
-        Some(cwd) => {
-            let term = crate::terminal::session_term_id(&provider.to_ascii_lowercase(), &id);
-            Json(serde_json::json!({
-                "ticket": crate::terminal::issue(term.clone(), cwd),
-                "term": term,
-            }))
-            .into_response()
+    let cwd = crate::remote::board_cwd(&provider, &id).await;
+    match cwd.and_then(|cwd| crate::terminal::session_ticket(&provider, &id, &cwd)) {
+        Some((ticket, term)) => {
+            Json(serde_json::json!({ "ticket": ticket, "term": term })).into_response()
         }
         _ => (
             StatusCode::NOT_FOUND,
@@ -4788,18 +5210,27 @@ pub(crate) fn redact_live_text(snap: &mut owned::live::Snapshot) {
     if !snap.message_complete
         && ((snap.running && !snap.done) || snap.end_reason == Some("interrupted"))
     {
-        let end = snap
-            .text
-            .char_indices()
-            .rev()
-            .find(|(_, c)| c.is_whitespace())
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        snap.text.truncate(end);
+        hold_partial_word(&mut snap.text);
     }
     snap.text = board::redact::redact_always(&snap.text);
     if let Some(next) = &mut snap.suggestion {
         *next = board::redact::redact_always(next);
     }
+    for tool in &mut snap.running_tools {
+        tool.name = board::redact::redact_always(&tool.name);
+        if let Some(message) = &mut tool.message {
+            *message = board::redact::redact_always(message);
+        }
+    }
+}
+
+pub(crate) fn hold_partial_word(text: &mut String) {
+    let end = text
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    text.truncate(end);
 }
 
 fn events_etag(etag: &str, redacting: bool) -> String {
@@ -4808,6 +5239,45 @@ fn events_etag(etag: &str, redacting: bool) -> String {
         etag.trim_end_matches('"'),
         if redacting { "r" } else { "p" }
     )
+}
+
+async fn get_session_export(Path((provider, id)): Path<(String, String)>) -> impl IntoResponse {
+    use axum::http::header;
+    let result = tokio::task::spawn_blocking(move || {
+        let settings = settings::current();
+        board::export::session(
+            &board::Roots::from_settings(&settings),
+            owned::registry::data_dir().as_deref(),
+            &provider.to_ascii_lowercase(),
+            &id,
+            settings.privacy.mask,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(export))) => (
+            [
+                (header::CONTENT_TYPE, "text/markdown; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    &format!("attachment; filename=\"{}\"", export.filename),
+                ),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            export.body,
+        )
+            .into_response(),
+        Ok(Ok(None)) => error_json(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "No such session.",
+        ),
+        _ => error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The transcript could not be exported.",
+        ),
+    }
 }
 
 async fn get_session_events(
@@ -4846,10 +5316,11 @@ async fn get_session_events(
     let before = q.before;
     let result = tokio::task::spawn_blocking(move || {
         board::session_events_json(&provider, &id, before, limit, q.verify)
+            .ok_or_else(|| board::session_gone(&provider, &id))
     })
     .await;
     match result {
-        Ok(Some((etag, body))) => {
+        Ok(Ok((etag, body))) => {
             use axum::http::header;
             // A page read before redaction was turned on must not be revalidated
             // with `304` once it is on: the validator names the redaction state.
@@ -4877,10 +5348,15 @@ async fn get_session_events(
             );
             res
         }
-        Ok(None) => error_json(
+        Ok(Err(true)) => error_json(
             StatusCode::NOT_FOUND,
             "session_not_found",
             "No such session.",
+        ),
+        Ok(Err(false)) => error_json(
+            StatusCode::NOT_FOUND,
+            "session_unreachable",
+            "The log of this session cannot be reached now.",
         ),
         Err(_) => error_json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4894,6 +5370,665 @@ async fn get_session_events(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drawer_reattaches_to_a_running_native_terminal_even_on_a_cold_board() {
+        use crate::terminal;
+        let _gate = crate::sessions::owned::test_gate::slot().await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let term = terminal::native_id("claude", &id);
+        let mut command = portable_pty::CommandBuilder::new("/bin/cat");
+        command.env_clear();
+        terminal::open_native(&term, &std::env::temp_dir(), command).unwrap();
+        let drawer = || post_terminal_ticket(Path(("claude".into(), id.clone())));
+        let response = drawer().await;
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(terminal::close(&term));
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["term"], term);
+        assert_eq!(drawer().await.status(), StatusCode::NOT_FOUND);
+        assert!(!terminal::native_open("claude", &id));
+    }
+
+    /// Status and body of an answer.
+    #[cfg(unix)]
+    async fn answered(response: axum::response::Response) -> (u16, Value) {
+        let status = response.status().as_u16();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+        (status, serde_json::from_slice(&body.unwrap()).unwrap())
+    }
+
+    #[cfg(unix)]
+    fn write_log(path: &std::path::Path, rows: &[Value]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_claude_sign_in_uses_the_cli_named_in_settings() {
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        // Only named, never run: tests open no terminal.
+        let bin = dirs::home_dir().unwrap().join("it's mine");
+        std::fs::write(&bin, "").unwrap();
+        let mut settings = crate::Settings::default();
+        settings.sessions.claude_path = Some(bin.to_string_lossy().into_owned());
+        settings::set_current(settings);
+        let (status, body) = answered(post_claude_login().await.into_response()).await;
+        assert_eq!((status, &body["cli_found"]), (200, &json!(true)));
+        let command = body["command"].as_str().unwrap();
+        let quoted = bin.display().to_string().replace('\'', r"'\''");
+        assert!(
+            command.ends_with(&format!(" '{quoted}' auth login")),
+            "{command}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_withdrawn_limit_continuation_is_not_switched_on_again() {
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        use crate::schedules;
+        let home = dirs::home_dir().unwrap();
+        let log = |id: &str| home.join(format!(".claude/projects/p/{id}.jsonl"));
+        let row = |kind: &str, text: &str, second: u32| {
+            json!({"type": kind, "cwd": "/w", "uuid": uuid::Uuid::new_v4(),
+                "timestamp": format!("2026-12-01T10:00:{second:02}Z"),
+                "message": {"role": kind, "content": [{"type": "text", "text": text}]}})
+        };
+        let [old, next] = [(); 2].map(|()| uuid::Uuid::new_v4().to_string());
+        let mut rows = vec![row("user", "go", 1), row("assistant", "limit", 2)];
+        write_log(&log(&old), &rows);
+        write_log(&log(&next), &rows);
+
+        schedules::init(&home);
+        let input = |name: &str, prompt: &str, enabled: bool| {
+            let at = Utc::now() + chrono::Duration::hours(1);
+            Json(
+                serde_json::from_value::<schedules::ScheduleInput>(json!({
+                    "name": name, "provider": "claude", "cwd": home, "prompt": prompt,
+                    "when": {"kind": "once", "at": at}, "enabled": enabled,
+                    "resume": {"session_id": old},
+                }))
+                .unwrap(),
+            )
+        };
+        let limit = "Continue where you left off before the usage limit stopped you.";
+        let id = |answer: &(u16, Value)| answer.1["id"].as_str().unwrap().to_owned();
+        let mine = id(&answered(post_schedule(input("limit", limit, true)).await).await);
+        let other = id(&answered(post_schedule(input("other", "Check", true)).await).await);
+
+        // The work goes on in another session.
+        let events = board::session_events("claude", &old, None, 200).unwrap();
+        let last = events.events.last().unwrap();
+        let link = crate::profiles::Continuation {
+            next: next.clone(),
+            account: "a".into(),
+            source_email: None,
+            source_marker: Some(format!("{}:{}:{}", last.offset, last.index, last.timestamp)),
+            cwd: "/w".into(),
+        };
+        crate::profiles::record_continuation(&old, link).unwrap();
+        schedules::withdraw_limit(ProviderKind::Claude, &old).unwrap();
+
+        let switch = async |id: &str, enabled| {
+            let id = Path(id.to_owned());
+            answered(post_schedule_enabled(id, Json(EnabledReq { enabled })).await).await
+        };
+        let save = async |name: &str, enabled| {
+            answered(put_schedule(Path(mine.clone()), input(name, limit, enabled)).await).await
+        };
+        let refused = (400, json!("already_continued"));
+        let (status, body) = switch(&mine, true).await;
+        assert_eq!((status, body["error"].clone()), refused);
+        let (status, body) = save("later", true).await;
+        assert_eq!((status, body["error"].clone()), refused);
+        let shown = || {
+            let all = schedules::list().into_iter().map(|v| v.schedule);
+            all.into_iter().find(|s| s.id == mine).unwrap()
+        };
+        assert!(!shown().enabled);
+        assert_eq!(shown().last_error.as_deref(), Some("already_continued"));
+
+        // Everything that sends nothing by itself still works, and so do other schedules.
+        assert_eq!(switch(&mine, false).await.0, 200);
+        assert_eq!(save("renamed", false).await.0, 200);
+        assert_eq!((shown().name.as_str(), shown().enabled), ("renamed", false));
+        for enabled in [false, true] {
+            assert_eq!(switch(&other, enabled).await.0, 200);
+        }
+        // Run by hand it is tried. Nothing is sent here: the agent is off.
+        let mut off = crate::Settings::default();
+        off.providers.claude = false;
+        settings::set_current(off);
+        let keep: schedules::Keep = Arc::new(|_| {});
+        let run = schedules::run_now(&mine, &keep).await.unwrap().schedule;
+        assert!(run.last_error.unwrap().contains("turned off in Settings"));
+        settings::set_current(crate::Settings::default());
+
+        // The user wrote in the old session again: a limit it stops at now is another one.
+        rows.push(row("user", "go on here", 3));
+        write_log(&log(&old), &rows);
+        assert_eq!(switch(&mine, true).await.0, 200);
+        assert_eq!(save("again", true).await.0, 200);
+        assert!(shown().enabled);
+    }
+
+    /// Move a session of the empty test home to its trash.
+    #[cfg(unix)]
+    async fn trash(provider: &str, id: &str) -> (u16, Value) {
+        let data = crate::store::default_data_dir();
+        let journal = crate::chat_recovery::Journal::new(&data, "token");
+        let checkpoints = Arc::new(crate::chat_recovery::ReplyCheckpoints::new(journal));
+        let req = TrashSessionReq {
+            provider: provider.to_owned(),
+            id: id.to_owned(),
+        };
+        answered(trash_session(&data, checkpoints, req).await).await
+    }
+
+    #[cfg(unix)]
+    fn write_links(chain: &[(&str, &str)], pending: bool) {
+        let links: Vec<_> = chain
+            .windows(2)
+            .map(|pair| {
+                let segment =
+                    |(provider, id): (&str, &str)| json!({"provider": provider, "id": id});
+                json!({"from": segment(pair[0]), "to": segment(pair[1]), "source_id": pair[0].1,
+                    "title": "Fix the login", "marker": format!("to-{}", pair[1].1),
+                    "started_at": 0, "pending": pending})
+            })
+            .collect();
+        let data = crate::store::default_data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        let text = serde_json::to_vec(&links).unwrap();
+        std::fs::write(data.join("conversation-links.json"), text).unwrap();
+    }
+
+    /// `from>to` of every link kept, with the marker of the summary `to` starts with.
+    #[cfg(unix)]
+    fn links(list: Vec<crate::conversations::Link>) -> Vec<String> {
+        list.iter()
+            .map(|l| format!("{}>{} {}", l.source_id, l.to.id, l.marker))
+            .collect()
+    }
+
+    /// The summary a switched conversation starts with never names it, nor is it a message
+    /// of the user. Neither does a title the agent made up; the user's own name does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_switched_conversation_goes_by_the_title_kept_with_its_link() {
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let data = crate::store::default_data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        let _ = crate::sessions::owned::registry::init(&data);
+        let brief = |marker: &str| {
+            format!(
+                "[SeeAgents handoff {marker}]\nContinue this chat's work.\n\nWorking folder: /w\n\n\
+                 User: Repair the zebra parser\n\nAgent: Done"
+            )
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        let codex = |id: &str, text: String| {
+            let rows = [
+                json!({"type": "session_meta", "timestamp": now, "payload": {"id": id, "cwd": "/w"}}),
+                json!({"type": "event_msg", "timestamp": now,
+                    "payload": {"type": "user_message", "message": text}}),
+                json!({"type": "response_item", "timestamp": now, "payload": {"type": "message",
+                    "role": "user", "content": [{"type": "input_text", "text": text}]}}),
+            ];
+            let day = home.join(".codex/sessions/2026/12/25");
+            write_log(
+                &day.join(format!("rollout-2026-12-25T10-00-00-{id}.jsonl")),
+                &rows,
+            );
+        };
+        let claude = |id: &str, text: String, name: Option<&str>| {
+            let mut rows = vec![
+                json!({"type": "user", "cwd": "/w", "sessionId": id, "timestamp": now,
+                "message": {"role": "user", "content": text}}),
+            ];
+            rows.push(json!({"type": "ai-title", "aiTitle": "Made up"}));
+            rows.extend(name.map(|n| json!({"type": "custom-title", "customTitle": n})));
+            write_log(&home.join(format!(".claude/projects/p/{id}.jsonl")), &rows);
+        };
+        let chain = [("claude", "a-1"), ("codex", "b-1"), ("antigravity", "agy1")];
+        write_links(&chain, false);
+        let named = ["b-1", "own"].map(|id| json!({"id": id, "thread_name": "Made up"}));
+        write_log(&home.join(".codex/session_index.jsonl"), &named);
+        codex("own", "Never switched".into());
+        codex("b-1", brief("to-b-1"));
+        codex("lost", brief("unknown"));
+        claude("a-1", "Fix the login".into(), None);
+        claude("named", brief("to-b-1"), Some("My name"));
+        // A title the CLI made of the summary itself is none.
+        claude(
+            "echo",
+            brief("to-b-1"),
+            Some("[SeeAgents handoff to-b-1] Contin…"),
+        );
+        let agy = home.join(".gemini/antigravity-cli/brain/agy1/.system_generated/logs");
+        write_log(
+            &agy.join("transcript.jsonl"),
+            &[
+                json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": now,
+                "content": brief("to-agy1")}),
+            ],
+        );
+        let db = home.join(".gemini/antigravity-cli/conversation_summaries.db");
+        let db = rusqlite::Connection::open(db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id text, title text, status text,
+                 not_fully_idle numeric, killed numeric, workspace_uris text,
+                 parent_conversation_id text, last_modified_time datetime);
+             INSERT INTO conversation_summaries
+                 VALUES ('agy1', 'Made up', '', 0, 0, '', '', '2026-12-25 10:00:00+00:00');",
+        )
+        .unwrap();
+        drop(db);
+        let expected = [
+            ("a-1", "Made up"),
+            ("agy1", "Fix the login"),
+            ("b-1", "Fix the login"),
+            ("echo", "Fix the login"),
+            ("lost", "Repair the zebra parser"),
+            ("named", "My name"),
+            ("own", "Made up"),
+        ];
+        let check = |place: &str, mut titles: Vec<(String, String)>| {
+            titles.sort();
+            let titles: Vec<_> = titles.iter().map(|(i, t)| (&**i, &**t)).collect();
+            assert_eq!(titles, expected, "{place}");
+        };
+
+        let board = serde_json::to_value(board::build_board(true)).unwrap();
+        let shown = board.to_string();
+        assert!(!shown.contains("SeeAgents handoff"), "{shown}");
+        let groups = board["groups"].as_object().unwrap().values();
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        let rows = groups.flat_map(|g| g.as_array().unwrap());
+        check(
+            "board",
+            rows.map(|s| (text(&s["id"]), text(&s["title"]))).collect(),
+        );
+        let history = board::history::history("", None, 20, false).items;
+        check(
+            "history",
+            history.into_iter().map(|h| (h.id, h.title)).collect(),
+        );
+
+        let listed = crate::sessions::list_unified_sessions(20);
+        check(
+            "sessions",
+            listed
+                .into_iter()
+                .map(|s| (s.resume_id.unwrap_or(s.id), s.title))
+                .collect(),
+        );
+
+        let roots = board::Roots::from_settings(&settings::current());
+        let mut exported = Vec::new();
+        for (id, _) in expected {
+            let provider = match id {
+                "agy1" => "antigravity",
+                "b-1" | "lost" | "own" => "codex",
+                _ => "claude",
+            };
+            let export = board::export::session(&roots, Some(&data), provider, id, false);
+            let body = export.unwrap().unwrap().body;
+            let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            let title = text.lines().next().unwrap().trim_start_matches("# ");
+            exported.push((id.to_owned(), title.to_owned()));
+        }
+        check("export", exported);
+        let scan = |query: &str| {
+            crate::library::search_from(&roots, query, 20, Duration::from_secs(5)).hits
+        };
+        assert!(scan("zebra").is_empty() && scan("handoff").is_empty());
+        // An index of an earlier version is read once more, and only once.
+        crate::search_index::init(&data, true);
+        crate::search_index::run_pass(&roots).unwrap();
+        let file = data.join(crate::search_index::FILE_NAME);
+        let old = rusqlite::Connection::open(&file).unwrap();
+        old.execute_batch(
+            "UPDATE sessions SET title = '[SeeAgents handoff to-b-1]'; PRAGMA user_version = 6;",
+        )
+        .unwrap();
+        drop(old);
+        assert_eq!(crate::search_index::run_pass(&roots).unwrap().read, 7);
+        assert_eq!(crate::search_index::run_pass(&roots).unwrap().read, 0);
+        let find = |query: &str| {
+            let page = crate::search_index::search(&roots, query, 20, false);
+            page.unwrap().hits
+        };
+        assert!(find("zebra").is_empty() && find("handoff").is_empty());
+        check(
+            "search",
+            find("date:7d")
+                .into_iter()
+                .map(|h| (h.id, h.title))
+                .collect(),
+        );
+    }
+
+    /// Checkpoints are kept in the repository, not in the folder of the session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checkpoints_of_a_removed_worktree_go_with_their_session() {
+        use crate::worktree::own_git;
+        if crate::keep_awake::run_in_empty_home() || own_git::ran_apart() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let (_temp, repo) = own_git::repo(&[("a.txt", "a")]);
+        let refs = || {
+            let all = [
+                "for-each-ref",
+                "--format=%(refname:lstrip=4)",
+                "refs/seeagents",
+            ];
+            own_git::sh(&repo, &all)
+        };
+        let session = |id: &str, cwd: &std::path::Path| {
+            let row = json!({"type": "user", "cwd": cwd, "sessionId": id,
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "message": {"role": "user", "content": "hi"}});
+            write_log(&home.join(format!(".claude/projects/p/{id}.jsonl")), &[row]);
+            for n in ["1", "2"] {
+                let name = format!("refs/seeagents/checkpoints/claude/{id}/{n}");
+                own_git::sh(&repo, &["update-ref", &name, "HEAD"]);
+            }
+        };
+        let tree = crate::worktree::create(&repo, "fix", None).await.unwrap();
+        session("gone-1", &tree);
+        session("gone-2", &tree.join("src"));
+        session("lost", &home.join("elsewhere/tree"));
+        own_git::sh(
+            &repo,
+            &["worktree", "remove", "--force", tree.to_str().unwrap()],
+        );
+
+        let answer = |left: bool| {
+            (
+                200,
+                json!({"ok": true, "moved": 1, "checkpoints_left": left}),
+            )
+        };
+        assert_eq!(trash("claude", "gone-1").await, answer(false));
+        assert_eq!(refs(), "gone-2/1\ngone-2/2\nlost/1\nlost/2");
+        assert_eq!(trash("claude", "gone-2").await, answer(false));
+        assert_eq!(refs(), "lost/1\nlost/2");
+        // Nothing the app knows leads to the repository.
+        assert_eq!(trash("claude", "lost").await, answer(true));
+        assert_eq!(refs(), "lost/1\nlost/2");
+        // A folder without a repository never had any.
+        let plain = home.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        session("plain", &plain);
+        assert_eq!(trash("claude", "plain").await, answer(false));
+    }
+
+    /// The home folder with a session whose folder is gone, and a board that knows others.
+    #[cfg(unix)]
+    fn gone_session(id: &str, others: &[PathBuf]) -> PathBuf {
+        let home = dirs::home_dir().unwrap();
+        let row = json!({"type": "user", "cwd": home.join("gone/tree"), "sessionId": id,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "message": {"role": "user", "content": "hi"}});
+        let log = home.join(format!(".claude/projects/p/{id}.jsonl"));
+        write_log(&log, &[row]);
+        let mut access = BoardAccess::default();
+        let claude = access.sessions.entry("claude".into()).or_default();
+        for (i, dir) in others.iter().enumerate() {
+            let cwd = dir.to_str().unwrap().to_owned();
+            claude.insert(format!("other-{i}"), Some(cwd));
+        }
+        let board = CachedBoard {
+            access: Arc::new(access),
+            ..Default::default()
+        };
+        BOARD_CACHE.lock().unwrap().last[0] = Some((Instant::now(), board));
+        log
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_repository_is_searched_once_for_the_checkpoints_of_a_removed_folder() {
+        use crate::worktree::own_git;
+        if crate::keep_awake::run_in_empty_home() || own_git::ran_apart() {
+            return;
+        }
+        let (_temp, repo) = own_git::repo(&[("a.txt", "a")]);
+        std::fs::create_dir(repo.join("a")).unwrap();
+        std::fs::create_dir(repo.join("b")).unwrap();
+        let tree = crate::worktree::create(&repo, "fix", None).await.unwrap();
+        let known = [repo.clone(), repo.join("a"), repo.join("b"), tree];
+        let log = gone_session("many", &known);
+        let runs = dirs::home_dir().unwrap().join("runs");
+        std::fs::create_dir(&runs).unwrap();
+        let target = ["config", "--global", "trace2.eventTarget"];
+        own_git::sh(&repo, &[&target[..], &[runs.to_str().unwrap()]].concat());
+        let (status, body) = trash("claude", "many").await;
+        assert_eq!((status, &body["checkpoints_left"]), (200, &json!(true)));
+        assert!(!log.exists());
+        let listed = std::fs::read_dir(&runs)
+            .unwrap()
+            .filter(|run| {
+                let run = std::fs::read_to_string(run.as_ref().unwrap().path());
+                run.unwrap().contains("for-each-ref")
+            })
+            .count();
+        assert_eq!(listed, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_goes_to_the_trash_while_git_hangs_and_only_once() {
+        use crate::worktree::own_git;
+        if crate::keep_awake::run_in_empty_home() || own_git::ran_apart() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        // Git waits forever for the rest of the configuration of these.
+        let stuck = [home.join("stuck-1"), home.join("stuck-2")];
+        for dir in &stuck {
+            std::fs::create_dir(dir).unwrap();
+            own_git::sh(dir, &["init"]);
+            own_git::sh(dir, &["config", "include.path", "pipe"]);
+            let pipe = std::process::Command::new("mkfifo")
+                .arg(dir.join(".git/pipe"))
+                .status();
+            assert!(pipe.unwrap().success());
+        }
+        let log = gone_session("slow", &stuck);
+        let start = Instant::now();
+        let first = tokio::spawn(trash("claude", "slow"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let second = trash("claude", "slow").await;
+        assert!(start.elapsed() < Duration::from_secs(9));
+        // It was only looked at once the first was through.
+        assert!(first.is_finished() && second.0 == 400, "{second:?}");
+        let (status, body) = first.await.unwrap();
+        assert_eq!((status, &body["checkpoints_left"]), (200, &json!(true)));
+        assert!(!log.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_earlier_part_of_a_conversation_is_free_once_the_later_one_is_gone() {
+        use crate::conversations::{check_writer, list, load};
+        use crate::models::ProviderKind::{Claude, Codex};
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let data = crate::store::default_data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        let _ = crate::sessions::owned::registry::init(&data);
+        let project = home.join(".claude/projects/p");
+        let claude = |id: &str| project.join(format!("{id}.jsonl"));
+        let codex = |id: &str| {
+            let day = home.join(".codex/sessions/2026/12/25");
+            day.join(format!("rollout-2026-12-25T10-00-00-{id}.jsonl"))
+        };
+        let chain = [("claude", "a-1"), ("codex", "b-1"), ("claude", "c-1")];
+        let write_all = || {
+            let said = json!({"type": "user", "message": {"role": "user", "content": "hi"}});
+            write_log(&claude("a-1"), std::slice::from_ref(&said));
+            write_log(&claude("c-1"), std::slice::from_ref(&said));
+            write_log(
+                &codex("b-1"),
+                &[json!({"type": "session_meta", "payload": {"id": "b-1"}})],
+            );
+            write_log(&claude("other"), &[]);
+            write_log(&codex("other"), &[]);
+            write_links(&chain, false);
+        };
+        let kept = || links(load(&data).unwrap());
+        let whole = ["a-1>b-1 to-b-1", "b-1>c-1 to-c-1"];
+
+        // A failed move changes nothing.
+        write_all();
+        std::fs::write(home.join(".Trash"), "").unwrap();
+        std::fs::create_dir_all(home.join(".local/share")).unwrap();
+        std::fs::write(home.join(".local/share/Trash"), "").unwrap();
+        assert_eq!(trash("claude", "c-1").await.0, 400);
+        assert_eq!(kept(), whole);
+        assert!(check_writer(Codex, "b-1", None).is_err());
+        std::fs::remove_file(home.join(".Trash")).unwrap();
+        std::fs::remove_file(home.join(".local/share/Trash")).unwrap();
+
+        // The last of three: the one before it is the end again.
+        assert_eq!(trash("claude", "c-1").await.0, 200);
+        assert_eq!(kept(), ["a-1>b-1 to-b-1"]);
+        check_writer(Codex, "b-1", None).unwrap();
+        assert!(check_writer(Claude, "a-1", None).is_err());
+        assert_eq!(trash("codex", "b-1").await.0, 200);
+        assert_eq!(kept(), [""; 0]);
+        check_writer(Claude, "a-1", None).unwrap();
+
+        // The one in the middle: the others stay one conversation.
+        write_all();
+        assert_eq!(trash("codex", "b-1").await.0, 200);
+        assert_eq!(kept(), ["a-1>c-1 to-c-1"]);
+        assert!(check_writer(Claude, "a-1", None).is_err());
+        assert_eq!(links(list(&data).unwrap()), kept());
+
+        // Its log cleaned up by the CLI, but only when it is certainly gone.
+        write_all();
+        let aside = home.join("aside");
+        std::fs::rename(&project, &aside).unwrap();
+        assert_eq!(links(list(&data).unwrap()), whole);
+        std::fs::rename(&aside, &project).unwrap();
+        assert_eq!(links(list(&data).unwrap()), whole);
+        std::fs::remove_file(claude("c-1")).unwrap();
+        assert_eq!(links(list(&data).unwrap()), ["a-1>b-1 to-b-1"]);
+        assert_eq!(kept(), ["a-1>b-1 to-b-1"]);
+        // A part just started may not have its log yet.
+        let mut fresh = load(&data).unwrap();
+        fresh[0].started_at = chrono::Utc::now().timestamp();
+        std::fs::remove_file(codex("b-1")).unwrap();
+        let file = data.join("conversation-links.json");
+        std::fs::write(&file, serde_json::to_vec(&fresh).unwrap()).unwrap();
+        assert_eq!(list(&data).unwrap().len(), 1);
+    }
+
+    /// Only a session that is certainly gone may be called that: the archive drops it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_log_that_cannot_be_reached_is_not_called_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let ask = async |provider: &str| {
+            let query = Query(serde_json::from_value(json!({})).unwrap());
+            let path = Path((provider.to_owned(), id.clone()));
+            let answer = get_session_events(path, query, Default::default()).await;
+            let (status, body) = answered(answer.into_response()).await;
+            assert_eq!(status, 404);
+            body["error"].as_str().unwrap().to_owned()
+        };
+        let (gone, unreachable) = ("session_not_found", "session_unreachable");
+        // No session folder at all.
+        assert_eq!(ask("claude").await, unreachable);
+        assert_eq!(ask("codex").await, unreachable);
+
+        let project = home.join(".claude/projects/p");
+        write_log(&project.join("other.jsonl"), &[]);
+        write_log(&home.join(".codex/sessions/2026/12/25/other.jsonl"), &[]);
+        assert_eq!(ask("claude").await, gone);
+        assert_eq!(ask("codex").await, gone);
+        // The log of a conversation there is only an export of it.
+        assert_eq!(ask("antigravity").await, unreachable);
+
+        // A profile nothing ran on yet has no session folder. That says nothing.
+        let (_, profile) = crate::profiles::start_login().unwrap();
+        assert_eq!(ask("claude").await, gone);
+        std::fs::remove_dir_all(profile).unwrap();
+        assert_eq!(ask("claude").await, unreachable);
+        crate::profiles::start_login().unwrap();
+        std::fs::remove_dir_all(crate::profiles::homes().remove(0).parent().unwrap()).unwrap();
+        assert_eq!(ask("claude").await, gone);
+
+        // A folder that cannot be read.
+        let mode = |mode| std::fs::set_permissions(&project, PermissionsExt::from_mode(mode));
+        mode(0o000).unwrap();
+        assert_eq!(ask("claude").await, unreachable);
+        mode(0o700).unwrap();
+        assert_eq!(ask("claude").await, gone);
+
+        // Codex moved the log to its own archive.
+        let name = format!("rollout-2026-12-25T10-00-00-{id}.jsonl");
+        let archived = home.join(".codex/archived_sessions").join(name);
+        write_log(&archived, &[]);
+        assert_eq!(ask("codex").await, unreachable);
+        std::fs::remove_file(&archived).unwrap();
+        assert_eq!(ask("codex").await, gone);
+
+        // An extra folder on a drive: not connected, an empty mount point, connected.
+        let drive = home.join("drive");
+        let mut settings = crate::Settings::default();
+        settings.sessions.extra_claude_roots = vec![drive.display().to_string()];
+        settings.sessions.extra_codex_roots = settings.sessions.extra_claude_roots.clone();
+        settings::set_current(settings);
+        for connected in [false, true] {
+            if connected {
+                std::fs::create_dir(&drive).unwrap();
+            }
+            assert_eq!(ask("claude").await, unreachable, "{connected}");
+            assert_eq!(ask("codex").await, unreachable, "{connected}");
+        }
+        write_log(&drive.join("p/other.jsonl"), &[]);
+        assert_eq!(ask("claude").await, gone);
+        assert_eq!(ask("codex").await, gone);
+
+        let mut off = crate::Settings::default();
+        off.providers.claude = false;
+        settings::set_current(off);
+        assert_eq!(ask("claude").await, unreachable);
+    }
+
+    #[tokio::test]
+    async fn export_unknown_session_is_not_found() {
+        let path = Path(("antigravity".to_string(), uuid::Uuid::new_v4().to_string()));
+        let response = get_session_export(path).await.into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 
     #[test]
     fn new_session_request_keeps_permission_picks() {
@@ -4960,6 +6095,101 @@ mod tests {
         let changed = changed.send().await.unwrap();
         assert_eq!(changed.status().as_u16(), 409);
         assert_eq!(json_of(changed).await["error"], "start_unconfirmed");
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_message_is_not_sent_with_an_attachment_that_is_gone() {
+        let (server, dir) = start("attachment-gone").await;
+        let files = dir.join("attachments");
+        let save = |name: &str| crate::attachments::save_document(&files, name, b"x").unwrap();
+        let (gone, kept) = (save("report [1].pdf"), save("notes.txt"));
+        std::fs::remove_file(&gone).unwrap();
+        let prompt = format!(
+            "look\n\n[Attached file: {}]\n[Attached file: {}]",
+            kept.display(),
+            gone.display()
+        );
+        let name = gone.file_name().unwrap().to_str().unwrap();
+        let refused =
+            json!({ "error": "attachment_missing", "files": [{ "name": name, "index": 2 }] });
+        // Whatever gets past the check must not reach a real CLI: it is refused for its
+        // folder and account, and a send for `auto_send` before that.
+        let id = uuid::Uuid::new_v4();
+        let message = json!({ "provider": "claude", "session_id": id, "account": "gone",
+            "prompt": prompt, "cwd": dir.join("missing") });
+        for route in ["send", "new"] {
+            for receipt in [None, Some(uuid::Uuid::new_v4())] {
+                let mut body = message.clone();
+                if route == "send" {
+                    body["auto_send"] = json!(false);
+                }
+                if let Some(id) = receipt {
+                    body["receipt"] = if route == "send" {
+                        json!({ "id": id, "at": 1 })
+                    } else {
+                        json!(id)
+                    };
+                }
+                let answer = authed(&server)
+                    .post(format!("{}/api/sessions/{route}", server.url()))
+                    .header("X-SeeAgents", "1")
+                    .json(&body)
+                    .send();
+                let answer = answer.await.unwrap();
+                assert_eq!(answer.status(), 400, "{route}");
+                assert_eq!(json_of(answer).await, refused, "{route} {receipt:?}");
+            }
+        }
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_refused_message_says_it_was_not_sent_and_may_be_sent_again() {
+        let (server, dir) = start("send-refused").await;
+        let secret = security::load_or_create_recovery_secret(&dir).unwrap();
+        let journal = crate::chat_recovery::Journal::new(&dir, &secret);
+        let session = uuid::Uuid::new_v4().to_string();
+        let receipt = uuid::Uuid::new_v4();
+        // `auto_send: false` is refused before a CLI is looked for.
+        for with_receipt in [false, true, true] {
+            let mut body = json!({ "provider": "claude", "session_id": session,
+                "prompt": "hi", "auto_send": false });
+            if with_receipt {
+                body["receipt"] = json!({ "id": receipt, "at": 1 });
+            }
+            let answer = authed(&server)
+                .post(format!("{}/api/sessions/send", server.url()))
+                .header("X-SeeAgents", "1")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), 400);
+            assert_eq!(
+                json_of(answer).await,
+                json!({ "error": "Automatic submission is disabled for this request.", "sent": false })
+            );
+            // Nothing to ask the user about after a restart.
+            assert!(
+                journal
+                    .pending(&format!("claude:{session}"))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Not kept as the answer to this id: the message may go out with it now.
+        let again: sessions::SendSessionPromptReq = serde_json::from_value(
+            json!({ "provider": "claude", "session_id": session, "prompt": "hi", "join": true }),
+        )
+        .unwrap();
+        let receipt = serde_json::from_value(json!({ "id": receipt, "at": 1 })).unwrap();
+        assert!(matches!(
+            journal.claim(&receipt, &format!("claude:{session}"), &again),
+            Ok(crate::chat_recovery::Claim::New)
+        ));
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5598,6 +6828,52 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn skipped_logins_are_counted_by_provider_and_reason() {
+        use providers::SkipReason::*;
+        let (claude, agy) = (ProviderKind::Claude, ProviderKind::Antigravity);
+        assert_eq!(
+            json!(skipped_logins(&[
+                (agy, Unreachable),
+                (claude, Expired),
+                (claude, CredentialStore),
+                (claude, Expired),
+            ])),
+            json!([
+                { "provider": "antigravity", "reason": "unreachable", "count": 1 },
+                { "provider": "claude", "reason": "expired", "count": 2 },
+                { "provider": "claude", "reason": "credential_store", "count": 1 },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_removed_or_refused_claude_account_is_settled() {
+        let account = |provider: &str, email: &str, needs_reconnect: bool| -> AccountRecord {
+            serde_json::from_value(json!({
+                "id": email, "provider": provider, "source": "local_auto", "label": email,
+                "enabled": true, "email": email, "needs_reconnect": needs_reconnect,
+            }))
+            .unwrap()
+        };
+        let removed: Vec<crate::models::RemovedLogin> = serde_json::from_value(json!([
+            {"id": "1", "provider": "claude", "email": "gone@example.org"},
+            {"id": "2", "provider": "claude", "email": "Works@example.org"},
+            {"id": "3", "provider": "codex", "email": "codex@example.org"},
+            {"id": "4", "provider": "claude"},
+        ]))
+        .unwrap();
+        let accounts = [
+            account("claude", "works@example.org", false),
+            account("claude", "refused@example.org", true),
+            account("codex", "other@example.org", true),
+        ];
+        assert_eq!(
+            settled_claude_logins(&accounts, &removed),
+            ["refused@example.org", "gone@example.org"]
+        );
+    }
+
     #[tokio::test]
     async fn refreshes_of_one_account_take_turns() {
         let first = account_sync_lock("fixture-sync-lock");
@@ -5612,11 +6888,14 @@ mod tests {
         let store = Store::load_from(&dir);
         let before: AccountRecord = serde_json::from_value(json!({
             "id": "fixture", "provider": "codex", "source": "manual", "label": "original",
-            "enabled": true, "credentials": {"refresh_token": "old", "access_token": "a1"}
+            "enabled": true, "needs_reconnect": true,
+            "credentials": {"refresh_token": "old", "access_token": "a1"}
         }))
         .unwrap();
         store.upsert_account(before.clone()).await.unwrap();
+        // A session renewed the refused login: no quota was read.
         let mut result = before.clone();
+        result.needs_reconnect = false;
         let creds = result.credentials.as_mut().unwrap();
         creds.refresh_token = Some("rotated".into());
         creds.access_token = Some("a2".into());
@@ -5631,6 +6910,7 @@ mod tests {
         let current = store.snapshot().await.accounts.remove(0);
         assert_eq!(current.label, "edited");
         assert_eq!(current.plan.as_deref(), Some("plus"));
+        assert!(!current.needs_reconnect);
         let creds = current.credentials.unwrap();
         assert_eq!(creds.refresh_token.as_deref(), Some("rotated"));
 
@@ -5647,6 +6927,78 @@ mod tests {
         save_account_refresh(&store, &stored, late).await.unwrap();
         let current = store.snapshot().await.accounts.remove(0);
         assert_eq!(current.plan.as_deref(), Some("plus"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rotated_token_outlives_a_full_disk() {
+        let dir = temp_dir("refresh-full");
+        let store = Store::load_from(&dir);
+        let before: AccountRecord = serde_json::from_value(json!({
+            "id": "fixture", "provider": "codex", "source": "o_auth", "label": "original",
+            "enabled": true, "credentials": {"refresh_token": "old"}
+        }))
+        .unwrap();
+        store.upsert_account(before.clone()).await.unwrap();
+        let with_token = |base: &AccountRecord, token: &str| {
+            let mut account = base.clone();
+            account.credentials.as_mut().unwrap().refresh_token = Some(token.into());
+            account
+        };
+        async fn token(store: &Store) -> String {
+            let account = store.snapshot().await.accounts.remove(0);
+            account.credentials.unwrap().refresh_token.unwrap()
+        }
+        // The file cannot be replaced: a folder is in its place.
+        let (path, saved) = (dir.join("store.json"), dir.join("saved.json"));
+        let fill = || {
+            std::fs::rename(&path, &saved).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        };
+        let free = || {
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&saved, &path).unwrap();
+        };
+        fill();
+        let mut read = with_token(&before, "rotated");
+        read.plan = Some("plus".into());
+        assert!(save_account_refresh(&store, &before, read).await.is_err());
+        assert_eq!(token(&store).await, "rotated");
+        let kept = store.snapshot().await.accounts.remove(0);
+        assert_eq!(kept.plan, None, "only the login");
+        // The next refresh starts from it.
+        let next = with_token(&kept, "rotated again");
+        assert!(save_account_refresh(&store, &kept, next).await.is_err());
+        free();
+        assert_eq!(token(&Store::load_from(&dir)).await, "old");
+        store
+            .update_notifications(serde_json::from_value(json!({})).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(token(&Store::load_from(&dir)).await, "rotated again");
+
+        // Connected again while the refresh ran: the refresh has the older login.
+        let asked = store.snapshot().await.accounts.remove(0);
+        store
+            .upsert_account(with_token(&asked, "reconnected"))
+            .await
+            .unwrap();
+        fill();
+        let late = with_token(&asked, "late");
+        assert!(save_account_refresh(&store, &asked, late).await.is_err());
+        assert_eq!(token(&store).await, "reconnected");
+        // A removal that could not be saved leaves the account, with its newest login.
+        assert!(store.delete_account("fixture", &[]).await.is_err());
+        let current = store.snapshot().await.accounts.remove(0);
+        let last = with_token(&current, "last");
+        assert!(save_account_refresh(&store, &current, last).await.is_err());
+        assert_eq!(token(&store).await, "last");
+        free();
+        store.delete_account("fixture", &[]).await.unwrap();
+        fill();
+        let gone = with_token(&current, "gone");
+        assert!(!save_account_refresh(&store, &current, gone).await.unwrap());
+        assert!(store.snapshot().await.accounts.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5763,6 +7115,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_image_hides_unknown_sessions_and_invalid_queries() {
+        use tower::ServiceExt;
+        let route = Router::new().route("/sessions/{provider}/{id}/image", get(get_session_image));
+        for query in ["?path=out%2Fchart.png", "", "?path=chart.png&cwd=/"] {
+            let req = axum::http::Request::builder()
+                .uri(format!(
+                    "/sessions/codex/missing-image-fixture/image{query}"
+                ))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = route.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(
+                axum::body::to_bytes(response.into_body(), 0)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn open_session_folder_is_local_only_and_requires_a_recorded_directory() {
         let missing = || Path(("claude".to_owned(), "missing-archive-fixture".to_owned()));
         assert_eq!(
@@ -5815,6 +7189,37 @@ mod tests {
             let pending = cached_board_with(&cache, index, || panic!("duplicate rebuild"));
             assert_eq!(pending.map(|board| board.body), Some(stale));
         }
+    }
+
+    #[test]
+    fn a_board_nobody_needs_is_rebuilt_every_ten_seconds_and_otherwise_at_once() {
+        let cache = std::sync::Mutex::new(BoardCache::default());
+        let look = |age: Option<u64>, stale: bool, needed: bool| {
+            {
+                let mut cache = cache.lock().unwrap();
+                *cache = BoardCache::default();
+                cache.stale[0] = stale;
+                cache.last[0] = age.map(|age| {
+                    let board = CachedBoard {
+                        body: Bytes::from_static(b"{}"),
+                        ..CachedBoard::default()
+                    };
+                    (Instant::now() - Duration::from_secs(age), board)
+                });
+            }
+            let mut started = 0;
+            let body = watched_board_with(&cache, |_| needed, || started += 1);
+            assert_eq!(body.is_some(), age.is_some());
+            started
+        };
+        for age in [2, 4, 6] {
+            assert_eq!(look(Some(age), false, false), 0, "{age} s old");
+        }
+        // The next look, two seconds on, would be later than ten.
+        assert_eq!(look(Some(9), false, false), 1);
+        assert_eq!(look(Some(2), false, true), 1, "needed again");
+        assert_eq!(look(Some(2), true, false), 1, "a changed setting");
+        assert_eq!(look(None, false, false), 1, "the first board");
     }
 
     /// Regression (QA H2): an invalidated board is still served while the rebuild

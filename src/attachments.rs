@@ -83,26 +83,102 @@ pub fn image_kind(bytes: &[u8]) -> Option<&'static str> {
 
 /// Read only server-issued image names and return a bounded preview for desktop and phone.
 pub fn preview(dir: &Path, name: &str) -> Option<String> {
-    if !attachment_name(Path::new(name)) {
+    let name = Path::new(name);
+    if !attachment_name(name) {
         return None;
     }
-    let path = real_dir(dir).ok()?.join(name);
+    let dir = real_dir(dir).ok()?.canonicalize().ok()?;
+    thumbnail(&dir, name, Some(name.extension()?.to_str()?))
+}
+
+/// A recorded project directory can contain arbitrary filenames, unlike attachments.
+pub fn session_preview(cwd: &Path, path: &Path) -> Option<String> {
+    let dir = preview_dir(cwd)?;
+    // Refused before anything is looked up: on Windows even asking about a network
+    // path contacts its host.
+    if (path.has_root() || path.is_absolute()) && !path.starts_with(cwd) && !path.starts_with(&dir)
+    {
+        return None;
+    }
+    thumbnail(&dir, path, None)
+}
+
+fn preview_dir(cwd: &Path) -> Option<PathBuf> {
+    if !cwd.is_absolute() {
+        return None;
+    }
+    let dir = cwd.canonicalize().ok()?;
+    // The home folder, or one that holds it (`/Users`, `/`), is no project.
+    if !dir.is_dir() || dirs::home_dir()?.canonicalize().ok()?.starts_with(&dir) {
+        return None;
+    }
+    Some(dir)
+}
+
+/// Walk the resolved path one component at a time. A directory exchanged for
+/// a link after canonicalization must not redirect the open outside the project.
+#[cfg(unix)]
+fn open_image(path: &Path) -> Option<File> {
+    use std::os::unix::{
+        ffi::OsStrExt,
+        io::{AsRawFd, FromRawFd},
+    };
+    let mut file = File::open("/").ok()?;
+    let mut parts = path.strip_prefix("/").ok()?.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return None;
+        };
+        let name = std::ffi::CString::new(name.as_bytes()).ok()?;
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if parts.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        // SAFETY: the directory and NUL-terminated name live through openat.
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: openat returned a new descriptor owned only by this File.
+        file = unsafe { File::from_raw_fd(fd) };
+    }
+    Some(file)
+}
+
+#[cfg(windows)]
+fn open_image(path: &Path) -> Option<File> {
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, GetFinalPathNameByHandleW,
+    };
+    let file = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    // Check the handle itself before reading in case an ancestor became a junction.
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: the handle is live and the buffer holds the advertised number of WCHARs.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    buf.get(..n)?
+        .iter()
+        .copied()
+        .eq(path.as_os_str().encode_wide())
+        .then_some(file)
+}
+
+fn thumbnail(dir: &Path, path: &Path, expected: Option<&str>) -> Option<String> {
+    let path = dir.join(path);
     if !fs::symlink_metadata(&path).ok()?.is_file() {
         return None;
     }
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let path = path.canonicalize().ok()?;
+    if !path.starts_with(dir) {
+        return None;
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(&path).ok()?;
+    let file = open_image(&path)?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
         return None;
@@ -111,7 +187,8 @@ pub fn preview(dir: &Path, name: &str) -> Option<String> {
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() > MAX_BYTES || image_kind(&bytes)? != path.extension()?.to_str()? {
+    let kind = image_kind(&bytes)?;
+    if bytes.len() > MAX_BYTES || expected.is_some_and(|ext| ext != kind) {
         return None;
     }
     let mut reader = image::ImageReader::new(io::Cursor::new(bytes))
@@ -136,12 +213,50 @@ pub fn preview(dir: &Path, name: &str) -> Option<String> {
     ))
 }
 
-fn document_name(name: &str) -> bool {
+pub(crate) fn document_name(name: &str) -> bool {
     name.split_once("--").is_some_and(|(id, label)| {
         !label.is_empty()
             && uuid::Uuid::parse_str(id)
                 .is_ok_and(|u| u.get_version_num() == 4 && u.to_string() == id)
     })
+}
+
+/// An attachment named by a message whose file is gone.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct Missing {
+    pub name: String,
+    /// Its place among the message's attachments, from 1.
+    pub index: usize,
+}
+
+/// The attachments of `prompt` that are no longer in `dir`. Only the lines the composer
+/// puts at the end count (`attachmentLines` in the web UI), not ones quoted in the text,
+/// and only files this server saved itself.
+pub fn missing(dir: &Path, prompt: &str) -> Vec<Missing> {
+    let Ok(dir) = std::path::absolute(dir) else {
+        return Vec::new();
+    };
+    let path = |line: &str| {
+        let line = line.trim().strip_suffix(']')?;
+        line.strip_prefix("[Attached file: ")
+            .or_else(|| line.strip_prefix("[Attached image: "))
+            .map(PathBuf::from)
+    };
+    let mut paths: Vec<PathBuf> = prompt.trim_end().lines().rev().map_while(path).collect();
+    paths.reverse();
+    paths
+        .iter()
+        .enumerate()
+        .filter(|(_, path)| path.parent() == Some(&dir))
+        .filter_map(|(i, path)| {
+            let name = path.file_name()?.to_str()?;
+            let ours = attachment_name(Path::new(name)) || document_name(name);
+            (ours && matches!(path.try_exists(), Ok(false))).then(|| Missing {
+                name: name.to_owned(),
+                index: i + 1,
+            })
+        })
+        .collect()
 }
 
 /// Keep a recognizable basename for the agent while choosing a unique location.
@@ -258,6 +373,101 @@ mod tests {
             assert!(preview(&dir, &link).is_none());
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_preview_only_decodes_bounded_images_in_the_recorded_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("project");
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let path = dir.join("out/chart.png");
+        image::RgbImage::new(5, 3).save(&path).unwrap();
+        let data = session_preview(&dir, Path::new("out/chart.png")).unwrap();
+        assert!(data.starts_with("data:image/jpeg;base64,"));
+        assert_eq!(session_preview(&dir, &path), Some(data));
+        let other = tmp.path().join("other.png");
+        fs::copy(&path, &other).unwrap();
+        for bad in [other.as_path(), Path::new("../other.png"), Path::new("out")] {
+            assert!(session_preview(&dir, bad).is_none());
+        }
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_BYTES as u64 + 1)
+            .unwrap();
+        assert!(session_preview(&dir, &path).is_none());
+        fs::write(&path, b"<svg/>").unwrap();
+        assert!(session_preview(&dir, &path).is_none());
+        fs::write(&path, b"GIF89a broken").unwrap();
+        assert!(session_preview(&dir, &path).is_none());
+    }
+
+    #[test]
+    fn session_preview_refuses_broad_or_missing_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        for broad in dirs::home_dir().unwrap().ancestors() {
+            assert!(preview_dir(broad).is_none(), "{}", broad.display());
+        }
+        assert_eq!(preview_dir(tmp.path()), tmp.path().canonicalize().ok());
+        assert!(preview_dir(&tmp.path().join("missing")).is_none());
+        assert!(preview_dir(Path::new("")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_preview_refuses_links_and_never_blocks_on_a_fifo() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("project");
+        fs::create_dir(&dir).unwrap();
+        let outside = tmp.path().join("chart.png");
+        image::RgbImage::new(1, 1).save(&outside).unwrap();
+        symlink(&outside, dir.join("link.png")).unwrap();
+        symlink(tmp.path(), dir.join("out")).unwrap();
+        for name in ["link.png", "out/chart.png"] {
+            let path = dir.join(name);
+            assert!(session_preview(&dir, &path).is_none());
+            // Even if the link appeared only after the containment check.
+            assert!(open_image(&path).is_none());
+        }
+        let fifo = dir.join("pipe.png");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a valid C string in this test's private directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            assert!(session_preview(&dir, &fifo).is_none());
+            tx.send(open_image(&fifo)).unwrap();
+        });
+        let opened = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(opened.is_none_or(|file| !file.metadata().unwrap().is_file()));
+    }
+
+    #[test]
+    fn only_files_attached_to_the_message_are_looked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("attachments");
+        let image = save_in(&dir, PNG_1PX).unwrap();
+        let line = |path: &Path| format!("[Attached image: {}]", path.display());
+        let gone = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
+        let names = |prompt: &str| -> Vec<usize> {
+            missing(&dir, prompt).into_iter().map(|m| m.index).collect()
+        };
+        let (kept, lost) = (line(&image), line(&gone));
+        assert_eq!(names(&format!("look\n\n{kept}\n{lost}\n")), [2]);
+        assert_eq!(names(&lost), [1]);
+        // Quoted in the text, another folder, or not a name given here.
+        assert!(names(&format!("{lost}\nwhat was this?")).is_empty());
+        assert!(names(&format!("{lost}\n\n{kept}")).is_empty());
+        for path in ["/elsewhere/attachments", "notes.png"] {
+            let path = dir.join(path).join(gone.file_name().unwrap());
+            assert!(names(&line(&path)).is_empty());
+        }
+        assert!(names(&line(&dir.join("notes.png"))).is_empty());
+        // The whole folder is gone.
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names(&kept), [1]);
     }
 
     #[test]

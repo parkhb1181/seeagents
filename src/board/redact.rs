@@ -41,7 +41,10 @@ fn build(pattern: &str) -> Regex {
 }
 
 static ANSI: LazyLock<Regex> =
-    LazyLock::new(|| build(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"));
+    // The last one selects a character set: `tput sgr0` ends a colour with `ESC ( B`.
+    LazyLock::new(|| {
+        build(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Z])")
+    });
 static CONTROL: LazyLock<Regex> = LazyLock::new(|| build(r"[\x00-\x08\x0b-\x1f\x7f-\x{9f}]"));
 static PEM: LazyLock<Regex> = LazyLock::new(|| {
     build(concat!(
@@ -107,8 +110,57 @@ static LONG_RUN: LazyLock<Regex> = LazyLock::new(|| build(r"[A-Za-z0-9+=_-]{32,}
 static URL_PASSWORD: LazyLock<Regex> =
     LazyLock::new(|| build(r"(?P<pre>://[^\s/:@]+:)[^\s/@]+(?P<post>@)"));
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
-    build(r"(?i)(?P<local>[A-Z0-9._%+-]+)@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b")
+    build(r"(?i)(?P<local>[A-Z0-9._%+-]+)@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}(?![A-Z0-9_])")
 });
+
+/// The patterns above with a `\b` or a look-ahead run in the backtracking engine, a
+/// hundred times slower than the others. Each has a plain "shape" here: a part of it
+/// that every text it would change holds. A text without the shape skips the pass.
+fn shape(pattern: &str) -> regex::Regex {
+    regex::Regex::new(pattern).expect("static redaction shape")
+}
+
+/// `authorization`, or a scheme with a value that `credential_like` can accept: one with
+/// a digit or a mark, or of 20 bytes. The long s and the Kelvin sign match s and k, but
+/// take more bytes.
+static AUTH_SHAPE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    shape(concat!(
+        r"(?i)authorization|(?:bearer|basic)[ \t]+",
+        r"[A-Z-]*(?:[0-9._~+/=\x{17f}\x{212a}]|[A-Z-]{20})",
+    ))
+});
+static COOKIE_SHAPE: LazyLock<regex::Regex> = LazyLock::new(|| shape(r#"(?i)cookie["']?[ \t]*:"#));
+/// The start of each token up to its shortest length. Of a JWT only `eyJ`: a long run
+/// of them can make the engine give up, and then everything is masked.
+static TOKEN_SHAPE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    shape(concat!(
+        r"sk-[A-Za-z0-9_-]{16}|[srp]k_(?:live|test)_[A-Za-z0-9]{10}",
+        r"|gh[pousr]_[A-Za-z0-9_]{10}|github_pat_[A-Za-z0-9_]{10}|glpat-[A-Za-z0-9_-]{16}",
+        r"|xox[baprse]-[A-Za-z0-9-]{6}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{20}",
+        r"|ya29\.[A-Za-z0-9_-]{20}|hf_[A-Za-z0-9]{20}|npm_[A-Za-z0-9]{20}|eyJ",
+    ))
+});
+static EMAIL_SHAPE: LazyLock<regex::Regex> =
+    LazyLock::new(|| shape(r"(?i)[A-Z0-9._%+-]@[A-Z0-9-][A-Z0-9.-]*\.[A-Z]{2}"));
+
+/// Up to this length a text without the shape can not make the engine give up either:
+/// the work of the pass grows with the length, far below `backtrack_limit`.
+const SHAPE_LIMIT: usize = 512 * 1024;
+
+fn may_match(shape: &regex::Regex, text: &str) -> bool {
+    text.len() > SHAPE_LIMIT || shape.is_match(text)
+}
+
+/// The e-mail pass tries every start inside a word, so its work also grows with the
+/// longest word.
+fn may_hold_email(text: &str) -> bool {
+    if !text.contains('@') {
+        return false;
+    }
+    let longest = text.split_ascii_whitespace().map(str::len).max();
+    text.len().saturating_mul(longest.unwrap_or(0)) > 8_000_000 || may_match(&EMAIL_SHAPE, text)
+}
+
 /// Recognizable phone shapes only: `+CC ...`, Korean `0NN-NNNN-NNNN` / `01N########`,
 /// and `(NNN) NNN-NNNN`. Dates, IP addresses and plain numbers do not match. The
 /// characters around the number are captured (`pre` / `post`) instead of using
@@ -368,6 +420,11 @@ fn plain_with(text: &str, preserve_lines: bool) -> String {
 }
 
 fn redact_with(text: &str, preserve_lines: bool) -> String {
+    redact_passes(text, preserve_lines, true)
+}
+
+/// `by_shape` off runs the slow passes on every text, for the test that compares.
+fn redact_passes(text: &str, preserve_lines: bool, by_shape: bool) -> String {
     let mut text = plain_with(text, preserve_lines);
     // Each pass is skipped when a cheap test shows it can not match.
     if text.contains("-----BEGIN ") {
@@ -387,12 +444,17 @@ fn redact_with(text: &str, preserve_lines: bool) -> String {
                 .then(|| format!("{}{MASK}", group(c, "pre")))
         });
     }
-    text = sub(&AUTH_SCHEME, &text, preserve_lines, |c, _| {
-        let header = group(c, "hdr");
-        (!header.is_empty() || credential_like(group(c, "val")))
-            .then(|| format!("{header}{} {MASK}", group(c, "scheme")))
-    });
+    if !by_shape || may_match(&AUTH_SHAPE, &text) {
+        text = sub(&AUTH_SCHEME, &text, preserve_lines, |c, _| {
+            let header = group(c, "hdr");
+            (!header.is_empty() || credential_like(group(c, "val")))
+                .then(|| format!("{header}{} {MASK}", group(c, "scheme")))
+        });
+    }
     for cookie in [&COOKIE_JSON, &COOKIE] {
+        if by_shape && !may_match(&COOKIE_SHAPE, &text) {
+            break;
+        }
         text = sub(cookie, &text, preserve_lines, |c, _| {
             let value = group(c, "val");
             let (quote, bare) = match strip_quotes(value) {
@@ -402,9 +464,11 @@ fn redact_with(text: &str, preserve_lines: bool) -> String {
             (!is_placeholder(bare)).then(|| format!("{}{quote}{MASK}{quote}", group(c, "pre")))
         });
     }
-    text = sub(&KNOWN_TOKENS, &text, preserve_lines, |_, _| {
-        Some(MASK.to_owned())
-    });
+    if !by_shape || may_match(&TOKEN_SHAPE, &text) {
+        text = sub(&KNOWN_TOKENS, &text, preserve_lines, |_, _| {
+            Some(MASK.to_owned())
+        });
+    }
     if text.contains("://") {
         text = sub(&URL_PASSWORD, &text, preserve_lines, |c, _| {
             Some(format!("{}{MASK}{}", group(c, "pre"), group(c, "post")))
@@ -413,7 +477,7 @@ fn redact_with(text: &str, preserve_lines: bool) -> String {
     text = sub(&LONG_RUN, &text, preserve_lines, |c, _| {
         high_entropy(c.get(0).map(|m| m.as_str()).unwrap_or("")).then(|| MASK.to_owned())
     });
-    if text.contains('@') {
+    if may_hold_email(&text) || (!by_shape && text.contains('@')) {
         text = sub(&EMAIL, &text, preserve_lines, |c, rest| {
             // `git@github.com:org/repo.git` is a remote, not somebody's mailbox.
             let scp_remote = group(c, "local").eq_ignore_ascii_case("git")
@@ -459,6 +523,21 @@ pub fn redact(text: &str) -> String {
     }
 }
 
+/// Exports and phone messages also honour independent email masking.
+pub(crate) fn mask_emails(text: &str) -> String {
+    sub(&EMAIL, text, false, |_, _| Some(MASK.to_owned()))
+}
+
+/// Apply the delivery settings to a copy, even if it was recorded under other settings.
+pub(crate) fn phone_text(text: &mut String, privacy: crate::settings::PrivacySettings) {
+    if privacy.redact_secrets {
+        *text = redact_always(text);
+    }
+    if privacy.mask && text.contains('@') {
+        *text = mask_emails(text);
+    }
+}
+
 /// Mask regardless of the user setting. Used for anything written to the log file.
 pub fn redact_always(text: &str) -> String {
     redact_with(text, false)
@@ -493,6 +572,192 @@ pub fn summary_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Skipping a pass by its shape must not change one byte of any text.
+    #[test]
+    fn skipping_passes_by_shape_changes_nothing() {
+        let same = |text: &str| {
+            for lines in [false, true] {
+                let (new, old) = (
+                    redact_passes(text, lines, true),
+                    redact_passes(text, lines, false),
+                );
+                assert!(
+                    new == old,
+                    "{:?}",
+                    text.chars().take(300).collect::<String>()
+                );
+            }
+        };
+        let secrets = [
+            "sk-proj-abcdef0123456789",
+            "rk_test_abcdefghij",
+            "pk_live_abcdefghij",
+            "ghp_abcdefghij",
+            "github_pat_11SYNTHETIC0abcdefghij",
+            concat!("glpat", "-SyntheticSynthetic01"),
+            "xoxb-123-abc",
+            concat!("AKIA", "ABCDEFGHIJKLMNOP"),
+            "AIzaSyntheticSyntheticSynthetic01",
+            "ya29.SyntheticSyntheticSynthetic",
+            "hf_SyntheticSynthetic0123",
+            "npm_SyntheticSynthetic0123",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c2lnbmF0dXJl",
+            "test.person@example.com",
+            "git@github.com:synthetic/repo.git",
+            "react@18.3.1",
+            "@@ -1,2 +3,4 @@",
+            "010-1234-5678",
+            "+82 10-1234-5678",
+            "01012345678",
+            "password=hunter2",
+            "\"api_key\": \"super private\"",
+            "--token abcdef",
+            "비밀번호: secret",
+            "https://user:secret@example.test/path",
+            "Bearer abc.def.ghi",
+            "Bearer abcdefgh1",
+            "Bearer AbcdefghijklmnopqrsT",
+            "Bearer tokens are sent",
+            "Basic usage",
+            "Basic aaaaKſKſB",
+            "Ba\u{17f}ic abcdefgh1",
+            "Authorization: Basic c3ludGhldGljOnZhbHVl",
+            "authorization = 'bearer x'",
+            "Cookie: session=synthetic; theme=dark",
+            "Set-Coo\u{212a}ie : a=synthetic",
+            "\u{17f}et-cookie\"\t: 'sid=0123456789abcdef'",
+            r#"{"Cookie": "sid=0123456789abcdef0123", "Accept": "*/*"}"#,
+            "-----BEGIN PRIVATE KEY-----\nSYNTHETIC\n-----END PRIVATE KEY-----",
+        ];
+        let around = [
+            ("", ""),
+            ("Some prose before ", " and some after."),
+            ("세션을", "으로 보냅니다"),
+            ("鍵は", "に送ってください"),
+            ("x", "y"),
+            ("_", "_"),
+            ("line\n", "\nline"),
+            ("\"", "\","),
+            ("\x1b[31m", "\x1b[0m"),
+            ("\u{212a}", "\u{17f}"),
+        ];
+        for secret in secrets {
+            let swapped: String = secret
+                .chars()
+                .map(|c| match c {
+                    'k' | 'K' => '\u{212a}',
+                    's' | 'S' => '\u{17f}',
+                    c => c,
+                })
+                .collect();
+            for secret in [
+                secret.to_owned(),
+                secret.to_uppercase(),
+                secret.to_lowercase(),
+                swapped,
+            ] {
+                for (before, after) in around {
+                    same(&format!("{before}{secret}{after}"));
+                }
+                // Cut off anywhere, and broken by a line break or a colour there.
+                for (at, _) in secret.char_indices() {
+                    let (head, tail) = secret.split_at(at);
+                    same(head);
+                    same(&format!("{head}\n{tail}"));
+                    same(&format!("{head}\x1b[1m{tail}"));
+                }
+            }
+        }
+
+        let pieces = [
+            "Bearer",
+            "basic",
+            "bearer",
+            "authorization",
+            "cookie",
+            "set-",
+            "sk-",
+            "sk_live_",
+            "ghp_",
+            "eyJ",
+            "AKIA",
+            "xoxb-",
+            "npm_",
+            "hf_",
+            "ya29.",
+            "@",
+            ".",
+            "-",
+            "_",
+            ":",
+            "=",
+            "\"",
+            "'",
+            " ",
+            " ",
+            "\t",
+            "\n",
+            "\r",
+            "a",
+            "Z",
+            "7",
+            "abcdefgh",
+            "ABCDEFGHIJ0123456789",
+            "\u{212a}",
+            "\u{17f}",
+            "가",
+            "に",
+            "\x1b[0m",
+            "\x07",
+            "/",
+            "+",
+            ";",
+            ",",
+            "com",
+        ];
+        let mut seed = 0x5eed_u64;
+        let mut next = |below: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % below
+        };
+        for _ in 0..4_000 {
+            let text: String = (0..1 + next(24))
+                .map(|_| pieces[next(pieces.len())])
+                .collect();
+            same(&text);
+        }
+    }
+
+    #[test]
+    fn long_texts_keep_their_result_and_reach_the_engine_that_can_give_up() {
+        let same = |text: &str| {
+            let new = redact_passes(text, false, true);
+            assert!(new == redact_passes(text, false, false));
+            new
+        };
+        let prose = "The session 세션 shows task-list items. ".repeat(500);
+        assert_eq!(same(&prose), prose);
+        let secret = same(&format!("{prose}Cookie: sid=synthetic\n{prose}"));
+        assert!(!secret.contains("sid="));
+        // Texts the engine can give up on still reach it, though nothing in them matches:
+        // it then masks everything.
+        assert!(may_hold_email(&format!("@ {}", "a".repeat(12_000))));
+        assert!(may_match(&TOKEN_SHAPE, &"eyJabcd-".repeat(5_000)));
+        assert!(may_match(&COOKIE_SHAPE, &"a ".repeat(SHAPE_LIMIT)));
+    }
+
+    #[test]
+    fn email_before_korean_and_japanese_particles() {
+        for suffix in ["으로 보내주세요", "に送ってください"] {
+            let text = format!("alice@example.com{suffix}");
+            let expected = format!("{MASK}{suffix}");
+            assert_eq!(mask_emails(&text), expected);
+            assert_eq!(redact_always(&text), expected);
+        }
+    }
 
     // Ported from agent-board tests/test_data.py::test_redaction
     #[test]
@@ -711,6 +976,7 @@ mod tests {
         let long = format!("{} password=hunter2", "x".repeat(65));
         assert!(!summary(&long, 80).contains("hunter"));
         assert_eq!(redact("\x1b[31m빨강\x1b[0m\x1b]0;hidden\x07"), "빨강");
+        assert_eq!(redact("\x1b[31mred\x1b(B\x1b[m (B)"), "red (B)");
         let cut = summary(&"가".repeat(100), 80);
         assert_eq!(cut.chars().count(), 80);
         assert!(cut.ends_with('…'));

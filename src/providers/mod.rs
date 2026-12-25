@@ -32,7 +32,7 @@ pub fn is_placeholder_label(label: &str) -> bool {
 
 /// Usage endpoints answer 429 readily. After one, an account is left alone for 15
 /// minutes, doubling up to 2 hours while they keep coming; a good reading clears it.
-const BACKOFF_BASE_MINUTES: i64 = 15;
+pub(crate) const BACKOFF_BASE_MINUTES: i64 = 15;
 const BACKOFF_MAX_STEP: u32 = 4;
 
 type AccountBackoffs =
@@ -45,10 +45,27 @@ fn backoff() -> &'static AccountBackoffs {
 
 /// An HTTP 429 status in a sync error: the number on its own, not inside an id or
 /// a byte count such as "14290".
-fn is_rate_limited(error: &str) -> bool {
+pub(crate) fn is_rate_limited(error: &str) -> bool {
     error
         .split(|c: char| !c.is_ascii_digit())
         .any(|token| token == "429")
+}
+
+pub(crate) fn auth_failure(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "refresh rejected (http 400",
+        "http 401",
+        "http 403",
+        "unauthorized",
+        "sign in",
+        "expired",
+        "invalid_grant",
+        "no access token",
+        "no claude oauth token",
+    ]
+    .iter()
+    .any(|s| error.contains(s))
 }
 
 /// When `id` may be asked again after a run of 429s (`None`: now).
@@ -82,10 +99,17 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
     let started = Utc::now();
     if let Some(until) = backoff_until(&account.id, started) {
         account.failed_sync_started_at = Some(started);
-        account.last_error = Some(format!(
-            "Rate limited (HTTP 429). Next check after {}.",
-            until.with_timezone(&chrono::Local).format("%H:%M")
-        ));
+        // A secondary 429 must not turn a rejected login into a recent network error.
+        if !account
+            .last_error
+            .as_deref()
+            .is_some_and(|e| is_rate_limited(e) && auth_failure(e))
+        {
+            account.last_error = Some(format!(
+                "Rate limited (HTTP 429). Next check after {}.",
+                until.with_timezone(&chrono::Local).format("%H:%M")
+            ));
+        }
         return;
     }
 
@@ -239,3 +263,6 @@ mod backoff_tests {
         assert!(is_rate_limited("agy /usage failed: status 429"));
     }
 }
+
+#[cfg(test)]
+mod fallback_tests;

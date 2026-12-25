@@ -5,11 +5,11 @@ import { BarChart3, Check, ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus,
 import { api, type AccountSelection } from '../api';
 import { phoneMode } from '../lib/phone';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
-import { QuotaDetails, syncTimeText } from '../components/QuotaDetails';
+import { QuotaDetails, syncErrorText, syncTimeText } from '../components/QuotaDetails';
 import { ProfileSection } from '../components/AccountProfile';
 import { ProviderMark, Skeleton, StateCard } from '../components/ui';
 import { useT, type TFn, type TKey } from '../i18n';
-import { accountName, fmtDate, fmtPercent, fmtRelative, maskEmail, maskEmails, rankedAccounts } from '../lib/format';
+import { accountName, fmtDate, fmtPercent, fmtRelative, maskEmail, maskEmails, displayAccounts, allQuotaFailed, quotaEligible } from '../lib/format';
 import { useDashboard, useSettings } from '../state/app';
 import type { BurnRecommendation, ProviderKind, PublicAccount, TimelineEvent } from '../types';
 
@@ -126,7 +126,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
       )}
       {syncError && (
         <p className="acct-error" role="alert">
-          {t('acct.syncError', { msg: syncError })} · {synced}
+          {t('acct.syncError', { msg: syncErrorText(syncError, t, settings.privacy.mask) })} · {synced}
         </p>
       )}
       {open && (
@@ -245,7 +245,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
   };
 
   // Already in the advisor's order, so the list itself is the recommendation.
-  const accounts = data ? [...rankedAccounts(data.accounts, data.recommendations), ...data.accounts.filter((a) => !a.enabled)] : [];
+  const accounts = data ? [...displayAccounts(data.accounts, data.recommendations), ...data.accounts.filter((a) => !a.enabled)] : [];
   const recs = new Map((data?.recommendations ?? []).map((r) => [r.account_id, r]));
   const editingAccount = accounts.find((a) => a.id === editing);
   const forecast = data?.news.codex_forecast?.prob_24h;
@@ -308,6 +308,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
           <StateCard title={t('acct.emptyTitle')} body={t(phoneMode() ? 'acct.emptyPhone' : 'acct.emptyBody')} action={phoneMode() ? undefined : { label: t('acct.add'), onClick: () => setAdding(true) }} />
         )}
 
+        {allQuotaFailed(accounts) && <p className="muted" role="status">{t('acct.allFailed')}</p>}
         {accounts.length > 0 && (
           <>
           {/* Rough edge for the rank stickers' torn paper. */}
@@ -319,7 +320,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
           </svg>
           <ul className="acct-list" aria-label={t('acct.title')}>
             {accounts.map((a) => (
-              <AccountRow key={a.id} account={a} rec={recs.get(a.id)} onEdit={() => setEditing(a.id)}
+              <AccountRow key={a.id} account={a} rec={quotaEligible(a) ? recs.get(a.id) : undefined} onEdit={() => setEditing(a.id)}
                 selection={selection?.[a.provider]} switching={switching} choose={id => void choose(a.provider, id)} />
             ))}
           </ul>

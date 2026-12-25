@@ -161,12 +161,28 @@ export function modelName(
   return maskEmails(who && who !== base ? `${base} (${who})` : base, mask);
 }
 
-/** Enabled accounts ordered by the ranking of the advisor, unranked ones last. */
+/** Older dashboards omit the advisor's decision. */
+export function quotaEligible(a: PublicAccount): boolean {
+  return a.enabled && (a.quota_eligible ?? !a.last_error);
+}
+
+export function allQuotaFailed(accounts: PublicAccount[]): boolean {
+  return accounts.some(a => a.enabled) && !accounts.some(quotaEligible);
+}
+
+export function topRecommendation(accounts: PublicAccount[], recs: BurnRecommendation[]): BurnRecommendation | undefined {
+  return recs.find(r => accounts.some(a => a.id === r.account_id && quotaEligible(a)));
+}
+
+/** Keep previous readings visible below the advisor's list. */
+export function displayAccounts(accounts: PublicAccount[], recs: BurnRecommendation[]): PublicAccount[] {
+  return [...rankedAccounts(accounts, recs), ...accounts.filter(a => a.enabled && !quotaEligible(a))];
+}
+
 export function rankedAccounts(accounts: PublicAccount[], recs: BurnRecommendation[]): PublicAccount[] {
   const rank = new Map(recs.map((r) => [r.account_id, r.rank]));
   return accounts
-    .filter((a) => a.enabled)
-    .slice()
+    .filter(quotaEligible)
     .sort((a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999));
 }
 
@@ -178,10 +194,10 @@ export function headlineWindow(windows: QuotaWindow[]): { win: QuotaWindow | nul
   return { win: week, weekly: week !== null };
 }
 
-/** Mean headline remaining (5h, or weekly where there is no 5h) across enabled accounts without sync errors. */
+/** Mean headline remaining (5h, or weekly where there is no 5h) across eligible accounts. */
 export function overallQuota(accounts: PublicAccount[]): number | null {
   const values = accounts
-    .filter((a) => a.enabled && !a.last_error)
+    .filter(quotaEligible)
     .map((a) => headlineWindow(a.windows).win?.remaining_percent)
     .filter((v): v is number => typeof v === 'number');
   if (values.length === 0) return null;

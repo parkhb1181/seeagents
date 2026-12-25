@@ -492,6 +492,7 @@
     "dashboardUpdated": "대시보드 갱신 {when}",
     "synced": "동기화 {when}",
     "syncTimeUnknown": "마지막으로 동기화에 성공한 시각을 알 수 없습니다",
+    "allFailed": "모든 계정의 한도 확인에 실패해 추천할 수 없습니다.",
     "syncError": "동기화 실패: {msg}",
     "refresh": "새로고침",
     "edit": "편집",

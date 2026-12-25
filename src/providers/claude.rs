@@ -200,11 +200,16 @@ fn renews(expires: Option<i64>, than: Option<i64>) -> bool {
     than.is_none_or(|than| expires.is_some_and(|e| e > than))
 }
 
+fn profile_uuid(profile: &Value) -> Option<&str> {
+    profile
+        .pointer("/account/uuid")?
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
 fn identify_local(account: &mut AccountRecord, profile: &Value) -> Option<()> {
-    let uuid = profile.pointer("/account/uuid")?.as_str()?.trim();
-    if uuid.is_empty() {
-        return None;
-    }
+    let uuid = profile_uuid(profile)?;
     account.credentials.as_mut()?.external_account_id = Some(uuid.to_owned());
     account.id = format!("claude-local-account-{uuid}");
     account.email = profile_email(profile).map(str::to_owned);
@@ -302,7 +307,7 @@ async fn discover_in(
 
 async fn read_macos_keychain(service: &str) -> Option<Vec<u8>> {
     // Elsewhere Claude Code keeps credentials in ~/.claude/.credentials.json, read by the caller.
-    if !cfg!(target_os = "macos") {
+    if !cfg!(target_os = "macos") || !crate::settings::current().credential_vault {
         return None;
     }
     let out = tokio::time::timeout(
@@ -355,6 +360,35 @@ pub fn format_claude_plan(sub_type: Option<&str>, tier: Option<&str>) -> Option<
 }
 
 pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
+    let Err(error) = sync_saved(client, account).await else {
+        return Ok(());
+    };
+    if account.source != AccountSource::OAuth || !super::auth_failure(&error) {
+        return Err(error);
+    }
+    // Borrow only for this request. Keep the OAuth login and any rotated credentials.
+    if account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.external_account_id.as_deref())
+        .is_none_or(|id| id.trim().is_empty())
+    {
+        return Err(error);
+    }
+    let mut local = account.clone();
+    if reread_local(client, &mut local, None).await.is_ok()
+        && let Some(token) = local.credentials.and_then(|c| c.access_token)
+    {
+        match fetch_usage(client, &token).await {
+            Ok(usage) => return apply_usage(&usage, account),
+            Err(e) if super::is_rate_limited(&e) => return Err(format!("{error} · {e}")),
+            _ => {}
+        }
+    }
+    Err(error)
+}
+
+async fn sync_saved(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
     if account.source == AccountSource::OAuth {
         let needs_refresh = account
             .credentials
@@ -451,13 +485,14 @@ fn profile_matches_account(account: &AccountRecord, profile: &Value) -> bool {
         .as_ref()
         .and_then(|c| c.external_account_id.as_deref())
     {
-        return Some(expected) == profile.pointer("/account/uuid").and_then(Value::as_str);
+        return Some(expected) == profile_uuid(profile);
     }
-    account
-        .email
-        .as_deref()
-        .zip(profile_email(profile))
-        .is_some_and(|(left, right)| !left.is_empty() && left.eq_ignore_ascii_case(right))
+    account.source == AccountSource::LocalAuto
+        && account
+            .email
+            .as_deref()
+            .zip(profile_email(profile))
+            .is_some_and(|(left, right)| !left.is_empty() && left.eq_ignore_ascii_case(right))
 }
 
 fn apply_usage(usage_val: &Value, account: &mut AccountRecord) -> Result<(), String> {
@@ -513,6 +548,10 @@ pub(crate) async fn refresh_oauth_token(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "No Claude refresh token: sign in again".to_owned())?;
 
+    #[cfg(test)]
+    if let Some(reply) = super::fallback_tests::refresh(account, &rt) {
+        return reply;
+    }
     let resp = client
         .post(CLAUDE_TOKEN_URL)
         .header("Accept", "application/json")
@@ -547,6 +586,10 @@ pub(crate) async fn refresh_oauth_token(
 }
 
 async fn fetch_usage(client: &Client, token: &str) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(reply) = super::fallback_tests::response(USAGE_URL, token) {
+        return reply;
+    }
     let resp = client
         .get(USAGE_URL)
         .header("Authorization", format!("Bearer {token}"))
@@ -566,6 +609,10 @@ async fn fetch_usage(client: &Client, token: &str) -> Result<Value, String> {
 }
 
 async fn fetch_profile(client: &Client, token: &str) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(reply) = super::fallback_tests::response(PROFILE_URL, token) {
+        return reply;
+    }
     let resp = client
         .get(PROFILE_URL)
         .header("Authorization", format!("Bearer {token}"))
@@ -837,6 +884,7 @@ mod local_tests {
     #[test]
     fn rotated_login_requires_matching_identity() {
         let mut account = super::super::test_account(ProviderKind::Claude);
+        account.source = AccountSource::LocalAuto;
         account.email = Some("fixture".into());
         let profile = json!({"account":{"email":"Fixture","uuid":"workspace-a"}});
         assert!(profile_matches_account(&account, &profile));

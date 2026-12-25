@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- Codex and Claude can recover quota through a verified local login. Failed checks keep the last reading and its age, and stale readings drop out of Cook Order and totals. Automatic delegation prefers an account with a current reading.
 - Claude profiles now show when Credential store access prevents SeeAgents from checking a Keychain login.
 - Scripts can use `GET /api/search` with `refresh=false` to check an index update without requesting another one.
 - Review shows the commit ID alongside the branch. Scripts can send both values from the diff when committing.

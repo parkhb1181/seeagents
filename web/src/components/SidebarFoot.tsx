@@ -1,9 +1,9 @@
 import type { ReactNode } from 'react';
 import { AlertTriangle, Gauge, Settings as Gear, Zap } from 'lucide-react';
 import { useT } from '../i18n';
-import { dateFormat, fmtPercent, fmtTime, maskEmails, quotaLevel, rankedAccounts, secondsUntil, type Lang } from '../lib/format';
+import { dateFormat, fmtPercent, fmtTime, maskEmails, quotaLevel, displayAccounts, quotaEligible, topRecommendation, secondsUntil, type Lang } from '../lib/format';
 import { percentLeft, accountHeadline, headlineWindow, windowLabel } from '../lib/quota';
-import { syncTimeText } from './QuotaDetails';
+import { syncErrorText, syncTimeText } from './QuotaDetails';
 import { QuotaRing, useWindowNames } from './QuotaRing';
 import { useDashboard, useSettings } from '../state/app';
 import type { PublicAccount } from '../types';
@@ -31,13 +31,14 @@ export function SidebarFoot({ compact, accountsOpen, agents }: { compact: boolea
   const dashboard = useDashboard();
   const { settings } = useSettings();
   const data = dashboard.data;
-  const ranked = data ? rankedAccounts(data.accounts, data.recommendations) : [];
+  const ranked = data ? displayAccounts(data.accounts, data.recommendations) : [];
   const accounts = ranked.slice(0, 3);
   const more = ranked.length - accounts.length;
-  const top = data?.recommendations[0]?.account_id;
+  const top = data && topRecommendation(ranked, data.recommendations)?.account_id;
   const names = useWindowNames();
   // The lowest headline limit colours the rail's gauge when it runs low.
   const lowest = ranked
+    .filter(quotaEligible)
     .map((a) => percentLeft(headlineWindow(a.windows)))
     .filter((v): v is number => typeof v === 'number')
     .sort((x, y) => x - y)[0];
@@ -68,7 +69,7 @@ export function SidebarFoot({ compact, accountsOpen, agents }: { compact: boolea
             const windowName = win ? windowLabel(win, names) : t('acct.noData');
             const tip = [
               maskEmails(`${a.provider_name} · ${a.label || name}${a.email ? ` (${a.email})` : ''}`, settings.privacy.mask),
-              a.last_error && `${t('usage.syncFailed')} · ${syncTimeText(a, t, lang)}`,
+              a.last_error && `${t('usage.syncFailed')} · ${syncTimeText(a, t, lang)} · ${syncErrorText(a.last_error, t, settings.privacy.mask)}`,
               `${t(pooled ? 'quota.bestPool' : 'quota.tightest')}: ${windowName} ${pct == null ? '' : t('acct.left', { pct: Math.round(pct) })}`.trim(),
               reset && t('quota.resetsAt', { when: reset }),
               ...exhausted.map((w) => t('quota.poolExhausted', { label: windowLabel(w, names) })),

@@ -79,7 +79,7 @@ impl Notifier {
         self.retry_at.lock().await.retain(|_, until| *until > now);
 
         for acc in &dashboard.accounts {
-            if !acc.enabled {
+            if !acc.quota_eligible {
                 continue;
             }
 
@@ -285,8 +285,7 @@ fn alternative<'a>(
     accounts
         .iter()
         .filter(|a| {
-            a.enabled
-                && a.last_error.is_none()
+            crate::advisor::quota_eligible(a, now)
                 && a.id != except.id
                 && crate::models::listed_login(a, accounts)
         })

@@ -4,6 +4,43 @@ use chrono::{Datelike, Local, NaiveDate, TimeZone, Utc};
 
 const KRW_PER_USD: f64 = 1400.0;
 
+/// Only a brief transport outage or rate limit can use a previous reading.
+/// Unknown errors (including old provider messages) fail closed.
+pub(crate) fn quota_eligible(a: &AccountRecord, now: chrono::DateTime<Utc>) -> bool {
+    let Some(error) = &a.last_error else {
+        return a.enabled;
+    };
+    if crate::providers::auth_failure(error) {
+        return false;
+    }
+    let error = error.to_ascii_lowercase();
+    let transient = crate::providers::is_rate_limited(&error)
+        || [
+            "http 408",
+            "http 500",
+            "http 502",
+            "http 503",
+            "http 504",
+            "timed out",
+            "timeout",
+            "network",
+            "offline",
+            "error sending request",
+            "connection refused",
+            "connection reset",
+            "rate limited",
+        ]
+        .iter()
+        .any(|s| error.contains(s));
+    a.enabled
+        && transient
+        && a.last_synced_at
+            .is_some_and(|at| at <= now && now - at < QUOTA_GRACE)
+}
+
+pub(crate) const QUOTA_GRACE: chrono::Duration =
+    chrono::Duration::minutes(crate::providers::BACKOFF_BASE_MINUTES);
+
 fn compute_next_renewal(billing: &BillingInfo, today: NaiveDate) -> (Option<String>, Option<i64>) {
     if !billing.auto_renew {
         return (None, None);
@@ -417,7 +454,7 @@ pub fn build_dashboard(
             .collect();
         banked.sort_by_key(|b| b.expires_at);
 
-        total_banked_resets += banked.len();
+        let eligible = quota_eligible(acc, now);
         let earliest_banked_hours = banked
             .iter()
             .filter_map(|b| b.expires_at)
@@ -425,7 +462,7 @@ pub fn build_dashboard(
             .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
         for b in &banked {
-            if let Some(exp) = b.expires_at {
+            if eligible && let Some(exp) = b.expires_at {
                 let hrs = (exp - now).num_minutes() as f64 / 60.0;
                 if hrs <= 72.0 {
                     expiring_banked_resets_72h += 1;
@@ -438,7 +475,8 @@ pub fn build_dashboard(
 
         let (next_renewal_iso, renewal_days_left) =
             compute_next_renewal(&acc.billing, now.with_timezone(&Local).date_naive());
-        if let Some(days) = renewal_days_left
+        if eligible
+            && let Some(days) = renewal_days_left
             && days <= 7
         {
             upcoming_renewals_7d += 1;
@@ -450,7 +488,8 @@ pub fn build_dashboard(
 
         let token_est = build_token_estimate(acc, weekly_win, &banked, now);
 
-        if acc.enabled {
+        if eligible {
+            total_banked_resets += banked.len();
             if let Some(rem_tok) = token_est.remaining_weekly_tokens {
                 total_remaining_tokens = total_remaining_tokens.saturating_add(rem_tok);
             }
@@ -502,6 +541,8 @@ pub fn build_dashboard(
 
         if !acc.enabled {
             reasons.push(text.disabled());
+        } else if !eligible {
+            reasons.push(text.quota_unknown());
         } else {
             // 1. Value-weighted remaining capacity / daily burn pressure
             if let (Some(rem_val), Some(rem_tok)) = (
@@ -769,7 +810,7 @@ pub fn build_dashboard(
         };
 
         // Collect 14-day timeline events for enabled accounts
-        if acc.enabled {
+        if eligible {
             let weekly_val_usd = token_est.effective_monthly_usd / 4.33;
             for b in &banked {
                 if let Some(exp) = b.expires_at {
@@ -839,7 +880,7 @@ pub fn build_dashboard(
             }
         }
 
-        if acc.enabled && (has_usable_quota || !banked.is_empty()) {
+        if eligible && (has_usable_quota || !banked.is_empty()) {
             recommendations.push(BurnRecommendation {
                 rank: 0,
                 account_id: acc.id.clone(),
@@ -890,9 +931,13 @@ pub fn build_dashboard(
             },
             token_estimate: token_est,
             last_synced_at: acc.last_synced_at,
-            last_error: acc.last_error.clone(),
+            last_error: acc
+                .last_error
+                .as_deref()
+                .map(crate::board::redact::redact_always),
             has_credentials: acc.credentials.is_some(),
             enabled: acc.enabled,
+            quota_eligible: eligible,
             burn_score: (score * 10.0).round() / 10.0,
             burn_reasons: reasons,
         });
@@ -1013,6 +1058,49 @@ mod tests {
             enabled: true,
             credentials: None,
         }
+    }
+
+    #[test]
+    fn failed_quota_is_history_only_unless_a_transient_error_is_recent() {
+        let mut store = PersistedStore::default();
+        let mut a = account("former-first", 95., 4, &[1]);
+        for (error, minutes, eligible) in [
+            (
+                "Codex token refresh rejected (HTTP 401 Unauthorized)",
+                0,
+                false,
+            ),
+            ("Claude API HTTP 403 Forbidden", 1, false),
+            ("No refresh token: sign in again", 0, false),
+            ("invalid response", 0, false),
+            ("HTTP 401, local HTTP 429", 1, false),
+            ("Codex usage request failed: operation timed out", 5, true),
+            ("Claude API HTTP 429 Too Many Requests", 14, true),
+            ("Claude API HTTP 429 Too Many Requests", 15, false),
+            ("HTTP 503", 20, false),
+        ] {
+            a.last_error = Some(error.into());
+            a.last_synced_at = Some(Utc::now() - Duration::minutes(minutes));
+            store.accounts = vec![a.clone()];
+            let d = build_dashboard(&store, NewsSnapshot::default(), "en");
+            assert_eq!(d.accounts[0].windows[0].remaining_percent, Some(95.));
+            assert_eq!(d.accounts[0].last_synced_at, a.last_synced_at);
+            assert_eq!(d.accounts[0].quota_eligible, eligible);
+            assert_eq!(!d.recommendations.is_empty(), eligible, "{error}");
+            assert_eq!(d.summary.total_available_tokens > 0, eligible);
+            assert_eq!(d.summary.total_banked_resets > 0, eligible);
+            if !eligible {
+                assert_eq!(d.accounts[0].burn_score, 0.);
+                assert!(crate::mcp::format_cook_order_text(&d, None, "en").contains("All"));
+            }
+        }
+        store.accounts.push(account("live", 21., 96, &[]));
+        let d = build_dashboard(&store, NewsSnapshot::default(), "en");
+        assert_eq!(d.recommendations.len(), 1);
+        assert_eq!(d.recommendations[0].account_id, "live");
+        let cook = crate::mcp::quota_json(&d, None, false);
+        assert_eq!(cook["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(cook["accounts"][0]["id"], "live");
     }
 
     #[test]

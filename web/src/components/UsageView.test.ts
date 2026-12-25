@@ -7,9 +7,9 @@ import { csvText, dailyTokens, projectFolderName, UsageTables, UsageView } from 
 import { SidebarFoot } from './SidebarFoot';
 import { Accounts } from '../screens/Accounts';
 import { Tray } from '../screens/Tray';
-import { overallQuota } from '../lib/format';
+import { displayAccounts, overallQuota, rankedAccounts, topRecommendation } from '../lib/format';
 import * as poll from '../lib/poll';
-import type { PublicAccount, UsageRow } from '../types';
+import type { BurnRecommendation, PublicAccount, UsageRow } from '../types';
 
 const accounts = [{
   id: 'active', provider: 'codex', provider_name: 'Codex', label: 'Work account', plan: 'Plus',
@@ -102,6 +102,16 @@ it('excludes failed readings from overall quota', () => {
   expect(overallQuota([failed])).toBeNull();
 });
 
+it('uses the advisor decision for short outages and lists stale accounts last', () => {
+  const recent = { ...accounts[0], last_error: 'HTTP 429', quota_eligible: true };
+  const stale = { ...recent, id: 'stale', quota_eligible: false };
+  expect(overallQuota([recent, stale])).toBe(74);
+  const recs = [{ account_id: stale.id, rank: 1 }] as BurnRecommendation[];
+  expect(rankedAccounts([stale, recent], recs)).toEqual([recent]);
+  expect(displayAccounts([stale, recent], recs)).toEqual([recent, stale]);
+  expect(topRecommendation([stale, recent], recs)).toBeUndefined();
+});
+
 it('dates failed readings on the account card, in current quota, the tray and the sidebar', () => {
   const account = accounts[0];
   account.last_error = 'offline';
@@ -116,6 +126,8 @@ it('dates failed readings on the account card, in current quota, the tray and th
       const warning = `Sync failed · ${expected}`;
       const tray = renderToStaticMarkup(createElement(Tray));
       expect(tray).toContain(warning);
+      expect(tray).toContain('All quota checks failed');
+      expect(card).toContain('All quota checks failed');
       expect(tray).toContain('Dashboard updated now');
       expect(tray).not.toContain('Synced now');
       const foot = renderToStaticMarkup(createElement(SidebarFoot, { compact: false, accountsOpen: false }));

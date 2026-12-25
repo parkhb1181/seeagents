@@ -4,7 +4,7 @@ import { KeyRound, RefreshCw } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import { useT, type TFn } from '../i18n';
-import { accountName, maskEmail, maskEmails } from '../lib/format';
+import { quotaEligible, accountName, maskEmail, maskEmails } from '../lib/format';
 import { useDashboard, useSettings } from '../state/app';
 import type { AccountProfile, BoardProvider, PublicAccount, DashboardResponse } from '../types';
 import { CopyButton } from './ui';
@@ -79,7 +79,7 @@ export function readyAccounts(provider: BoardProvider, profiles: AccountProfile[
   const rank = new Map(dash.recommendations.map((r) => [r.account_id, r.rank]));
   return dash.accounts
     .filter((a) => a.provider === provider && a.enabled && ready.has(a.id))
-    .map((a) => ({ ...a, profileRank: rank.get(a.id) }))
+    .map((a) => ({ ...a, profileRank: quotaEligible(a) ? rank.get(a.id) : undefined }))
     .sort((a, b) => (a.profileRank ?? Infinity) - (b.profileRank ?? Infinity));
 }
 

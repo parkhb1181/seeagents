@@ -492,6 +492,7 @@
     "dashboardUpdated": "Dashboard updated {when}",
     "synced": "Synced {when}",
     "syncTimeUnknown": "Last successful sync time unknown",
+    "allFailed": "All quota checks failed. No account can be recommended.",
     "syncError": "Sync failed: {msg}",
     "refresh": "Refresh",
     "edit": "Edit",

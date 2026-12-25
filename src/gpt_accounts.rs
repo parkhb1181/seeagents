@@ -22,7 +22,7 @@ fn root() -> Result<&'static Path, String> {
         .map(PathBuf::as_path)
         .ok_or_else(|| "GPT accounts are not initialized".into())
 }
-fn primary() -> Result<PathBuf, String> {
+pub(crate) fn primary() -> Result<PathBuf, String> {
     std::env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -34,8 +34,22 @@ struct Login {
     workspace: String,
     email: String,
 }
-fn read_auth(dir: &Path) -> Option<Value> {
-    serde_json::from_slice(&fs::read(dir.join("auth.json")).ok()?).ok()
+pub(crate) fn read_auth(dir: &Path) -> Option<Value> {
+    // Skip unknown fields (including the native refresh token) while streaming.
+    #[derive(Deserialize, Serialize)]
+    struct Tokens {
+        account_id: Option<String>,
+        id_token: Option<String>,
+        access_token: Option<String>,
+    }
+    #[derive(Deserialize, Serialize)]
+    struct Auth {
+        auth_mode: Option<String>,
+        tokens: Tokens,
+    }
+    let file = fs::File::open(dir.join("auth.json")).ok()?;
+    let auth: Auth = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    serde_json::to_value(auth).ok()
 }
 fn login(dir: &Path) -> Option<Login> {
     let auth = read_auth(dir)?;
@@ -110,7 +124,11 @@ fn delegation_account_id_in(root: &Path, accounts: &[AccountRecord]) -> Option<S
     }
     accounts
         .iter()
-        .filter(|a| a.provider == ProviderKind::Codex && a.enabled && a.last_error.is_none())
+        .filter(|a| {
+            a.provider == ProviderKind::Codex
+                && a.enabled
+                && crate::models::listed_login(a, accounts)
+        })
         .filter(|a| crate::providers::codex::matching_local_login(a, &login))
         .max_by_key(|a| a.last_synced_at)
         .map(|a| a.id.clone())
@@ -398,7 +416,12 @@ fn configure_saved(
             dir
         }
     };
-    cmd.env("CODEX_HOME", &dir)
+    configure_auth(cmd, &dir, ephemeral);
+    configure_sqlite(cmd, &home)
+}
+
+pub(crate) fn configure_auth(cmd: &mut tokio::process::Command, dir: &Path, ephemeral: bool) {
+    cmd.env("CODEX_HOME", dir)
         .env_remove("CODEX_API_KEY")
         .env_remove("CODEX_ACCESS_TOKEN")
         .env_remove("OPENAI_API_KEY")
@@ -408,6 +431,9 @@ fn configure_saved(
         } else {
             "cli_auth_credentials_store=\"file\""
         });
+}
+
+fn configure_sqlite(cmd: &mut tokio::process::Command, home: &Path) -> Result<(), String> {
     // Preserve the default thread index as well as the actual rollout files.
     let config = fs::read_to_string(home.join("config.toml"))
         .ok()
@@ -415,7 +441,7 @@ fn configure_saved(
     if config.as_ref().and_then(|c| c.get("sqlite_home")).is_none()
         && std::env::var_os("CODEX_SQLITE_HOME").is_none()
     {
-        cmd.env("CODEX_SQLITE_HOME", &home);
+        cmd.env("CODEX_SQLITE_HOME", home);
         cmd.arg("-c").arg(format!(
             "sqlite_home={}",
             serde_json::to_string(&home).map_err(|e| e.to_string())?

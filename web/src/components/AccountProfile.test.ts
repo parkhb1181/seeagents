@@ -8,7 +8,7 @@ import { I18nContext, translate, LANGS } from '../i18n';
 import type { AccountProfile } from '../types';
 
 describe('CLI account profiles', () => {
-  const accounts = buildAccounts();
+  const accounts = buildAccounts().map(a => ({ ...a, last_error: null }));
   const dash = buildDashboard(accounts, 'en');
   const claude = accounts.filter(a => a.provider === 'claude').map((a, i) => ({ ...a, profileRank: i + 1 }));
   const profiles: AccountProfile[] = accounts.map(a => ({
@@ -26,6 +26,11 @@ describe('CLI account profiles', () => {
     const unavailable = profiles.map(p => p.account_id === claude[0].id ? { ...p, state: 'needs_login' as const } : p);
     expect(readyAccounts('claude', unavailable, dash).map(a => a.id)).toEqual([claude[1].id]);
     expect(readyAccounts('claude', profiles, { ...dash, accounts: accounts.map(a => ({ ...a, enabled: false })) })).toEqual([]);
+  });
+
+  it('never defaults to a failed profile even if an older dashboard ranked it first', () => {
+    const failed = { ...dash, accounts: accounts.map(a => ({ ...a, last_error: 'HTTP 401' })) };
+    expect(selectedAccount(readyAccounts('claude', profiles, failed), null)).toBe('');
   });
 
   it('defaults to the first ranked profile and respects explicit selection', () => {

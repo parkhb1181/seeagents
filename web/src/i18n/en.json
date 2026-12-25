@@ -1075,6 +1075,7 @@
     "confirmPush": "Push branch {branch}?",
     "pushCommit": "Commit",
     "pushTo": "To",
+    "commitChanged": "The branch or commit changed. Nothing was committed. Review the changes and try again.",
     "pushChanged": "The branch, its commits or the remote changed after you were asked. Nothing was pushed; check and push again.",
     "stillStaged": "The commit failed and the staged files could not be put back. Everything may be staged now; check the Git status.",
     "noPushTarget": "There is no single remote branch to push this branch to. Set one with Git first.",

@@ -66,7 +66,7 @@ fn prefix_ref(provider: ProviderKind, session: &str) -> String {
 /// Git as SeeAgents needs it here: no content filters, no fsmonitor command, no
 /// end-of-line conversion, no hooks (none of these commands runs any), no pager or
 /// prompt, and killed when it runs past `timeout`.
-async fn git(
+pub(crate) async fn git(
     dir: &Path,
     args: &[&str],
     index: Option<&Path>,

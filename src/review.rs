@@ -22,6 +22,8 @@ pub struct Review {
     pub cwd: String,
     /// The folder is inside a git repository.
     pub repo: bool,
+    pub branch: String,
+    pub commit: String,
     /// Unified diff (`git diff HEAD`, then new files as additions).
     pub diff: String,
     pub truncated: bool,
@@ -246,6 +248,8 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         return Ok(Review {
             cwd: cwd.to_owned(),
             repo: false,
+            branch: String::new(),
+            commit: String::new(),
             diff: String::new(),
             truncated: false,
             files: Vec::new(),
@@ -253,9 +257,9 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         });
     }
     // An unborn branch has no HEAD: compare with the empty tree then.
-    let has_head = git(dir, &["rev-parse", "--verify", "-q", "HEAD"])
-        .await
-        .is_ok();
+    let branch = current_branch(dir).await.unwrap_or_default();
+    let commit = revision(dir, "HEAD").await.unwrap_or_default();
+    let has_head = !commit.is_empty();
     let sha256 = !has_head
         && git(dir, &["rev-parse", "--show-object-format"])
             .await
@@ -272,11 +276,12 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         "-U3",
     ];
     match area {
-        Area::All if has_head => base.push("HEAD"),
+        Area::All if has_head => base.push(&commit),
         Area::All if sha256 => {
             base.push("6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321")
         }
         Area::All => base.push("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+        Area::Staged if has_head => base.extend(["--cached", &commit]),
         Area::Staged => base.push("--cached"),
         Area::Unstaged => {}
     }
@@ -356,6 +361,8 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
     Ok(Review {
         cwd: cwd.to_owned(),
         repo: true,
+        branch,
+        commit,
         diff,
         truncated,
         hidden: changed - files.len(),
@@ -544,12 +551,16 @@ pub fn run_id_of(link: &str) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-async fn branch_status(dir: &Path) -> GitStatus {
-    let branch = git(dir, &["symbolic-ref", "--short", "HEAD"])
+async fn current_branch(dir: &Path) -> Option<String> {
+    git(dir, &["symbolic-ref", "--short", "HEAD"])
         .await
         .ok()
         .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
-        .filter(|b| !b.is_empty() && b != "HEAD");
+        .filter(|b| !b.is_empty() && b != "HEAD")
+}
+
+async fn branch_status(dir: &Path) -> GitStatus {
+    let branch = current_branch(dir).await;
     let (ahead, behind) = git(
         dir,
         &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
@@ -652,6 +663,7 @@ pub async fn commit(
     id: &str,
     message: &str,
     staged_only: bool,
+    from: Option<(&str, &str)>,
 ) -> Result<String, String> {
     let msg = message.trim();
     if msg.is_empty() || msg.len() > 5000 {
@@ -660,18 +672,33 @@ pub async fn commit(
     let cwd = crate::remote::board_cwd(provider, id)
         .await
         .ok_or("not_found")?;
-    if staged_only {
-        return commit_staged_dir(Path::new(&cwd), msg).await;
+    commit_at(Path::new(&cwd), msg, staged_only, from).await
+}
+
+async fn commit_at(
+    dir: &Path,
+    msg: &str,
+    staged_only: bool,
+    from: Option<(&str, &str)>,
+) -> Result<String, String> {
+    let _lock = crate::checkpoint::lock_for(&crate::git_ops::toplevel(dir).await?)
+        .lock_owned()
+        .await;
+    if let Some((branch, commit)) = from
+        && (current_branch(dir).await.unwrap_or_default() != branch
+            || revision(dir, "HEAD").await.unwrap_or_default() != commit)
+    {
+        return Err("push_changed".into());
     }
-    commit_dir(Path::new(&cwd), msg).await
+    if staged_only {
+        return commit_staged_dir(dir, msg).await;
+    }
+    commit_dir(dir, msg).await
 }
 
 /// Commit the index as it is. Something staged outside the session's folder would go
 /// in too, so that is refused, as is an empty index.
 pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, String> {
-    let _lock = crate::checkpoint::lock_for(&crate::git_ops::toplevel(dir).await?)
-        .lock_owned()
-        .await;
     if operation_in_progress(dir).await?
         && !git(dir, &["rev-parse", "--show-prefix"])
             .await?
@@ -680,12 +707,12 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
     {
         return Err("operation_in_progress".into());
     }
-    let tree = git(dir, &["write-tree"]).await?;
+    let index = SavedIndex::read(dir).await?.copy()?;
+    let index = Some(index.0.as_path());
+    let (tree, _) = git_capped_index(dir, &["write-tree"], MAX_DIFF, index).await?;
     let tree = std::str::from_utf8(&tree)
         .map_err(|_| "invalid_tree")?
         .trim_end();
-    let index = crate::checkpoint::TempIndex::new();
-    let index = Some(index.0.as_path());
     git_capped_index(dir, &["read-tree", tree], MAX_DIFF, index).await?;
     let (inside, inside_truncated) = git_capped_index(
         dir,
@@ -731,16 +758,64 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
         committed_anyway(dir, before, msg, e).await?;
     }
     let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
-    Ok(String::from_utf8_lossy(&head).trim().to_owned())
+    let head = String::from_utf8_lossy(&head).trim().to_owned();
+    if let Err(e) = reconcile_staged(dir, tree, &head).await {
+        tracing::warn!("commit succeeded but the staged files could not be updated: {e}");
+    }
+    Ok(head)
+}
+
+/// Apply only the hook's edits, and only to entries still at the staged version.
+async fn reconcile_staged(dir: &Path, tree: &str, head: &str) -> Result<(), String> {
+    let top = crate::git_ops::toplevel(dir).await?;
+    let names = ["diff", "--name-only", "--no-renames", "-z", tree];
+    let changed = git(&top, &[&names[..], &[head, "--"]].concat()).await?;
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let now = SavedIndex::read(&top).await?;
+    let copy = now.copy()?;
+    let index = Some(copy.0.as_path());
+    let args = [&names[..], &["--cached", "--"]].concat();
+    let (later, cut) = git_capped_index(&top, &args, MAX_DIFF, index).await?;
+    if cut {
+        return Err("git_output_too_large".into());
+    }
+    // A literal pathspec can still match a whole directory after a file/directory swap.
+    fn parents(p: &[u8]) -> impl Iterator<Item = &[u8]> {
+        memchr::memchr_iter(b'/', p).map(|i| &p[..i])
+    }
+    let later: std::collections::HashSet<_> = later.split(|b| *b == 0).collect();
+    let dirs: std::collections::HashSet<_> = later.iter().flat_map(|p| parents(p)).collect();
+    let mut paths = Vec::new();
+    for p in changed.split(|b| *b == 0) {
+        if !later.contains(p) && !dirs.contains(p) && !parents(p).any(|d| later.contains(d)) {
+            paths.extend_from_slice(p);
+            paths.push(0);
+        }
+    }
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let args = [
+        "--literal-pathspecs",
+        "restore",
+        "--staged",
+        "--source",
+        head,
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    ];
+    crate::checkpoint::git(&top, &args, index, Some(paths), git_limit()).await?;
+    let bytes = tokio::fs::read(&copy.0).await.map_err(|e| e.to_string())?;
+    now.replace_if_unchanged(Some(bytes)).await;
+    Ok(())
 }
 
 async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
     // A merge, cherry-pick, revert or rebase in progress cannot be committed in part
     // (`--only`): at the repository root it is concluded with everything; from a
     // subfolder it is refused before anything is staged.
-    let _lock = crate::checkpoint::lock_for(&crate::git_ops::toplevel(dir).await?)
-        .lock_owned()
-        .await;
     refuse_unresolved(dir).await?;
     let commit: &[&str] = if operation_in_progress(dir).await? {
         let prefix = git(dir, &["rev-parse", "--show-prefix"]).await?;
@@ -832,13 +907,17 @@ impl SavedIndex {
         Ok(Self { path, bytes })
     }
 
-    /// This index after a Git command; the one in use is not touched.
-    async fn after(&self, dir: &Path, args: &[&str]) -> Result<Self, String> {
-        let copy = match &self.bytes {
+    fn copy(&self) -> Result<crate::checkpoint::TempIndex, String> {
+        match &self.bytes {
             Some(bytes) => crate::checkpoint::TempIndex::holding(bytes),
             None => Ok(crate::checkpoint::TempIndex::new()),
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+    }
+
+    /// This index after a Git command; the one in use is not touched.
+    async fn after(&self, dir: &Path, args: &[&str]) -> Result<Self, String> {
+        let copy = self.copy()?;
         git_plain_index(dir, args, Some(&copy.0)).await?;
         Ok(Self {
             path: self.path.clone(),
@@ -871,6 +950,10 @@ impl SavedIndex {
                 return true;
             }
         }
+        now.replace_if_unchanged(self.bytes).await
+    }
+
+    async fn replace_if_unchanged(self, bytes: Option<Vec<u8>>) -> bool {
         let restored = tokio::task::spawn_blocking(move || {
             use std::io::Write;
             let mut lock = self.path.clone().into_os_string();
@@ -880,14 +963,14 @@ impl SavedIndex {
                 .create_new(true)
                 .open(&lock)?;
             let written = std::fs::read(&self.path).and_then(|current| {
-                if Some(current) != now.bytes {
+                if Some(current) != self.bytes {
                     return Err(std::io::Error::other("the index changed"));
                 }
-                file.write_all(self.bytes.as_deref().unwrap_or_default())?;
+                file.write_all(bytes.as_deref().unwrap_or_default())?;
                 file.sync_all()
             });
             drop(file);
-            if written.is_ok() && self.bytes.is_none() {
+            if written.is_ok() && bytes.is_none() {
                 // There was no index yet.
                 let removed = std::fs::remove_file(&self.path);
                 return std::fs::remove_file(&lock).and(removed);
@@ -901,7 +984,7 @@ impl SavedIndex {
         .await;
         let done = matches!(restored, Ok(Ok(())));
         if !done {
-            tracing::warn!("the staged files could not be put back after a failed commit");
+            tracing::warn!("the staged files could not be updated");
         }
         done
     }
@@ -1586,6 +1669,100 @@ mod tests {
         run(dir, &["config", "user.email", "test@invalid"]);
         run(dir, &["config", "commit.gpgSign", "false"]);
         run(dir, &["config", "core.hooksPath", ".git/no-hooks"]);
+    }
+
+    #[tokio::test]
+    async fn commit_checks_the_reviewed_branch_and_head_before_staging() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        test_repo(dir);
+        let review = || review_dir(dir.to_str().unwrap());
+        let first = review().await.unwrap();
+        assert_eq!(first.branch, "main");
+        assert!(first.commit.is_empty());
+        let commit = async |r: &Review, staged| {
+            commit_at(dir, "message", staged, Some((&r.branch, &r.commit))).await
+        };
+        std::fs::write(dir.join("file"), "first").unwrap();
+        commit(&first, false).await.unwrap();
+        let shown = review().await.unwrap();
+        assert_eq!(shown.commit, revision(dir, "HEAD").await.unwrap());
+        run(dir, &["switch", "-qc", "other"]);
+        std::fs::write(dir.join("file"), "staged").unwrap();
+        run(dir, &["add", "file"]);
+        std::fs::write(dir.join("file"), "later").unwrap();
+        for staged in [false, true] {
+            assert_eq!(commit(&shown, staged).await.unwrap_err(), "push_changed");
+            assert_eq!(git(dir, &["show", ":file"]).await.unwrap(), b"staged");
+            assert_eq!(revision(dir, "HEAD").await.unwrap(), shown.commit);
+        }
+        run(dir, &["switch", "-q", "main"]);
+        commit(&shown, true).await.unwrap();
+        assert_eq!(commit(&shown, false).await.unwrap_err(), "push_changed");
+        run(dir, &["switch", "-q", "--detach"]);
+        let detached = review().await.unwrap();
+        assert!(detached.branch.is_empty());
+        commit(&detached, false).await.unwrap();
+        assert_eq!(git(dir, &["show", "HEAD:file"]).await.unwrap(), b"later");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_hook_edits_follow_the_commit_except_for_later_staging() {
+        use std::os::unix::fs::PermissionsExt;
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        test_repo(dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        for name in ["format", "also", "remove", "keep"] {
+            std::fs::write(sub.join(name), "original").unwrap();
+        }
+        run(dir, &["add", "sub"]);
+        std::fs::write(sub.join("format"), "working").unwrap();
+        std::fs::write(sub.join("also"), "later").unwrap();
+        std::fs::write(dir.join("outside"), "outside").unwrap();
+        std::fs::create_dir(sub.join("nested")).unwrap();
+        std::fs::write(sub.join("nested/later"), "later").unwrap();
+        let hooks = dir.join(".git/no-hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        let script = r#"#!/bin/sh
+set -e
+blob=$(printf formatted | git hash-object -w --stdin)
+for path in sub/format sub/also sub/added sub/nested; do
+  git update-index --add --cacheinfo "100644,$blob,$path"
+done
+git update-index --force-remove sub/remove
+"#;
+        std::fs::write(&hook, format!("{script}exit 1\n")).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let index = || std::fs::read(dir.join(".git/index")).unwrap();
+        let before = index();
+        assert!(commit_staged_dir(&sub, "refused").await.is_err());
+        let refused = index();
+        std::fs::write(
+            &hook,
+            format!("{script}unset GIT_INDEX_FILE\ngit add sub/also sub/nested/later outside\n"),
+        )
+        .unwrap();
+        commit_staged_dir(&sub, "formatted").await.unwrap();
+        assert_eq!(
+            git(dir, &["show", "HEAD:sub/also"]).await.unwrap(),
+            b"formatted"
+        );
+        assert_eq!(git(dir, &["show", ":sub/also"]).await.unwrap(), b"later");
+        assert_eq!(
+            git(dir, &["diff", "--cached", "--name-only"])
+                .await
+                .unwrap(),
+            b"outside\nsub/also\nsub/nested\nsub/nested/later\n"
+        );
+        assert_eq!(std::fs::read(sub.join("format")).unwrap(), b"working");
+        assert_eq!(std::fs::read(sub.join("remove")).unwrap(), b"original");
+        assert!(!sub.join("added").exists());
+        assert!(refused == before, "a refused commit changed the real index");
     }
 
     #[cfg(unix)]

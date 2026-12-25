@@ -310,8 +310,8 @@ export const api = {
   getGit: (provider: string, id: string, local = false) => request<GitStatus>(`/api/sessions/${enc(provider)}/${enc(id)}/git${local ? '?local=true' : ''}`),
   failedLog: (provider: string, id: string, run: string) =>
     request<{ log: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/failed-log?run=${enc(run)}`),
-  gitCommit: (provider: string, id: string, message: string, stagedOnly = false) =>
-    post<{ commit: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/commit`, { message, staged_only: stagedOnly }),
+  gitCommit: (provider: string, id: string, message: string, stagedOnly: boolean, { branch, commit }: ReviewResp) =>
+    post<{ commit: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/commit`, { message, staged_only: stagedOnly, branch, commit }),
   gitFiles: (provider: string, id: string, action: GitAction, paths: string[]) =>
     post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/files`, { action, paths }),
   gitHunk: (provider: string, id: string, action: GitAction, path: string, hunk: string) =>

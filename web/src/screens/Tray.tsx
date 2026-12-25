@@ -5,7 +5,7 @@ import { ExternalLink, Power, RefreshCw, Settings as Gear } from 'lucide-react';
 import { api } from '../api';
 import { Mark, QuotaBar, Skeleton, StatusDot, Wordmark } from '../components/ui';
 import { useT } from '../i18n';
-import { fmtDate, modelName, fmtPercent, fmtRelative, overallQuota, pickWindows, rankedAccounts } from '../lib/format';
+import { fmtDate, maskEmails, modelName, fmtPercent, fmtRelative, overallQuota, pickWindows, rankedAccounts } from '../lib/format';
 import { allSessions, byUrgency, countStatuses, folderOf, sessionKey } from '../lib/status';
 import { useData, useSettings } from '../state/app';
 
@@ -16,7 +16,8 @@ const MAIN_WINDOW = 'seeagents-main';
 export function Tray() {
   const { t, lang } = useT();
   const { board, dashboard } = useData();
-  const { settings } = useSettings();
+  const { settings, loaded } = useSettings();
+  const mask = (text: string) => maskEmails(text, !loaded || settings.privacy.mask);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const data = dashboard.data;
@@ -72,7 +73,7 @@ export function Tray() {
       </header>
 
       <main id="main" className="tray-body">
-        {error && <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>}
+        {error && <p className="inline-error" role="alert">{t('common.failed', { msg: mask(error) })}</p>}
         {initialLoading && <Skeleton lines={6} />}
         {!data && !board.data && board.error && !board.loading && (
           <div className="inline-error" role="alert">
@@ -88,7 +89,7 @@ export function Tray() {
             <h2 id="t-pick">{t('acct.useNext')}</h2>
             <div className="tray-pick-row">
               <span className="rank">{t('acct.rank', { n: 1 })}</span>
-              <b>{top.label || top.provider_name}</b>
+              <b>{mask(top.label || top.provider_name)}</b>
             </div>
             <span className="small">{topDetail}</span>
           </section>
@@ -109,8 +110,8 @@ export function Tray() {
                     <a href={`#/?open=${encodeURIComponent(sessionKey(s))}`} target={MAIN_WINDOW}>
                       <StatusDot status={s.status} />
                       <SessionLabel
-                        title={settings.sessionMeta?.[sessionKey(s)]?.title?.trim() || s.title || t('sidebar.untitled')}
-                        project={folderOf(s)}
+                        title={mask(settings.sessionMeta?.[sessionKey(s)]?.title?.trim() || s.title || t('sidebar.untitled'))}
+                        project={mask(folderOf(s))}
                       />
                       <span className={`small st-${s.status}`}>{t(`status.${s.status}`)}</span>
                     </a>
@@ -131,7 +132,7 @@ export function Tray() {
                 return (
                   <li key={a.id}>
                     <span className="tray-acct wrap-anywhere">
-                      {modelName(a, data?.accounts ?? [], settings.privacy.mask)}
+                      {modelName(a, data?.accounts ?? [], !loaded || settings.privacy.mask)}
                       {banked && <span className="muted small"> · {t('acct.banked', { n: a.banked_resets.length, when: fmtDate(banked, lang) })}</span>}
                       {a.last_error && <span className="muted small block">{t('usage.syncFailed')} · {syncTimeText(a, t, lang)}</span>}
                     </span>

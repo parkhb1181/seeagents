@@ -112,8 +112,11 @@ fn profile_dir(id: &str) -> PathBuf {
 }
 /// Scan isolated transcripts as well as the default CLI's transcripts.
 pub fn homes() -> Vec<PathBuf> {
+    known_homes().unwrap_or_default()
+}
+/// `Err`: which there are could not be read.
+pub fn known_homes() -> Result<Vec<PathBuf>, String> {
     index(|i| Ok((i.profiles.keys().map(|id| profile_dir(id)).collect(), false)))
-        .unwrap_or_default()
 }
 pub fn project_roots() -> Vec<PathBuf> {
     homes()
@@ -401,10 +404,37 @@ pub fn account_of(provider: ProviderKind, session: &str) -> Result<Option<String
 pub enum SessionLogin {
     /// The CLI's own.
     Default,
-    /// That of an account's profile; the command is the one its card shows.
+    /// That of a profile or sign-in folder, with the command that signs in to it.
     Profile { login_command: String },
-    /// The saved login of the account chosen in Account limits.
+    /// The account chosen in Account limits, read from a login on this computer that is
+    /// not there any more.
+    Local,
+    /// The account chosen in Account limits, whose login SeeAgents keeps itself.
     Saved,
+}
+
+/// Where the login of the account chosen in Account limits comes from.
+fn chosen_login(account: Option<&AccountRecord>) -> SessionLogin {
+    use crate::models::AccountSource;
+    let Some(account) = account
+        .filter(|a| a.provider == ProviderKind::Claude && a.source == AccountSource::LocalAuto)
+    else {
+        return SessionLogin::Saved;
+    };
+    let is_its = |email: Option<String>| {
+        let own = account.email.as_deref().map(str::trim);
+        email.is_some_and(|email| own.is_some_and(|own| own.eq_ignore_ascii_case(&email)))
+    };
+    // In the order in which it is read (`claude::reread_local`).
+    if is_its(default_claude_email()) {
+        return SessionLogin::Default;
+    }
+    match homes().into_iter().find(|h| is_its(claude_login_email(h))) {
+        Some(home) => SessionLogin::Profile {
+            login_command: command(&home, "auth login"),
+        },
+        None => SessionLogin::Local,
+    }
 }
 
 /// `saved`: the account chosen in Account limits (`provider_login::saved_login_of`),
@@ -412,10 +442,14 @@ pub enum SessionLogin {
 pub fn login_of(
     provider: ProviderKind,
     session: &str,
-    saved: Option<String>,
+    saved: Option<&str>,
+    accounts: &[AccountRecord],
 ) -> Result<SessionLogin, String> {
-    if saved.is_some() {
-        return Ok(SessionLogin::Saved);
+    if let Some(saved) = saved {
+        let account = accounts
+            .iter()
+            .find(|a| a.provider == provider && a.id == saved);
+        return Ok(chosen_login(account));
     }
     Ok(match account_of(provider, session)? {
         Some(account) => SessionLogin::Profile {
@@ -553,20 +587,25 @@ mod tests {
         assert_eq!(old.ran_on(), (None, Some("a".into())));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_refused_session_is_told_the_login_it_runs_on() {
-        if crate::keep_awake::run_isolated() {
+        if crate::keep_awake::run_in_empty_home() {
             return;
         }
-        let account: AccountRecord = serde_json::from_value(serde_json::json!({
-            "id": "acc", "email": "a@x.org", "provider": "claude", "source": "o_auth",
-            "label": "a", "enabled": true, "windows": [],
-        }))
-        .unwrap();
+        let of = |id: &str, source: &str| -> AccountRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "email": "a@x.org", "provider": "claude", "source": source,
+                "label": "a", "enabled": true, "windows": [],
+            }))
+            .unwrap()
+        };
+        let account = of("acc", "o_auth");
+        let accounts = [account.clone(), of("local", "local_auto")];
         let card = create(&account).unwrap().login_command.unwrap();
         bind(ProviderKind::Claude, "s", "acc").unwrap();
         let login = |session, saved: Option<&str>| {
-            login_of(ProviderKind::Claude, session, saved.map(str::to_owned)).unwrap()
+            login_of(ProviderKind::Claude, session, saved, &accounts).unwrap()
         };
         let own = SessionLogin::Profile {
             login_command: card,
@@ -576,7 +615,25 @@ mod tests {
         // The choice in Account limits comes before the profile's own login.
         assert_eq!(login("s", Some("acc")), SessionLogin::Saved);
         assert_eq!(login("other", Some("acc")), SessionLogin::Saved);
-        std::fs::remove_dir_all(root()).unwrap();
+        assert_eq!(login("other", Some("removed")), SessionLogin::Saved);
+        // A login of this computer: where it is read from is where to sign in again.
+        let sign_in = |dir: &Path, email: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let text = serde_json::json!({"oauthAccount": {"emailAddress": email}});
+            std::fs::write(dir.join(".claude.json"), text.to_string()).unwrap();
+        };
+        assert_eq!(login("s", Some("local")), SessionLogin::Local);
+        let (_, dir) = start_login().unwrap();
+        sign_in(&dir, "A@x.org");
+        let there = SessionLogin::Profile {
+            login_command: command(&dir, "auth login"),
+        };
+        assert_eq!(login("s", Some("local")), there);
+        let cli = PathBuf::from(std::env::var_os(CLAUDE_ENV).unwrap());
+        sign_in(&cli, "b@x.org");
+        assert_eq!(login("s", Some("local")), there);
+        sign_in(&cli, "a@x.org");
+        assert_eq!(login("s", Some("local")), SessionLogin::Default);
     }
 
     #[test]

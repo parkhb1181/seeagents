@@ -2848,14 +2848,17 @@ async fn get_session_permission(
 
 /// Which login a session runs on (`profiles::SessionLogin`).
 async fn get_session_login(
+    State(state): State<Arc<AppState>>,
     Path((provider, id)): Path<(String, String)>,
 ) -> axum::response::Response {
     let Some(provider) = parse_provider(&provider) else {
         return error_json(StatusCode::BAD_REQUEST, "bad_provider", "Unknown provider");
     };
     use crate::provider_login::{Run, saved_login_of};
+    let accounts = state.store.snapshot().await.accounts;
     let login = tokio::task::spawn_blocking(move || {
-        crate::profiles::login_of(provider, &id, saved_login_of(Run::Session, provider))
+        let saved = saved_login_of(Run::Session, provider);
+        crate::profiles::login_of(provider, &id, saved.as_deref(), &accounts)
     });
     match login.await.unwrap_or_else(|e| Err(e.to_string())) {
         Ok(login) => Json(login).into_response(),
@@ -3195,6 +3198,11 @@ async fn put_schedule(
     Path(id): Path<String>,
     Json(input): Json<crate::schedules::ScheduleInput>,
 ) -> axum::response::Response {
+    if input.enabled
+        && let Err(e) = crate::schedules::check_continued(&input).await
+    {
+        return bad_request(e);
+    }
     schedule_result(
         tokio::task::spawn_blocking(move || crate::schedules::update(&id, input))
             .await
@@ -3221,6 +3229,11 @@ async fn post_schedule_enabled(
     Path(id): Path<String>,
     Json(req): Json<EnabledReq>,
 ) -> axum::response::Response {
+    if req.enabled
+        && let Err(e) = crate::schedules::check_continued_saved(&id).await
+    {
+        return bad_request(e);
+    }
     schedule_result(
         tokio::task::spawn_blocking(move || crate::schedules::set_enabled(&id, req.enabled))
             .await
@@ -5215,10 +5228,11 @@ async fn get_session_events(
     let before = q.before;
     let result = tokio::task::spawn_blocking(move || {
         board::session_events_json(&provider, &id, before, limit, q.verify)
+            .ok_or_else(|| board::session_gone(&provider, &id))
     })
     .await;
     match result {
-        Ok(Some((etag, body))) => {
+        Ok(Ok((etag, body))) => {
             use axum::http::header;
             // A page read before redaction was turned on must not be revalidated
             // with `304` once it is on: the validator names the redaction state.
@@ -5246,10 +5260,15 @@ async fn get_session_events(
             );
             res
         }
-        Ok(None) => error_json(
+        Ok(Err(true)) => error_json(
             StatusCode::NOT_FOUND,
             "session_not_found",
             "No such session.",
+        ),
+        Ok(Err(false)) => error_json(
+            StatusCode::NOT_FOUND,
+            "session_unreachable",
+            "The log of this session cannot be reached now.",
         ),
         Err(_) => error_json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -5284,6 +5303,191 @@ mod tests {
         assert_eq!(reply["term"], term);
         assert_eq!(drawer().await.status(), StatusCode::NOT_FOUND);
         assert!(!terminal::native_open("claude", &id));
+    }
+
+    /// Status and body of an answer.
+    #[cfg(unix)]
+    async fn answered(response: axum::response::Response) -> (u16, Value) {
+        let status = response.status().as_u16();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+        (status, serde_json::from_slice(&body.unwrap()).unwrap())
+    }
+
+    #[cfg(unix)]
+    fn write_log(path: &std::path::Path, rows: &[Value]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_withdrawn_limit_continuation_is_not_switched_on_again() {
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        use crate::schedules;
+        let home = dirs::home_dir().unwrap();
+        let log = |id: &str| home.join(format!(".claude/projects/p/{id}.jsonl"));
+        let row = |kind: &str, text: &str, second: u32| {
+            json!({"type": kind, "cwd": "/w", "uuid": uuid::Uuid::new_v4(),
+                "timestamp": format!("2026-12-01T10:00:{second:02}Z"),
+                "message": {"role": kind, "content": [{"type": "text", "text": text}]}})
+        };
+        let [old, next] = [(); 2].map(|()| uuid::Uuid::new_v4().to_string());
+        let mut rows = vec![row("user", "go", 1), row("assistant", "limit", 2)];
+        write_log(&log(&old), &rows);
+        write_log(&log(&next), &rows);
+
+        schedules::init(&home);
+        let input = |name: &str, prompt: &str, enabled: bool| {
+            let at = Utc::now() + chrono::Duration::hours(1);
+            Json(
+                serde_json::from_value::<schedules::ScheduleInput>(json!({
+                    "name": name, "provider": "claude", "cwd": home, "prompt": prompt,
+                    "when": {"kind": "once", "at": at}, "enabled": enabled,
+                    "resume": {"session_id": old},
+                }))
+                .unwrap(),
+            )
+        };
+        let limit = "Continue where you left off before the usage limit stopped you.";
+        let id = |answer: &(u16, Value)| answer.1["id"].as_str().unwrap().to_owned();
+        let mine = id(&answered(post_schedule(input("limit", limit, true)).await).await);
+        let other = id(&answered(post_schedule(input("other", "Check", true)).await).await);
+
+        // The work goes on in another session.
+        let events = board::session_events("claude", &old, None, 200).unwrap();
+        let last = events.events.last().unwrap();
+        let link = crate::profiles::Continuation {
+            next: next.clone(),
+            account: "a".into(),
+            source_email: None,
+            source_marker: Some(format!("{}:{}:{}", last.offset, last.index, last.timestamp)),
+            cwd: "/w".into(),
+        };
+        crate::profiles::record_continuation(&old, link).unwrap();
+        schedules::withdraw_limit(ProviderKind::Claude, &old).unwrap();
+
+        let switch = async |id: &str, enabled| {
+            let id = Path(id.to_owned());
+            answered(post_schedule_enabled(id, Json(EnabledReq { enabled })).await).await
+        };
+        let save = async |name: &str, enabled| {
+            answered(put_schedule(Path(mine.clone()), input(name, limit, enabled)).await).await
+        };
+        let refused = (400, json!("already_continued"));
+        let (status, body) = switch(&mine, true).await;
+        assert_eq!((status, body["error"].clone()), refused);
+        let (status, body) = save("later", true).await;
+        assert_eq!((status, body["error"].clone()), refused);
+        let shown = || {
+            let all = schedules::list().into_iter().map(|v| v.schedule);
+            all.into_iter().find(|s| s.id == mine).unwrap()
+        };
+        assert!(!shown().enabled);
+        assert_eq!(shown().last_error.as_deref(), Some("already_continued"));
+
+        // Everything that sends nothing by itself still works, and so do other schedules.
+        assert_eq!(switch(&mine, false).await.0, 200);
+        assert_eq!(save("renamed", false).await.0, 200);
+        assert_eq!((shown().name.as_str(), shown().enabled), ("renamed", false));
+        for enabled in [false, true] {
+            assert_eq!(switch(&other, enabled).await.0, 200);
+        }
+        // Run by hand it is tried. Nothing is sent here: the agent is off.
+        let mut off = crate::Settings::default();
+        off.providers.claude = false;
+        settings::set_current(off);
+        let keep: schedules::Keep = Arc::new(|_| {});
+        let run = schedules::run_now(&mine, &keep).await.unwrap().schedule;
+        assert!(run.last_error.unwrap().contains("turned off in Settings"));
+        settings::set_current(crate::Settings::default());
+
+        // The user wrote in the old session again: a limit it stops at now is another one.
+        rows.push(row("user", "go on here", 3));
+        write_log(&log(&old), &rows);
+        assert_eq!(switch(&mine, true).await.0, 200);
+        assert_eq!(save("again", true).await.0, 200);
+        assert!(shown().enabled);
+    }
+
+    /// Only a session that is certainly gone may be called that: the archive drops it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_log_that_cannot_be_reached_is_not_called_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let ask = async |provider: &str| {
+            let query = Query(serde_json::from_value(json!({})).unwrap());
+            let path = Path((provider.to_owned(), id.clone()));
+            let answer = get_session_events(path, query, Default::default()).await;
+            let (status, body) = answered(answer.into_response()).await;
+            assert_eq!(status, 404);
+            body["error"].as_str().unwrap().to_owned()
+        };
+        let (gone, unreachable) = ("session_not_found", "session_unreachable");
+        // No session folder at all.
+        assert_eq!(ask("claude").await, unreachable);
+        assert_eq!(ask("codex").await, unreachable);
+
+        let project = home.join(".claude/projects/p");
+        write_log(&project.join("other.jsonl"), &[]);
+        write_log(&home.join(".codex/sessions/2026/12/25/other.jsonl"), &[]);
+        assert_eq!(ask("claude").await, gone);
+        assert_eq!(ask("codex").await, gone);
+        // The log of a conversation there is only an export of it.
+        assert_eq!(ask("antigravity").await, unreachable);
+
+        // A profile nothing ran on yet has no session folder. That says nothing.
+        let (_, profile) = crate::profiles::start_login().unwrap();
+        assert_eq!(ask("claude").await, gone);
+        std::fs::remove_dir_all(profile).unwrap();
+        assert_eq!(ask("claude").await, unreachable);
+        crate::profiles::start_login().unwrap();
+        std::fs::remove_dir_all(crate::profiles::homes().remove(0).parent().unwrap()).unwrap();
+        assert_eq!(ask("claude").await, gone);
+
+        // A folder that cannot be read.
+        let mode = |mode| std::fs::set_permissions(&project, PermissionsExt::from_mode(mode));
+        mode(0o000).unwrap();
+        assert_eq!(ask("claude").await, unreachable);
+        mode(0o700).unwrap();
+        assert_eq!(ask("claude").await, gone);
+
+        // Codex moved the log to its own archive.
+        let name = format!("rollout-2026-12-25T10-00-00-{id}.jsonl");
+        let archived = home.join(".codex/archived_sessions").join(name);
+        write_log(&archived, &[]);
+        assert_eq!(ask("codex").await, unreachable);
+        std::fs::remove_file(&archived).unwrap();
+        assert_eq!(ask("codex").await, gone);
+
+        // An extra folder on a drive: not connected, an empty mount point, connected.
+        let drive = home.join("drive");
+        let mut settings = crate::Settings::default();
+        settings.sessions.extra_claude_roots = vec![drive.display().to_string()];
+        settings.sessions.extra_codex_roots = settings.sessions.extra_claude_roots.clone();
+        settings::set_current(settings);
+        for connected in [false, true] {
+            if connected {
+                std::fs::create_dir(&drive).unwrap();
+            }
+            assert_eq!(ask("claude").await, unreachable, "{connected}");
+            assert_eq!(ask("codex").await, unreachable, "{connected}");
+        }
+        write_log(&drive.join("p/other.jsonl"), &[]);
+        assert_eq!(ask("claude").await, gone);
+        assert_eq!(ask("codex").await, gone);
+
+        let mut off = crate::Settings::default();
+        off.providers.claude = false;
+        settings::set_current(off);
+        assert_eq!(ask("claude").await, unreachable);
     }
 
     #[tokio::test]

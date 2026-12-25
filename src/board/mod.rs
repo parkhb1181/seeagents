@@ -2602,6 +2602,91 @@ pub fn transcript_path(provider: &str, session_id: &str) -> Option<PathBuf> {
     cached_session_path(&Roots::from_settings(&settings), provider, session_id)
 }
 
+/// Whether a session without a readable transcript certainly has none any more, rather
+/// than one that cannot be reached now: every session folder could be read to the end and
+/// holds no file of it, and neither does Codex's own archive.
+pub fn session_gone(provider: &str, session_id: &str) -> bool {
+    if !is_safe_id(session_id) {
+        return true;
+    }
+    let roots = Roots::from_settings(&crate::settings::current());
+    let home = dirs::home_dir();
+    // Folders that need not exist: a profile's is made by its first session, and the
+    // usual one may never have been used when an environment variable names another.
+    let (dirs, depth, usual, main, mut unused) = match provider {
+        "claude" => {
+            let Ok(homes) = crate::profiles::known_homes() else {
+                return false;
+            };
+            let unused: Vec<_> = homes.iter().map(|h| h.join("projects")).collect();
+            let main = roots.claude_projects.as_deref();
+            (roots.claude_dirs(), 2, ".claude/projects", main, unused)
+        }
+        "codex" => {
+            let main = roots.codex_sessions.as_deref();
+            (roots.codex_dirs(), 5, ".codex/sessions", main, Vec::new())
+        }
+        // What is read of an Antigravity conversation is only an export of it.
+        antigravity::PROVIDER => return false,
+        _ => return true,
+    };
+    let profiles = unused.len();
+    unused.extend(home.map(|h| h.join(usual)));
+    let absent = |dir: &Path| {
+        std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let readable = |dir: Option<&Path>| dir.is_some_and(|d| std::fs::read_dir(d).is_ok());
+    let without = |dir: &Path| {
+        if let Some(at) = unused.iter().position(|d| d == dir)
+            && main != Some(dir)
+            && absent(dir)
+        {
+            let parent = dir.parent();
+            return readable(parent)
+                || at >= profiles
+                    && parent.is_some_and(absent)
+                    && readable(parent.and_then(Path::parent));
+        }
+        // An empty folder may be where a drive is mounted.
+        let empty = std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
+        if empty && !unused[..profiles].iter().any(|d| d == dir) {
+            return false;
+        }
+        if !holds_no_file_of(dir, depth, session_id, false) {
+            return false;
+        }
+        let archive = dir.with_file_name("archived_sessions");
+        provider != "codex" || absent(&archive) || holds_no_file_of(&archive, 5, session_id, true)
+    };
+    !dirs.is_empty() && dirs.into_iter().all(without)
+}
+
+/// Whether all of `dir` could be read, as deep as sessions are looked for, and no file
+/// there is one of the session. `inside`: also by the id a Codex log gives itself.
+fn holds_no_file_of(dir: &Path, depth: usize, session_id: &str, inside: bool) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.into_iter().all(|entry| {
+        let Ok((path, kind)) = entry.and_then(|e| Ok((e.path(), e.file_type()?))) else {
+            return false;
+        };
+        if kind.is_dir() {
+            return holds_no_file_of(&path, depth - 1, session_id, inside);
+        }
+        // Links to folders are not followed, so what is in them is not known.
+        if kind.is_symlink() && !path.is_file() {
+            return false;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let log = path.extension().is_some_and(|e| e == "jsonl");
+        !name.contains(session_id) && !(inside && log && codex_file_id(&path) == session_id)
+    })
+}
+
 type EventPageKey = (
     String,
     String,

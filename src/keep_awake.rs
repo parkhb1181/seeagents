@@ -162,19 +162,35 @@ impl Backend for System {
 /// Isolate the process-wide settings, server registry and working turn count.
 #[cfg(all(test, unix))]
 pub(crate) fn run_isolated() -> bool {
+    run_isolated_with(|_| {})
+}
+
+/// `run_isolated`, with an empty temporary folder as the home folder, also for the CLIs.
+#[cfg(all(test, unix))]
+pub(crate) fn run_in_empty_home() -> bool {
+    let home = tempfile::tempdir().unwrap();
+    run_isolated_with(|test| {
+        test.env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
+            .env("CODEX_HOME", home.path().join(".codex"))
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("SEEAGENTS_DATA_DIR", home.path().join("data"));
+    })
+}
+
+#[cfg(all(test, unix))]
+fn run_isolated_with(prepare: impl FnOnce(&mut std::process::Command)) -> bool {
     let thread = std::thread::current();
     let name = thread.name().unwrap();
     if std::env::var("SEEAGENTS_HOLD_TEST").as_deref() == Ok(name) {
         return false;
     }
-    assert!(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name])
-            .env("SEEAGENTS_HOLD_TEST", name)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+    test.args(["--exact", name])
+        .env("SEEAGENTS_HOLD_TEST", name);
+    prepare(&mut test);
+    assert!(test.status().unwrap().success());
     true
 }
 

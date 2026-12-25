@@ -48,6 +48,8 @@ export function AuthNotice({ raw, blockKey }: { raw: string; blockKey?: string }
   const help = useContext(AuthHelpContext);
   const login = useSessionLogin(help?.provider, help?.id);
   if (help?.provider !== 'claude') return null;
+  // Nothing to run in a terminal: Accounts is where that login can be replaced.
+  const inAccounts = login?.login === 'local' || login?.login === 'saved';
   return (
     <div className="tx-auth" role="note" data-block-key={blockKey}>
       <p className="tx-auth-title">
@@ -55,8 +57,11 @@ export function AuthNotice({ raw, blockKey }: { raw: string; blockKey?: string }
         <strong>{t(login?.login === 'default' ? 'tx.authExpiredTitle' : 'tx.authSessionTitle')}</strong>
       </p>
       {login?.login === 'default' && <p className="tx-auth-body"><WithCode text={t('tx.authExpiredBody')} /></p>}
-      {login?.login === 'saved' && <>
-        <p className="tx-auth-body">{t('tx.authSavedBody')}</p>
+      {inAccounts && <>
+        <p className="tx-auth-body">{t(login.login === 'local' ? 'tx.authLocalBody' : 'tx.authSavedBody', {
+          accounts: t('acct.title'), add: t('acct.add'), browser: t('add.oauthTitle'), edit: t('acct.edit'), remove: t('edit.remove'),
+          use: t('gpt.use'), restore: t('gpt.restore', { provider: 'Claude' }),
+        })}</p>
         <a className="link-btn small" href="#/accounts">{t('limit.otherAccount')}</a>
       </>}
       {login?.login === 'profile' && <>
@@ -66,7 +71,7 @@ export function AuthNotice({ raw, blockKey }: { raw: string; blockKey?: string }
           <CopyButton text={login.login_command} label={t('profile.copy')} />
         </div>
       </>}
-      {help.openTerminal && login && login.login !== 'saved' && (
+      {help.openTerminal && login && !inAccounts && (
         <Button type="button" small onClick={help.openTerminal}>
           <SquareTerminal size={14} aria-hidden="true" />
           {t('tx.authOpenTerminal')}

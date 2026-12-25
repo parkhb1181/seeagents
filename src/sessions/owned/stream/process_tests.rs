@@ -181,25 +181,51 @@ while IFS= read -r line; do echo '{"type":"result","is_error":false}'; done
         crate::sessions::owned::owned_idle(ProviderKind::Claude, &fake.id)
     })
     .await;
-    let mut settings = crate::Settings::default();
-    settings.sessions.claude_path = Some(fake.dir.join("claude").display().to_string());
-    crate::settings::set_current(settings);
-    fs::remove_file(fake.dir.join("args")).unwrap();
-    let schedule = serde_json::from_value(json!({
-        "id": "s", "name": "S", "provider": "claude", "cwd": fake.dir, "prompt": "go on",
-        "model": "haiku", "effort": "high", "fast": "fast",
-        "resume": {"session_id": fake.id},
-        "when": {"kind": "once", "at": "2026-01-01T00:00:00Z"}, "enabled": true,
-        "created_at": "2026-01-01T00:00:00Z"
-    }))
-    .unwrap();
-    let keep: crate::schedules::Keep = Arc::new(|_| {});
-    crate::schedules::launch(&schedule, &keep).await.unwrap();
     let args = fake.dir.join("args");
-    wait_for("the process of the scheduled message", || args.is_file()).await;
-    let args = fs::read_to_string(args).unwrap();
-    assert!(args.contains("--model\nhaiku\n--effort\nhigh\n"), "{args}");
-    assert!(args.contains(r#"{"fastMode":true}"#), "{args}");
+    let limit = "Continue where you left off before the usage limit stopped you.";
+    // What is chosen for the session now, the schedule's own values, and what it runs with.
+    let named = json!({"model": "haiku", "effort": "high", "fast": "fast"});
+    let session = json!({"model": "sonnet", "effort": "low", "fast": ""});
+    let by_hand = json!({"model": "opus"});
+    for (prompt, chosen, own, model, effort, fast) in [
+        ("go on", json!({}), &named, "haiku", "high", true),
+        // Chosen in the composer after the banner scheduled it.
+        (limit, session.clone(), &json!({}), "sonnet", "low", false),
+        (limit, named.clone(), &json!({}), "haiku", "high", true),
+        // Set by hand in Schedules, or saved in it by an earlier version.
+        (limit, session.clone(), &by_hand, "opus", "low", false),
+        (limit, session, &named, "haiku", "high", true),
+    ] {
+        let mut settings = crate::Settings::default();
+        settings.sessions.claude_path = Some(fake.dir.join("claude").display().to_string());
+        let meta = json!({ key(ProviderKind::Claude, &fake.id): chosen });
+        settings.extra.insert("sessionMeta".into(), meta);
+        crate::settings::set_current(settings);
+        fs::remove_file(&args).unwrap();
+        let mut schedule = json!({
+            "id": "s", "name": "S", "provider": "claude", "cwd": fake.dir, "prompt": prompt,
+            "resume": {"session_id": fake.id},
+            "when": {"kind": "once", "at": "2026-01-01T00:00:00Z"}, "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z"
+        });
+        let values = own.as_object().unwrap().clone();
+        schedule.as_object_mut().unwrap().extend(values);
+        let schedule = serde_json::from_value(schedule).unwrap();
+        let keep: crate::schedules::Keep = Arc::new(|_| {});
+        crate::schedules::launch(&schedule, &keep).await.unwrap();
+        wait_for("the process of the scheduled message", || {
+            fs::read_to_string(&args).is_ok_and(|args| args.ends_with('\n'))
+        })
+        .await;
+        wait_for("its turn to end", || {
+            crate::sessions::owned::owned_idle(ProviderKind::Claude, &fake.id)
+        })
+        .await;
+        let args = fs::read_to_string(&args).unwrap();
+        let named = format!("--model\n{model}\n--effort\n{effort}\n");
+        assert!(args.contains(&named), "{prompt} {own}: {args}");
+        assert_eq!(args.contains(r#"{"fastMode":true}"#), fast, "{args}");
+    }
 }
 
 #[tokio::test]

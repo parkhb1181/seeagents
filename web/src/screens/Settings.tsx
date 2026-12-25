@@ -9,6 +9,7 @@ import { SEND_KEYS } from '../lib/sendKey';
 import { PriceEditor, ThresholdEditor } from '../components/QuotaSettings';
 import { AddAccountDialog } from '../components/AccountDialogs';
 import { Switch } from '../components/ui';
+import { PreviewPanel } from '../components/Previews';
 import { LANGS, LANG_NAMES, useT, type TKey } from '../i18n';
 import { compactMinuteOptions, diagnostics, matchesSetting } from '../state/settings';
 import { fmtTime } from '../lib/format';
@@ -480,7 +481,17 @@ export function Settings() {
       rows: s.privacy.localSessionsOnly
         ? [{ kind: 'info', label: t('set.localSessionsOnly'), value: `${t('set.localPhonePaused')} · ${t('set.localPhoneShared', { n: s.phoneSessions?.length ?? 0 })}` }, ...phoneRows]
         : phoneRows,
-      extra: offer ? { searchText: [t('phone.qrAlt'), t('phone.linkHint'), t('phone.pair'), t('phone.pairDesc')].join(' '), content: phoneQr } : undefined,
+      extra: {
+        searchText: [t('preview.title'), t('preview.settingsDesc'), t('preview.port'), 'localhost', ...offer ? [t('phone.qrAlt'), t('phone.linkHint'), t('phone.pair'), t('phone.pairDesc')] : []].join(' '),
+        content: <>
+          {phoneQr}
+          <div className="card settings-card preview-card">
+            <h2>{t('preview.title')}</h2>
+            <p className="muted small">{t('preview.settingsDesc')}</p>
+            <PreviewPanel />
+          </div>
+        </>,
+      },
     },
     privacy: {
       id: 'privacy',

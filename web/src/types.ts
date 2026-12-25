@@ -351,6 +351,32 @@ export interface PairingOffer {
   via: 'lan' | 'relay';
 }
 
+// ── dev servers on a paired phone (src/previews.rs) ──
+export interface PreviewAddress {
+  kind: 'tailnet' | 'lan';
+  /** `ip:port` of the preview, not of the dev server. */
+  address: string;
+}
+
+export interface Preview {
+  port: number;
+  ends_at: string;
+  addresses: PreviewAddress[];
+}
+
+/** For a phone: opens one page of this port, once and within a minute. */
+export interface PreviewTicket extends Preview { ticket: string }
+
+export interface PreviewOverview {
+  phone_access: boolean;
+  phones: number;
+  /** How phones could reach this computer now. */
+  kinds: PreviewAddress['kind'][];
+  lan_blocked: boolean;
+  max: number;
+  previews: Preview[];
+}
+
 // ── worktrees (src/worktree_manage.rs) ──
 export interface WorktreeEntry {
   path: string;

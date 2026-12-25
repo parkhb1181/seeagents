@@ -1689,6 +1689,8 @@ dependencies = [
  "dirs",
  "fancy-regex",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "icu_normalizer",
  "image",
  "junction",

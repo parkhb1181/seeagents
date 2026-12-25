@@ -12,11 +12,12 @@ import { phoneMode } from '../lib/phone';
 import { openWebLink } from '../lib/recentPrs';
 import { useT } from '../i18n';
 import { firstLine, sameBlock, type Block, type CommandItem, type WebItem } from '../lib/blocks';
-import { findLinks } from '../lib/links';
+import { findLinks, type FoundLink } from '../lib/links';
 import { dateFormat, fmtMessageTime } from '../lib/format';
 import { useClock } from '../state/app';
 import { CopyButton, RichText } from './ui';
 import { Markdown } from './Markdown';
+import { PhonePreviewDialog } from './Previews';
 import { commandCounts, summaryStyle } from '../lib/commandSummary';
 import type { ProviderKind } from '../types';
 
@@ -323,12 +324,13 @@ export function shortPath(path: string, keep = 3): string {
 export function LinkButtons({ text }: { text: string }) {
   const { t } = useT();
   const onPhone = phoneMode();
-  // A phone cannot reach this computer's localhost.
-  const links = useMemo(() => findLinks(text).filter((l) => !(onPhone && l.local)), [text, onPhone]);
+  const links = useMemo(() => findLinks(text), [text]);
+  const [preview, setPreview] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   if (links.length === 0) return null;
-  const open = (url: string) => {
+  const open = ({ url, local }: FoundLink) => {
     setFailed(null);
+    if (onPhone && local) return setPreview(url);
     if (onPhone) {
       window.open(url, '_blank', 'noopener,noreferrer');
       return;
@@ -341,7 +343,7 @@ export function LinkButtons({ text }: { text: string }) {
   return (
     <div className="link-buttons">
       {links.map((l) => (
-        <button key={l.url} type="button" className="link-card" title={l.url} onClick={() => open(l.url)}>
+        <button key={l.url} type="button" className="link-card" title={l.url} onClick={() => open(l)}>
           {l.local ? <Monitor size={14} aria-hidden="true" /> : <Globe size={14} aria-hidden="true" />}
           <span className="link-card-label">{l.label}</span>
           <span className="link-card-open">
@@ -351,6 +353,7 @@ export function LinkButtons({ text }: { text: string }) {
         </button>
       ))}
       {failed && <InlineError as="span" className="small" announce={false}>{t('tx.openLinkFailed')}</InlineError>}
+      {preview && <PhonePreviewDialog url={preview} onClose={() => setPreview(null)} />}
     </div>
   );
 }

@@ -1,8 +1,9 @@
 import { memo, useMemo, useState } from 'react';
 import { Menu } from './Menu';
+import { PreviewDialog } from './Previews';
 import { usePoll } from '../lib/poll';
 import { shareSnapshot } from '../lib/share';
-import { Radio } from 'lucide-react';
+import { Radio, Smartphone } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import type { Listening } from '../types';
@@ -38,8 +39,10 @@ export function portChips(count: number, compact: boolean): { inline: number; mo
 export const PortLinks = memo(function PortLinks({ cwd, compact = false }: { cwd: string | null | undefined; compact?: boolean }) {
   const { t } = useT();
   const [menu, setMenu] = useState(false);
+  const [phone, setPhone] = useState(false);
   const poll = usePoll(getPorts, 10_000, { enabled: Boolean(cwd), share: shareSnapshot });
   const ports = useMemo(() => (poll.data ?? []).filter(p => cwd && inside(p.cwd, cwd)).slice(0, 8), [poll.data, cwd]);
+  const numbers = useMemo(() => [...new Set(ports.map(p => p.port))], [ports]);
   if (ports.length === 0) return null;
   const open = (url: string) => api.openUrl(url).catch(() => window.open(url, '_blank', 'noopener,noreferrer'));
   const { inline, more } = portChips(ports.length, compact);
@@ -73,12 +76,16 @@ export const PortLinks = memo(function PortLinks({ cwd, compact = false }: { cwd
           >
             {inline === 0 && <Radio size={12} aria-hidden="true" />}{inline === 0 ? rest.length : `+${rest.length}`}
           </button>
-          {menu && <Menu label={t('pane.portsMore', { n: rest.length })} onClose={() => setMenu(false)} items={rest.map(p => {
+          {menu && <Menu label={t('pane.portsMore', { n: rest.length })} onClose={() => setMenu(false)} items={[...rest.map(p => {
             const url = `http://localhost:${p.port}`;
             return { key: `${p.pid}:${p.port}`, label: <><code>:{p.port}</code> <span className="muted small">{p.command || '?'}</span></>, onSelect: () => { setMenu(false); void open(url); } };
-          })} />}
+          }), { key: 'phone', label: <><Smartphone size={13} aria-hidden="true" /> {t('preview.menu')}</>, onSelect: () => { setMenu(false); setPhone(true); } }]} />}
         </span>
       )}
+      {more === 0 && <button type="button" className="port-link" aria-haspopup="dialog" aria-label={t('preview.menu')} title={t('preview.menu')} onClick={() => setPhone(true)}>
+        <Smartphone size={12} aria-hidden="true" />
+      </button>}
+      {phone && <PreviewDialog ports={numbers} onClose={() => setPhone(false)} />}
     </span>
   );
 });

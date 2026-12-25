@@ -42,6 +42,10 @@ struct Index {
 struct Bound {
     account: Option<String>,
     email: Option<String>,
+    /// The account chosen in Account limits at the last launch, whose saved login the
+    /// session then ran on. Only a note of that: it chooses no login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Continuation {
@@ -355,6 +359,7 @@ pub fn bind(provider: ProviderKind, session: &str, account: &str) -> Result<(), 
             Bound {
                 account: Some(account.to_owned()),
                 email: Some(email),
+                saved: None,
             },
         );
         Ok(((), true))
@@ -387,13 +392,34 @@ pub fn account_of(provider: ProviderKind, session: &str) -> Result<Option<String
     Ok(binding(provider, session)?.and_then(|b| b.account))
 }
 
+/// The account and email the session last ran on, as far as they are known.
 pub fn session_login(
     provider: ProviderKind,
     session: &str,
 ) -> Result<(Option<String>, Option<String>), String> {
     Ok(binding(provider, session)?
-        .map(|b| (b.account, b.email))
+        .map(Bound::ran_on)
         .unwrap_or_default())
+}
+
+impl Bound {
+    fn ran_on(self) -> (Option<String>, Option<String>) {
+        // The email is that of the profile or of the CLI's own login.
+        if self.saved.is_some() && self.saved != self.account {
+            (self.saved, None)
+        } else {
+            (self.account, self.email)
+        }
+    }
+}
+
+fn note_saved(i: &mut Index, session: &str, saved: Option<String>) -> bool {
+    let Some(bound) = i.sessions.get_mut(session) else {
+        return false;
+    };
+    let changed = bound.saved != saved;
+    bound.saved = saved;
+    changed
 }
 
 // Remember the login at managed process launch. A resumed default session that
@@ -405,6 +431,7 @@ fn observe_default(i: &mut Index, session: &str, email: Option<String>) -> bool 
             entry.insert(Bound {
                 account: None,
                 email,
+                saved: None,
             });
             true
         }
@@ -434,18 +461,19 @@ pub fn launch_env(
     if !supported(provider) {
         return Ok(None);
     }
+    // An unreadable choice is reported by the launch itself.
+    let saved = crate::provider_login::selection(provider).ok().flatten();
     let bound = index(|i| {
-        if let Some(bound) = i.sessions.get(session)
-            && bound.account.is_some()
-        {
-            return Ok((Some(bound.clone()), false));
-        }
-        let changed = observe_default(i, session, default_claude_email());
-        Ok((None, changed))
+        let bound = i.sessions.get(session).filter(|b| b.account.is_some());
+        let bound = bound.cloned();
+        let observed = bound.is_none() && observe_default(i, session, default_claude_email());
+        let noted = note_saved(i, session, saved);
+        Ok((bound, observed || noted))
     })?;
     let Some(Bound {
         account: Some(account),
         email,
+        ..
     }) = bound
     else {
         return Ok(None);
@@ -470,6 +498,26 @@ mod tests {
         assert!(observe_default(&mut index, "s", Some("b@x.org".into())));
         assert!(index.sessions["s"].email.is_none());
         assert!(!observe_default(&mut index, "s", Some("b@x.org".into())));
+    }
+
+    #[test]
+    fn a_session_is_known_by_the_saved_login_it_ran_on() {
+        let mut index = Index::default();
+        observe_default(&mut index, "s", Some("cli@x.org".into()));
+        let ran_on = |index: &Index| index.sessions["s"].clone().ran_on();
+        assert_eq!(ran_on(&index), (None, Some("cli@x.org".into())));
+        assert!(note_saved(&mut index, "s", Some("chosen".into())));
+        assert!(!note_saved(&mut index, "s", Some("chosen".into())));
+        assert_eq!(ran_on(&index), (Some("chosen".into()), None));
+        // On its profile: the email is that account's own.
+        index.sessions.get_mut("s").unwrap().account = Some("chosen".into());
+        let own = (Some("chosen".into()), Some("cli@x.org".into()));
+        assert_eq!(ran_on(&index), own);
+        assert!(note_saved(&mut index, "s", None));
+        assert_eq!(ran_on(&index), own);
+        // Written by an earlier version.
+        let old: Bound = serde_json::from_str(r#"{"account":null,"email":"a"}"#).unwrap();
+        assert_eq!(old.ran_on(), (None, Some("a".into())));
     }
 
     #[test]

@@ -3291,6 +3291,17 @@ async fn recovery_ack(
     }
 }
 
+/// The refusal of a message whose attachments were removed since (`attachments::init`),
+/// before an agent gets their paths.
+async fn attachments_missing(state: &AppState, prompt: &str) -> Option<serde_json::Value> {
+    let (dir, prompt) = (state.data_dir.join("attachments"), prompt.to_owned());
+    let files = tokio::task::spawn_blocking(move || crate::attachments::missing(&dir, &prompt))
+        .await
+        .unwrap_or_default();
+    (!files.is_empty())
+        .then(|| serde_json::json!({ "error": "attachment_missing", "files": files }))
+}
+
 async fn send_tracked_prompt(
     state: &AppState,
     req: sessions::SendSessionPromptReq,
@@ -3317,6 +3328,9 @@ async fn post_send_session_prompt(
     let error = |code, msg: &str| json(code, serde_json::json!({"error":msg}));
     let prompt = req.prompt;
     let Some(receipt) = req.receipt else {
+        if let Some(body) = attachments_missing(&state, &prompt.prompt).await {
+            return json(StatusCode::BAD_REQUEST, body);
+        }
         return match send_tracked_prompt(&state, prompt).await {
             Ok(resp) => Json(resp).into_response(),
             Err(e) => error(StatusCode::BAD_REQUEST, &e),
@@ -3360,7 +3374,14 @@ async fn post_send_session_prompt(
     }
     // A disconnected WebView must not cancel recording the provider's receipt.
     let task = tokio::spawn(async move {
-        let (code, body, target) = match send_tracked_prompt(&state, prompt).await {
+        // Only now: the files of a message that did go out may be gone since.
+        let sent = match attachments_missing(&state, &prompt.prompt).await {
+            Some(body) => Err(body),
+            None => send_tracked_prompt(&state, prompt)
+                .await
+                .map_err(|e| serde_json::json!({ "error": e })),
+        };
+        let (code, body, target) = match sent {
             Ok(r) => {
                 let target = r
                     .session_id
@@ -3369,11 +3390,7 @@ async fn post_send_session_prompt(
                     .unwrap_or(session);
                 (StatusCode::OK, serde_json::json!(r), target)
             }
-            Err(e) => (
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({"error":e}),
-                session,
-            ),
+            Err(body) => (StatusCode::BAD_REQUEST, body, session),
         };
         let saved = tokio::task::spawn_blocking(move || {
             journal
@@ -3691,10 +3708,12 @@ async fn start_new_session(
             }
         }
     }
-    // Only now: the account of a start that went well may be gone since.
+    // Only now: the account and files of a start that went well may be gone since.
+    let missing = attachments_missing(&state, &req.prompt).await;
     let account = req.account.clone();
     let account = crate::handoff::check_account(&state.store, req.provider, account.as_deref());
     let started = match account.await {
+        _ if missing.is_some() => Err("attachment_missing".into()),
         Ok(_) => sessions::try_start_session(req).await,
         Err(e) => Err(e.into()),
     };
@@ -3715,6 +3734,9 @@ async fn start_new_session(
         if !matches!(noted, Ok(Ok(()))) {
             tracing::warn!("the start of a new session could not be recorded");
         }
+    }
+    if let Some(body) = missing {
+        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
     }
     match started {
         Ok(resp) => Json(resp).into_response(),
@@ -5135,6 +5157,53 @@ mod tests {
         let changed = changed.send().await.unwrap();
         assert_eq!(changed.status().as_u16(), 409);
         assert_eq!(json_of(changed).await["error"], "start_unconfirmed");
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_message_is_not_sent_with_an_attachment_that_is_gone() {
+        let (server, dir) = start("attachment-gone").await;
+        let files = dir.join("attachments");
+        let save = |name: &str| crate::attachments::save_document(&files, name, b"x").unwrap();
+        let (gone, kept) = (save("report [1].pdf"), save("notes.txt"));
+        std::fs::remove_file(&gone).unwrap();
+        let prompt = format!(
+            "look\n\n[Attached file: {}]\n[Attached file: {}]",
+            kept.display(),
+            gone.display()
+        );
+        let name = gone.file_name().unwrap().to_str().unwrap();
+        let refused =
+            json!({ "error": "attachment_missing", "files": [{ "name": name, "index": 2 }] });
+        // Whatever gets past the check must not reach a real CLI: it is refused for its
+        // folder and account, and a send for `auto_send` before that.
+        let id = uuid::Uuid::new_v4();
+        let message = json!({ "provider": "claude", "session_id": id, "account": "gone",
+            "prompt": prompt, "cwd": dir.join("missing") });
+        for route in ["send", "new"] {
+            for receipt in [None, Some(uuid::Uuid::new_v4())] {
+                let mut body = message.clone();
+                if route == "send" {
+                    body["auto_send"] = json!(false);
+                }
+                if let Some(id) = receipt {
+                    body["receipt"] = if route == "send" {
+                        json!({ "id": id, "at": 1 })
+                    } else {
+                        json!(id)
+                    };
+                }
+                let answer = authed(&server)
+                    .post(format!("{}/api/sessions/{route}", server.url()))
+                    .header("X-SeeAgents", "1")
+                    .json(&body)
+                    .send();
+                let answer = answer.await.unwrap();
+                assert_eq!(answer.status(), 400, "{route}");
+                assert_eq!(json_of(answer).await, refused, "{route} {receipt:?}");
+            }
+        }
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

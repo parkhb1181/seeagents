@@ -198,7 +198,7 @@ settings that did not take effect; sending them again tries again.
 | `sessions.processProbe` | bool | disables process-table evidence when off. Recent writes can still mark a session running. Direct signals such as Codex approval events, pending owned approvals and Antigravity questions can still produce `needs`. |
 | `sessions.ownedIdleMinutes`, `sessions.ownedMax` | 5–240 min, 1–32 processes | releases idle agent processes and caps how many SeeAgents runs |
 | `sessions.autoCompact`, `sessions.compactIdleMinutes`, `sessions.compactMinTokens` | bool, 5–240 min, 100000–2000000 tokens | automatic compaction of supported owned sessions. With automatic compaction enabled, the idle threshold must be shorter than `ownedIdleMinutes`. |
-| `notifications.bankedExpiry`, `renewal`, `codexForecast`, `resetCountdown`, `quotaEvaporation` | bool | Controls desktop notices for banked resets, a renewal within 3 days, a Codex reset forecast of 50% or more, limit resets and expiring quota. `resetCountdown` covers the countdown and a recovered 5-hour limit. The first three and the recovery also need their value of `PATCH /api/notifications`. |
+| `notifications.bankedExpiry`, `renewal`, `codexForecast`, `resetCountdown`, `quotaEvaporation` | bool | Controls desktop notices for banked resets, a renewal within 3 days, a Codex reset forecast of 50% or more, limit resets and expiring quota. `resetCountdown` covers the countdown and a recovered 5-hour limit, which is left out when the countdown already announced that reset. The first three and the recovery also need their value of `PATCH /api/notifications`. |
 | `notifications.limitLow`, `notifications.limitLowLevels` | bool, array of up to 4 integers (1–90) | alerts when remaining quota falls to a threshold; empty thresholds disable this alert |
 | `prices` | array of up to 40 objects `{model,input,output,cacheWrite?,cacheRead?}` | USD per million tokens; longest model prefix wins. Optional cache rates default to input. |
 | `notifications.quietHours` | `{enabled, start, end}` | `enabled` is boolean. Start and end are local times in `HH:MM` format. |
@@ -492,12 +492,12 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission?, account?, receipt? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. `receipt` (a UUID; version 7, whose time also tells requests from before a damaged receipt file was replaced) makes a repeated request return the session it already started; `409 start_pending` while that is still starting (repeat the same request), `409 start_unconfirmed` when nobody can say whether it started. |
 | `GET /api/profiles` | — | Account profile views: `account_id, provider, state, dir, login_command, logout_command, login_email, uses_saved_login`. State is `unsupported\|none\|needs_login\|ready\|mismatch\|credential_vault_disabled`. `uses_saved_login` is true when the account is the one chosen in Account limits: a session on this profile then runs on the account's saved login instead of the profile's own. |
 | `POST /api/profiles/{id}` | `{}` | Create a private CLI home, return its profile view and login command. The user signs in directly; no credential is copied. |
-| `POST /api/sessions/handoff` | `{ provider, session_id, account? }` | `{ ok, session_id, account_id, account_label, cwd }`. Claude only. Source must be stopped at a limit; uses the source's recorded folder and redacted recent conversation. Optional account restricts recommendation candidates. |
+| `POST /api/sessions/handoff` | `{ provider, session_id, account? }` | `{ ok, session_id, account_id, account_label, cwd }`. Claude only. Source must be stopped at a limit; uses the source's recorded folder and redacted recent conversation. Optional account restricts recommendation candidates. Without it, an account chosen in Account limits is the only candidate; `no_ready_account` when that one must be reconnected, is out of quota or is the one that hit the limit. |
 | `GET /api/permission-modes` | — | `{ claude, codex, antigravity }`: each a list of axes `{ id, label, default, options: [{ id, label, description, level: safe\|caution\|danger }] }`. Claude: `mode` (manual, acceptEdits, plan, auto, dontAsk, bypassPermissions). Codex: `approval` (untrusted, on-request, auto-review, never) and `sandbox` (read-only, workspace-write, danger-full-access; `default` null = `config.toml`). Antigravity: `mode` (default, accept-edits, plan, auto, bypass = `--dangerously-skip-permissions`). |
 | `GET /api/sessions/{provider}/{id}/permission-mode` | — | `{ picks }`: axis → option picked for the session (kept across restarts; empty = as the CLI runs without one). |
 | `POST /api/sessions/{provider}/{id}/permission-mode` | `{ picks }` | `{ picks, applies: now\|next_turn }`. Claude switches a running process with `set_permission_mode` (bypass restarts it before the next message); Antigravity sets its ACP mode at once (skipping permissions restarts `agy acp` before the next message); Codex applies it on the next `turn/start`. Selecting Claude bypass or Antigravity bypass immediately allows this session’s pending tool requests in SeeAgents. Questions still wait for your answer. Codex `never` declines escalation instead of automatically allowing pending requests. Initial picks are recorded before the first prompt when the new session id is known, or as soon as the CLI reports the id. `400` for a mode the CLI does not offer. |
 | `POST /api/sessions/trash` | `{ provider, id }` for Claude, Codex or Antigravity | Moves the local transcript to the system Trash, including a Claude subagent folder when present. For Antigravity this moves the session’s transcript exports from the app and CLI roots. Its native database and artifacts stay in place. Returns `{ ok: true, moved }` with the number of moved entries. |
-| `POST /api/sessions/shell` | `{ command, cwd? }` | Runs the command locally in the supplied directory (home by default) and waits up to 120 seconds. Returns `{ exit_code, stdout, stderr, truncated, timed_out, cwd }`. |
+| `POST /api/sessions/shell` | `{ command, cwd? }` | Runs the command locally in the supplied directory (home by default) and waits up to 120 seconds. On Windows it runs in `cmd`, and output that is not UTF-8 is read in the console (OEM) code page. Returns `{ exit_code, stdout, stderr, truncated, timed_out, cwd }`. |
 | `POST /api/sessions/{provider}/{id}/compact` | — | Requests compaction for a managed Claude or Codex session. Returns `{ ok: true }` or `409 not_compacted` if unavailable. |
 | `GET /api/sessions/{provider}/{id}/checkpoints?cwd=…` | — | `{ repo, conversation, checkpoints: [{ n, kind, at, prompt_hash, partial, skipped }] }`; newest 50 per session. |
 | `POST /api/sessions/{provider}/{id}/checkpoints/preview` | `{ n, cwd? }` | `{ tree, total, files: [{ path, change }] }`; `tree` identifies the current snapshot for confirmation. |
@@ -506,6 +506,11 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 `SessionSummary { id, resume_id, provider, provider_name, title, project, cwd, last_user_message,
 last_assistant_message, updated_at, status: "active" | "recent" | "idle", message_count, model, native_app }`.
 In these routes `provider` in JSON bodies is `codex` | `claude` | `antigravity`. Errors: `400 { error }`.
+
+Attachments are removed seven days after they were saved. When the `[Attached file: <path>]` or
+`[Attached image: <path>]` lines at the end of a prompt name one that is gone, `send` and `new`
+send nothing and answer `400 { error: "attachment_missing", files: [{ name, index }] }`.
+`index` counts the message's attachments from 1.
 
 New session compares the text and attachments with the saved draft before creating
 a worktree and again before sending `POST /api/sessions/new`. Where Web Locks are
@@ -644,10 +649,11 @@ Claude checks the local token's Anthropic profile UUID against the OAuth account
 before reading usage, and looks in Keychain only while `credentialVault` is on.
 Neither fallback replaces the saved OAuth login. `needs_reconnect` is then true: the quota
 is current, but a run on the saved login cannot start. Only the account chosen in Account
-limits runs on its saved login: automatic handoff skips it, and automatic delegation to
-Codex treats its quota as unknown. A session on another account's ready profile, and any
-delegation on the CLI's own login (always so for Claude), is not affected. A successful
-read or token refresh with its own login, or a reconnect, clears the mark.
+limits runs on its saved login. While it is refused, automatic handoff answers
+`no_ready_account`, and automatic delegation to Codex treats its quota as unknown. With no
+account chosen, sessions on ready profiles are not affected; neither is delegation on the
+CLI's own login (always so for Claude). A successful read or token refresh with its own
+login, or a reconnect, clears the mark.
 
 Overlapping refreshes and discovery keep the latest reading together with its timestamp.
 A failure that started before that reading cannot set `last_error`, and a later failure
@@ -842,8 +848,9 @@ In the main repository checkout, put `{ "worktree": { "copy": [".env"], "setup":
 in `.seeagents.json`, and/or list literal relative paths in `.worktreeinclude` (one
 per line, comments start with `#`). Only git-ignored, existing files inside the
 repository are copied, never over an existing path. Symlinks, Git metadata and
-oversized copies are skipped. Shell commands run in the new checkout after the
-user approves the exact command list for that repository. A changed command
+oversized copies are skipped. Shell commands run in the new checkout, with the same
+`PATH` as agents and `!command`, after the user approves the exact command list for that
+repository. A changed command
 list requires approval again. Approved hooks run on subsequent creation;
 the UI polls the job to show progress and output. The UI keeps branches when
 removing checkouts and never force-removes a batch.

@@ -13,6 +13,7 @@ import { newTerminalRef } from '../lib/terminals';
 import { readDraft, sameDraft, saveDraft, watchDraft } from '../lib/composerDraft';
 import { clearNewSessionDraft, draftFolder, draftPicks, finishNewSessionDraft, rememberPhoneDraft } from '../lib/draftPane';
 import { attachmentLines } from '../lib/attach';
+import { errorText, isAttachmentMissing } from '../lib/apiError';
 import { DraftAttachments } from './MessageImages';
 import { isUnsaved, onRecoveryKey, savedValue, saveValue } from '../lib/recoveryStorage';
 import { startSession } from '../lib/startSession';
@@ -240,7 +241,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
       // A waiting tab must compare again after the sender has cleaned up the draft.
       if (navigator.locks) await navigator.locks.request('seeagents/start/' + draftId, run);
       else await run();
-    } catch (e) { result.error = e instanceof ApiError && e.status === 413 ? t('composer.tooLong') : errText(e); }
+    } catch (e) { result.error = e instanceof ApiError && e.status === 413 ? t('composer.tooLong') : isAttachmentMissing(e) ? errorText(t, e) : errText(e); }
     finally {
       starts.delete(draftId);
       if (pending.finish) pending.finish(result); else settled.set(draftId, result);

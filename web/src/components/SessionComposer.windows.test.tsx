@@ -630,6 +630,65 @@ it('keeps a refused phone message and its attachment separate from the next draf
   expect(readDraft(key)).toEqual({ text: 'second', images: [] });
 });
 
+const kept = { id: 1, path: '/attachments/kept.png', preview: '' };
+const gone = { id: 2, path: '/attachments/20d002a2-e6a8-44c5-b9b1-b57b02ee42fb--notes.txt', preview: '' };
+const attachmentGone = () => new ApiError(400, 'attachment_missing', undefined, {
+  error: 'attachment_missing', files: [{ name: gone.path.split('/').at(-1), index: 2 }],
+});
+const goneText = translate('en', 'composer.attachmentMissing', { names: 'notes.txt' });
+
+it.each([['desktop', null], ['phone', null], ['desktop', 'fork'], ['desktop', 'new']] as const)('gives the draft back when an attachment is gone (%s, %s)', async (where, mode) => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(where === 'phone');
+  const outbox = phoneOutbox();
+  let refuse!: () => void;
+  vi.mocked(mode === 'new' ? api.newSession : api.sendPrompt).mockReturnValueOnce(new Promise<never>((_, reject) => { refuse = () => reject(attachmentGone()); }));
+  saveDraft(key, 'look', [kept, gone]);
+  if (mode) saveValue('draft-mode:' + key, mode);
+  await mount(outbox);
+  await act(async () => { sendButton().onClick(); });
+  await act(async () => refuse());
+  expect(JSON.stringify(view.toJSON())).toContain(goneText);
+  expect(view.root.findByType('textarea').props.value).toBe('look');
+  expect(readDraft(key)).toEqual({ text: 'look', images: [kept, gone] });
+  expect(savedValue('draft-mode:' + key)).toBe(mode ?? undefined);
+  // Not a second copy to send again.
+  expect(outbox.get()).toEqual([]);
+  // The module keeps drafts between tests.
+  saveDraft(key, '', []);
+});
+
+it('keeps a message whose attachment is gone out of the next draft', async () => {
+  const outbox = phoneOutbox();
+  let refuse!: () => void;
+  vi.mocked(api.sendPrompt).mockReturnValueOnce(new Promise((_, reject) => { refuse = () => reject(attachmentGone()); }));
+  saveDraft(key, 'look', [kept, gone]);
+  await mount(outbox);
+  await act(async () => { sendButton().onClick(); });
+  await typeMessage('second');
+  await act(async () => refuse());
+  expect(readDraft(key)).toEqual({ text: 'second', images: [] });
+  expect(outbox.get()).toMatchObject([{ text: 'look', recordText: expect.stringContaining(gone.path) }]);
+});
+
+it('keeps a queued message whose attachment is gone', async () => {
+  const outbox = phoneOutbox();
+  vi.mocked(api.sendPrompt).mockRejectedValueOnce(attachmentGone());
+  enqueue(key, message('queued look'));
+  await mount(outbox);
+  await wait();
+  expect(JSON.stringify(view.toJSON())).toContain(goneText);
+  expect(outbox.get()).toMatchObject([{ text: 'queued look' }]);
+});
+
+it('says in the new session form which attachment is gone', async () => {
+  vi.mocked(api.newSession).mockRejectedValueOnce(attachmentGone());
+  saveDraft('draft:gone', 'look', [kept, gone]);
+  await openPhoneDraft('draft:gone');
+  await act(async () => view.root.findByProps({ 'data-start': true }).props.onClick());
+  expect(JSON.stringify(view.toJSON())).toContain(goneText);
+  expect(readDraft('draft:gone')).toEqual({ text: 'look', images: [kept, gone] });
+});
+
 function delaySend(session_id?: string, auto_sent = true) {
   let finish!: () => void;
   vi.mocked(api.sendPrompt).mockReturnValueOnce(new Promise(resolve => {

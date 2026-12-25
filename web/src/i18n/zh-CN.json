@@ -425,6 +425,7 @@
     "folderDrop": "请选择文件夹内的文件。",
     "phoneImages": "手机端仅支持图片附件。",
     "fileTooLarge": "{name} 超过 10 MiB。",
+    "attachmentMissing": "电脑上已没有此附件：{names}。请移除后重新附加。",
     "waitingCount": "队列（{n}）",
     "queueClaimed": "确认执行状态",
     "queueRetryTip": "仅当对话中没有这条消息时才重新发送；如果已送达，请删除。",

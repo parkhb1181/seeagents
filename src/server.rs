@@ -3598,7 +3598,15 @@ struct TrashSessionReq {
 async fn post_trash_session(
     State(state): State<Arc<AppState>>,
     Json(req): Json<TrashSessionReq>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    trash_session(&state.data_dir, state.checkpoints.clone(), req).await
+}
+
+async fn trash_session(
+    data_dir: &std::path::Path,
+    checkpoints: Arc<crate::chat_recovery::ReplyCheckpoints>,
+    req: TrashSessionReq,
+) -> axum::response::Response {
     let (provider, id) = (req.provider.clone(), req.id.clone());
     let prepared = match tokio::task::spawn_blocking(move || {
         board::prepare_session_trash(&req.provider, &req.id)
@@ -3616,9 +3624,9 @@ async fn post_trash_session(
         }
     };
     let kind = parse_provider(&provider);
-    let repo = match kind {
+    let cleanup = match kind {
         Some(p) => crate::checkpoint::cleanup_location(p, &id).await,
-        None => None,
+        None => crate::checkpoint::Cleanup::Nothing,
     };
     // A session SeeAgents runs itself goes with its process (tree): a stop only
     // ends the turn and keeps the process for the next message.
@@ -3636,14 +3644,33 @@ async fn post_trash_session(
         .unwrap_or_else(|e| Err(e.to_string()));
     match result {
         Ok(moved) => {
-            if let (Some(p), Some(repo)) = (kind, repo) {
-                crate::checkpoint::forget(&repo, p, &id).await;
-            }
-            let checkpoints = state.checkpoints.clone();
+            use crate::checkpoint::Cleanup;
+            let checkpoints_left = match (kind, cleanup) {
+                (Some(p), Cleanup::At(repo)) => !crate::checkpoint::forget(&repo, p, &id).await,
+                (_, Cleanup::Lost) => true,
+                _ => false,
+            };
             let key = format!("{provider}:{id}");
-            let _ = tokio::task::spawn_blocking(move || checkpoints.forget(&key)).await;
+            let gone = kind.map(|provider| crate::conversations::Segment {
+                provider,
+                id: id.clone(),
+            });
+            let dir = data_dir.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                // Should this fail, `conversations::list` finds the log gone later.
+                if let Some(Err(e)) = gone.map(|gone| crate::conversations::release(&dir, &gone)) {
+                    tracing::warn!(error = %e, "the earlier part of a conversation is not free yet");
+                }
+                checkpoints.forget(&key)
+            })
+            .await;
             forget_board_session(&provider, &id);
-            Json(serde_json::json!({ "ok": true, "moved": moved.len() })).into_response()
+            Json(serde_json::json!({
+                "ok": true,
+                "moved": moved.len(),
+                "checkpoints_left": checkpoints_left,
+            }))
+            .into_response()
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -5410,6 +5437,303 @@ mod tests {
         assert_eq!(switch(&mine, true).await.0, 200);
         assert_eq!(save("again", true).await.0, 200);
         assert!(shown().enabled);
+    }
+
+    /// Move a session of the empty test home to its trash.
+    #[cfg(unix)]
+    async fn trash(provider: &str, id: &str) -> (u16, Value) {
+        let data = crate::store::default_data_dir();
+        let journal = crate::chat_recovery::Journal::new(&data, "token");
+        let checkpoints = Arc::new(crate::chat_recovery::ReplyCheckpoints::new(journal));
+        let req = TrashSessionReq {
+            provider: provider.to_owned(),
+            id: id.to_owned(),
+        };
+        answered(trash_session(&data, checkpoints, req).await).await
+    }
+
+    #[cfg(unix)]
+    fn write_links(chain: &[(&str, &str)], pending: bool) {
+        let links: Vec<_> = chain
+            .windows(2)
+            .map(|pair| {
+                let segment =
+                    |(provider, id): (&str, &str)| json!({"provider": provider, "id": id});
+                json!({"from": segment(pair[0]), "to": segment(pair[1]), "source_id": pair[0].1,
+                    "title": "Fix the login", "marker": format!("to-{}", pair[1].1),
+                    "started_at": 0, "pending": pending})
+            })
+            .collect();
+        let data = crate::store::default_data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        let text = serde_json::to_vec(&links).unwrap();
+        std::fs::write(data.join("conversation-links.json"), text).unwrap();
+    }
+
+    /// `from>to` of every link kept, with the marker of the summary `to` starts with.
+    #[cfg(unix)]
+    fn links(list: Vec<crate::conversations::Link>) -> Vec<String> {
+        list.iter()
+            .map(|l| format!("{}>{} {}", l.source_id, l.to.id, l.marker))
+            .collect()
+    }
+
+    /// The summary a switched conversation starts with never names it, nor is it a message
+    /// of the user.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_switched_conversation_goes_by_the_title_kept_with_its_link() {
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let data = crate::store::default_data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        let _ = crate::sessions::owned::registry::init(&data);
+        let brief = |marker: &str| {
+            format!(
+                "[SeeAgents handoff {marker}]\nContinue this chat's work.\n\nWorking folder: /w\n\n\
+                 User: Repair the zebra parser\n\nAgent: Done"
+            )
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        let codex = |id: &str, text: String| {
+            let rows = [
+                json!({"type": "session_meta", "timestamp": now, "payload": {"id": id, "cwd": "/w"}}),
+                json!({"type": "event_msg", "timestamp": now,
+                    "payload": {"type": "user_message", "message": text}}),
+                json!({"type": "response_item", "timestamp": now, "payload": {"type": "message",
+                    "role": "user", "content": [{"type": "input_text", "text": text}]}}),
+            ];
+            let day = home.join(".codex/sessions/2026/12/25");
+            write_log(
+                &day.join(format!("rollout-2026-12-25T10-00-00-{id}.jsonl")),
+                &rows,
+            );
+        };
+        let claude = |id: &str, text: String, name: Option<&str>| {
+            let mut rows = vec![
+                json!({"type": "user", "cwd": "/w", "sessionId": id, "timestamp": now,
+                "message": {"role": "user", "content": text}}),
+            ];
+            rows.extend(name.map(|n| json!({"type": "custom-title", "customTitle": n})));
+            write_log(&home.join(format!(".claude/projects/p/{id}.jsonl")), &rows);
+        };
+        write_links(&[("claude", "a-1"), ("codex", "b-1")], false);
+        codex("b-1", brief("to-b-1"));
+        codex("lost", brief("unknown"));
+        claude("a-1", "Fix the login".into(), None);
+        claude("named", brief("to-b-1"), Some("My name"));
+        // A title the CLI made of the summary itself is none.
+        claude(
+            "echo",
+            brief("to-b-1"),
+            Some("[SeeAgents handoff to-b-1] Contin…"),
+        );
+        let agy = home.join(".gemini/antigravity-cli/brain/agy1/.system_generated/logs");
+        write_log(
+            &agy.join("transcript.jsonl"),
+            &[
+                json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": now,
+                "content": brief("to-b-1")}),
+            ],
+        );
+        let expected = [
+            ("a-1", "Fix the login"),
+            ("agy1", "Fix the login"),
+            ("b-1", "Fix the login"),
+            ("echo", "Fix the login"),
+            ("lost", "Repair the zebra parser"),
+            ("named", "My name"),
+        ];
+        let check = |place: &str, mut titles: Vec<(String, String)>| {
+            titles.sort();
+            let titles: Vec<_> = titles.iter().map(|(i, t)| (&**i, &**t)).collect();
+            assert_eq!(titles, expected, "{place}");
+        };
+
+        let board = serde_json::to_value(board::build_board(true)).unwrap();
+        let shown = board.to_string();
+        assert!(!shown.contains("SeeAgents handoff"), "{shown}");
+        let groups = board["groups"].as_object().unwrap().values();
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        let rows = groups.flat_map(|g| g.as_array().unwrap());
+        check(
+            "board",
+            rows.map(|s| (text(&s["id"]), text(&s["title"]))).collect(),
+        );
+        let history = board::history::history("", None, 20, false).items;
+        check(
+            "history",
+            history.into_iter().map(|h| (h.id, h.title)).collect(),
+        );
+
+        let roots = board::Roots::from_settings(&settings::current());
+        let scan = |query: &str| {
+            crate::library::search_from(&roots, query, 20, Duration::from_secs(5)).hits
+        };
+        assert!(scan("zebra").is_empty() && scan("handoff").is_empty());
+        // An index of an earlier version is read once more, and only once.
+        crate::search_index::init(&data, true);
+        crate::search_index::run_pass(&roots).unwrap();
+        let file = data.join(crate::search_index::FILE_NAME);
+        let old = rusqlite::Connection::open(&file).unwrap();
+        old.execute_batch(
+            "UPDATE sessions SET title = '[SeeAgents handoff to-b-1]'; PRAGMA user_version = 5;",
+        )
+        .unwrap();
+        drop(old);
+        assert_eq!(crate::search_index::run_pass(&roots).unwrap().read, 6);
+        assert_eq!(crate::search_index::run_pass(&roots).unwrap().read, 0);
+        let find = |query: &str| {
+            let page = crate::search_index::search(&roots, query, 20, false);
+            page.unwrap().hits
+        };
+        assert!(find("zebra").is_empty() && find("handoff").is_empty());
+        check(
+            "search",
+            find("date:7d")
+                .into_iter()
+                .map(|h| (h.id, h.title))
+                .collect(),
+        );
+    }
+
+    /// Checkpoints are kept in the repository, not in the folder of the session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checkpoints_of_a_removed_worktree_go_with_their_session() {
+        use crate::worktree::own_git;
+        if crate::keep_awake::run_in_empty_home() || own_git::ran_apart() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let (_temp, repo) = own_git::repo(&[("a.txt", "a")]);
+        let refs = || {
+            let all = [
+                "for-each-ref",
+                "--format=%(refname:lstrip=4)",
+                "refs/seeagents",
+            ];
+            own_git::sh(&repo, &all)
+        };
+        let session = |id: &str, cwd: &std::path::Path| {
+            let row = json!({"type": "user", "cwd": cwd, "sessionId": id,
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "message": {"role": "user", "content": "hi"}});
+            write_log(&home.join(format!(".claude/projects/p/{id}.jsonl")), &[row]);
+            for n in ["1", "2"] {
+                let name = format!("refs/seeagents/checkpoints/claude/{id}/{n}");
+                own_git::sh(&repo, &["update-ref", &name, "HEAD"]);
+            }
+        };
+        let tree = crate::worktree::create(&repo, "fix", None).await.unwrap();
+        session("gone-1", &tree);
+        session("gone-2", &tree.join("src"));
+        session("lost", &home.join("elsewhere/tree"));
+        own_git::sh(
+            &repo,
+            &["worktree", "remove", "--force", tree.to_str().unwrap()],
+        );
+
+        let answer = |left: bool| {
+            (
+                200,
+                json!({"ok": true, "moved": 1, "checkpoints_left": left}),
+            )
+        };
+        assert_eq!(trash("claude", "gone-1").await, answer(false));
+        assert_eq!(refs(), "gone-2/1\ngone-2/2\nlost/1\nlost/2");
+        assert_eq!(trash("claude", "gone-2").await, answer(false));
+        assert_eq!(refs(), "lost/1\nlost/2");
+        // Nothing the app knows leads to the repository.
+        assert_eq!(trash("claude", "lost").await, answer(true));
+        assert_eq!(refs(), "lost/1\nlost/2");
+        // A folder without a repository never had any.
+        let plain = home.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        session("plain", &plain);
+        assert_eq!(trash("claude", "plain").await, answer(false));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_earlier_part_of_a_conversation_is_free_once_the_later_one_is_gone() {
+        use crate::conversations::{check_writer, list, load};
+        use crate::models::ProviderKind::{Claude, Codex};
+        if crate::keep_awake::run_in_empty_home() {
+            return;
+        }
+        let home = dirs::home_dir().unwrap();
+        let data = crate::store::default_data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        let _ = crate::sessions::owned::registry::init(&data);
+        let project = home.join(".claude/projects/p");
+        let claude = |id: &str| project.join(format!("{id}.jsonl"));
+        let codex = |id: &str| {
+            let day = home.join(".codex/sessions/2026/12/25");
+            day.join(format!("rollout-2026-12-25T10-00-00-{id}.jsonl"))
+        };
+        let chain = [("claude", "a-1"), ("codex", "b-1"), ("claude", "c-1")];
+        let write_all = || {
+            let said = json!({"type": "user", "message": {"role": "user", "content": "hi"}});
+            write_log(&claude("a-1"), std::slice::from_ref(&said));
+            write_log(&claude("c-1"), std::slice::from_ref(&said));
+            write_log(
+                &codex("b-1"),
+                &[json!({"type": "session_meta", "payload": {"id": "b-1"}})],
+            );
+            write_log(&claude("other"), &[]);
+            write_log(&codex("other"), &[]);
+            write_links(&chain, false);
+        };
+        let kept = || links(load(&data).unwrap());
+        let whole = ["a-1>b-1 to-b-1", "b-1>c-1 to-c-1"];
+
+        // A failed move changes nothing.
+        write_all();
+        std::fs::write(home.join(".Trash"), "").unwrap();
+        std::fs::create_dir_all(home.join(".local/share")).unwrap();
+        std::fs::write(home.join(".local/share/Trash"), "").unwrap();
+        assert_eq!(trash("claude", "c-1").await.0, 400);
+        assert_eq!(kept(), whole);
+        assert!(check_writer(Codex, "b-1", None).is_err());
+        std::fs::remove_file(home.join(".Trash")).unwrap();
+        std::fs::remove_file(home.join(".local/share/Trash")).unwrap();
+
+        // The last of three: the one before it is the end again.
+        assert_eq!(trash("claude", "c-1").await.0, 200);
+        assert_eq!(kept(), ["a-1>b-1 to-b-1"]);
+        check_writer(Codex, "b-1", None).unwrap();
+        assert!(check_writer(Claude, "a-1", None).is_err());
+        assert_eq!(trash("codex", "b-1").await.0, 200);
+        assert_eq!(kept(), [""; 0]);
+        check_writer(Claude, "a-1", None).unwrap();
+
+        // The one in the middle: the others stay one conversation.
+        write_all();
+        assert_eq!(trash("codex", "b-1").await.0, 200);
+        assert_eq!(kept(), ["a-1>c-1 to-c-1"]);
+        assert!(check_writer(Claude, "a-1", None).is_err());
+        assert_eq!(links(list(&data).unwrap()), kept());
+
+        // Its log cleaned up by the CLI, but only when it is certainly gone.
+        write_all();
+        let aside = home.join("aside");
+        std::fs::rename(&project, &aside).unwrap();
+        assert_eq!(links(list(&data).unwrap()), whole);
+        std::fs::rename(&aside, &project).unwrap();
+        assert_eq!(links(list(&data).unwrap()), whole);
+        std::fs::remove_file(claude("c-1")).unwrap();
+        assert_eq!(links(list(&data).unwrap()), ["a-1>b-1 to-b-1"]);
+        assert_eq!(kept(), ["a-1>b-1 to-b-1"]);
+        // A part just started may not have its log yet.
+        let mut fresh = load(&data).unwrap();
+        fresh[0].started_at = chrono::Utc::now().timestamp();
+        std::fs::remove_file(codex("b-1")).unwrap();
+        let file = data.join("conversation-links.json");
+        std::fs::write(&file, serde_json::to_vec(&fresh).unwrap()).unwrap();
+        assert_eq!(list(&data).unwrap().len(), 1);
     }
 
     /// Only a session that is certainly gone may be called that: the archive drops it.

@@ -103,9 +103,13 @@ pub struct DelegateReq {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Usage {
+    /// Everything the model read, `cached_input_tokens` included.
     pub input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    /// These count the whole session so far, not this run: what Codex reports when it
+    /// resumes one.
+    pub session_total: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -736,6 +740,7 @@ impl Reply {
                         input_tokens: u64_at(v, "/usage/input_tokens"),
                         cached_input_tokens: u64_at(v, "/usage/cached_input_tokens"),
                         output_tokens: u64_at(v, "/usage/output_tokens"),
+                        session_total: false,
                     };
                 }
                 Some("turn.failed") => {
@@ -778,11 +783,19 @@ impl Reply {
         if let Some(id) = result[id_key].as_str() {
             self.id = Some(id.to_owned());
         }
+        // Claude counts what it read from and wrote to the cache beside the input,
+        // Codex within it. Report both as Codex does.
+        let claude_cache = ["cache_read_input_tokens", "cache_creation_input_tokens"]
+            .iter()
+            .filter_map(|key| result["usage"][*key].as_u64())
+            .fold(0, u64::saturating_add);
         self.usage = Usage {
-            input_tokens: u64_at(result, "/usage/input_tokens"),
+            input_tokens: u64_at(result, "/usage/input_tokens")
+                .map(|n| n.saturating_add(claude_cache)),
             cached_input_tokens: u64_at(result, "/usage/cache_read_input_tokens")
                 .or_else(|| u64_at(result, "/usage/cache_read_tokens")),
             output_tokens: u64_at(result, "/usage/output_tokens"),
+            session_total: false,
         };
     }
 }
@@ -1209,7 +1222,7 @@ async fn run_agent(
         own = Some(id.to_owned());
     })
     .await;
-    let reply = match outcome {
+    let mut reply = match outcome {
         Ok(reply) => reply,
         Err(error) => {
             // A run that failed (rather than ran out of time) leaves nothing worth
@@ -1231,6 +1244,9 @@ async fn run_agent(
         keep(id);
     }
     let resumed = resume.is_some() && session_id == resume;
+    // A resumed Codex session starts counting at zero, but its first update carries
+    // the whole session.
+    reply.usage.session_total = resumed && target == Target::Codex;
     Ok((reply, session_id, resumed))
 }
 
@@ -1348,7 +1364,12 @@ pub fn format_result(r: &DelegateResult) -> String {
     }
     let tokens = match (r.usage.input_tokens, r.usage.output_tokens) {
         (Some(i), Some(o)) => format!(
-            " · tokens in {i}{} out {o}",
+            " · {}tokens in {i}{} out {o}",
+            if r.usage.session_total {
+                "session total, not this run: "
+            } else {
+                ""
+            },
             r.usage
                 .cached_input_tokens
                 .map(|c| format!(" (cached {c})"))
@@ -1652,15 +1673,77 @@ mod tests {
         );
     }
 
+    /// Codex reports the whole session's tokens at the end of a resumed run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_tokens_of_a_resumed_codex_session_are_called_its_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let said = async |target: Target, answer: &str| {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", &format!("cat >/dev/null; printf '%s\\n' '{answer}'")]);
+            let req = DelegateReq {
+                to: Some(target),
+                task: "look".into(),
+                cwd: cwd.to_owned(),
+                write: false,
+                fresh: false,
+                max_chars: 1000,
+                timeout: Duration::from_secs(30),
+            };
+            let (reply, session_id, resumed) = run_agent(cwd, cmd, target, cwd, &req, None, false)
+                .await
+                .unwrap();
+            let result = DelegateResult {
+                target,
+                reason: String::new(),
+                session_id,
+                resumed,
+                reply: reply.text,
+                truncated: false,
+                full_path: None,
+                usage: reply.usage,
+                elapsed_seconds: 1,
+            };
+            let json = serde_json::to_value(&result).unwrap();
+            (format_result(&result), json["usage"].clone())
+        };
+        let codex = "{\"type\":\"thread.started\",\"thread_id\":\"t-1\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"hi\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1200,\"cached_input_tokens\":800,\"output_tokens\":90}}";
+        let (text, usage) = said(Target::Codex, codex).await;
+        assert!(
+            text.ends_with("tokens in 1200 (cached 800) out 90"),
+            "{text}"
+        );
+        assert_eq!(usage["session_total"], false);
+        let (text, usage) = said(Target::Codex, codex).await;
+        assert!(text.contains("resumed session t-1"), "{text}");
+        assert!(
+            text.ends_with("session total, not this run: tokens in 1200 (cached 800) out 90"),
+            "{text}"
+        );
+        assert_eq!(usage["session_total"], true);
+        assert_eq!(usage["input_tokens"], 1200);
+
+        // Claude's result counts the run alone, resumed or not.
+        let claude = r#"{"type":"result","is_error":false,"result":"Done.","session_id":"s-9","usage":{"input_tokens":10,"output_tokens":20}}"#;
+        said(Target::Claude, claude).await;
+        let (text, usage) = said(Target::Claude, claude).await;
+        assert!(text.contains("resumed session s-9"), "{text}");
+        assert!(text.ends_with("s · tokens in 10 out 20"), "{text}");
+        assert_eq!(usage["session_total"], false);
+    }
+
     #[tokio::test]
     async fn parses_claude_json() {
-        let out = r#"{"type":"result","is_error":false,"result":"Done.","session_id":"s-9","usage":{"input_tokens":10,"cache_read_input_tokens":500,"output_tokens":20}}"#;
+        let out = r#"{"type":"result","is_error":false,"result":"Done.","session_id":"s-9","usage":{"input_tokens":10,"cache_creation_input_tokens":3000,"cache_read_input_tokens":500,"output_tokens":20}}"#;
         let Reply {
             text, id, usage, ..
         } = read_reply(out.as_bytes(), Target::Claude, MAX_EVENT_BYTES, |_| {})
             .await
             .unwrap();
         assert_eq!((text.as_str(), id.as_deref()), ("Done.", Some("s-9")));
+        // As Codex counts: what the cache took and gave is part of the input.
+        assert_eq!(usage.input_tokens, Some(3510));
         assert_eq!(usage.cached_input_tokens, Some(500));
         let err = r#"{"type":"result","is_error":true,"result":"Not logged in"}"#;
         assert!(

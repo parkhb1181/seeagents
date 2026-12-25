@@ -4,7 +4,7 @@ use super::{
     ChatEvent, LogKind, Roots, antigravity, cached_session_path, format_title, parse_session,
     prompt_title, provider_title, redact, renamed_title, transcript,
 };
-use crate::conversations::{load, marker_line, ordered_sources, slug};
+use crate::conversations::{MARKER, handed_over, load_all, marker_line, ordered_sources, slug};
 use axum::body::Body;
 use regex::Regex;
 use serde_json::Value;
@@ -148,6 +148,8 @@ fn render(out: &mut String, event: &ChatEvent) {
     let text = &event.text;
     match event.kind {
         "user" => {
+            // A summary whose link is gone stays, without its marker line.
+            let text = handed_over(text).map_or(text.as_str(), |(_, brief)| brief);
             // SeeAgents composer attachment lines contain the local storage path.
             for line in text.split('\n') {
                 if let Some(path) = line
@@ -371,7 +373,7 @@ pub(crate) fn session(
         mask,
     };
     let mut links = dir
-        .map(load)
+        .map(load_all)
         .transpose()
         .map_err(io::Error::other)?
         .unwrap_or_default();
@@ -419,6 +421,7 @@ pub(crate) fn session(
     }
     // A saved handoff or provider title may itself be a clipped attachment line.
     let title = title
+        .filter(|t| !t.starts_with(MARKER))
         .filter(|t| !(t.contains("[Attached ") && t.ends_with('…')))
         .or(prompt)
         .filter(|t| !t.is_empty())
@@ -599,7 +602,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {part} in {md}"))
                 .1;
         }
-        assert!(!md.contains("seed") && !md.contains("handoff bc") && !md.contains("handoff ab"));
+        assert!(
+            !md.contains("seed") && !md.contains("SeeAgents handoff"),
+            "{md}"
+        );
         let old = markdown(&roots, "claude").await;
         assert!(
             old.contains("early reply")
@@ -616,7 +622,7 @@ mod tests {
             json!(cycle).to_string(),
         )
         .unwrap();
-        let links = load(dir.path()).unwrap();
+        let links = load_all(dir.path()).unwrap();
         assert_eq!(ordered_sources(&links[1].to, &links, 128).len(), 3);
         assert_eq!(ordered_sources(&links[1].to, &links, 2).len(), 2);
         assert!(!markdown(&roots, "codex").await.contains("early reply"));

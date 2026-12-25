@@ -212,7 +212,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         return !chat || sessionKey(chat.head) === sessionKey(s);
       }).map((s) => {
         const chat = conversations.get(sessionKey(s));
-        const title = meta[sessionKey(s)]?.title?.trim() || (chat && (meta[sessionKey(chat.root)]?.title?.trim() || chat.title));
+        const title = meta[sessionKey(s)]?.title?.trim() || (chat && meta[sessionKey(chat.root)]?.title?.trim());
         if (!title) return s;
         const kept = titled.current.get(s);
         if (kept && kept.title === title) return kept;
@@ -412,6 +412,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       const key = paneKey(ref);
       if (isDraftPane(ref) || phoneMode() || byKeyRef.current.has(key)) return;
       setArriving((prev) => new Set(prev).add(key));
+      // A branch of a switched conversation has its earlier part from the start.
+      handoffs.refresh();
       setTimeout(refreshBoard, 700);
       setTimeout(refreshBoard, 2500);
       setTimeout(
@@ -424,7 +426,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         15000,
       );
     },
-    [refreshBoard],
+    [refreshBoard, handoffs.refresh],
   );
 
   /** A window of its own for one session: the desktop app opens it; a browser opens a tab. */
@@ -805,7 +807,11 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const closePane = useCallback((index: number) => {
     dispatch({ type: 'close', index });
   }, []);
-  const closeTrashed = useCallback((ref: PaneRef) => dispatch({ type: 'closeRef', ref }), []);
+  const closeTrashed = useCallback((ref: PaneRef) => {
+    dispatch({ type: 'closeRef', ref });
+    // The part before it is a session of its own again.
+    handoffs.refresh();
+  }, [handoffs.refresh]);
   const switchPane = useCallback((index: number, next: PaneRef) => { expectArrival(next); dispatch({ type: 'replace', index, ref: next }); }, [expectArrival]);
   useEffect(() => {
     if (!restored || !conversations.size) return;
@@ -1034,6 +1040,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
             onRequest={openRequest}
             onLibrary={toggleLibrary}
             onTrashed={closeTrashed}
+            conversations={conversations}
           />
         )}
         <main id="main" className="panes-wrap" inert={covered}>

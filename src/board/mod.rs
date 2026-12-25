@@ -508,7 +508,9 @@ fn strip_tag_blocks(text: &str) -> String {
     out
 }
 
-/// First line a human actually typed, skipping injected instruction wrappers.
+/// First line a human actually typed, skipping injected instruction wrappers. Of the
+/// summary a switched conversation starts with: its marker, then the oldest request in it
+/// (`prompt_title` makes a title of the two).
 pub fn plain_request(text: &str) -> String {
     let text = text.trim_start();
     let text = if text.starts_with("# AGENTS.md instructions") {
@@ -524,6 +526,11 @@ pub fn plain_request(text: &str) -> String {
         || text.starts_with("The following is a <SYSTEM_MESSAGE>")
     {
         return String::new();
+    }
+    if let Some((marker, brief)) = crate::conversations::handed_over(text) {
+        let asked = brief.split_once("\nUser: ").map(|(_, asked)| asked);
+        let asked = asked.map(plain_request).unwrap_or_default();
+        return format!("{} {asked}", crate::conversations::marker_line(marker));
     }
     let stripped = strip_tag_blocks(text);
     stripped
@@ -759,8 +766,12 @@ fn apply_record(parsed: &mut Parsed, kind: LogKind, record: &Value) {
 }
 
 /// Lines of a prompt worth showing: tag blocks and markup removed, at most 60 lines
-/// of at most 160 characters.
+/// of at most 160 characters. None of the summary a switched conversation starts with:
+/// it shares its title with the part before it, not with other prompts.
 fn request_lines(text: &str) -> Vec<String> {
+    if crate::conversations::handed_over(text).is_some() {
+        return Vec::new();
+    }
     let stripped = strip_tag_blocks(text);
     stripped
         .lines()
@@ -1128,7 +1139,11 @@ fn desktop_title(roots: &Roots, kind: LogKind, path: &Path, id: &str) -> Option<
     (!title.trim().is_empty()).then_some(title)
 }
 
+/// Empty for one a CLI made of the marker line of a switched conversation.
 pub(crate) fn format_title(title: &str) -> String {
+    if title.trim_start().starts_with(crate::conversations::MARKER) {
+        return String::new();
+    }
     // Redact before shortening; collapse all whitespace to a single line.
     let safe = redact(title);
     summary(&safe.split_whitespace().collect::<Vec<_>>().join(" "), 120)
@@ -1156,8 +1171,15 @@ pub(crate) fn provider_title(
 }
 
 /// Prompt-only cleanup: drop short leading [tags], but never the redaction
-/// marker, and preserve a prompt consisting solely of a tag.
-pub(crate) fn prompt_title(request: &str) -> String {
+/// marker, and preserve a prompt consisting solely of a tag. A switched conversation
+/// goes by the title kept with its link.
+pub(crate) fn prompt_title(mut request: &str) -> String {
+    while let Some((marker, asked)) = crate::conversations::handed_over(request) {
+        if let Some(title) = crate::conversations::kept_title(marker) {
+            return title;
+        }
+        request = asked;
+    }
     let safe = redact(request);
     let original = safe.trim_start().trim_start_matches('#').trim_start();
     let mut title = original;
@@ -1280,14 +1302,16 @@ fn registered_card(
     BoardSession {
         id: id.to_owned(),
         provider,
-        title: renamed_title(roots, provider, id).unwrap_or_else(|| {
-            match provider {
-                "codex" => "Codex",
-                "claude" => "Claude Code",
-                _ => "Antigravity",
-            }
-            .into()
-        }),
+        title: renamed_title(roots, provider, id)
+            .or_else(|| crate::conversations::title_of(provider, id))
+            .unwrap_or_else(|| {
+                match provider {
+                    "codex" => "Codex",
+                    "claude" => "Claude Code",
+                    _ => "Antigravity",
+                }
+                .into()
+            }),
         project: cwd.as_deref().and_then(folder_name).map(|f| redact(&f)),
         cwd: cwd.as_deref().map(redact),
         actual_cwd: cwd,

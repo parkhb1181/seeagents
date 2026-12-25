@@ -146,7 +146,11 @@
     "archived": "归档箱",
     "trash": "移到回收站",
     "trashTitle": "要将会话移到回收站吗？",
-    "trashBody": "将“{title}”的原始对话记录移到回收站。之后可以从回收站还原。文件检查点会被永久删除。",
+    "trashBody": "将“{title}”的原始对话记录移到回收站。之后可以从回收站还原。如果能找到所在仓库，文件检查点会被永久删除。",
+    "trashEarlier": "之前与 {name} 的部分会保留，并重新成为普通会话。",
+    "trashEarlierBranch": "之前与 {name} 的部分会保留在此对话的分支中。",
+    "checkpointsLeftTitle": "检查点可能仍然存在",
+    "checkpointsLeft": "“{title}”已在回收站中。未能找到或修改保存其文件检查点的仓库。如果有检查点，它们仍保留在仓库的 {ref} 下。",
     "trashConfirm": "移到回收站",
     "trashMoving": "正在移到回收站…",
     "agent": "智能体",
@@ -162,8 +166,8 @@
     "pinDrop": "拖到这里以固定",
     "searchAll": "在对话内容中搜索“{q}”",
     "subToggle": "{title} 的子智能体",
-    "trashAntigravityBody": "将“{title}”的本地对话记录移到回收站。如果应用和 CLI 都有此会话的记录，将一起移动。Antigravity 会保留原始对话和产物。文件检查点会被永久删除。",
-    "trashClaudeBody": "将“{title}”的原始对话记录及其子智能体记录（如有）移到回收站。之后可以从回收站还原。文件检查点会被永久删除。"
+    "trashAntigravityBody": "将“{title}”的本地对话记录移到回收站。如果应用和 CLI 都有此会话的记录，将一起移动。Antigravity 会保留原始对话和产物。如果能找到所在仓库，文件检查点会被永久删除。",
+    "trashClaudeBody": "将“{title}”的原始对话记录及其子智能体记录（如有）移到回收站。之后可以从回收站还原。如果能找到所在仓库，文件检查点会被永久删除。"
   },
   "pane": {
     "label": "窗格 {n}",

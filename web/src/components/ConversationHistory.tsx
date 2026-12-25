@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { buildBlocks, earlierCursor, mergeEvents } from '../lib/blocks';
-import { agentNames, isSeedMessage, type Conversation } from '../lib/conversations';
+import { agentNames, withoutHandoff, type Conversation } from '../lib/conversations';
 import { sessionKey } from '../lib/status';
 import type { ChatEvent, PaneRef } from '../types';
 import { ActivityGroup, BlockView, OpenActivities, OpenActivitiesContext, TranscriptProviderContext, transcriptRows } from './TranscriptBlocks';
@@ -46,7 +46,7 @@ function PastSegment({ segment, seed, changesOnly }: { segment: PaneRef; seed?: 
     }).catch(() => { if (!ctl.signal.aborted) setError(true); }).finally(() => requests.current.delete(ctl));
   };
   const rows = useMemo(() => {
-    const blocks = buildBlocks(events.filter(e => e.kind !== 'user' || !isSeedMessage(e.text, seed)));
+    const blocks = buildBlocks(withoutHandoff(events, seed));
     return changesOnly ? blocks.filter(b => b.kind === 'files') : transcriptRows(blocks);
   }, [events, seed, changesOnly]);
   return <section className="tx-past-segment" aria-label={agentNames[segment.provider]}>

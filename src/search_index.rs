@@ -44,7 +44,7 @@ use std::{
 
 pub const FILE_NAME: &str = "search.db";
 /// Bumped when the layout or what is indexed changes: the index is then rebuilt.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 /// Pause after each transcript read, so a first pass over gigabytes of history never
 /// competes with the app for the disk or a core.
 const FILE_PAUSE: Duration = Duration::from_millis(2);
@@ -432,7 +432,11 @@ fn header_of(roots: &Roots, c: &Candidate) -> Option<Header> {
             skey: format!("{}:{}", antigravity::PROVIDER, entry.id),
             provider: antigravity::PROVIDER,
             id: entry.id.clone(),
-            title: entry.title.clone(),
+            title: if entry.title.is_empty() {
+                antigravity::switched_title(&entry.transcript).unwrap_or_default()
+            } else {
+                entry.title.clone()
+            },
             cwd: antigravity::index_cwd(entry)?,
             updated: entry.updated,
         }),
@@ -463,7 +467,7 @@ fn header_of(roots: &Roots, c: &Candidate) -> Option<Header> {
 fn record_messages(source: Source, record: &Value) -> Vec<(u8, String)> {
     let keep = |role: &str, text: &str| -> Option<(u8, String)> {
         let text = if role == "user" {
-            crate::sessions::visible_user_text(text)?
+            crate::library::typed_text(text)?
         } else {
             text.trim().to_owned()
         };

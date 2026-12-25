@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { QuotaDetails, pacePoints } from './QuotaDetails';
 import { parseLevels, ThresholdEditor, PriceEditor } from './QuotaSettings';
 import type { PublicAccount, WindowPace } from '../types';
-import { headlineWindow } from '../lib/format';
+import { headlineWindow, overallQuota } from '../lib/format';
 
 const pace: WindowPace = {
   window_id: 'codex-primary', label: 'Weekly', kind: 'week', remaining_percent: 12,
@@ -60,6 +60,15 @@ describe('account ring headline', () => {
     expect(html).toMatch(/quota-detail lv-ok quota-binding"><div class="quota-window-summary"><span class="quota-window-label"[^>]*>Weekly</);
     expect(html).not.toContain('Fable Weekly');
   });
+});
+
+it('shows the weekly limit instead of the 5-hour one only once it is used up', () => {
+  const five = { ...week, id: 'five_hour', label: 'Session (5h)', remaining_percent: 95, window_seconds: 18_000 };
+  const left = (remaining_percent: number | null) => ({ ...week, id: 'seven_day', label: 'Weekly (7d)', remaining_percent });
+  for (const percent of [0, 0.4]) expect(headlineWindow([five, left(percent)])).toEqual({ win: left(percent), weekly: true });
+  for (const percent of [0.5, 12, null]) expect(headlineWindow([five, left(percent)])).toEqual({ win: five, weekly: false });
+  const account = { ...acct, enabled: true, last_error: null, windows: [five, left(0)] } as PublicAccount;
+  expect(overallQuota([account])).toBe(0);
 });
 
 describe('current quota summary', () => {

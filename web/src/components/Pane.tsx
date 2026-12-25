@@ -18,7 +18,7 @@ import { LimitBanner } from './LimitBanner';
 import { useT } from '../i18n';
 import { folderOf, sessionKey } from '../lib/status';
 import { useSettings, useSessionMeta } from '../state/app';
-import type { BoardSession, PaneRef } from '../types';
+import type { BoardSession, PaneRef, MessageTarget } from '../types';
 import type { OpenAgent } from './AgentsButton';
 import { Transcript } from './Transcript';
 import { useSessionEvents } from './sessionEvents';
@@ -78,6 +78,9 @@ export interface PaneProps {
   onBack?: () => void;
   /** Open one of the session's running agents from the header's agents badge. */
   onAgent?: OpenAgent;
+  /** The message a search found, in this session or an earlier part of its conversation. */
+  jumpTo?: MessageTarget | null;
+  onJumped?: () => void;
 }
 
 /**
@@ -117,6 +120,8 @@ function PaneView({
   phoneReady = true,
   onBack,
   onAgent,
+  jumpTo = null,
+  onJumped,
 }: PaneProps) {
   const { t } = useT();
   const [changesOnly, setChangesOnly] = useState(false);
@@ -127,6 +132,14 @@ function PaneView({
     setChangesOnly(false);
     setRecapTarget(target);
   };
+  // They cover the message or leave it out.
+  useEffect(() => {
+    if (!jumpTo) return;
+    setReview(false);
+    setChangesOnly(false);
+  }, [jumpTo]);
+  const jump = review || changesOnly ? null : jumpTo;
+  const jumpHere = jump?.session === sessionKey(paneRef) ? jump.message : null;
   // Line notes outlive closing the review, a restart and a handoff, until they are sent.
   const [reviewNotes, setReviewNotes] = useReviewNotes(sessionKey(paneRef));
   // What is being written there outlives closing it as well.
@@ -247,7 +260,8 @@ function PaneView({
   const seed = conversation?.links.at(-1)?.marker;
   const visibleEvents = useMemo(() => withoutHandoff(state.events, seed), [seed, state.events]);
   const displayState = useMemo(() => visibleEvents === state.events ? state : { ...state, events: visibleEvents }, [state, visibleEvents]);
-  const history = conversation && <ConversationHistory chat={conversation} changesOnly={changesOnly} redact={redactApplied ?? settings.privacy.redactSecrets} />;
+  const history = conversation && <ConversationHistory chat={conversation} changesOnly={changesOnly} redact={redactApplied ?? settings.privacy.redactSecrets}
+    jumpTo={jumpHere ? null : jump} onJumped={onJumped} />;
   const rewindMessages = useMemo(() => visibleEvents.filter((e) => e.kind === 'user').map((e) => ({ offset: e.offset, text: e.text, at: e.timestamp })), [visibleEvents]);
   const userTexts = useMemo(() => visibleEvents.filter((e) => e.kind === 'user').map((e) => e.text), [visibleEvents]);
   const userTextsRef = useRef(userTexts);
@@ -429,6 +443,7 @@ function PaneView({
             <div style={{ display: review ? 'none' : 'contents' }}>
             <Transcript
               state={displayState} history={history}
+              jumpTo={jumpHere} onJumped={onJumped}
               reveal={recapTarget}
               live={rootRunning}
               changesOnly={changesOnly}
@@ -474,7 +489,7 @@ function PaneView({
           )}
         </>
       ) : archive && (recovering || recoveredReply || !(state.error instanceof ApiError && state.error.status === 404)) ? (
-        <Transcript state={displayState} history={history} feed={feed} reconnect={reconnect} live={liveRunning} changesOnly={changesOnly}
+        <Transcript state={displayState} history={history} jumpTo={jumpHere} onJumped={onJumped} feed={feed} reconnect={reconnect} live={liveRunning} changesOnly={changesOnly}
           pending={pendingHere} sendRevision={sendRevision} onRetry={retry} onDiscard={discard} chapters={chapters} onChapter={saveChapter} provider={paneRef.provider} />
       ) : (
         <div className="pane-missing">

@@ -1,6 +1,6 @@
 import { useDocumentVisible, useWindowFocused } from '../lib/useLive';
 import { useNarrowScreen } from '../lib/phoneViewport';
-import { conversationMap, type ConversationLink } from '../lib/conversations';
+import { conversationMap, headsOnly, type ConversationLink } from '../lib/conversations';
 import { usePoll, refreshErrorStatus } from '../lib/poll';
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode, type MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
@@ -34,10 +34,10 @@ import { useT } from '../i18n';
 import { EMPTY_LAYOUT, besideIndex, columnsOf, reduceLayout, paneKey, phoneLayout, startsWithoutLayout, type LayoutAction, type SplitSide } from '../lib/layout';
 import { parseHash, parseOpenKey, soloHash } from '../lib/route';
 import { api, ApiError } from '../api';
-import { allSessions, byUrgency, folderOf, projectKey, isUnseen, nextNeeds, sessionKey } from '../lib/status';
+import { allSessions, byUrgency, folderOf, isListed, isUnseen, nextNeeds, sessionKey } from '../lib/status';
 import { useData, useSessionMeta, useSettings } from '../state/app';
 import { NOT_APPLIED } from '../state/settings';
-import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef } from '../types';
+import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef, MessageTarget } from '../types';
 
 const Accounts = lazy(() => import('./Accounts').then(m => ({ default: m.Accounts })));
 const LibraryPanel = lazy(() => import('../components/Library').then((m) => ({ default: m.LibraryPanel })));
@@ -207,10 +207,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const titled = useRef(new WeakMap<BoardSession, BoardSession>());
   const sessions = useMemo(
     () =>
-      allSessions(board.data).filter(s => {
-        const chat = conversations.get(sessionKey(s));
-        return !chat || sessionKey(chat.head) === sessionKey(s);
-      }).map((s) => {
+      headsOnly(allSessions(board.data), conversations).map((s) => {
         // The server already names a switched conversation by the title kept with its link.
         const title = meta[sessionKey(s)]?.title?.trim();
         if (!title) return s;
@@ -222,8 +219,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       }),
     [board.data, meta, conversations],
   );
-  const activeSessions = useMemo(() => sessions.filter(s => !meta[sessionKey(s)]?.archived &&
-    !settings.sidebarFolders?.[projectKey(s.cwd, folderOf(s))]), [sessions, meta, settings.sidebarFolders]);
+  const activeSessions = useMemo(() => sessions.filter(s => isListed(s, { sessionMeta: meta, sidebarFolders: settings.sidebarFolders })), [sessions, meta, settings.sidebarFolders]);
   const needsLogin = !phone && board.error instanceof ApiError && board.error.status === 401;
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
@@ -466,6 +462,19 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     },
     [expectArrival, openKeeping, openInWindow],
   );
+  // Not part of the pane: the saved layout keeps those. Gone once shown, or with its pane.
+  const [jump, setJump] = useState<MessageTarget | null>(null);
+  const jumped = useCallback(() => setJump(null), []);
+  const openFound = useCallback((ref: PaneRef, message?: string) => {
+    open(ref);
+    setJump(message ? { session: sessionKey(ref), message } : null);
+  }, [open]);
+  // An earlier part of a conversation is read above the session it goes on in.
+  const jumpHead = jump && conversations.get(jump.session)?.head;
+  const jumpPane = jumpHead ? sessionKey(jumpHead) : jump?.session;
+  useEffect(() => {
+    if (jump && !layout.panes.some(p => paneKey(p) === jumpPane || paneKey(p) === jump.session)) setJump(null);
+  }, [jump, jumpPane, layout.panes]);
   const approvalOrigin = useCallback((a: Approval): ApprovalOrigin | undefined => {
     const s = byKeyRef.current.get(`${a.provider}:${a.session_id}`);
     if (!s) return undefined;
@@ -898,6 +907,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         onSwitch={switchPane}
         onOpenBranch={openBranch}
         onAgent={openAgent}
+        jumpTo={jumpPane === paneKey(ref) ? jump : null}
+        onJumped={jumped}
         style={style}
       />
     );
@@ -1068,7 +1079,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
                 view={libraryView}
                 folders={folders}
                 onClose={() => setLibraryView(null)}
-                onOpenSession={open}
+                onOpenSession={openFound}
               />}
             </Suspense>
           )}

@@ -747,6 +747,49 @@ fn mirror_of(record: &Value) -> Option<(&'static str, String)> {
     }
 }
 
+/// Finds the key the transcript view shows a message under, for a reader that goes through
+/// the records in order: the second copy of a Codex message is shown at the first.
+#[derive(Default)]
+pub(crate) struct MessageKeys {
+    previous: Option<(&'static str, String, u64)>,
+}
+
+impl MessageKeys {
+    /// Whether a line that holds no message to search has to be parsed for [`Self::see`].
+    pub(crate) fn wants(line: &str) -> bool {
+        line.contains("\"user_message\"") || line.contains("\"agent_message\"")
+    }
+
+    /// A line that is not parsed. After a call the next copy counts as a new message.
+    pub(crate) fn skip(&mut self, line: &str) {
+        if line.contains("\"turn_aborted\"")
+            || line.contains("\"response_item\"") && line.contains("_call")
+        {
+            self.previous = None;
+        }
+    }
+
+    /// Where the message of this record is shown.
+    pub(crate) fn see(&mut self, offset: u64, record: &Value) -> u64 {
+        let Some((shape, raw)) = mirror_of(record) else {
+            return offset;
+        };
+        match self.previous.take() {
+            Some((before, text, at)) if before != shape && text == raw => at,
+            _ => {
+                self.previous = Some((shape, raw, offset));
+                offset
+            }
+        }
+    }
+}
+
+/// The key of the message by `role` in a record that is shown at `offset`.
+pub(crate) fn message_key(offset: u64, record: &Value, role: &str) -> Option<String> {
+    let events = json_events(std::slice::from_ref(&(offset, record.clone())));
+    events.iter().find(|e| e.kind == role).map(ChatEvent::key)
+}
+
 /// Emit a Claude user text: a recorded stop becomes an `interrupted` marker, never a
 /// message the person wrote.
 fn claude_user_text(emit: &mut Emitter, text: &str) {

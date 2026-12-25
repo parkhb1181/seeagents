@@ -1300,6 +1300,15 @@ fn candidate_writers(candidates: &[Candidate], snapshot: &ProcessSnapshot) -> Ve
     writers
 }
 
+/// The title of a session nothing else is known of yet.
+pub(crate) fn agent_name(provider: &str) -> &'static str {
+    match provider {
+        "codex" => "Codex",
+        "claude" => "Claude Code",
+        _ => "Antigravity",
+    }
+}
+
 /// A live session can be registered before its transcript is written.
 #[allow(clippy::too_many_arguments)]
 fn registered_card(
@@ -1319,14 +1328,7 @@ fn registered_card(
         provider,
         title: renamed_title(roots, provider, id)
             .or_else(|| crate::conversations::title_of(provider, id))
-            .unwrap_or_else(|| {
-                match provider {
-                    "codex" => "Codex",
-                    "claude" => "Claude Code",
-                    _ => "Antigravity",
-                }
-                .into()
-            }),
+            .unwrap_or_else(|| agent_name(provider).into()),
         project: cwd.as_deref().and_then(folder_name).map(|f| redact(&f)),
         cwd: cwd.as_deref().map(redact),
         actual_cwd: cwd,
@@ -1439,6 +1441,10 @@ fn build_board_recording(
     let mut counts = StatusCounts::default();
     let mut prompt_lines: HashMap<String, Vec<String>> = HashMap::new();
     let mut total_subagents = 0;
+    let kept_titles = HashMap::from(
+        [(LogKind::Claude, "claude"), (LogKind::Codex, "codex")]
+            .map(|(kind, provider)| (kind, crate::conversations::kept_titles(provider))),
+    );
 
     for (i, candidate) in candidates.iter().enumerate() {
         if is_child[i] {
@@ -1572,7 +1578,8 @@ fn build_board_recording(
             LogKind::Codex => "codex",
         };
         let named = renamed_title(roots, provider, &parsed.id).or_else(|| {
-            let kept = handed_title(&parsed.request);
+            let kept = handed_title(&parsed.request)
+                .or_else(|| kept_titles[&candidate.kind].get(&parsed.id).cloned());
             provider_title(roots, candidate.kind, &candidate.path, &parsed.id, kept)
         });
         if named.is_none() && !parsed.request_lines.is_empty() {

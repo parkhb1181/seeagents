@@ -11,6 +11,7 @@ use crate::board::{
     redact::{redact, summary},
     subagents::subagent_files,
     tokens::LogKind,
+    transcript::{MessageKeys, message_key},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -42,12 +43,23 @@ pub(crate) enum RecordError {
 }
 
 pub(crate) fn transcript_records<R: BufRead>(
+    reader: R,
+    cap: usize,
+    expired: impl FnMut() -> bool,
+) -> impl Iterator<Item = Result<Vec<u8>, RecordError>> {
+    records_at(reader, cap, expired).map(|(_, record)| record)
+}
+
+/// The same with the byte offset of every record.
+fn records_at<R: BufRead>(
     mut reader: R,
     cap: usize,
     mut expired: impl FnMut() -> bool,
-) -> impl Iterator<Item = Result<Vec<u8>, RecordError>> {
+) -> impl Iterator<Item = (u64, Result<Vec<u8>, RecordError>)> {
     let mut done = false;
+    let mut next = 0;
     std::iter::from_fn(move || {
+        let start = next;
         let mut line = Vec::new();
         let mut oversized = false;
         loop {
@@ -56,7 +68,7 @@ pub(crate) fn transcript_records<R: BufRead>(
             }
             let Ok(buf) = reader.fill_buf() else {
                 done = true;
-                return Some(Err(RecordError::Unreadable));
+                return Some((start, Err(RecordError::Unreadable)));
             };
             if buf.is_empty() {
                 done = true;
@@ -71,16 +83,19 @@ pub(crate) fn transcript_records<R: BufRead>(
             if !oversized {
                 line.extend_from_slice(&buf[..n]);
             }
-            reader.consume(n + usize::from(newline.is_some()));
+            let taken = n + usize::from(newline.is_some());
+            reader.consume(taken);
+            next += taken as u64;
             if newline.is_some() {
                 break;
             }
         }
-        Some(if oversized {
+        let record = if oversized {
             Err(RecordError::Oversized)
         } else {
             Ok(line)
-        })
+        };
+        Some((start, record))
     })
 }
 
@@ -164,6 +179,9 @@ pub struct SearchHit {
     pub snippet: String,
     /// Matching messages in this session.
     pub matches: usize,
+    /// The first of them by its key (`offset:index`) in the transcript, when it is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,6 +189,8 @@ pub struct SearchPage {
     pub hits: Vec<SearchHit>,
     /// `true` when the time or file budget ran out before every session was read.
     pub partial: bool,
+    /// More sessions match than `limit` lets through.
+    pub more: bool,
     /// An index pass is due or running. Poll without requesting another pass.
     pub indexing: bool,
 }
@@ -214,16 +234,18 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
         return SearchPage {
             hits: Vec::new(),
             partial: false,
+            more: false,
             indexing: false,
         };
     }
     let started = Instant::now();
     let limit = limit.clamp(1, 100);
-    let mut hits = Vec::new();
+    let mut hits: Vec<SearchHit> = Vec::new();
     let mut seen = HashSet::new();
     let mut partial = false;
     for (kind, path, modified) in all_files(roots) {
-        if hits.len() >= limit {
+        // One more than asked for tells whether there are more.
+        if hits.len() > limit {
             break;
         }
         if started.elapsed() > budget {
@@ -252,35 +274,43 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
                 role: "user",
                 snippet: String::new(),
                 matches: 0,
+                message: None,
             });
             continue;
         }
         let Ok(file) = File::open(&path) else {
             continue;
         };
-        let mut first: Option<(&'static str, String)> = None;
+        let mut first: Option<(&'static str, String, Option<String>)> = None;
         let mut count = 0usize;
-        for line in transcript_lines(BufReader::new(file), LINE_CAP, || {
+        let mut keys = MessageKeys::default();
+        for (offset, line) in records_at(BufReader::new(file), LINE_CAP, || {
             partial = started.elapsed() > budget;
             partial
         }) {
+            let Ok(line) = line else {
+                continue;
+            };
             let Ok(line) = std::str::from_utf8(&line) else {
                 continue;
             };
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
+            keys.skip(line);
+            let at = keys.see(offset, &v);
             for (role, text) in message_texts(&v) {
                 let t = text.to_lowercase();
                 if words.iter().all(|w| t.contains(w.as_str())) {
                     count += 1;
                     if first.is_none() {
-                        first = Some((role, snippet_of(&text, &words[0], 160)));
+                        let key = message_key(at, &v, role);
+                        first = Some((role, snippet_of(&text, &words[0], 160), key));
                     }
                 }
             }
         }
-        if let Some((role, snippet)) = first {
+        if let Some((role, snippet, message)) = first {
             hits.push(SearchHit {
                 provider: provider_name(kind),
                 id: info.id,
@@ -290,12 +320,16 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
                 role,
                 snippet,
                 matches: count,
+                message,
             });
         }
     }
+    let more = hits.len() > limit;
+    hits.truncate(limit);
     SearchPage {
         hits,
         partial,
+        more,
         indexing: false,
     }
 }
@@ -308,6 +342,7 @@ pub fn search(query: &str, limit: usize, refresh: bool) -> SearchPage {
         return SearchPage {
             hits: Vec::new(),
             partial: true,
+            more: false,
             indexing: true,
         };
     }

@@ -22,7 +22,8 @@ export function LibraryPanel({
   view: LibraryView;
   folders: string[];
   onClose: () => void;
-  onOpenSession: (ref: PaneRef) => void;
+  /** `message`: the key of the one to open it at. */
+  onOpenSession: (ref: PaneRef, message?: string) => void;
 }) {
   const { t } = useT();
   const title = {

@@ -456,6 +456,8 @@ mod tests {
             project: None,
             title: None,
             turn_at: DateTime::from_timestamp(turn, 0),
+            folder: String::new(),
+            updated_at: None,
         }
     }
 

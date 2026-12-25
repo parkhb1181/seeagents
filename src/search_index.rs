@@ -21,7 +21,7 @@ use crate::board::{
     history::{files_in_root_order, light},
     redact::{redact, summary},
     tokens::LogKind,
-    transcript::{CappedLine, read_line_capped},
+    transcript::{CappedLine, MessageKeys, message_key, read_line_capped},
 };
 use crate::library::{LINE_CAP, SearchHit, SearchPage, message_texts, provider_name, snippet_of};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
@@ -44,7 +44,7 @@ use std::{
 
 pub const FILE_NAME: &str = "search.db";
 /// Bumped when the layout or what is indexed changes: the index is then rebuilt.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 /// Pause after each transcript read, so a first pass over gigabytes of history never
 /// competes with the app for the disk or a core.
 const FILE_PAUSE: Duration = Duration::from_millis(2);
@@ -202,7 +202,8 @@ CREATE TABLE IF NOT EXISTS rows(
     fid INTEGER NOT NULL,
     skey TEXT NOT NULL,
     role INTEGER NOT NULL,
-    folded TEXT
+    folded TEXT,
+    message TEXT
 );
 CREATE INDEX IF NOT EXISTS rows_fid ON rows(fid);
 CREATE VIRTUAL TABLE IF NOT EXISTS msgs USING fts5(text, tokenize = 'trigram');
@@ -512,7 +513,7 @@ fn read_messages(
     path: &Path,
     end: u64,
     stop: &dyn Fn() -> bool,
-    mut emit: impl FnMut(u8, &str) -> rusqlite::Result<()>,
+    mut emit: impl FnMut(u8, &str, Option<String>) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<bool> {
     let Ok(file) = File::open(path) else {
         return Ok(false);
@@ -520,6 +521,8 @@ fn read_messages(
     let mut reader = BufReader::with_capacity(256 * 1024, file.take(end));
     let mut since_pause = 0u64;
     let mut line = Vec::new();
+    let mut next = 0u64;
+    let mut keys = MessageKeys::default();
     loop {
         if stop() {
             return Ok(false);
@@ -532,6 +535,8 @@ fn read_messages(
             Ok(None | Some(CappedLine::Partial { over: true, .. })) => return Ok(true),
             Err(_) => return Ok(false),
         };
+        let offset = next;
+        next += n as u64;
         since_pause += n as u64;
         if since_pause >= BYTES_PER_PAUSE {
             since_pause = 0;
@@ -543,14 +548,18 @@ fn read_messages(
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
-        if !may_hold_message(text) {
+        if !may_hold_message(text) && !(source == Source::Codex && MessageKeys::wants(text)) {
+            keys.skip(text);
             continue;
         }
         let Ok(record) = serde_json::from_str::<Value>(text) else {
             continue;
         };
+        keys.skip(text);
+        let at = keys.see(offset, &record);
         for (role, text) in record_messages(source, &record) {
-            emit(role, &text)?;
+            let key = message_key(at, &record, if role == 0 { "user" } else { "assistant" });
+            emit(role, &text, key)?;
         }
     }
 }
@@ -691,17 +700,17 @@ fn index_into(
             let mut fallback = String::new();
             let complete = {
                 let mut row = tx.prepare_cached(
-                    "INSERT INTO rows(fid, skey, role, folded) VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO rows(fid, skey, role, folded, message) VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?;
                 let mut msg = tx.prepare_cached("INSERT INTO msgs(rowid, text) VALUES (?1, ?2)")?;
-                read_messages(c.source, &c.path, meta.len(), stop, |role, text| {
+                read_messages(c.source, &c.path, meta.len(), stop, |role, text, key| {
                     if role == 0 && fallback.is_empty() && h.title.is_empty() {
                         fallback = crate::board::plain_request(&crate::board::redact::redact(text));
                     }
                     let folded = (!text.is_ascii())
                         .then(|| text.to_lowercase())
                         .filter(|s| *s != text.to_ascii_lowercase());
-                    row.execute(params![fid, h.skey, role, folded])?;
+                    row.execute(params![fid, h.skey, role, folded, key])?;
                     msg.execute(params![tx.last_insert_rowid(), text])?;
                     Ok(())
                 })?
@@ -1026,6 +1035,7 @@ fn search_in(
     let empty = SearchPage {
         hits: Vec::new(),
         partial: false,
+        more: false,
         indexing: false,
     };
     let parsed = parse_query(query, now);
@@ -1070,11 +1080,13 @@ fn search_in(
         args.push(SqlValue::Integer(to));
     }
     let mut hits = Vec::new();
+    // One more than asked for tells whether there are more.
+    let fetch = limit + 1;
     if words.is_empty() {
         // Filters only: the sessions they select, newest first.
         let sql = format!(
             "SELECT s.provider, s.id, s.title, s.cwd, s.updated FROM sessions s
-             WHERE {} ORDER BY s.updated DESC LIMIT {limit}",
+             WHERE {} ORDER BY s.updated DESC LIMIT {fetch}",
             session_where.join(" AND ")
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -1088,10 +1100,17 @@ fn search_in(
                 role: "user",
                 snippet: String::new(),
                 matches: 0,
+                message: None,
             })
         })?;
         hits.extend(rows.flatten());
-        return Ok(SearchPage { hits, ..empty });
+        let more = hits.len() > limit;
+        hits.truncate(limit);
+        return Ok(SearchPage {
+            hits,
+            more,
+            ..empty
+        });
     }
     let mut text_where: Vec<String> = Vec::new();
     let mut text_args: Vec<SqlValue> = Vec::new();
@@ -1114,7 +1133,7 @@ fn search_in(
         "SELECT s.provider, s.id, s.title, s.cwd, s.updated, COUNT(*), MIN(msgs.rowid)
          FROM msgs JOIN rows r ON r.rid = msgs.rowid JOIN sessions s ON s.skey = r.skey
          WHERE {} AND {}
-         GROUP BY r.skey ORDER BY s.updated DESC LIMIT {limit}",
+         GROUP BY r.skey ORDER BY s.updated DESC LIMIT {fetch}",
         text_where.join(" AND "),
         session_where.join(" AND ")
     );
@@ -1142,8 +1161,9 @@ fn search_in(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let more = found.len() > limit;
     let mut first_msg = conn.prepare(
-        "SELECT r.role, msgs.text FROM msgs JOIN rows r ON r.rid = msgs.rowid WHERE msgs.rowid = ?1",
+        "SELECT r.role, msgs.text, r.message FROM msgs JOIN rows r ON r.rid = msgs.rowid WHERE msgs.rowid = ?1",
     )?;
     for MatchRow {
         provider,
@@ -1153,11 +1173,11 @@ fn search_in(
         updated,
         count,
         rid,
-    } in found
+    } in found.into_iter().take(limit)
     {
-        let (role, text): (i64, String) = first_msg
-            .query_row([rid], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap_or((0, String::new()));
+        let (role, text, message): (i64, String, Option<String>) = first_msg
+            .query_row([rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap_or((0, String::new(), None));
         // Around the first long word: the one the index matched.
         let anchor = words
             .iter()
@@ -1172,9 +1192,14 @@ fn search_in(
             role: if role == 0 { "user" } else { "assistant" },
             snippet: snippet_of(&text, anchor, 160),
             matches: usize::try_from(count).unwrap_or(0),
+            message,
         });
     }
-    Ok(SearchPage { hits, ..empty })
+    Ok(SearchPage {
+        hits,
+        more,
+        ..empty
+    })
 }
 
 #[cfg(test)]
@@ -1503,6 +1528,117 @@ mod tests {
         fs::remove_file(copy).unwrap();
         pass(&mut f);
         assert_eq!(find(&f, "provider:claude project:billing").len(), 1);
+        f.cleanup();
+    }
+
+    /// A hit names its message by the key the transcript view shows it under.
+    #[test]
+    fn a_hit_leads_to_its_message() {
+        let mut f = fixture("message-key");
+        let claude = f.dir.join("claude/-work-billing/aaaa-1111.jsonl");
+        let tool = json!({"type":"tool_use","id":"t","name":"Bash","input":{"command":"ls"}});
+        write_jsonl(
+            &claude,
+            &[
+                claude_user(&"x".repeat(LINE_CAP)),
+                json!({"type":"assistant","message":{"role":"assistant",
+                    "content":[tool, {"type":"text","text":"almond in the second place"}]}}),
+                claude_user(
+                    "<bash-input>ls</bash-input><bash-stdout>a</bash-stdout>\nwalnut after a command",
+                ),
+            ],
+        );
+        let codex = f
+            .dir
+            .join("codex/2026/11/02/rollout-2026-11-02T10-00-00-bbbb-2222.jsonl");
+        let item = |role: &str, text: &str| {
+            json!({"type":"response_item","payload":{"type":"message","role":role,
+                "content":[{"type":"output_text","text":text}]}})
+        };
+        let said = |kind: &str, text: &str| json!({"type":"event_msg","payload":{"type":kind,"message":text}});
+        let count = json!({"type":"event_msg","payload":{"type":"token_count"}});
+        let call = json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command",
+            "call_id":"c","arguments":"{\"cmd\":\"ls\"}"}});
+        write_jsonl(
+            &codex,
+            &[
+                item("user", "hazel first as an item"),
+                said("user_message", "hazel first as an item"),
+                said("agent_message", "pecan first as an event"),
+                count,
+                item("assistant", "pecan first as an event"),
+                said("agent_message", "cashew before a call"),
+                call,
+                item("assistant", "cashew before a call"),
+            ],
+        );
+        write_jsonl(
+            &antigravity::transcript_path(&f.dir.join("agy"), "cccc3333"),
+            &[json!({"type":"PLANNER_RESPONSE","step_index":2,"content":"Pistachio is planned"})],
+        );
+        pass(&mut f);
+        for (provider, id, word) in [
+            ("claude", "aaaa-1111", "로그인"),
+            ("claude", "aaaa-1111", "almond"),
+            ("claude", "aaaa-1111", "walnut"),
+            ("codex", "bbbb-2222", "dark mode"),
+            ("codex", "bbbb-2222", "hazel"),
+            ("codex", "bbbb-2222", "pecan"),
+            ("codex", "bbbb-2222", "cashew"),
+            ("antigravity", "cccc3333", "pistachio"),
+        ] {
+            let page = crate::board::session_events_from(&f.roots, provider, id, None, 500);
+            let events = page.unwrap().events;
+            let shown: Vec<_> = events
+                .iter()
+                .filter(|e| e.text.to_lowercase().contains(word))
+                .map(|e| e.key())
+                .collect();
+            let indexed = find(&f, word)[0].message.clone();
+            // Shown twice only where a call came between the two records of it.
+            assert_eq!(
+                shown.len(),
+                if word == "cashew" || word == "dark mode" {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert_eq!(
+                indexed.as_ref(),
+                shown.iter().find(|k| Some(*k) == indexed.as_ref()),
+                "{word}"
+            );
+            assert!(indexed.is_some(), "{word}");
+            // The scan before the index is ready reads Claude and Codex only.
+            if provider != "antigravity" {
+                let scanned =
+                    crate::library::search_from(&f.roots, word, 20, Duration::from_secs(5));
+                assert_eq!(scanned.hits[0].message, indexed, "{word}");
+            }
+        }
+        f.cleanup();
+    }
+
+    #[test]
+    fn says_when_more_sessions_match_than_are_returned() {
+        let mut f = fixture("more");
+        for id in ["m-1", "m-2"] {
+            let file = f.dir.join(format!("claude/-w/{id}.jsonl"));
+            write_jsonl(&file, &[claude_user("almond token")]);
+        }
+        pass(&mut f);
+        for query in ["token", "provider:claude"] {
+            for (limit, more) in [(2, true), (3, false), (20, false)] {
+                let indexed = search_in(&f.conn, &f.roots, query, limit, Local::now()).unwrap();
+                let scanned =
+                    crate::library::search_from(&f.roots, query, limit, Duration::from_secs(5));
+                for page in [indexed, scanned] {
+                    let found = (page.hits.len(), page.more, page.partial);
+                    assert_eq!(found, (limit.min(3), more, false), "{query} {limit}");
+                }
+            }
+        }
         f.cleanup();
     }
 

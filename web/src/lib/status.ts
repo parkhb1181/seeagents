@@ -145,6 +145,11 @@ export function orderSubagents(subs: SubagentSummary[]): SubagentSummary[] {
   return out;
 }
 
+/** Whether the work screen lists a session: not an archived one, nor one of a folder that is hidden or archived. */
+export function isListed(s: BoardSession, settings: { sessionMeta?: Record<string, SessionMeta>; sidebarFolders?: Record<string, 'hidden' | 'archived' | null> }): boolean {
+  return !settings.sessionMeta?.[sessionKey(s)]?.archived && !settings.sidebarFolders?.[projectKey(s.cwd, folderOf(s))];
+}
+
 export interface ProjectGroup {
   /** `pinned`, or `project:<folder>`. */
   key: string;

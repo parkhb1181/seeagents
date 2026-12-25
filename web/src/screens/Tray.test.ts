@@ -98,3 +98,32 @@ it('masks addresses in refresh errors', async () => {
     vi.unstubAllGlobals();
   }
 });
+
+it('leaves out what the work screen leaves out', async () => {
+  stubPage();
+  const before = { ...board.groups };
+  const settings = preferences.settings as Record<string, unknown>;
+  const row = (id: string, cwd = '/w/app') => ({ ...before.needs[0], id, provider: 'claude' as const, title: id, cwd, project: null, updated_at: '2026-12-25T10:00:00Z' });
+  const failed = [row('archived'), row('in-hidden', '/w/hidden'), row('in-stored', '/w/stored'), row('earlier'), row('shown'), row('waiting')];
+  Object.assign(board.groups, { needs: [], running: [], stopped: [], unknown: [], done: [], failed: failed.map(s => ({ ...s, status: 'failed' as const })) });
+  Object.assign(settings, {
+    sessionMeta: { 'claude:archived': { archived: true, archiveUpdatedAt: '2026-12-25T10:00:00Z' }, 'claude:shown': { archived: false } },
+    sidebarFolders: { 'project:/w/hidden': 'hidden', 'project:/w/stored': 'archived', 'project:/w/app': null },
+  });
+  const link = (from: string, pending: boolean) => ({ from: { provider: 'claude' as const, id: from }, to: { provider: 'codex' as const, id: 'next-' + from }, title: '', marker: from, pending, started_at: 0 });
+  const links = vi.spyOn(api, 'conversationLinks').mockResolvedValue([link('earlier', false), link('waiting', true)]);
+  let view!: ReactTestRenderer;
+  try {
+    await act(async () => { view = create(createElement(Tray)); });
+    const opened = view.root.findAllByType('a').map(a => decodeURIComponent(String(a.props.href))).filter(href => href.includes('open='));
+    expect(opened).toEqual(['#/?open=claude:shown', '#/?open=claude:waiting']);
+    expect(JSON.stringify(view.toJSON())).toContain('Failed 2');
+  } finally {
+    Object.assign(board.groups, before);
+    delete settings.sessionMeta;
+    delete settings.sidebarFolders;
+    links.mockRestore();
+    await act(async () => view.unmount());
+    vi.unstubAllGlobals();
+  }
+});

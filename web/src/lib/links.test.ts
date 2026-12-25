@@ -55,3 +55,31 @@ it('keeps letters of any language that belong to an address', () => {
   }
   expect(findLinks('http://를 붙이세요. https:// 와 http://**에서')).toEqual([]);
 });
+
+it('keeps a path whose letters are not a particle, and ends it at one', () => {
+  const urls = (text: string) => findLinks(text, 10).map(l => l.url);
+  for (const url of ['https://ko.host.dev/wiki/C언어', 'https://host.dev/w/2024년', 'https://host.dev/wiki/Python入門', 'https://host.dev/wiki/東京（A）']) {
+    for (const text of [url, `참고: ${url} 를`, `${url}。次に`, `（${url}）を見る`]) expect(urls(text), text).toEqual([new URL(url).toString()]);
+  }
+  for (const text of ['https://host.dev/pull/12를', 'https://host.dev/pull/12에서는', 'https://host.dev/pull/12까지.', 'https://host.dev/pull/12で、次に', '**https://host.dev/pull/12를**', 'https://host.dev/pull/12。次に', 'https://host.dev/pull/12です。']) {
+    expect(urls(text), text).toEqual(['https://host.dev/pull/12']);
+  }
+  expect(urls('https://host.dev/제12장.pdf를 보세요')).toEqual([new URL('https://host.dev/제12장.pdf').toString()]);
+  expect(urls('http://localhost:3000で確認')).toEqual(['http://localhost:3000/']);
+});
+
+it('takes an address inside a link or angle brackets as written', () => {
+  for (const url of ['https://host.dev/a를', 'https://host.dev/src/__tests__', 'https://host.dev/12で']) {
+    for (const text of [`[문서](${url})를`, `[문서](${url} "제목")`, `<${url}>에서`]) expect(findLinks(text).map(l => l.url), text).toEqual([new URL(url).toString()]);
+  }
+});
+
+it('takes closing marks off an address only when the same mark stands right before it', () => {
+  const urls = (text: string) => findLinks(text, 10).map(l => l.url);
+  const tests = 'https://host.dev/src/__tests__';
+  for (const text of [tests, `${tests}.`, `${tests}에서`, `**${tests}**`, `**${tests}**에서`, `__${tests}__`, `~~${tests}~~를`]) expect(urls(text), text).toEqual([tests]);
+  expect(urls('https://host.dev/~ https://host.dev/a*')).toEqual(['https://host.dev/~', 'https://host.dev/a*']);
+  for (const text of ['*https://host.dev/a*', '_https://host.dev/a_를', '**_https://host.dev/a_**.']) expect(urls(text), text).toEqual(['https://host.dev/a']);
+  // No mark can belong to a host or a port.
+  expect(urls('**서버: http://localhost:3000**')).toEqual(['http://localhost:3000/']);
+});

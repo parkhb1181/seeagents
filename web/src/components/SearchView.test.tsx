@@ -20,7 +20,7 @@ afterEach(async () => {
 
 const hit = (id: string) => ({
   provider: 'codex' as const, id, title: id, cwd: '/work', updated_at: '2026-01-01',
-  role: 'user' as const, snippet: 'almond', matches: 1,
+  role: 'user' as const, snippet: 'almond', matches: 1, message: `${id}:0`,
 });
 const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
@@ -74,5 +74,19 @@ it.each([false, true])('refreshes once without moving existing results (has hits
   expect(search).toHaveBeenCalledTimes(9);
   expect(search).toHaveBeenLastCalledWith('almond', undefined, false);
   view.root.findAllByProps({ className: 'library-row' })[0].props.onClick();
-  expect(open).toHaveBeenCalledWith({ provider: 'codex', id: hasHits ? 'old' : 'new' });
+  // At the message that matched.
+  expect(open).toHaveBeenCalledWith({ provider: 'codex', id: hasHits ? 'old' : 'new' }, hasHits ? 'old:0' : 'new:0');
+});
+
+it.each([true, false])('says when only the newest matches are listed (%s)', async more => {
+  vi.useFakeTimers();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('window', new EventTarget());
+  seedSearch('almond');
+  vi.spyOn(api, 'search').mockResolvedValue({ hits: [hit('one'), hit('two')], partial: false, more });
+  await act(async () => { view = create(<SearchView onOpenSession={vi.fn()} />); });
+  await tick(300);
+  const page = JSON.stringify(view.toJSON());
+  for (const lang of ['en', 'ko', 'ja', 'zh-CN'] as const) expect(translate(lang, 'library.moreSessions', { n: 2 })).toMatch(/2/);
+  expect(page.includes(translate('en', 'library.moreSessions', { n: 2 }))).toBe(more);
 });

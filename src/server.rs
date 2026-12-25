@@ -2907,6 +2907,7 @@ async fn get_search(Query(q): Query<SearchQuery>) -> impl IntoResponse {
         .unwrap_or(crate::library::SearchPage {
             hits: Vec::new(),
             partial: true,
+            more: false,
             indexing: false,
         });
     Json(page)

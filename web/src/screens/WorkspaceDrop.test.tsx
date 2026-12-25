@@ -7,12 +7,18 @@ import { readDraft, saveDraft } from '../lib/composerDraft';
 import { prepareRecovery, savedValue, saveValue } from '../lib/recoveryStorage';
 import { allSessions, sessionKey } from '../lib/status';
 import { buildBoard } from '../mock/fixtures';
+import type { PaneRef } from '../types';
 import { Workspace } from './Workspace';
 import '../components/NewSessionDialog';
 
 vi.mock('react-dom', async importOriginal => ({ ...await importOriginal<object>(), createPortal: (children: unknown) => children }));
-vi.mock('../components/Pane', () => ({ Pane: ({ paneRef, index }: { paneRef: { id: string }; index: number }) =>
-  <section className="pane" data-pane={index} data-id={paneRef.id} /> }));
+vi.mock('../components/Pane', () => ({ Pane: ({ paneRef, index, jumpTo, onJumped }: { paneRef: { id: string }; index: number; jumpTo?: unknown; onJumped?: () => void }) =>
+  <section className="pane" data-pane={index} data-id={paneRef.id} data-jump={jumpTo ? JSON.stringify(jumpTo) : undefined} onBlur={onJumped} /> }));
+let openHit: (ref: PaneRef, message?: string) => void;
+vi.mock('../components/Library', () => ({ LibraryPanel: ({ onOpenSession }: { onOpenSession: typeof openHit }) => {
+  openHit = onOpenSession;
+  return null;
+} }));
 vi.mock('../components/Phone', () => ({ ApprovalsBar: () => null }));
 
 let view: ReactTestRenderer;
@@ -140,4 +146,20 @@ it('leaves the focus in the message when the number of its new session is presse
   await act(async () => { window.dispatchEvent(Object.assign(new Event('keydown'), { key: '1', code: 'Digit1', ctrlKey: true, metaKey: false })); });
   await act(async () => { window.dispatchEvent(Object.assign(new Event('keydown'), { key: '1', code: 'Digit1', ctrlKey: false, metaKey: true })); });
   expect(focusSection).not.toHaveBeenCalled();
+});
+
+it.each(['itself', 'an earlier part of it'])('opens a session at the message a search found in %s', async where => {
+  const from = { provider: 'codex' as const, id: 'before-the-switch' };
+  const to = { provider: done.provider, id: done.id };
+  vi.mocked(api.conversationLinks).mockResolvedValue([{ from, to, title: '', marker: 'm', pending: false, started_at: 0 }]);
+  await open('draft:search');
+  await act(async () => view.root.findAll(n => typeof n.props.onView === 'function')[0].props.onView('search'));
+  await act(async () => { await vi.dynamicImportSettled(); });
+  const hit = where === 'itself' ? to : from;
+  await act(async () => openHit(hit, '42:0'));
+  const pane = () => view.root.findByProps({ 'data-id': done.id });
+  expect(JSON.parse(pane().props['data-jump'])).toEqual({ session: sessionKey(hit), message: '42:0' });
+  // Once there, a pane that is drawn anew does not go back to it.
+  await act(async () => pane().props.onBlur());
+  expect(pane().props['data-jump']).toBeUndefined();
 });

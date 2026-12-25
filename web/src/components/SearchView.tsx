@@ -12,7 +12,7 @@ import { SEARCH_SEED_EVENT, takeSearchSeed } from './LibraryNav';
 import { errText, useDateFmt } from './libraryFormat';
 import { folderName } from '../lib/terminals';
 
-export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }) {
+export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef, message?: string) => void }) {
   const { t } = useT();
   const fmt = useDateFmt();
   const { settings } = useSettings();
@@ -20,6 +20,7 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) =>
   const [result, setResult] = useState<{ query: string; hits: SearchHit[] } | null>(null);
   const hits = result?.query === q.trim() ? result.hits : null;
   const [partial, setPartial] = useState(false);
+  const [more, setMore] = useState(false);
   const [indexing, setIndexing] = useState(false);
   const [retry, setRetry] = useState(0);
   const [polls, setPolls] = useState(0);
@@ -37,6 +38,7 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) =>
     if (query.length < 2) {
       setResult(null);
       setPartial(false);
+      setMore(false);
       setIndexing(false);
       setBusy(false);
       setError(null);
@@ -57,6 +59,7 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) =>
             return { query, hits: [...page.hits].sort((a, b) => rank(a) - rank(b)) };
           });
           setPartial(page.partial);
+          setMore(Boolean(page.more));
           setIndexing(Boolean(page.indexing));
           setError(null);
         },
@@ -94,7 +97,7 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) =>
         <ul className="library-list" aria-busy={busy}>
           {hits.map((h) => (
             <li key={sessionKey(h)}>
-              <button type="button" className="library-row" onClick={() => onOpenSession({ provider: h.provider, id: h.id })}>
+              <button type="button" className="library-row" onClick={() => onOpenSession({ provider: h.provider, id: h.id }, h.message)}>
                 <span className="library-row-top">
                   <ProviderMark provider={h.provider} />
                   <span className="library-title">{h.title || t('sidebar.untitled')}</span>
@@ -111,6 +114,7 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) =>
         </ul>
       )}
       {indexing && <p className="muted small" role="status">{t('palette.indexing')}</p>}
+      {hits && more && <p className="muted small">{t('library.moreSessions', { n: hits.length })}</p>}
       {hits && partial && <p className="muted small">{t('library.partial')}</p>}
       {hits === null && !busy && <p className="muted small">{t('library.searchHint')}</p>}
     </>

@@ -137,4 +137,12 @@ export function placeNotes(notes: ReviewNotes, files: DiffFile[]): PlacedNotes {
   return { placed, lost };
 }
 
+/** A line of the diff as a note names it. */
+export const lineNote = (path: string, l: DiffLine, note = ''): LineNote =>
+  ({ path, line: lineNo(l), removed: l.kind === 'del', code: l.text, note });
+
+/** The key of the line in the current diff that `note` is about, if it is still there. */
+export const followLine = (note: LineNote, files: DiffFile[]): string | undefined =>
+  placeNotes(new Map([['', note]]), files).placed.keys().next().value;
+
 const lineNo = (l: DiffLine) => (l.kind === 'del' ? l.old : l.new) ?? 0;

@@ -1023,7 +1023,19 @@
       "renamed": "重命名"
     },
     "summary_one": "1 个文件有改动",
-    "sendNotes_one": "把 1 条备注放进输入框"
+    "sendNotes_one": "把 1 条备注放进输入框",
+    "stale": "未能重新加载更改，当前显示的内容可能不是最新的。{msg} 请刷新后继续。",
+    "err": {
+      "changed": "显示之后内容已发生变化。请检查更改后重试。",
+      "wholeFile": "此文件不能按更改块处理（Git LFS 文件、新文件、非文本文件或权限已更改）。请使用文件操作。",
+      "notRegular": "这里只能放弃普通文件的更改。请使用 Git 处理此项。",
+      "noBackup": "没有可保存副本的恢复目录，因此未放弃更改。",
+      "tooMany": "更改太多，无法一次处理。请使用 Git，或将 node_modules 等生成的文件夹加入忽略列表。",
+      "noFolder": "此会话的文件夹已不存在。",
+      "nothingStaged": "没有已暂存的更改。请先暂存。",
+      "stagedOutside": "此会话文件夹之外的更改也已暂存，因此未提交。请取消暂存，或使用 Git 提交。",
+      "unfinished": "有未完成的 merge、rebase、cherry-pick 或 revert。请先在仓库的顶层文件夹中完成。"
+    }
   },
   "limit": {
     "stopped": "已因用量上限停止。",

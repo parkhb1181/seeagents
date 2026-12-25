@@ -1,30 +1,56 @@
+import type { fromMarkdown } from 'mdast-util-from-markdown';
 import { memo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { visit } from 'unist-util-visit';
 import { openWebLink } from '../lib/recentPrs';
 import { useT } from '../i18n';
 import { phoneMode } from '../lib/phone';
 import { REDACTION } from '../lib/blocks';
 import { codeLanguage } from '../lib/actions';
 import { CopyButton } from './ui';
-import { AgentImages } from './MessageImages';
+import { ImageText, WithPreviews } from './MessageImages';
 
 // Redaction markers travel through the Markdown parser as an inline-code sentinel,
 // then come out as a localized "hidden" chip.
 const SENTINEL = '⁣hidden⁣';
 const SENTINEL_CODE = `\`${SENTINEL}\``;
 
+/** Gives each image its target as written: `src` comes out escaped, or empty for `C:\…`. */
+function imageTargets() {
+  return (tree: ReturnType<typeof fromMarkdown>) => {
+    const refs = new Map<string, string>();
+    visit(tree, 'definition', node => { if (!refs.has(node.identifier)) refs.set(node.identifier, node.url); });
+    visit(tree, node => {
+      if (node.type !== 'image' && node.type !== 'imageReference') return;
+      const target = node.type === 'image' ? node.url : refs.get(node.identifier) ?? '';
+      node.data = { ...node.data, hProperties: { 'data-target': target } } as typeof node.data;
+    });
+  };
+}
+
+/** The last part of an image's path or address; nothing for embedded data. */
+function imageName(target: string): string {
+  if (/^data:/i.test(target)) return '';
+  const path = /^(?:[a-z][\w+.-]+:)?\/\//i.test(target) ? target.replace(/[?#].*$/s, '') : target;
+  const name = path.split(/[\\/]/).filter(Boolean).at(-1) ?? '';
+  try { return decodeURIComponent(name); } catch { return name; }
+}
+
 /** Assistant text: GitHub-flavoured Markdown. Remote images are never loaded (local-first). */
 export const Markdown = memo(function Markdown({ text, blockKey }: { text: string; blockKey?: string }) {
   const { t } = useT();
   const hidden = t('tx.hidden');
-  return (
-    <div className="md">
+  const body = (
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        disallowedElements={['img']}
-        unwrapDisallowed
+        remarkPlugins={[remarkGfm, imageTargets]}
         components={{
+          // Never loaded here. One without a preview below is told in words.
+          img: ({ alt, ...props }) => {
+            const target = String((props as Record<string, unknown>)['data-target'] ?? '');
+            const words = (alt?.trim() || imageName(target)).replaceAll(SENTINEL_CODE, `[${hidden}]`).replaceAll(SENTINEL, `[${hidden}]`);
+            return <ImageText target={target} text={words} />;
+          },
           // A relative link (a file in the agent's project, `#anchor`) would open this
           // app's own origin: show it as text with the target in its tooltip.
           a: ({ href, children }) => !href || !/^([a-z][a-z\d+.-]*:|\/\/)/i.test(href) ? (
@@ -75,7 +101,7 @@ export const Markdown = memo(function Markdown({ text, blockKey }: { text: strin
       >
         {text.replace(REDACTION, SENTINEL_CODE)}
       </ReactMarkdown>
-      {blockKey && <AgentImages text={text} blockKey={blockKey} />}
-    </div>
   );
+  // Without a key the previews, if any, belong to what this is a part of.
+  return <div className="md">{blockKey ? <WithPreviews text={text} blockKey={blockKey}>{body}</WithPreviews> : body}</div>;
 });

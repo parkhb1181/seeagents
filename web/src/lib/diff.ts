@@ -23,7 +23,12 @@ export interface DiffFile {
   removed: number;
   hunks: DiffHunk[];
   binary: boolean;
+  /** Not all of its lines are here: the diff was cut at it, or its content was left out. */
+  partial?: boolean;
 }
+
+/** The server's stand-in for the lines of a new file it does not send. */
+const OMITTED = '@@ -0,0 +0,0 @@ ';
 
 const HUNK = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/;
 
@@ -35,7 +40,8 @@ function diffPath(raw: string): string {
   return quoted.slice(2);
 }
 
-export function parseDiff(text: string): DiffFile[] {
+/** `cut`: the text ends too early, so its last file and block may not be whole. */
+export function parseDiff(text: string, cut = false): DiffFile[] {
   const files: DiffFile[] = [];
   let file: DiffFile | null = null;
   let hunk: DiffHunk | null = null;
@@ -67,6 +73,7 @@ export function parseDiff(text: string): DiffFile[] {
       newNo = Number(h[2]);
       hunk = { header: line, lines: [], raw: `${line}\n` };
       file.hunks.push(hunk);
+      if (line.startsWith(OMITTED)) file.partial = true;
       continue;
     }
     if (!hunk) continue;
@@ -82,6 +89,7 @@ export function parseDiff(text: string): DiffFile[] {
     }
     // "\ No newline at end of file" and blank trailing lines are skipped.
   }
+  if (cut && file) file.partial = true;
   return files;
 }
 

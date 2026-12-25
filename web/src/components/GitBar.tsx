@@ -34,6 +34,7 @@ export function GitBar({
   revision,
   onInsert,
   onChanged,
+  onBusy,
 }: {
   pane: PaneRef;
   title: string;
@@ -45,12 +46,19 @@ export function GitBar({
   revision: ReviewResp;
   onInsert: (text: string) => void;
   onChanged: () => void;
+  /** An operation of this bar began or ended. */
+  onBusy?: (busy: boolean) => void;
 }) {
   const { t } = useT();
   const errText = (e: unknown) => errorText(t, e);
   const { settings } = useSettings();
   const [git, setGit] = useState<GitStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!busy) return;
+    onBusy?.(true);
+    return () => onBusy?.(false);
+  }, [busy, onBusy]);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [commitMsg, setCommitMsg] = useState('');
   const [prTitle, setPrTitle] = useState('');
@@ -83,7 +91,8 @@ export function GitBar({
     } catch (e) { setDraft(null); setMsg({ ok: false, text: errText(e) }); }
     finally { setBusy(false); }
   };
-  const load = () => api.getGit(pane.provider, pane.id).then(setGit, () => setGit(null));
+  // Not known this time: the bar stays as it was, with the message being written in it.
+  const load = () => api.getGit(pane.provider, pane.id).then(setGit, () => {});
   useEffect(() => {
     if (desktop) void load();
     // Reload with the review or for another session.

@@ -12,7 +12,7 @@ import { after, normalize, REPLY_CORRELATION_MS, replyRecord, sameMessage, segme
 import { NO_STORE, useLiveSelect, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { phoneMode } from '../lib/phone';
 import { parseOpenKey } from '../lib/route';
-import { AgentImages, ImageSessionContext, UserMessageContent } from './MessageImages';
+import { AgentImages, ImageSessionContext, PreviewedContext, usePreviewed, UserMessageContent } from './MessageImages';
 import { liveTableTail } from '../lib/streamTable';
 import { Markdown } from './Markdown';
 import { isLongUserText, LinkButtons } from './TranscriptBlocks';
@@ -61,6 +61,7 @@ function LiveReplyView({ reply, interruptionRecorded }: { reply: LiveReply; inte
   const typing = !finished || shown.length < text.length;
   const table = typing ? liveTableTail(text.slice(chunkStart), visible - chunkStart) : undefined;
   const authHelp = useContext(AuthHelpContext);
+  const [previewed, onImageFailed] = usePreviewed(text, typing);
   if (finished && authHelp?.provider === 'claude' && isAuthFailure(text)) return <AuthNotice raw={text.trim()} />;
   // An open code fence streams as a code block (closed for now), not as plain text
   // that turns into a differently sized block when the fence ends.
@@ -72,14 +73,16 @@ function LiveReplyView({ reply, interruptionRecorded }: { reply: LiveReply; inte
       <div className="tx-msg tx-msg-live">
         <MaskedContent><div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
           <span className="sr-only">{t('tx.replying')}</span>
+          <PreviewedContext.Provider value={previewed}>
           {done.map((c, i) => (
             <StreamChunk key={i} text={c} />
           ))}
           {tail.trim() && (typing && table === undefined && !fence
             ? <PlainTail key={`tail:${done.length}`} text={tail} />
             : <StreamChunk key={done.length} text={table ?? (fence ? `${tail}${tail.endsWith('\n') ? '' : '\n'}${fence}` : tail)} />)}
+          </PreviewedContext.Provider>
           {cut && <small className="muted">{t('tx.cut')}</small>}
-          {!typing && <AgentImages text={text} />}
+          {!typing && <AgentImages text={text} onFailed={onImageFailed} />}
         </div></MaskedContent>
         {!typing && <LinkButtons text={text} />}
         <div className="tx-acts" aria-hidden="true" />

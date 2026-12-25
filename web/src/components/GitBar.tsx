@@ -1,5 +1,5 @@
 import { Button } from './common';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest, Upload } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { Dialog } from './ui';
@@ -9,6 +9,7 @@ import { openWebLink } from '../lib/recentPrs';
 import { useT, type TFn, type TKey } from '../i18n';
 import { fencedBlock, splitDraft } from '../lib/diff';
 import { errorText } from '../lib/apiError';
+import { reviewDraft, type ReviewDraftStore } from '../lib/reviewNotes';
 import type { BoardSession, ChatEvent, GitStatus, PaneRef, PrComment, PushTarget, ReviewResp } from '../types';
 
 /**
@@ -35,6 +36,7 @@ export function GitBar({
   onInsert,
   onChanged,
   onBusy,
+  draft: keptDraft,
 }: {
   pane: PaneRef;
   title: string;
@@ -48,6 +50,8 @@ export function GitBar({
   onChanged: () => void;
   /** An operation of this bar began or ended. */
   onBusy?: (busy: boolean) => void;
+  /** What is being written, held by the pane. */
+  draft?: ReviewDraftStore;
 }) {
   const { t } = useT();
   const errText = (e: unknown) => errorText(t, e);
@@ -60,11 +64,9 @@ export function GitBar({
     return () => onBusy?.(false);
   }, [busy, onBusy]);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [commitMsg, setCommitMsg] = useState('');
-  const [prTitle, setPrTitle] = useState('');
-  const [prBody, setPrBody] = useState('');
-  const [prForm, setPrForm] = useState(false);
-  const [draft, setDraft] = useState<{ kind: 'commit' | 'pr'; tag: string } | null>(null);
+  const [ownDraft] = useState(reviewDraft);
+  const written = keptDraft ?? ownDraft;
+  const { commitMsg, prTitle, prBody, prForm, asked: draft } = useSyncExternalStore(written.subscribe, written.get, written.get);
   const [stagedOnly, setStagedOnly] = useState(true);
   // What is asked about is what is sent: the server refuses when it changed meanwhile.
   const [confirm, setConfirm] = useState<{ kind: 'push' | 'pr'; to: PushTarget } | null>(null);
@@ -73,14 +75,13 @@ export function GitBar({
     if (!draft) return;
     const result = draftReply(events, draft.tag);
     if (!result) return;
-    if (draft.kind === 'commit') setCommitMsg(result);
-    else { const p = splitDraft(result); setPrTitle(p.title); setPrBody(p.body); }
-    setDraft(null);
-  }, [events, draft]);
+    if (draft.kind === 'commit') written.set({ commitMsg: result, asked: null });
+    else { const p = splitDraft(result); written.set({ prTitle: p.title, prBody: p.body, asked: null }); }
+  }, [events, draft, written]);
   const requestDraft = async (kind: 'commit' | 'pr') => {
     const tag = 'seeagents-draft-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
     const prompt = t(kind === 'commit' ? 'git.commitPrompt' : 'git.prPrompt', { tag, scope: staged && stagedOnly ? t('review.staged') : t('review.all') });
-    setDraft({ kind, tag });
+    written.set({ asked: { kind, tag } });
     if (!session?.managed) { onInsert(prompt); return; }
     setBusy(true); setMsg(null);
     try {
@@ -88,11 +89,18 @@ export function GitBar({
       const r = await api.sendPrompt({ provider: pane.provider, session_id: pane.id, cwd: session.cwd, prompt,
         model: (m?.model ?? session.model) || undefined, effort: (m?.effort ?? session.effort) || undefined, fast: m?.fast || undefined });
       if (!r.ok || !r.auto_sent || (r.session_id && r.session_id !== pane.id)) throw new Error(r.hint || t('git.draftFailed'));
-    } catch (e) { setDraft(null); setMsg({ ok: false, text: errText(e) }); }
+    } catch (e) {
+      // Closed and opened again meanwhile, another one may have been asked for.
+      if (written.get().asked?.tag === tag) written.set({ asked: null });
+      setMsg({ ok: false, text: errText(e) });
+    }
     finally { setBusy(false); }
   };
   // Not known this time: the bar stays as it was, with the message being written in it.
   const load = () => api.getGit(pane.provider, pane.id).then(setGit, () => {});
+  // An operation can end after the review was closed: nothing is loaded for it then.
+  const open = useRef(false);
+  useEffect(() => { open.current = true; return () => { open.current = false; }; }, []);
   useEffect(() => {
     if (desktop) void load();
     // Reload with the review or for another session.
@@ -105,13 +113,9 @@ export function GitBar({
     setBusy(true);
     setMsg(null);
     p.then(
-      (v) => {
-        setMsg({ ok: true, text: ok(v) });
-        void load();
-        onChanged();
-      },
-      (e: unknown) => { setMsg({ ok: false, text: errText(e) }); void load(); onChanged(); },
-    ).finally(() => setBusy(false));
+      (v) => setMsg({ ok: true, text: ok(v) }),
+      (e: unknown) => setMsg({ ok: false, text: errText(e) }),
+    ).then(() => { if (open.current) { void load(); onChanged(); } }).finally(() => setBusy(false));
   };
   const ask = (kind: 'push' | 'pr') => {
     setBusy(true);
@@ -200,7 +204,7 @@ export function GitBar({
             readOnly={draft?.kind === 'commit'}
             aria-label={t('git.commitPlaceholder')}
             placeholder={fallbackTitle}
-            onChange={(e) => setCommitMsg(e.target.value)}
+            onChange={(e) => written.set({ commitMsg: e.target.value })}
           />
           {staged && <label><input type="checkbox" checked={stagedOnly} onChange={(e) => setStagedOnly(e.target.checked)} />{t('git.stagedOnly')}</label>}
           <Button disabled={busy || blocked || !!draft} onClick={() => void requestDraft('commit')}>{t('git.draftCommit')}</Button>
@@ -212,7 +216,7 @@ export function GitBar({
                 if (e instanceof Error && e.message === 'push_changed') throw new Error(t('git.commitChanged'));
                 throw e;
               }), (v) => {
-                setCommitMsg((now) => now === commitMsg ? '' : now);
+                if (written.get().commitMsg === commitMsg) written.set({ commitMsg: '' });
                 return t('git.committed', { sha: v.commit });
               })
             }
@@ -228,12 +232,12 @@ export function GitBar({
       )}
       {desktop && branch && !dirty && !git.pr && git.gh && branch !== 'main' && branch !== 'master' && (
         <>
-          <Button disabled={busy || blocked} onClick={() => { if (!prTitle) setPrTitle(title.slice(0, 120) || branch); setPrForm(!prForm); }}>
+          <Button disabled={busy || blocked} onClick={() => written.set({ prTitle: prTitle || title.slice(0, 120) || branch, prForm: !prForm })}>
             <GitPullRequest size={13} aria-hidden="true" /> {t('git.openPr')}
           </Button>
           {prForm && <div className="git-pr-form">
-            <input className="input" aria-label={t('git.prTitle')} placeholder={t('git.prTitle')} readOnly={draft?.kind === 'pr'} value={prTitle} onChange={(e) => setPrTitle(e.target.value)} />
-            <textarea className="input" aria-label={t('git.prBody')} placeholder={t('git.prBody')} rows={3} readOnly={draft?.kind === 'pr'} value={prBody} onChange={(e) => setPrBody(e.target.value)} />
+            <input className="input" aria-label={t('git.prTitle')} placeholder={t('git.prTitle')} readOnly={draft?.kind === 'pr'} value={prTitle} onChange={(e) => written.set({ prTitle: e.target.value })} />
+            <textarea className="input" aria-label={t('git.prBody')} placeholder={t('git.prBody')} rows={3} readOnly={draft?.kind === 'pr'} value={prBody} onChange={(e) => written.set({ prBody: e.target.value })} />
             <div className="review-actions">
               <Button disabled={busy || blocked || !!draft} onClick={() => void requestDraft('pr')}>{t('git.draftPr')}</Button>
               <Button variant="primary" disabled={busy || blocked || !!draft || !prTitle.trim()} onClick={() => ask('pr')}>{t('git.openPr')}</Button>
@@ -241,7 +245,7 @@ export function GitBar({
           </div>}
         </>
       )}
-      {draft && <span className="muted small" role="status">{t('git.draftWaiting')} <Button onClick={() => setDraft(null)}>{t('common.cancel')}</Button></span>}
+      {draft && <span className="muted small" role="status">{t('git.draftWaiting')} <Button onClick={() => written.set({ asked: null })}>{t('common.cancel')}</Button></span>}
       {msg && <span className={msg.ok ? 'muted small' : 'inline-error small'}>{msg.text}</span>}
       {confirm && <Dialog title={t(confirm.kind === 'push' ? 'git.push' : 'git.openPr')} onClose={() => setConfirm(null)}>
         <p>{confirm.kind === 'push' ? t('git.confirmPush', { branch: confirm.to.branch }) : t('git.confirmPr', { branch: confirm.to.branch, title: prTitle })}</p>
@@ -255,7 +259,13 @@ export function GitBar({
             setConfirm(null);
             const pushed = api.gitPush(pane.provider, pane.id, to);
             if (kind === 'push') act(pushed, () => t('git.pushed'));
-            else act(pushed.then(() => api.gitPr(pane.provider, pane.id, prTitle.trim(), prBody, to).catch((e: unknown) => { throw prError(t, e); })), (v) => { setPrForm(false); return t('git.prOpened', { url: v.url }); });
+            else act(pushed.then(() => api.gitPr(pane.provider, pane.id, prTitle.trim(), prBody, to).catch((e: unknown) => { throw prError(t, e); })), (v) => {
+              // Sent: the next pull request does not start with this text.
+              const now = written.get();
+              const same = now.prTitle === prTitle && now.prBody === prBody;
+              written.set({ prForm: false, ...(same && { prTitle: '', prBody: '' }) });
+              return t('git.prOpened', { url: v.url });
+            });
           }}>{t(confirm.kind === 'push' ? 'git.push' : 'git.openPr')}</Button>
           <Button data-dialog-initial onClick={() => setConfirm(null)}>{t('common.cancel')}</Button>
         </div>

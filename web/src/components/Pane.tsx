@@ -2,7 +2,7 @@ import type { BoardProvider } from '../types';
 import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { RewindDialog, useUndoAvailable } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
-import { useReviewNotes } from '../lib/reviewNotes';
+import { reviewDraft, useReviewNotes } from '../lib/reviewNotes';
 import { carryOver } from '../lib/handoffCarry';
 import { confirmQueued } from '../lib/sessionQueue';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
@@ -129,6 +129,8 @@ function PaneView({
   };
   // Line notes outlive closing the review, a restart and a handoff, until they are sent.
   const [reviewNotes, setReviewNotes] = useReviewNotes(sessionKey(paneRef));
+  // What is being written there outlives closing it as well.
+  const draft = useMemo(reviewDraft, [sessionKey(paneRef)]);
   // The folder's terminal folds out under the conversation; open drawers come back after a reload.
   const [terminal, setTerminalState] = useState(() => drawerOpen(sessionKey(paneRef)));
   const [launchNative, setLaunchNative] = useState(false);
@@ -401,7 +403,7 @@ function PaneView({
             {review && (
               <Suspense fallback={<div className="tx-wrap"><Skeleton lines={3} /></div>}>
                 <ReviewPanel key={here} pane={paneRef} title={title} onInsert={onReviewInsert} session={session} events={state.events} running={liveRunning || session.status === 'running' || session.status === 'needs'}
-                  notes={reviewNotes} onNotes={setReviewNotes} />
+                  notes={reviewNotes} onNotes={setReviewNotes} draft={draft} />
               </Suspense>
             )}
             {/* Kept mounted under the review, so the reader's place survives it. */}

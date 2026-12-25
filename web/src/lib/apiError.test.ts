@@ -92,7 +92,7 @@ it.each(['en', 'ko', 'ja', 'zh-CN'] as const)('names the attachments that are go
 describe.each(['en', 'ko', 'ja', 'zh-CN'] as const)('a refused review operation (%s)', lang => {
   const t: TFn = (k, p) => translate(lang, k, p);
   it.each([
-    'hunk_changed', 'not_changed', 'filtered', 'mode_changed', 'binary', 'non_utf8', 'untracked', 'bad_hunk',
+    'hunk_changed', 'file_changed', 'not_changed', 'filtered', 'mode_changed', 'binary', 'non_utf8', 'untracked', 'bad_hunk',
     'unsupported_discard_path', 'bad_path', 'no_trash', 'bad_trash', 'session_busy', 'git_timeout', 'gh_timeout',
     'git_output_too_large', 'no_folder', 'nothing_staged', 'staged_outside', 'operation_in_progress', 'bad_message', 'bad_title',
   ])('%s has a text of its own', code => {
@@ -103,6 +103,11 @@ describe.each(['en', 'ko', 'ja', 'zh-CN'] as const)('a refused review operation 
     const partly = errorText(t, new ApiError(400, `${code}; backups: /tmp/a.discarded`));
     expect(partly).toBe(`${text} ${t('review.backups', { paths: '/tmp/a.discarded' })}`);
   });
+});
+
+it.each(['en', 'ko', 'ja', 'zh-CN'] as const)('does not ask to wait only for a session that is open elsewhere (%s)', lang => {
+  const t: TFn = (k, p) => translate(lang, k, p);
+  expect(errorText(t, new ApiError(400, 'session_busy'))).not.toBe(t('rewind.busy'));
 });
 
 describe('isRawMessage', () => {

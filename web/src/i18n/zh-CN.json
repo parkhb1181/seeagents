@@ -14,6 +14,7 @@
     "rateLimited": "请求过多。请稍后重试。",
     "server": "服务器出错。请稍后重试。",
     "badRequest": "无法处理该请求。",
+    "sessionBusy": "会话正在工作，或已在终端等其他地方打开。请等待任务结束，或在那里退出后重试。",
     "detail": "详细信息：{detail}"
   },
   "pinGroups": {

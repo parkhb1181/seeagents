@@ -1,6 +1,6 @@
 import { useUnsaved } from '../lib/useUnsaved';
 import { InlineError, Button, IconButton } from './common';
-import React, { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import React, { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
 import { ChevronDown, ChevronRight, MessageSquarePlus, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
@@ -10,8 +10,11 @@ import { Skeleton, StateCard, ConfirmDialog } from './ui';
 import { phoneMode } from '../lib/phone';
 import type { highlightLine, langOf } from '../lib/highlight';
 import { errorText } from '../lib/apiError';
-import { followLine, freeKey, lineNote, noteKey, placeNotes } from '../lib/reviewNotes';
+import { followLine, freeKey, lineNote, noteKey, placeNotes, reviewDraft, type ReviewDraftStore, type Typing } from '../lib/reviewNotes';
 import { GitBar } from './GitBar';
+
+/** A file's part of the diff and where its changes are. */
+interface Shown { diff: string; staged?: string; unstaged?: string }
 
 /** The rows of the diff in view and where they are: a reload leaves the reader there. */
 function rowsInView(list: HTMLElement | null, files: DiffFile[]) {
@@ -37,10 +40,12 @@ function rowsInView(list: HTMLElement | null, files: DiffFile[]) {
  * "Review changes": what the session changed in its folder, file by file. Click a line to
  * leave a note; the notes go into the message box as one message for the agent.
  */
-export function ReviewPanel({ pane, title, onInsert, session, events = [], running = false, notes: keptNotes, onNotes }: {
+export function ReviewPanel({ pane, title, onInsert, session, events = [], running = false, notes: keptNotes, onNotes, draft: keptDraft }: {
   pane: PaneRef; title: string; onInsert: (text: string) => void; session?: BoardSession; events?: ChatEvent[]; running?: boolean;
   /** Line notes held by the pane, so closing the review does not lose them. */
   notes?: Map<string, LineNote>; onNotes?: Dispatch<SetStateAction<Map<string, LineNote>>>;
+  /** What is being written, held by the pane for the same reason. */
+  draft?: ReviewDraftStore;
 }) {
   const { t } = useT();
   const [data, setData] = useState<ReviewResp | null>(null);
@@ -51,8 +56,10 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   const notes = keptNotes ?? ownNotes;
   const setNotes = onNotes ?? setOwnNotes;
   const unsaved = useUnsaved(`review-notes:${pane.provider}:${pane.id}`);
-  /** The note being written: its line, and the key it is stored under ('' for a new one). */
-  const [editing, setEditing] = useState<{ from: string; note: LineNote } | null>(null);
+  const [ownDraft] = useState(reviewDraft);
+  const written = keptDraft ?? ownDraft;
+  const getEditing = () => written.get().editing;
+  const editing = useSyncExternalStore(written.subscribe, getEditing, getEditing);
 
   const [area, setArea] = useState<ReviewArea>('all');
   const [filter, setFilter] = useState('');
@@ -60,8 +67,11 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   const [syntax, setSyntax] = useState<{ highlightLine: typeof highlightLine; langOf: typeof langOf } | null>(null);
   const [actionError, setActionError] = useState('');
   const [mutating, setMutating] = useState(false);
-  const [discard, setDiscard] = useState<{ path: string; hunk?: string } | null>(null);
+  /** What is asked about is what is discarded: `shown` is the file as it was then. */
+  const [discard, setDiscard] = useState<{ path: string; hunk?: string; shown: Shown } | null>(null);
   const request = useRef(0);
+  const open = useRef(false);
+  useEffect(() => { open.current = true; return () => { open.current = false; }; }, []);
   const desktop = !phoneMode();
   useEffect(() => { let active = true; import('../lib/highlight').then((m) => { if (active) setSyntax(m); }); return () => { active = false; }; }, []);
 
@@ -78,6 +88,8 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   const inView = useRef<ReturnType<typeof rowsInView>>(null);
   const focused = useRef<HTMLElement | null>(null);
   const load = (background = false) => {
+    // An operation can end after the review was closed.
+    if (!open.current) return;
     const seq = ++request.current;
     setBusy(true);
     setStale(false);
@@ -134,6 +146,17 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   }, [data, area]);
   const filesRef = useRef(files);
   filesRef.current = files;
+  const shownOf = (path: string): Shown => {
+    const { staged, unstaged } = states.get(path) ?? {};
+    return { diff: files.filter((f) => f.path === path).map((f) => f.raw ?? '').join(''), staged, unstaged };
+  };
+  useLayoutEffect(() => {
+    if (!discard) return;
+    const now = shownOf(discard.path);
+    if (now.diff === discard.shown.diff && now.staged === discard.shown.staged && now.unstaged === discard.shown.unstaged) return;
+    setDiscard(null);
+    setActionError(`${discard.path}: ${t('review.err.changed')}`);
+  }, [files, states]);
   useLayoutEffect(() => {
     const rows = inView.current;
     inView.current = null;
@@ -161,10 +184,10 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
     return followLine(editing.note, files);
   }, [editing, notes, placed, files]);
   const removeNote = (from: string) => setNotes((m) => { const next = new Map(m); next.delete(from); return next; });
-  const operate = async (action: GitAction, path: string, hunk?: string) => {
+  const operate = async (action: GitAction, path: string, hunk?: string, shown?: string) => {
     setMutating(true); setActionError('');
     try {
-      const result = hunk === undefined ? await api.gitFiles(pane.provider, pane.id, action, [path]) : await api.gitHunk(pane.provider, pane.id, action, path, hunk);
+      const result = hunk === undefined ? await api.gitFiles(pane.provider, pane.id, action, [path], shown ? { area, shown } : undefined) : await api.gitHunk(pane.provider, pane.id, action, path, hunk);
       if (result.backups.length) setActionError(t('review.backups', { paths: result.backups.join(', ') }));
     } catch (e) { setActionError(errorText(t, e)); }
     finally { setMutating(false); load(); }
@@ -173,25 +196,22 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
     <div className="review-actions" role="group" aria-label={hunk ? hunk.split('\n')[0] : path}>
       {unstaged && <Button disabled={blocked} onClick={() => void operate('stage', path, hunk)}>{t('review.stage')}</Button>}
       {staged && <Button disabled={blocked} onClick={() => void operate('unstage', path, hunk)}>{t('review.unstage')}</Button>}
-      {unstaged && <Button disabled={blocked} onClick={() => setDiscard({ path, hunk })}>{t('review.discard')}</Button>}
+      {unstaged && <Button disabled={blocked} onClick={() => setDiscard({ path, hunk, shown: shownOf(path) })}>{t('review.discard')}</Button>}
     </div>
   );
   const code = (path: string, line: DiffLine) => syntax ? syntax.highlightLine(line.text, syntax.langOf(path)).map((token, i) => <span key={i} className={token.kind ? 'diff-syntax-' + token.kind : undefined}>{token.text}</span>) : line.text;
 
   const noteTrigger = useRef<HTMLButtonElement | null>(null);
-  const typing = useRef<Typing>({});
   const closeNote = () => {
-    typing.current = {};
-    setEditing(null);
+    written.set({ editing: null });
     noteTrigger.current?.focus({ preventScroll: true });
   };
   const startNote = (file: DiffFile, l: DiffLine, trigger: HTMLButtonElement | null) => {
     noteTrigger.current = trigger;
     const key = noteKey(file.path, l);
     if (key === editingAt) return;
-    typing.current = {};
     const there = placed.get(key);
-    setEditing({ from: there?.from ?? '', note: there?.note ?? lineNote(file.path, l) });
+    written.set({ editing: { from: there?.from ?? '', note: there?.note ?? lineNote(file.path, l), typing: {} } });
   };
   const keepNote = (key: string, line: LineNote, draft: string) => {
     const from = editing?.from ?? '';
@@ -214,7 +234,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
 
   const totals = files.reduce((a, f) => [a[0] + f.added, a[1] + f.removed], [0, 0]);
   return (
-    <TypingNote.Provider value={typing}>
+    <TypingNote.Provider value={editing?.typing ?? null}>
     <section className="review" aria-label={t('review.title')}>
       <header className="review-head">
         <span className="review-sum">
@@ -247,7 +267,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
           <RefreshCw size={14} aria-hidden="true" />
         </IconButton>
       </header>
-      <GitBar pane={pane} title={title} dirty={states.size > 0 || files.length > 0 || Boolean(data.hidden)} staged={[...states.values()].some((f) => f.staged !== ' ')} blocked={blocked} session={session} events={events} revision={data} onInsert={onInsert} onChanged={() => load()} onBusy={setGitBusy} />
+      <GitBar pane={pane} title={title} dirty={states.size > 0 || files.length > 0 || Boolean(data.hidden)} staged={[...states.values()].some((f) => f.staged !== ' ')} blocked={blocked} session={session} events={events} revision={data} onInsert={onInsert} onChanged={() => load()} onBusy={setGitBusy} draft={written} />
       <div className="review-tools">
         <select className="input" aria-label={t('review.area')} value={area} disabled={mutating} onChange={(e) => setArea(e.target.value as ReviewArea)}>
           <option value="all">{t('review.all')}</option><option value="unstaged">{t('review.unstaged')}</option><option value="staged">{t('review.staged')}</option>
@@ -350,7 +370,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
       </div>
       {discard && <ConfirmDialog title={t('review.discard')} onClose={() => setDiscard(null)}
         confirmLabel={t('review.discard')} disabled={blocked}
-        onConfirm={() => { const { path, hunk } = discard; setDiscard(null); void operate('discard', path, hunk); }}>
+        onConfirm={() => { const { path, hunk, shown } = discard; setDiscard(null); void operate('discard', path, hunk, shown.diff); }}>
         <p>{t('review.confirmDiscard', { path: discard.path })}</p>
         {discard.hunk && <p className="muted small">{discard.hunk.split('\n')[0]}</p>}
       </ConfirmDialog>}
@@ -412,23 +432,18 @@ function LineRow({
   );
 }
 
-/**
- * The open note editor: folding a file, switching the layout or a new diff remounts it.
- * `left` is how the last one was left; the focus is taken again only from there.
- */
-interface Typing { text?: string; left?: { focused: boolean; start: number; end: number } }
-const TypingNote = createContext<{ current: Typing } | null>(null);
+const TypingNote = createContext<Typing | null>(null);
 
 function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (draft: string) => void; onCancel: () => void }) {
   const { t } = useT();
   const typing = useContext(TypingNote);
-  const [draft, setDraft] = useState(typing?.current.text ?? initial);
+  const [draft, setDraft] = useState(typing?.text ?? initial);
   const field = useRef<HTMLTextAreaElement>(null);
   useLayoutEffect(() => {
     const el = field.current;
     if (!el) return;
     // Kept with this note: the next one may be open by the time this editor goes.
-    const own = typing?.current ?? {};
+    const own = typing ?? {};
     const left = own.left;
     if (!left) el.focus();
     else if (left.focused) {
@@ -448,7 +463,7 @@ function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (d
         value={draft}
         aria-label={t('review.addNote')}
         placeholder={t('review.notePlaceholder')}
-        onChange={(e) => { setDraft(e.target.value); if (typing) typing.current.text = e.target.value; }}
+        onChange={(e) => { setDraft(e.target.value); if (typing) typing.text = e.target.value; }}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) onSave(draft);

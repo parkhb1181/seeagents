@@ -734,12 +734,36 @@ async fn discard_guard(
     Ok((session, repo))
 }
 
+/// The part of a diff that belongs to each file, from its `diff --git` line on.
+fn file_parts(diff: &str) -> Vec<&str> {
+    let mut at: Vec<usize> = diff
+        .match_indices("diff --git ")
+        .map(|(i, _)| i)
+        .filter(|i| *i == 0 || diff.as_bytes()[i - 1] == b'\n')
+        .collect();
+    at.push(diff.len());
+    at.windows(2).map(|w| &diff[w[0]..w[1]]).collect()
+}
+
+/// Refuse when the review of `area` no longer has the parts of files in `shown` as they
+/// were. Changes in other files do not matter.
+async fn still_shown(dir: &Path, area: crate::review::Area, shown: &str) -> Result<(), String> {
+    let now = crate::review::review_dir_area(dir.to_str().ok_or("bad_path")?, area).await?;
+    let now = file_parts(&now.diff);
+    if shown.starts_with("diff --git ") && file_parts(shown).iter().all(|p| now.contains(p)) {
+        Ok(())
+    } else {
+        Err("file_changed".into())
+    }
+}
+
 /// `POST /api/sessions/{provider}/{id}/git/files`
 pub async fn files(
     provider: &str,
     id: &str,
     action: &str,
     paths: &[String],
+    shown: Option<(crate::review::Area, &str)>,
 ) -> Result<Outcome, String> {
     let action = Action::parse(action)?;
     let dir = session_dir(provider, id).await?;
@@ -748,6 +772,9 @@ pub async fn files(
     } else {
         None
     };
+    if let Some((area, shown)) = shown {
+        still_shown(&dir, area, shown).await?;
+    }
     let trash = discard_dir();
     files_dir(&dir, action, paths, trash.as_deref()).await
 }
@@ -982,6 +1009,39 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&trash).ok();
+    }
+
+    #[tokio::test]
+    async fn only_what_was_shown_of_a_file_counts_as_unchanged() {
+        use crate::review::{Area, review_dir_area};
+        let dir = repo();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        write("a.txt", "one\n");
+        write("b.txt", "one\n");
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "base"]);
+        // A line that looks like the start of another file is not one.
+        write("a.txt", "two\ndiff --git a/x b/x\n");
+        write("b.txt", "two\n");
+        write("new.txt", "new\n");
+        for area in [Area::All, Area::Unstaged] {
+            let review = review_dir_area(dir.to_str().unwrap(), area).await.unwrap();
+            let parts = file_parts(&review.diff);
+            assert_eq!(parts.len(), 3, "{}", review.diff);
+            assert_eq!(parts.concat(), review.diff);
+            write("b.txt", "three\n");
+            still_shown(&dir, area, parts[0]).await.unwrap();
+            still_shown(&dir, area, parts[2]).await.unwrap();
+            for gone in [parts[1], &review.diff, "", "made up"] {
+                let refused = still_shown(&dir, area, gone).await;
+                assert_eq!(refused.unwrap_err(), "file_changed", "{gone}");
+            }
+            write("new.txt", "newer\n");
+            assert!(still_shown(&dir, area, parts[2]).await.is_err());
+            write("b.txt", "two\n");
+            write("new.txt", "new\n");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A folder nobody ignored yet (`node_modules`), its paths longer than the output limit.

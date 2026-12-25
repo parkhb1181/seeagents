@@ -3,6 +3,7 @@ import { matchingCheckpoint, type CheckpointListing, type CheckpointPreview, typ
 import { useEffect, useRef, useState } from 'react';
 import { History } from 'lucide-react';
 import { api } from '../api';
+import { errorText } from '../lib/apiError';
 import { useT } from '../i18n';
 import type { BoardSession } from '../types';
 import { Dialog } from './ui';
@@ -111,7 +112,8 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
       else setResult(res);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      setError(target?.after && message.includes('conversation_unsupported') ? t('chapter.forkUnsupported') : message);
+      setError(target?.after && message.includes('conversation_unsupported') ? t('chapter.forkUnsupported')
+        : message === 'session_busy' ? errorText(t, e) : message);
     }
     finally { setPending(false); }
   };

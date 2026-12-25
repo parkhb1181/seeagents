@@ -163,3 +163,18 @@ it.each(['itself', 'an earlier part of it'])('opens a session at the message a s
   await act(async () => pane().props.onBlur());
   expect(pane().props['data-jump']).toBeUndefined();
 });
+
+it('gives up on the message a search found once another pane is used', async () => {
+  // It holds work, so the session opens beside it.
+  await openWith('text');
+  await act(async () => view.root.findAll(n => typeof n.props.onView === 'function')[0].props.onView('search'));
+  await act(async () => { await vi.dynamicImportSettled(); });
+  await act(async () => openHit({ provider: done.provider, id: done.id }, '42:0'));
+  const pane = () => view.root.findByProps({ 'data-id': done.id });
+  expect(pane().props['data-jump']).toBeDefined();
+  const go = (index: number) => act(async () => view.root.findAll(n => typeof n.props.onFocus === 'function' && n.props.index === index)[0].props.onFocus(index));
+  const [here, other] = pane().props['data-pane'] === 0 ? [0, 1] : [1, 0];
+  await go(other);
+  await go(here);
+  expect(pane().props['data-jump']).toBeUndefined();
+});

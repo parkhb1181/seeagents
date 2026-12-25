@@ -297,7 +297,6 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            keys.skip(line);
             let at = keys.see(offset, &v);
             for (role, text) in message_texts(&v) {
                 let t = text.to_lowercase();

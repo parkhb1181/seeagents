@@ -625,7 +625,7 @@ it('keeps a refused phone message and its attachment separate from the next draf
   await act(async () => { sendButton().onClick(); });
   await typeMessage('second');
   await act(async () => refuse());
-  expect(outbox.add).toHaveBeenCalledWith('first', expect.stringContaining('/sent.png'), undefined, undefined);
+  expect(outbox.add).toHaveBeenCalledWith('first', expect.stringContaining('/sent.png'), undefined, undefined, false);
   expect(outbox.discard).not.toHaveBeenCalled();
   expect(outbox.failed).toHaveBeenCalledWith(1, expect.stringContaining('not shared'), expect.any(Function));
   expect(readDraft(key)).toEqual({ text: 'second', images: [] });

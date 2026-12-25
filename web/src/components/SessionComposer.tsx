@@ -49,8 +49,8 @@ export interface ComposerInsert {
 
 /** Messages shown in the transcript from the moment Enter is pressed. */
 export interface Outbox {
-  /** Show `text` as being sent; returns its id. */
-  add: (text: string, recordText: string, receiptId?: string, fork?: boolean) => number;
+  /** Show `text` as being sent; returns its id. `auto`: the queue sends it by itself. */
+  add: (text: string, recordText: string, receiptId?: string, fork?: boolean, auto?: boolean) => number;
   /** It went through, to session `key` (a new branch has its own). */
   sent: (id: number, key: string) => void;
   receipt?: (id: number) => NonNullable<Parameters<typeof api.sendPrompt>[0]['receipt']> | undefined;
@@ -571,7 +571,7 @@ export const SessionComposer = memo(function SessionComposer({
     // Ahead of anything queued while it is on its way, also in the same millisecond.
     const sentAt = Date.now() - 1;
     // On screen at once; the composer is free for the next message.
-    const pendingId = outbox.add(raw || payload.prompt, payload.prompt, queued?.id, payload.fork);
+    const pendingId = outbox.add(raw || payload.prompt, payload.prompt, queued?.id, payload.fork, Boolean(queued) && !immediate);
     if (raw) sentHere.current = [...sentHere.current, raw].slice(-50);
     recall.current = -1;
     // Antigravity can hand the prompt to the clipboard. Keep the original draft

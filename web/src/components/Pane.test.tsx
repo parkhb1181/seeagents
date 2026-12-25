@@ -124,6 +124,40 @@ const reopen = async () => {
   await act(async () => view.root.findByType(PaneHeader).props.onToggleTerminal());
 };
 
+const key = (key: string, tagName: string, more = {}) => () => {
+  const event = Object.assign(new Event('keydown'), { key, ...more });
+  Object.defineProperty(event, 'target', { value: { tagName } });
+  window.dispatchEvent(event);
+};
+const header = () => view.root.findByType(PaneHeader).props;
+const outbox = () => view.root.findByType(SessionComposer).props.outbox;
+it.each<[string, () => void, boolean]>([
+  ['writing', () => window.dispatchEvent(new Event('input')), true],
+  ['a key in the terminal', key('l', 'TEXTAREA'), true],
+  ['a modifier', key('Shift', 'TEXTAREA'), false],
+  ['a shortcut', key('c', 'TEXTAREA', { metaKey: true }), false],
+  ['a key outside text', key('l', 'BUTTON'), false],
+  ['sending', () => outbox().add('hi', 'hi'), true],
+  ['the queue sending by itself', () => outbox().add('hi', 'hi', 'q1', false, true), false],
+  ['the review', () => header().onToggleReview(), true],
+  ['the changes', () => header().onToggleChanges(), true],
+  ['the terminal', () => header().onToggleTerminal(), false],
+])('gives up on the message a search found: %s', async (_, act_, ends) => {
+  await open();
+  const { paneRef, session } = view.root.findByType(Pane).props;
+  const onJumped = vi.fn();
+  const pane = (jumpTo: object | null) => <Pane {...view.root.findByType(Pane).props as Parameters<typeof Pane>[0]} jumpTo={jumpTo as never} onJumped={onJumped} />;
+  // A review that was open already makes way for the message.
+  await act(async () => header().onToggleReview());
+  await act(async () => view.update(pane(null)));
+  onJumped.mockClear();
+  await act(async () => view.update(pane({ session: `${paneRef.provider}:${session.id}`, message: '1:0' })));
+  expect(header().review).toBe(false);
+  expect(onJumped).not.toHaveBeenCalled();
+  await act(async () => act_());
+  expect(onJumped).toHaveBeenCalledTimes(ends ? 1 : 0);
+});
+
 it.each([false, true])('Open again relaunches the CLI and offers the command (reattached: %s)', async reattached => {
   const send = await open();
   await act(async () => view.root.findByType(SessionComposer).props.onNative(command, false));

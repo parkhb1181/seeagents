@@ -10,6 +10,7 @@ import { projectPending, type Pending } from '../lib/live';
 import { NO_STORE, useLiveSelect, type LiveStore } from '../lib/useLive';
 import { ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
+import { isTextField } from '../lib/textField';
 import type { ChatEvent, ProviderKind } from '../types';
 import { RichText, Skeleton } from './ui';
 import { MaskedContent } from './MaskedContent';
@@ -141,6 +142,7 @@ export const Transcript = memo(function Transcript({
   history?: React.ReactNode;
   /** The message to open at (its key), found by a search. One that is gone leaves the view as it is. */
   jumpTo?: string | null;
+  /** It is shown, gone, or not wanted any more: the reader scrolled. */
   onJumped?: () => void;
   /** This session's sent messages the transcript does not show yet. */
   pending?: Pending[];
@@ -300,11 +302,24 @@ export const Transcript = memo(function Transcript({
   const showMessage = useCallback((message: HTMLElement) => {
     stick.current = false;
     setFollowing(false);
-    message.focus({ preventScroll: true });
+    // Not away from what is being written, nor from another pane.
+    const at = document.activeElement;
+    const pane = at?.closest('.pane');
+    if (!isTextField(at) && (!pane || pane === box.current?.closest('.pane'))) message.focus({ preventScroll: true });
     message.scrollIntoView({ block: 'start' });
     // A library page may still cover this: its place is restored when that closes.
     recordScroll();
   }, [recordScroll]);
+  // The reader scrolls: they are not taken away from there any more. Told by what they use for
+  // it, as loading earlier parts causes scroll events too.
+  const endJump = () => { setJump(null); onJumped(); };
+  const scrollInput = {
+    onWheel: (e: React.WheelEvent) => { if (e.deltaY && !e.ctrlKey) endJump(); },
+    onTouchMove: endJump,
+    // On the scrollbar, which may lie over the content.
+    onMouseDown: (e: React.MouseEvent) => { if (e.target === e.currentTarget && e.clientX > e.currentTarget.getBoundingClientRect().right - 18) endJump(); },
+    onKeyDown: (e: React.KeyboardEvent) => { if (/^(Arrow(Up|Down)|Page(Up|Down)|Home|End| )$/.test(e.key)) endJump(); },
+  };
   // Check on scroll, resize, and each committed cursor (including empty pages
   // and a short transcript that doesn't have a scrollbar). On phones, pace
   // automatic scans through sparse history to leave room for relay polling.
@@ -382,7 +397,7 @@ export const Transcript = memo(function Transcript({
               <input aria-label={t('chapter.rename')} value={chapterDraft} onChange={e => setChapterDraft(e.target.value)} autoFocus onKeyDown={e => { if (e.key === 'Escape' && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) setEditingChapter(null); }} />
               <Button type="submit" small disabled={!chapterDraft.trim()}>{t('common.save')}</Button>
             </form> : <>
-              <button type="button" className="chapter-link" title={name} onClick={() => { setChapterOpen(false); setJumpFailed(false); setJump(key); }}>{name}</button>
+              <button type="button" className="chapter-link" title={name} onClick={() => { setChapterOpen(false); setJumpFailed(false); endJump(); setJump(key); }}>{name}</button>
               <IconButton className="icon-sm" label={`${t('chapter.rename')} · ${name}`} title={t('chapter.rename')} onClick={() => { setChapterDraft(name); setEditingChapter(key); }}><Pencil size={13} aria-hidden="true" /></IconButton>
               <IconButton className="icon-sm" label={`${t('chapter.remove')} · ${name}`} title={t('chapter.remove')} onClick={() => onChapter?.(key, null)}><X size={14} aria-hidden="true" /></IconButton>
             </>}
@@ -392,7 +407,7 @@ export const Transcript = memo(function Transcript({
       {wanted && !changesOnly && <LoadingMessage className="small muted chapter-status" />}
       {jumpFailed && !changesOnly && <p className="small inline-error chapter-status" role="alert">{t('chapter.missing')}</p>}
       <EarlierScrollAnchor box={box} inner={inner} stick={stick} revision={state.earlierRevision} rows={rows} onRestored={recordScroll}>
-      <div ref={box} className="tx" data-following={following} onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
+      <div ref={box} className="tx" data-following={following} onScroll={onScroll} {...scrollInput} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
         <div ref={inner} className="tx-inner">
           <ShowMessageContext.Provider value={showMessage}>{history}</ShowMessageContext.Provider>
           {state.hasOlder && (
@@ -460,7 +475,7 @@ export const Transcript = memo(function Transcript({
       </div>
       </EarlierScrollAnchor>
       {!following && (blocks.length > 0 || pending.length > 0 || showing || working) && (
-        <button type="button" className="tx-new" onClick={toBottom}>
+        <button type="button" className="tx-new" onClick={() => { endJump(); toBottom(); }}>
           <ArrowDown size={14} aria-hidden="true" />
           {unseen > 0 ? t('tx.newCount', { n: unseen }) : t('tx.toBottom')}
         </button>

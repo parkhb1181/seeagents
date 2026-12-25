@@ -1,5 +1,6 @@
 import { useT, type TKey } from '../i18n';
 import { MOD, SEND_KEYS } from '../lib/sendKey';
+import { isTextField } from '../lib/textField';
 import { useSettings } from '../state/app';
 import type { Settings } from '../types';
 import { Dialog } from './ui';
@@ -82,7 +83,5 @@ export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
 /** `?` outside a text field opens the shortcut list. */
 export function isHelpKey(e: KeyboardEvent): boolean {
   if (e.key !== '?' || e.ctrlKey || e.metaKey || e.altKey) return false;
-  const el = e.target as HTMLElement | null;
-  if (!el) return true;
-  return !(el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+  return !isTextField(e.target);
 }

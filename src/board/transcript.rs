@@ -769,9 +769,14 @@ impl MessageKeys {
         }
     }
 
-    /// Where the message of this record is shown.
+    /// Where the message of this record is shown. [`Self::skip`] for a parsed one that is a
+    /// call: the text of a message may name one.
     pub(crate) fn see(&mut self, offset: u64, record: &Value) -> u64 {
         let Some((shape, raw)) = mirror_of(record) else {
+            let kind = record["payload"]["type"].as_str().unwrap_or("");
+            if kind == "turn_aborted" || kind.ends_with("_call") || kind.ends_with("_call_output") {
+                self.previous = None;
+            }
             return offset;
         };
         match self.previous.take() {

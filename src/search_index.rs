@@ -44,7 +44,7 @@ use std::{
 
 pub const FILE_NAME: &str = "search.db";
 /// Bumped when the layout or what is indexed changes: the index is then rebuilt.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 /// Pause after each transcript read, so a first pass over gigabytes of history never
 /// competes with the app for the disk or a core.
 const FILE_PAUSE: Duration = Duration::from_millis(2);
@@ -555,7 +555,6 @@ fn read_messages(
         let Ok(record) = serde_json::from_str::<Value>(text) else {
             continue;
         };
-        keys.skip(text);
         let at = keys.see(offset, &record);
         for (role, text) in record_messages(source, &record) {
             let key = message_key(at, &record, if role == 0 { "user" } else { "assistant" });
@@ -1559,6 +1558,9 @@ mod tests {
         let count = json!({"type":"event_msg","payload":{"type":"token_count"}});
         let call = json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command",
             "call_id":"c","arguments":"{\"cmd\":\"ls\"}"}});
+        // The index parses this one too: it names a role.
+        let call_for_user = json!({"type":"response_item","payload":{"type":"function_call",
+            "name":"notify","call_id":"d","arguments":{"to":"user"}}});
         write_jsonl(
             &codex,
             &[
@@ -1570,6 +1572,11 @@ mod tests {
                 said("agent_message", "cashew before a call"),
                 call,
                 item("assistant", "cashew before a call"),
+                said("agent_message", "macadamia for the oauth_callback"),
+                item("assistant", "macadamia for the oauth_callback"),
+                said("agent_message", "chestnut before a call for a user"),
+                call_for_user,
+                item("assistant", "chestnut before a call for a user"),
             ],
         );
         write_jsonl(
@@ -1585,6 +1592,8 @@ mod tests {
             ("codex", "bbbb-2222", "hazel"),
             ("codex", "bbbb-2222", "pecan"),
             ("codex", "bbbb-2222", "cashew"),
+            ("codex", "bbbb-2222", "macadamia"),
+            ("codex", "bbbb-2222", "chestnut"),
             ("antigravity", "cccc3333", "pistachio"),
         ] {
             let page = crate::board::session_events_from(&f.roots, provider, id, None, 500);
@@ -1598,7 +1607,7 @@ mod tests {
             // Shown twice only where a call came between the two records of it.
             assert_eq!(
                 shown.len(),
-                if word == "cashew" || word == "dark mode" {
+                if ["cashew", "chestnut", "dark mode"].contains(&word) {
                     2
                 } else {
                     1

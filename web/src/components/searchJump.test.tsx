@@ -15,20 +15,25 @@ const base: SessionEventsState = {
 
 let view: ReactTestRenderer;
 let landed: string[];
+let focused: string[];
+const ownPane = {};
 /** The messages on the page, found by their key as in a browser. */
 const createNodeMock = () => ({
   scrollTop: 500, scrollHeight: 1000, clientHeight: 400, clientWidth: 400, focus() {},
-  getBoundingClientRect: () => ({ top: 0, bottom: 400 }),
+  getBoundingClientRect: () => ({ top: 0, bottom: 400, right: 400 }),
+  closest: () => ownPane,
   querySelectorAll: (selector: string) => {
     const key = /^\[data-message-key="(.+)"\]$/.exec(selector)?.[1];
     return !key ? [] : view.root.findAll(n => n.type === 'div' && n.props['data-message-key'] === key)
-      .map(() => ({ focus() {}, closest: () => null, scrollIntoView: () => landed.push(key) }));
+      .map(() => ({ focus: () => focused.push(key), closest: () => null, scrollIntoView: () => landed.push(key) }));
   },
 });
 beforeEach(() => {
   landed = [];
+  focused = [];
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('CSS', { escape: (s: string) => s });
+  vi.stubGlobal('document', { activeElement: null });
 });
 afterEach(async () => {
   await act(async () => view.unmount());
@@ -48,10 +53,42 @@ it('loads earlier pages up to the message a search found', async () => {
   expect(loadEarlier).toHaveBeenCalledTimes(1);
   await show({ loadEarlier, events: [event(600), event(900)], nextBefore: 600 }, '300:0', done);
   expect(loadEarlier).toHaveBeenCalledTimes(2);
+  // The view moved because of what was loaded above it, not by the reader.
+  await act(async () => view.root.findByProps({ role: 'log' }).props.onScroll());
   expect(done).not.toHaveBeenCalled();
   await show({ loadEarlier, events: [event(300), event(600), event(900)], nextBefore: 300 }, '300:0', done);
   expect(landed).toEqual(['300:0']);
+  expect(focused).toEqual(['300:0']);
   expect(done).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ['a message being written', { tagName: 'TEXTAREA', closest: () => ownPane }, []],
+  ['another pane', { tagName: 'BUTTON', closest: () => ({}) }, []],
+  ['a button of its pane', { tagName: 'BUTTON', closest: () => ownPane }, ['300:0']],
+  ['the sidebar', { tagName: 'BUTTON', closest: () => null }, ['300:0']],
+])('moves the view to the message, but takes no focus from %s', async (_, activeElement, takes) => {
+  vi.stubGlobal('document', { activeElement });
+  await show({ events: [event(300)] }, '300:0', vi.fn());
+  expect(landed).toEqual(['300:0']);
+  expect(focused).toEqual(takes);
+});
+
+it.each([
+  ['the wheel', 'onWheel', { deltaY: -40 }, true],
+  ['a sideways wheel', 'onWheel', { deltaY: 0 }, false],
+  ['a zoom', 'onWheel', { deltaY: -40, ctrlKey: true }, false],
+  ['a finger', 'onTouchMove', {}, true],
+  ['the scrollbar', 'onMouseDown', { clientX: 395 }, true],
+  ['a click beside the text', 'onMouseDown', { clientX: 20 }, false],
+  ['a key', 'onKeyDown', { key: 'PageUp' }, true],
+  ['another key', 'onKeyDown', { key: 'Tab' }, false],
+])('waits for the message until the reader scrolls: %s', async (_, handler, event, ends) => {
+  const done = vi.fn();
+  await show({}, '300:0', done);
+  const target = createNodeMock();
+  await act(async () => view.root.findByProps({ role: 'log' }).props[handler]({ target, currentTarget: target, ...event }));
+  expect(done).toHaveBeenCalledTimes(ends ? 1 : 0);
 });
 
 it('opens the conversation as usual when the message is not there any more', async () => {

@@ -74,6 +74,7 @@ fn local_identity(v: &Value, access_token: Option<String>) -> Option<AccountReco
         last_synced_at: None,
         last_error: None,
         failed_sync_started_at: None,
+        needs_reconnect: false,
         enabled: true,
         credentials: Some(AccountCredentials {
             access_token,
@@ -218,6 +219,7 @@ async fn try_app_server(account: &mut AccountRecord) -> Option<bool> {
         "credits":{"balance":account.extra_credits_balance}});
     let read = parse_usage(&usage, account).ok()?;
     failed.remove(&account.id);
+    account.needs_reconnect = true;
     Some(read)
 }
 
@@ -246,6 +248,7 @@ async fn try_local_usage(
         };
         if let Ok(has_limits) = parse_usage(&usage, account) {
             apply_extras(credits, profile, account);
+            account.needs_reconnect = true;
             return Ok(has_limits);
         }
     } else {
@@ -347,6 +350,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<bool, 
     };
 
     apply_extras(credits_res, profile_res, account);
+    account.needs_reconnect = false;
     Ok(has_limits)
 }
 
@@ -423,6 +427,7 @@ pub(crate) async fn refresh_oauth_token(
         }
         creds.expires_at = Some(Utc::now().timestamp() + body.expires_in.unwrap_or(3600));
     }
+    account.needs_reconnect = false;
     Ok(())
 }
 

@@ -129,6 +129,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
           {t('acct.syncError', { msg: syncErrorText(syncError, t, settings.privacy.mask) })} · {synced}
         </p>
       )}
+      {account.needs_reconnect && <p className="acct-error">{t('gpt.reconnect')}</p>}
       {open && (
         <div className="acct-more" id={detailsId}>
           <p>{[account.plan, email, synced].filter(Boolean).join(' · ')}</p>

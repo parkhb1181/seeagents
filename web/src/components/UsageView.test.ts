@@ -4,6 +4,8 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { expect, it, vi } from 'vitest';
 import { api } from '../api';
 import { csvText, dailyTokens, projectFolderName, UsageTables, UsageView } from './UsageView';
+import { I18nContext, LANGS, translate, type TFn } from '../i18n';
+import { syncErrorText } from './QuotaDetails';
 import { SidebarFoot } from './SidebarFoot';
 import { Accounts } from '../screens/Accounts';
 import { Tray } from '../screens/Tray';
@@ -138,6 +140,25 @@ it('dates failed readings on the account card, in current quota, the tray and th
   } finally {
     account.last_error = account.last_synced_at = null;
   }
+});
+
+it('tells a sleeping login and one to reconnect from an unusable one, in every language', () => {
+  const account = accounts[0];
+  try {
+    for (const lang of LANGS) {
+      const t: TFn = (key, params) => translate(lang, key, params);
+      const asleep = syncErrorText('Local login asleep. Open or run Claude Code once.', t, false);
+      expect(asleep).toBe(t('acct.asleep', { app: 'Claude Code' }));
+      expect(asleep).toContain('Claude Code');
+      expect(asleep).not.toContain(t('gpt.unavailable'));
+      const card = () => renderToStaticMarkup(createElement(I18nContext.Provider, { value: { lang, t } }, createElement(Accounts, {})));
+      account.needs_reconnect = false;
+      expect(card()).not.toContain(t('gpt.reconnect'));
+      account.needs_reconnect = true;
+      expect(card()).toContain(t('gpt.reconnect'));
+    }
+    expect(new Set(LANGS.map(lang => translate(lang, 'acct.asleep', { app: 'Codex' }))).size).toBe(LANGS.length);
+  } finally { delete account.needs_reconnect; }
 });
 
 it('shortens project labels for both path separators without merging same-named projects', () => {

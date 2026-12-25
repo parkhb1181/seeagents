@@ -1019,9 +1019,11 @@ pub(crate) async fn local_limits(home: &Path) -> Option<Value> {
         .stderr(Stdio::null());
     let mut child = cmd.spawn().ok()?;
     let pid = child.id()?;
+    let stdin = child.stdin.take()?;
+    let mut out = BufReader::new(child.stdout.take()?);
+    // The writer, and with it the child's stdin, goes with this future.
     let read = async {
-        let tx = super::writer(child.stdin.take()?);
-        let mut out = BufReader::new(child.stdout.take()?);
+        let tx = super::writer(stdin);
         let mut buf = Vec::new();
         tx.send(request_line(1, "initialize", &initialize_params()))
             .ok()?;
@@ -1048,9 +1050,16 @@ pub(crate) async fn local_limits(home: &Path) -> Option<Value> {
                 .ok()?;
         }
     };
-    let result = tokio::time::timeout(Duration::from_secs(5), read).await;
-    crate::sessions::kill_process_tree(pid).await;
-    let _ = child.kill().await;
+    let limit = if cfg!(test) { 5 } else { 30 };
+    let result = tokio::time::timeout(Duration::from_secs(limit), read).await;
+    // It may be saving a login it just renewed: let it end by itself first.
+    if tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .is_err()
+    {
+        crate::sessions::kill_process_tree(pid).await;
+        let _ = child.kill().await;
+    }
     result.ok().flatten()
 }
 

@@ -494,6 +494,7 @@
     "syncTimeUnknown": "Last successful sync time unknown",
     "allFailed": "All quota checks failed. No account can be recommended.",
     "syncError": "Sync failed: {msg}",
+    "asleep": "Open or run {app} once to check the quota again",
     "refresh": "Refresh",
     "edit": "Edit",
     "emptyTitle": "No accounts",

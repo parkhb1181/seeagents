@@ -34,7 +34,17 @@ fn fmt_local_time(dt: DateTime<Utc>, lang: Lang) -> String {
 fn append_refresh_warning(out: &mut String, acc: &PublicAccount, lang: Lang) {
     let Some(error) = &acc.last_error else { return };
     // Never echo raw provider or process output in agent responses.
-    if let Some(code) = error.split_once("HTTP ").and_then(|(_, s)| s.get(..3))
+    if let Some(app) = providers::asleep_app(error) {
+        out.push_str(&lang.fill(
+            [
+                "  {0}을(를) 한 번 열거나 실행하세요 ·",
+                "  Open or run {0} once ·",
+                "  {0} を一度開くか実行してください ·",
+                "  请打开或运行一次 {0} ·",
+            ],
+            &[&app],
+        ));
+    } else if let Some(code) = error.split_once("HTTP ").and_then(|(_, s)| s.get(..3))
         && code.bytes().all(|c| c.is_ascii_digit())
     {
         out.push_str(&format!("  HTTP {code} ·"));
@@ -965,6 +975,13 @@ mod tests {
                     assert!(!text.contains("private error"));
                 }
             }
+            dash.accounts[0].last_error = Some(providers::asleep_error(ProviderKind::Codex));
+            let asleep = format_full_status_text(&dash, None, lang);
+            assert!(
+                asleep
+                    .lines()
+                    .any(|l| l.starts_with("  ") && l.contains("Codex") && l.contains(failed))
+            );
             dash.accounts[0].last_error = None;
             assert!(!format_full_status_text(&dash, None, lang).contains(failed));
         }

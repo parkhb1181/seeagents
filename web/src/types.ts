@@ -112,6 +112,8 @@ export interface PublicAccount {
   last_synced_at: string | null;
   last_error: string | null;
   quota_eligible?: boolean;
+  /** Quota was read with another login; sessions cannot start on the saved one. */
+  needs_reconnect?: boolean;
   has_credentials: boolean;
   enabled: boolean;
   burn_score: number;

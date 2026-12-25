@@ -181,6 +181,10 @@ pub struct AccountRecord {
     /// Failures have no reading time. Order them by request start, even across processes.
     #[serde(default)]
     pub failed_sync_started_at: Option<DateTime<Utc>>,
+    /// The saved login was refused and quota was read with another one: sessions cannot
+    /// start on it until its own login works again.
+    #[serde(default)]
+    pub needs_reconnect: bool,
     pub enabled: bool,
     #[serde(default)]
     pub credentials: Option<AccountCredentials>,
@@ -202,6 +206,7 @@ impl AccountRecord {
         if new.last_error.is_none() && new.last_synced_at > self.last_synced_at {
             self.windows.clone_from(&new.windows);
             self.last_synced_at = new.last_synced_at;
+            self.needs_reconnect = new.needs_reconnect;
             if self.failed_sync_started_at.is_none() {
                 self.last_error = None;
             }
@@ -282,6 +287,7 @@ pub struct PublicAccount {
     pub has_credentials: bool,
     pub enabled: bool,
     pub quota_eligible: bool,
+    pub needs_reconnect: bool,
     pub burn_score: f64,
     pub burn_reasons: Vec<String>,
 }

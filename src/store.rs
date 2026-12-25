@@ -893,8 +893,21 @@ mod tests {
         later_failure.failed_sync_started_at = Some(t2);
         later_failure.last_error = Some("second".into());
 
+        // Read with another login, then with its own again; or the other way round.
+        let mut borrowed = early.clone();
+        borrowed.needs_reconnect = true;
+        let mut late_borrowed = late.clone();
+        late_borrowed.needs_reconnect = true;
+
         // Offline processes read the same base, then each reopens the file to save.
-        for (older, newer) in [(&early, &late), (&failed, &late), (&failed, &later_failure)] {
+        for (older, newer) in [
+            (&early, &late),
+            (&failed, &late),
+            (&failed, &later_failure),
+            (&borrowed, &late),
+            (&early, &late_borrowed),
+            (&failed, &late_borrowed),
+        ] {
             for order in [[older, newer], [newer, older]] {
                 let dir = tempfile::tempdir().unwrap();
                 let open = || Store::open(dir.path().join("fixture.json"));
@@ -912,6 +925,7 @@ mod tests {
                 );
                 assert_eq!(saved.last_error, newer.last_error);
                 assert_eq!(saved.failed_sync_started_at, newer.failed_sync_started_at);
+                assert_eq!(saved.needs_reconnect, newer.needs_reconnect);
             }
         }
     }

@@ -22,6 +22,8 @@ pub(super) fn response(url: &str, token: &str) -> Option<Result<Value, String>> 
     } else if token == "live" {
         Ok(json!({"rate_limit":{"primary_window":{"used_percent":79}},
                 "five_hour":{"utilization":79}}))
+    } else if token == "busy" {
+        Err("API HTTP 529 <unknown status code>".into())
     } else {
         let provider = if url.contains("anthropic") {
             "Claude"
@@ -99,11 +101,98 @@ async fn claude_fallback() {
         a.last_error = Some("old".into());
         sync_account(&Client::new(), &mut a).await;
         assert!(a.last_error.is_none() && a.failed_sync_started_at.is_none());
+        assert!(a.needs_reconnect);
         assert_eq!(
             a.credentials.as_ref().unwrap().access_token.as_deref(),
             Some(expected)
         );
     }
+    a.credentials.as_mut().unwrap().access_token = Some("live".into());
+    sync_account(&Client::new(), &mut a).await;
+    assert!(a.last_error.is_none() && !a.needs_reconnect);
+}
+
+/// A local login nobody used for a while is not a refused one.
+#[tokio::test]
+async fn local_login_asleep() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    if !fixture("local_login_asleep") {
+        return;
+    }
+    crate::settings::set_current(crate::Settings {
+        credential_vault: false,
+        ..Default::default()
+    });
+    let now = Utc::now();
+    let eligible = |a: &AccountRecord, at| crate::advisor::quota_eligible(a, at);
+    let day = chrono::Duration::days(1);
+    let past = (now - day).timestamp();
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        let account = |expires: i64| {
+            let mut a = test_account(provider);
+            a.id = format!("asleep-{provider:?}-{expires}");
+            a.source = AccountSource::LocalAuto;
+            a.last_synced_at = Some(now - day);
+            a.windows = serde_json::from_value(json!([{"id":"w","label":"Weekly",
+                "remaining_percent":95.0,"window_seconds":604800,"resets_at":now + day}]))
+            .unwrap();
+            // Codex keeps the expiry inside its access token.
+            let jwt = format!(
+                "x.{}.z",
+                URL_SAFE_NO_PAD.encode(json!({"exp": expires}).to_string())
+            );
+            a.credentials = serde_json::from_value(if provider == ProviderKind::Codex {
+                json!({"access_token":jwt,"external_account_id":"team"})
+            } else {
+                json!({"access_token":"old","expires_at":expires})
+            })
+            .unwrap();
+            a
+        };
+        let mut a = account(past);
+        for _ in 0..2 {
+            sync_account(&Client::new(), &mut a).await;
+            assert!(eligible(&a, now), "{provider:?} {:?}", a.last_error);
+        }
+        assert!(!eligible(&a, now + day), "its window has reset since");
+        a.windows[0].resets_at = None;
+        assert!(!eligible(&a, now), "no reset time: three hours");
+        a.last_synced_at = Some(now - chrono::Duration::hours(2));
+        assert!(eligible(&a, now));
+
+        // Refused before its expiry: refused, and later still so.
+        let mut a = account((now + day).timestamp());
+        sync_account(&Client::new(), &mut a).await;
+        assert!(!eligible(&a, now), "{provider:?} {:?}", a.last_error);
+        let error = a.last_error.take();
+        a = account(past);
+        a.last_error = error;
+        sync_account(&Client::new(), &mut a).await;
+        assert!(!eligible(&a, now), "{provider:?} {:?}", a.last_error);
+    }
+}
+
+/// A busy service says nothing new about a login that was refused.
+#[tokio::test]
+async fn refused_then_busy() {
+    if !fixture("refused_then_busy") {
+        return;
+    }
+    let mut a = test_account(ProviderKind::Claude);
+    a.last_synced_at = Some(Utc::now());
+    a.last_error = Some("Claude API HTTP 401 Unauthorized".into());
+    a.credentials = serde_json::from_value(json!({"access_token":"busy"})).unwrap();
+    let eligible = |a: &AccountRecord| crate::advisor::quota_eligible(a, Utc::now());
+    sync_account(&Client::new(), &mut a).await;
+    assert!(!eligible(&a), "{:?}", a.last_error);
+    // Nor does waiting after a 429.
+    note_result(&a.id, true, Utc::now());
+    sync_account(&Client::new(), &mut a).await;
+    assert!(!eligible(&a), "{:?}", a.last_error);
+    note_result(&a.id, false, Utc::now());
+    a.last_error = None;
+    sync_account(&Client::new(), &mut a).await;
+    assert!(a.last_error.is_some() && eligible(&a));
 }
 
 #[cfg(unix)]
@@ -142,14 +231,18 @@ echo '{"id":1,"result":{}}'
 read -r ready
 read -r request
 case "$request" in *account/rateLimits/read*) ;; *) exit 1;; esac
-if [ -f "$CODEX_HOME/hang" ]; then read -r wait; fi
+if [ -f "$CODEX_HOME/hang" ]; then
+  read -r wait || { /bin/sleep 0.2; echo saved > "$CODEX_HOME/closed"; }
+  [ ! -f "$CODEX_HOME/deaf" ] || exec /bin/sleep 60
+  exit 0
+fi
 if [ -f "$CODEX_HOME/fail" ]; then
   echo '{"id":2,"error":{"message":"private-fixture"}}'
   exit 1
 fi
 /bin/cp "$CODEX_HOME/next" "$CODEX_HOME/auth.json"
 echo '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":79,"windowDurationMins":300,"resetsAt":2000000000}}}}'
-read -r more
+read -r more || { /bin/sleep 0.2; echo saved > "$CODEX_HOME/closed"; }
 "#;
     fs::write(&bin, script).unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
@@ -162,12 +255,17 @@ read -r more
     sync_account(&client, &mut a).await;
     assert!(!home.join("runs").exists());
     note_result(&a.id, false, Utc::now());
-    if name == "codex_timeout" {
+    if name == "codex_timeout" || name == "codex_deaf" {
         fs::write(home.join("hang"), "").unwrap();
+        if name == "codex_deaf" {
+            fs::write(home.join("deaf"), "").unwrap();
+        }
         let start = std::time::Instant::now();
         sync_account(&client, &mut a).await;
         assert!(start.elapsed().as_secs() < 10);
         assert!(a.last_error.is_some() && a.last_synced_at.is_none());
+        // Its input is closed first: a token rotation under way can still be saved.
+        assert!(home.join("closed").exists());
         let pid = fs::read_to_string(home.join("pid")).unwrap();
         assert!(
             !std::process::Command::new("kill")
@@ -189,6 +287,8 @@ read -r more
         assert_eq!(a.windows[0].window_seconds, Some(18000));
         assert_eq!(a.windows[0].resets_at.unwrap().timestamp(), 2000000000);
         assert!(a.failed_sync_started_at.is_none());
+        assert!(home.join("closed").exists(), "ended by itself");
+        assert!(a.needs_reconnect);
         let at = a.last_synced_at;
         fs::write(home.join("fail"), "").unwrap();
         for _ in 0..2 {
@@ -222,18 +322,29 @@ read -r more
         a.last_error = Some("old".into());
         sync_account(&client, &mut a).await;
         assert!(a.last_error.is_none() && a.last_synced_at.is_some());
+        assert!(a.needs_reconnect);
         assert_eq!(a.windows[0].remaining_percent, Some(21.));
         assert_eq!(
             a.credentials.as_ref().unwrap().access_token.as_deref(),
             Some(saved)
         );
     }
+    // Its own login works again.
+    a.credentials.as_mut().unwrap().access_token = Some("live".into());
+    sync_account(&client, &mut a).await;
+    assert!(a.last_error.is_none() && !a.needs_reconnect);
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn codex_timeout() {
     codex_case("codex_timeout", "alice", "alice").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_deaf() {
+    codex_case("codex_deaf", "alice", "alice").await;
 }
 
 #[cfg(unix)]

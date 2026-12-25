@@ -1697,6 +1697,7 @@ fn merge_refresh(
     }
     let mut merged: AccountRecord = serde_json::from_value(serde_json::Value::Object(mine)).ok()?;
     if asked && !untouched {
+        merged.needs_reconnect = current.needs_reconnect;
         merged.merge_quota(refreshed);
         // An older version saves a failure without its time. One that appeared meanwhile stays.
         if merged.last_error.is_none()
@@ -2118,6 +2119,7 @@ async fn post_manual_account(
         last_synced_at: Some(Utc::now()),
         last_error: None,
         failed_sync_started_at: None,
+        needs_reconnect: false,
         enabled: true,
         credentials: None,
     };
@@ -5782,11 +5784,14 @@ mod tests {
         let store = Store::load_from(&dir);
         let before: AccountRecord = serde_json::from_value(json!({
             "id": "fixture", "provider": "codex", "source": "manual", "label": "original",
-            "enabled": true, "credentials": {"refresh_token": "old", "access_token": "a1"}
+            "enabled": true, "needs_reconnect": true,
+            "credentials": {"refresh_token": "old", "access_token": "a1"}
         }))
         .unwrap();
         store.upsert_account(before.clone()).await.unwrap();
+        // A session renewed the refused login: no quota was read.
         let mut result = before.clone();
+        result.needs_reconnect = false;
         let creds = result.credentials.as_mut().unwrap();
         creds.refresh_token = Some("rotated".into());
         creds.access_token = Some("a2".into());
@@ -5801,6 +5806,7 @@ mod tests {
         let current = store.snapshot().await.accounts.remove(0);
         assert_eq!(current.label, "edited");
         assert_eq!(current.plan.as_deref(), Some("plus"));
+        assert!(!current.needs_reconnect);
         let creds = current.credentials.unwrap();
         assert_eq!(creds.refresh_token.as_deref(), Some("rotated"));
 

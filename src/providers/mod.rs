@@ -32,7 +32,7 @@ pub fn is_placeholder_label(label: &str) -> bool {
 
 /// Usage endpoints answer 429 readily. After one, an account is left alone for 15
 /// minutes, doubling up to 2 hours while they keep coming; a good reading clears it.
-pub(crate) const BACKOFF_BASE_MINUTES: i64 = 15;
+const BACKOFF_BASE_MINUTES: i64 = 15;
 const BACKOFF_MAX_STEP: u32 = 4;
 
 type AccountBackoffs =
@@ -68,6 +68,80 @@ pub(crate) fn auth_failure(error: &str) -> bool {
     .any(|s| error.contains(s))
 }
 
+/// The service or the network failed, not the login.
+pub(crate) fn temporary_failure(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    is_rate_limited(&error)
+        || error
+            .split("http ")
+            .skip(1)
+            .any(|s| matches!(s.as_bytes(), [b'5', b'0'..=b'9', b'0'..=b'9', ..]))
+        || [
+            "http 408",
+            "timed out",
+            "timeout",
+            "network",
+            "offline",
+            "error sending request",
+            "connection refused",
+            "connection reset",
+            "rate limited",
+        ]
+        .iter()
+        .any(|s| error.contains(s))
+}
+
+const ASLEEP: &str = "Local login asleep. Open or run ";
+
+/// A local login that only its own app renews, and that app has not run for a while.
+pub(crate) fn asleep_error(provider: ProviderKind) -> String {
+    let app = match provider {
+        ProviderKind::Claude => "Claude Code",
+        ProviderKind::Codex => "Codex",
+        ProviderKind::Antigravity => "Antigravity",
+    };
+    format!("{ASLEEP}{app} once.")
+}
+
+/// The app to open when `error` is an [`asleep_error`].
+pub(crate) fn asleep_app(error: &str) -> Option<&str> {
+    error.strip_prefix(ASLEEP)?.strip_suffix(" once.")
+}
+
+/// A Claude Code or Codex login whose own access token has expired.
+fn local_token_expired(a: &AccountRecord) -> bool {
+    let Some(creds) = a.credentials.as_ref().filter(|_| {
+        a.source == AccountSource::LocalAuto && a.provider != ProviderKind::Antigravity
+    }) else {
+        return false;
+    };
+    creds
+        .expires_at
+        .or_else(|| codex::decode_jwt_claims(creds.access_token.as_deref()?)?["exp"].as_i64())
+        .is_some_and(|at| at <= Utc::now().timestamp())
+}
+
+/// Tell a sleeping local login from a refused one. What was known about the same token
+/// stays: it does not fall asleep after it was refused, nor does a busy service clear it.
+fn settle_failure(before: &AccountRecord, account: &mut AccountRecord) {
+    let Some(error) = &account.last_error else {
+        return;
+    };
+    let token = |a: &AccountRecord| a.credentials.as_ref().and_then(|c| c.access_token.clone());
+    let earlier = before
+        .last_error
+        .as_deref()
+        .filter(|_| token(before) == token(account));
+    let refused = earlier.is_some_and(auth_failure);
+    if auth_failure(error) {
+        if !refused && local_token_expired(account) {
+            account.last_error = Some(asleep_error(account.provider));
+        }
+    } else if temporary_failure(error) && (refused || earlier.and_then(asleep_app).is_some()) {
+        account.last_error.clone_from(&before.last_error);
+    }
+}
+
 /// When `id` may be asked again after a run of 429s (`None`: now).
 pub fn backoff_until(id: &str, now: chrono::DateTime<Utc>) -> Option<chrono::DateTime<Utc>> {
     let map = backoff().lock().unwrap_or_else(|e| e.into_inner());
@@ -97,19 +171,14 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
     // Still backing off after 429s: keep the last reading instead of asking again,
     // and say so, so that a manual refresh does not look like it succeeded.
     let started = Utc::now();
+    let before = account.clone();
     if let Some(until) = backoff_until(&account.id, started) {
         account.failed_sync_started_at = Some(started);
-        // A secondary 429 must not turn a rejected login into a recent network error.
-        if !account
-            .last_error
-            .as_deref()
-            .is_some_and(|e| is_rate_limited(e) && auth_failure(e))
-        {
-            account.last_error = Some(format!(
-                "Rate limited (HTTP 429). Next check after {}.",
-                until.with_timezone(&chrono::Local).format("%H:%M")
-            ));
-        }
+        account.last_error = Some(format!(
+            "Rate limited (HTTP 429). Next check after {}.",
+            until.with_timezone(&chrono::Local).format("%H:%M")
+        ));
+        settle_failure(&before, account);
         return;
     }
 
@@ -120,6 +189,7 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
     };
 
     finish_sync(account, started, result);
+    settle_failure(&before, account);
 }
 
 fn finish_sync(

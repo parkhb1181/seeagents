@@ -79,7 +79,7 @@ impl Notifier {
         self.retry_at.lock().await.retain(|_, until| *until > now);
 
         for acc in &dashboard.accounts {
-            if !acc.quota_eligible {
+            if !acc.enabled {
                 continue;
             }
 
@@ -126,7 +126,7 @@ impl Notifier {
             }
 
             // 3. 5h session recovery (from <=15% to >=95%)
-            if settings.session_recovery {
+            if settings.session_recovery && acc.quota_eligible {
                 let session_rem = acc
                     .windows
                     .iter()
@@ -622,6 +622,10 @@ $notifier.Show($toast)
 }
 
 pub async fn send_desktop_notification(title: &str, message: &str) -> Result<(), String> {
+    // Tests see the alert's key, not a notice on the developer's screen.
+    if cfg!(test) {
+        return Ok(());
+    }
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         use std::process::Stdio;
@@ -675,6 +679,7 @@ mod tests {
             last_synced_at: None,
             last_error: None,
             failed_sync_started_at: None,
+            needs_reconnect: false,
             enabled: true,
             credentials: None,
         }
@@ -745,6 +750,51 @@ mod tests {
             .quota_clock(&[], now + Duration::hours(13), true, true, &[], Lang::Ko)
             .await;
         assert!(notifier.retry_at.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_keeps_expiry_and_renewal_notices() {
+        let now = Utc::now();
+        let mut account = acc(vec![win(
+            "five_hour",
+            18000,
+            100.0,
+            now + Duration::hours(4),
+        )]);
+        account.api_banked_resets = vec![crate::models::BankedResetCredit {
+            id: "b".into(),
+            label: "Banked Reset".into(),
+            expires_at: Some(now + Duration::hours(5)),
+            source: "claude_api".into(),
+        }];
+        account.billing.next_renewal_date = Some(
+            (chrono::Local::now().date_naive() + Duration::days(2))
+                .format("%Y-%m-%d")
+                .to_string(),
+        );
+        account.last_error = Some("Claude API HTTP 401 Unauthorized".into());
+        let store = crate::models::PersistedStore {
+            accounts: vec![account],
+            ..Default::default()
+        };
+        let dash = crate::advisor::build_dashboard(&store, Default::default(), "en");
+        let notifier = Notifier::new();
+        let empty = Recovery {
+            previous: Some(0.0),
+            pending: None,
+        };
+        notifier
+            .prev_session
+            .lock()
+            .await
+            .insert("a1".into(), empty);
+        notifier
+            .evaluate(&dash, &NotificationSettings::default())
+            .await;
+        let sent = notifier.retry_at.lock().await;
+        assert!(sent.contains_key("banked-24h-a1"));
+        assert!(sent.keys().any(|k| k.starts_with("renewal-a1-")));
+        assert!(!sent.contains_key("recovery-a1"), "that is a quota number");
     }
 
     #[tokio::test]

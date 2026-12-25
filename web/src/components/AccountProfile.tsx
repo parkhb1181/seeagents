@@ -79,7 +79,7 @@ export function readyAccounts(provider: BoardProvider, profiles: AccountProfile[
   const rank = new Map(dash.recommendations.map((r) => [r.account_id, r.rank]));
   return dash.accounts
     .filter((a) => a.provider === provider && a.enabled && ready.has(a.id))
-    .map((a) => ({ ...a, profileRank: quotaEligible(a) ? rank.get(a.id) : undefined }))
+    .map((a) => ({ ...a, profileRank: quotaEligible(a) && !a.needs_reconnect ? rank.get(a.id) : undefined }))
     .sort((a, b) => (a.profileRank ?? Infinity) - (b.profileRank ?? Infinity));
 }
 
@@ -192,6 +192,7 @@ export function AccountField({
           <option key={a.id} value={a.id}>
             {maskEmails(accountName(a), settings.privacy.mask)}
             {i === 0 && a.profileRank !== undefined ? ` · ${t('profile.topPick')}` : ''}
+            {a.needs_reconnect ? ` · ${t('gpt.reconnect')}` : ''}
           </option>
         ))}
         <option value="">{t('profile.defaultLogin')}</option>

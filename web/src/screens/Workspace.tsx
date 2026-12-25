@@ -20,7 +20,7 @@ import { RecoveryNotice } from '../components/RecoveryNotice';
 import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
-import { clearNewSessionDraft, isDraftPane, newDraftPane, setDraftFolder } from '../lib/draftPane';
+import { clearNewSessionDraft, draftHasWork, isDraftPane, newDraftPane, setDraftFolder } from '../lib/draftPane';
 import { focusedFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { columnsThatFit, splitterWidth, visibleColumns } from '../lib/paneWindow';
 import { readDraft } from '../lib/composerDraft';
@@ -94,7 +94,7 @@ function Onboarding() {
           {t('acct.add')}
         </button>
       </div>
-      <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted'} role="status">
+      <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted'} style={{ whiteSpace: 'pre-line' }} role="status">
         {discover.result?.text}
       </p>
       <section className="onboard-explain" aria-label={t('onboard.readsTitle')}>
@@ -604,8 +604,9 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       self,
       // Moving an open pane does not count against the limit.
       canSplit: panes.length < paneLimit || self >= 0,
-      // A terminal tab is never closed by a drop; it can only trade places.
-      canReplace: (i) => self >= 0 || !isTerminal(panes[i]),
+      // A terminal tab, or a new session with work in it, is never closed by a drop; it can
+      // only trade places.
+      canReplace: (i) => self >= 0 || !(isTerminal(panes[i]) || (isDraftPane(panes[i]) && draftHasWork(panes[i].id))),
     });
     const rect = hit && rects.find((r) => r.index === hit.index);
     return hit && rect ? { ...hit, rect } : null;
@@ -784,7 +785,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
           e.preventDefault();
           setLibraryView(null);
           dispatch({ type: 'focus', index });
-          requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-pane="${index}"]`)?.focus());
+          // A new session puts the focus in its own form (see NewSessionPane).
+          if (!isDraftPane(layout.panes[index])) requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-pane="${index}"]`)?.focus());
         }
       } else if (key === 'w' && !e.shiftKey) {
         if (libraryView) {
@@ -801,7 +803,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [byKey, activeSessions, paneNumbers, layout.panes.length, focus, openNextNeeds, open, openNew, endDrag, openInWindow, palette, showPalette, libraryView]);
+  }, [byKey, activeSessions, paneNumbers, layout.panes, focus, openNextNeeds, open, openNew, endDrag, openInWindow, palette, showPalette, libraryView]);
 
   const focusPane = useCallback((index: number) => dispatch({ type: 'focus', index }), []);
   const closePane = useCallback((index: number) => {
@@ -857,7 +859,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         moves={paneMoves} />
     );
     if (isDraftPane(ref)) return <Suspense fallback={<Skeleton lines={2} />}>
-      <NewSessionPane key={ref.id} draftId={ref.id} folders={folders} initialCwd={draftFolders.current.get(ref.id)} initialProvider={ref.provider}
+      <NewSessionPane key={ref.id} draftId={ref.id} index={index} folders={folders} initialCwd={draftFolders.current.get(ref.id)} initialProvider={ref.provider}
         focused={index === focus} onFocus={() => focusPane(index)} onClose={() => closePane(index)} style={style}
         onOpen={next => {
           // While the launch was in flight its tab may have moved or closed.

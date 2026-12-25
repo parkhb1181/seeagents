@@ -5,7 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
-- Codex and Claude can recover quota through a verified local login, and the account then shows that its own login needs reconnecting. Failed checks keep the last reading and its age, except for a limit that has reset since, which shows no data. A refused login leaves Cook Order and quota totals at once, a temporary failure after 3 hours, and a local login whose app has not run for a while when its limit resets. Automatic delegation prefers an account with a current reading. Automatic delegation passes over a login that needs reconnecting only when it would run on it. Automatic handoff uses only the account chosen in Account limits, if there is one. Neither it nor “Continue on another account” picks the account the session just stopped on. One that hit its limit earlier in the chain can be used again once a newer check measures quota. Scripts can name either in `account` after such a check, even while the limit of a single model is used up.
+- Codex and Claude can recover quota through a verified local login, and the account then shows that its own login needs reconnecting. Failed checks keep the last reading and its age, except for a limit that has reset since, which shows no data. A refused login leaves Cook Order and quota totals at once, a temporary failure after 3 hours, and a local login whose app has not run for a while when its limit resets. Automatic delegation prefers an account with a current reading. Automatic delegation passes over a login that needs reconnecting only when it would run on it. Automatic handoff uses only the account chosen in Account limits, if there is one. Neither it nor “Continue on another account” picks the account the session just stopped on. One that hit its limit earlier in the chain can be used again once a newer check measures quota. Scripts can name either in `account` after such a check, even while the limit of a single model is used up. Sessions run on the account chosen in Account limits even while it is not tracked.
 - Claude profiles now show when Credential store access prevents SeeAgents from checking a Keychain login.
 - Scripts can use `GET /api/search` with `refresh=false` to check an index update without requesting another one.
 - Review shows the commit ID alongside the branch. Scripts can send both values from the diff when committing.
@@ -33,7 +33,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ### Changed
 - The app comes with the licence texts of the software it is built with (`THIRD-PARTY-NOTICES.txt`).
-- A new installation looks for logins on this computer only after you ask for it.
+- A new installation looks for logins on this computer only after you ask for it. The answer also says how many logins were found but could not be added, why, and what to do.
 - Push shows the commit and the remote branch first, and pushes only that.
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 - Subscription renewal and Codex reset forecast notifications each have a switch in Settings. The notice of a recovered 5-hour limit follows the limit reset switch, which is off by default, and is not sent for a reset already announced.
@@ -50,7 +50,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Email masking now covers desktop notifications, the tray recommendation, session and folder names, and refresh errors, including while settings load and until the tray has checked them again when it reopens.
 - Open windows, the tray and paired phones follow settings changed in another window within about 15 seconds. Unsaved changes and a field being edited stay as they are.
 - Notifications about limits, Banked Resets, renewals and Codex reset forecasts are in the app language.
-- New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. New session checks for changes from other tabs before creating a worktree and again before sending.
+- New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. New session checks for changes from other tabs before creating a worktree and again before sending. Sessions can be dropped on a New session pane or beside it; a pane with text, attachments or a worktree is never replaced.
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
 - Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps the CLI running and returns unsent queued commands to the queue for retry or removal. × ends the CLI. The drawer’s shell also reconnects after its session moved to another folder. Up to 64 terminals can run at once, hidden ones included.
 - On phones, New session reopens the draft for that desktop with its attachments, options and sending status. Choose a folder before sending if none was saved or the saved folder is unavailable.
@@ -110,7 +110,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - A scheduled message no longer opens the provider's app or uses the clipboard when its CLI is missing.
 - `/new` and `/fork` picked for a draft are still set after a restart or a handoff (with the permissions for `/new`, except in another provider), and a draft never joins a shell command.
 - A handoff takes along only the queued messages its question named, not one added while it was open.
-- Search finds messages typed while Claude was working; History shows the newest copy of a session. The sidebar, History and `project:` find folder names whose letters are stored decomposed, as macOS can do with Hangul.
+- Search finds messages typed while Claude was working; History shows the newest copy of a session. The sidebar, History, the command palette, the add-tab menu and `project:` find folder names whose letters are stored decomposed, as macOS can do with Hangul.
 
 ## [1.0.0] - 2026-11-29
 

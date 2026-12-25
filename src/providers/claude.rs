@@ -1,3 +1,4 @@
+use super::SkipReason;
 use crate::models::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
@@ -6,7 +7,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
 
 pub const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
@@ -64,24 +64,29 @@ fn read_local_claude_email(config_dir: &Path, default_home: Option<&Path>) -> Op
 }
 
 /// The default Claude Code login plus every SeeAgents sign-in folder (accounts added
-/// with the official `claude auth login`), each identified by its Anthropic account.
+/// with the official `claude auth login`), each identified by its Anthropic account. Then
+/// why each other login there could not be read, once per account as far as that is known.
 pub async fn discover_local_all(
     include_keychain: bool,
     known: &[AccountRecord],
-) -> Vec<AccountRecord> {
+) -> (Vec<AccountRecord>, Vec<SkipReason>) {
     let client = super::build_http_client();
     let mut found: Vec<AccountRecord> = Vec::new();
-    let mut candidates = Vec::new();
-    if let Some(acc) = local_credentials(include_keychain).await {
-        candidates.push(acc);
-    }
+    let mut unread: Vec<Unread> = Vec::new();
+    let mut logins = vec![local_credentials(include_keychain).await];
     let home = dirs::home_dir();
     for dir in crate::profiles::homes() {
-        if let Some(acc) = discover_in(home.as_deref(), Some(&dir), include_keychain).await {
-            candidates.push(acc);
-        }
+        logins.push(discover_in(home.as_deref(), Some(&dir), include_keychain).await);
     }
-    for mut account in candidates {
+    for login in logins {
+        let mut account = match login {
+            Ok(Some(account)) => account,
+            Ok(None) => continue,
+            Err(reason) => {
+                unread.push(reason);
+                continue;
+            }
+        };
         let Some(token) = account
             .credentials
             .as_ref()
@@ -97,13 +102,19 @@ pub async fn discover_local_all(
         {
             continue;
         }
-        let Ok(profile) = fetch_profile(&client, &token).await else {
-            continue;
+        let expires = |a: &AccountRecord| a.credentials.as_ref().and_then(|c| c.expires_at);
+        let email = account.email.clone();
+        let identified = match fetch_profile(&client, &token).await {
+            Ok(profile) => identify_local(&mut account, &profile).ok_or(SkipReason::Other),
+            Err(error) => {
+                let past = expires(&account).is_some_and(|at| at <= Utc::now().timestamp());
+                Err(super::skip_reason(&error, past))
+            }
         };
-        if identify_local(&mut account, &profile).is_none() {
+        if let Err(reason) = identified {
+            unread.push((reason, email));
             continue;
         }
-        let expires = |a: &AccountRecord| a.credentials.as_ref().and_then(|c| c.expires_at);
         match found.iter_mut().find(|a| a.id == account.id) {
             None => found.push(account),
             // Two folders with the same login: take the token that lasts longer.
@@ -111,7 +122,22 @@ pub async fn discover_local_all(
             Some(_) => {}
         }
     }
-    found
+    // The same account can be signed in in several folders: one that was read is enough,
+    // and otherwise it counts once.
+    let mut skipped: Vec<Unread> = Vec::new();
+    for (reason, email) in unread {
+        let same = |other: &Option<String>| {
+            email
+                .as_deref()
+                .zip(other.as_deref())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        };
+        if !found.iter().any(|a| same(&a.email)) && !skipped.iter().any(|(_, e)| same(e)) {
+            skipped.push((reason, email));
+        }
+    }
+    let skipped = skipped.into_iter().map(|(reason, _)| reason).collect();
+    (found, skipped)
 }
 
 fn unchanged_local_login(saved: &AccountRecord, discovered: &AccountRecord) -> bool {
@@ -134,26 +160,19 @@ fn unchanged_local_login(saved: &AccountRecord, discovered: &AccountRecord) -> b
 /// Saved Claude Code logins (default folder first, then SeeAgents sign-in folders).
 async fn local_credential_candidates(include_keychain: bool) -> Vec<AccountCredentials> {
     let mut out: Vec<AccountCredentials> = Vec::new();
-    let mut push = |c: Option<AccountCredentials>| {
-        if let Some(c) = c
+    let mut push = |login: Result<Option<AccountRecord>, Unread>| {
+        if let Ok(Some(account)) = login
+            && let Some(c) = account.credentials
             && c.access_token.is_some()
             && !out.iter().any(|o| o.access_token == c.access_token)
         {
             out.push(c);
         }
     };
-    push(
-        local_credentials(include_keychain)
-            .await
-            .and_then(|a| a.credentials),
-    );
+    push(local_credentials(include_keychain).await);
     let home = dirs::home_dir();
     for dir in crate::profiles::homes() {
-        push(
-            discover_in(home.as_deref(), Some(&dir), include_keychain)
-                .await
-                .and_then(|a| a.credentials),
-        );
+        push(discover_in(home.as_deref(), Some(&dir), include_keychain).await);
     }
     out
 }
@@ -220,7 +239,11 @@ fn identify_local(account: &mut AccountRecord, profile: &Value) -> Option<()> {
     Some(())
 }
 
-async fn local_credentials(include_keychain: bool) -> Option<AccountRecord> {
+/// Why the login of a folder could not be read, and the email the folder names. The email
+/// is only for telling logins apart: it goes no further than [`discover_local_all`].
+type Unread = (SkipReason, Option<String>);
+
+async fn local_credentials(include_keychain: bool) -> Result<Option<AccountRecord>, Unread> {
     let custom = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
@@ -236,10 +259,14 @@ async fn discover_in(
     home: Option<&Path>,
     custom: Option<&Path>,
     include_keychain: bool,
-) -> Option<AccountRecord> {
-    let dir = custom
+) -> Result<Option<AccountRecord>, Unread> {
+    let Some(dir) = custom
         .map(Path::to_owned)
-        .or_else(|| home.map(|h| h.join(".claude")))?;
+        .or_else(|| home.map(|h| h.join(".claude")))
+    else {
+        return Ok(None);
+    };
+    let email = read_local_claude_email(&dir, home.filter(|_| custom.is_none()));
     // Claude Code keeps a separate Keychain service for named config directories.
     let suffix = custom.map(|path| {
         format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))[..8].to_owned()
@@ -250,27 +277,37 @@ async fn discover_in(
             .as_ref()
             .map(|s| format!("Claude Code-credentials-{s}"))
             .unwrap_or_else(|| "Claude Code-credentials".into());
-        raw_bytes = read_macos_keychain(&service).await;
+        raw_bytes = match read_macos_keychain(&service).await {
+            Ok(secret) => secret,
+            Err(reason) => return Err((reason, email)),
+        };
     }
 
-    let bytes = raw_bytes?;
-    let val = decode_credential_json(&bytes)?;
-    let oauth = val.get("claudeAiOauth")?.as_object()?;
-    let access_token = oauth.get("accessToken")?.as_str()?.trim().to_owned();
-    if access_token.is_empty() {
-        return None;
-    }
+    let Some(bytes) = raw_bytes else {
+        return Ok(None);
+    };
+    let Some(val) = decode_credential_json(&bytes) else {
+        return Err((SkipReason::Other, email));
+    };
+    // After a logout the file can still hold the logins of MCP servers.
+    let oauth = &val["claudeAiOauth"];
+    let Some(access_token) = oauth["accessToken"]
+        .as_str()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(None);
+    };
 
     let plan = format_claude_plan(
         oauth.get("subscriptionType").and_then(Value::as_str),
         oauth.get("rateLimitTier").and_then(Value::as_str),
     );
-    let email = read_local_claude_email(&dir, home.filter(|_| custom.is_none()));
     let label = email
         .clone()
         .unwrap_or_else(|| "Claude Code local account".into());
 
-    Some(AccountRecord {
+    Ok(Some(AccountRecord {
         id: format!("claude-local-{}", suffix.as_deref().unwrap_or("default")),
         provider: ProviderKind::Claude,
         source: AccountSource::LocalAuto,
@@ -291,7 +328,7 @@ async fn discover_in(
         needs_reconnect: false,
         enabled: true,
         credentials: Some(AccountCredentials {
-            access_token: Some(access_token),
+            access_token: Some(access_token.to_owned()),
             refresh_token: None,
             id_token: None,
             external_account_id: None,
@@ -303,30 +340,15 @@ async fn discover_in(
                 .map(|ms| ms / 1000),
             project_id: None,
         }),
-    })
+    }))
 }
 
-async fn read_macos_keychain(service: &str) -> Option<Vec<u8>> {
+async fn read_macos_keychain(service: &str) -> Result<Option<Vec<u8>>, SkipReason> {
     // Elsewhere Claude Code keeps credentials in ~/.claude/.credentials.json, read by the caller.
-    if !cfg!(target_os = "macos") || !crate::settings::current().credential_vault {
-        return None;
+    if !crate::settings::current().credential_vault {
+        return Ok(None);
     }
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        Command::new("/usr/bin/security")
-            .kill_on_drop(true)
-            .args(["find-generic-password", "-s", service, "-w"])
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-
-    if out.status.success() && !out.stdout.is_empty() {
-        Some(out.stdout)
-    } else {
-        None
-    }
+    super::keychain_item(&["-s", service]).await
 }
 
 pub fn format_claude_plan(sub_type: Option<&str>, tier: Option<&str>) -> Option<String> {
@@ -850,7 +872,8 @@ mod local_tests {
         std::fs::write(dir.join(".claude.json"), profile.to_string()).unwrap();
         let default_profile = json!({"oauthAccount":{"emailAddress":"other-identity"}});
         std::fs::write(root.join(".claude.json"), default_profile.to_string()).unwrap();
-        let found = discover_in(Some(&root), Some(&dir), false).await.unwrap();
+        let found = discover_in(Some(&root), Some(&dir), false).await;
+        let found = found.unwrap().unwrap();
         assert!(found.email.as_deref() == Some("custom-identity"));
         assert_ne!(found.id, "claude-local-default");
         assert_eq!(found.credentials.unwrap().expires_at, Some(1_900_000_000));

@@ -47,7 +47,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
   const rankText = rank ? t('acct.rank', { n: rank }) : '';
   const syncError = error ?? account.last_error;
   const activeToken = selection?.active === account.id;
-  const eligible = account.enabled && (!selection || selection.eligible.includes(account.id));
+  const eligible = !selection || selection.eligible.includes(account.id);
   const detailsLabel = t(!phoneMode() && account.provider === 'claude' ? 'acct.profileDetails' : 'acct.details');
   const detailsId = `acct-more-${account.id}`;
   const synced = syncTimeText(account, t, lang);

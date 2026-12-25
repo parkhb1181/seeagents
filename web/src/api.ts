@@ -260,6 +260,18 @@ async function postLong<T>(path: string, body: unknown): Promise<T> {
 let eventsRouteMissing = false;
 let phoneBoardMissing = false;
 
+export interface DiscoverResult {
+  added: number;
+  updated: number;
+  /** Found but not saved. */
+  unsaved: number;
+  /** Logins of accounts the list has in another way. */
+  known: number;
+  /** Found but not readable, by provider and reason. */
+  skipped: { provider: ProviderKind; reason: 'expired' | 'credential_store' | 'unreachable' | 'other'; count: number }[];
+  dashboard: DashboardResponse;
+}
+
 export interface AccountSelection {
   verified_email?: string | null;
   active: string | null;
@@ -546,7 +558,7 @@ export const api = {
   refreshOne: (id: string, lang: Lang) =>
     post<DashboardResponse>(`/api/accounts/${enc(id)}/refresh?lang=${enc(lang)}`),
   discoverLocal: (lang: Lang, includeKeychain: boolean) =>
-    post<{ added: number; updated: number; unsaved?: number; dashboard: DashboardResponse }>(
+    post<DiscoverResult>(
       `/api/discover?lang=${enc(lang)}`,
       { include_keychain: includeKeychain, lang },
     ),

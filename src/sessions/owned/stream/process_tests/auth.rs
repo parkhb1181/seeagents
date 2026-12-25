@@ -221,6 +221,10 @@ printf '%s\n' '{"type":"result","is_error":false}'
         });
         let registered = [(account.id.clone(), folder_name(&account.id))].into();
         assert_eq!(ready_dir(&account, &registered).unwrap(), path);
+        // A session asked for on this account does not need its quota tracked.
+        let mut untracked = account.clone();
+        untracked.enabled = false;
+        assert_eq!(ready_dir(&untracked, &registered), Ok(path.clone()));
         fs::remove_file(path.join(".credentials.json")).unwrap();
         assert_eq!(
             views(std::slice::from_ref(&account), &registered)[0].state,

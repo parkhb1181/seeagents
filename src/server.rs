@@ -806,8 +806,8 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                 }
             }
             if may_search(&st).await {
-                let discovered = discover_enabled(&st, true, true).await;
-                let (added, updated, _) = merge_discovered(&st, discovered, false).await;
+                let (discovered, _) = discover_enabled(&st, true, true).await;
+                let (added, updated, ..) = merge_discovered(&st, discovered, false).await;
                 tracing::info!(added, updated, "startup login discovery");
             }
             refresh_all_accounts(&st).await;
@@ -825,7 +825,7 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                 if !may_search(&st).await {
                     continue;
                 }
-                let discovered = discover_enabled(&st, false, true).await;
+                let (discovered, _) = discover_enabled(&st, false, true).await;
                 let known = st.store.snapshot().await;
                 let new: Vec<AccountRecord> = discovered
                     .into_iter()
@@ -1982,14 +1982,17 @@ struct DiscoverReq {
 /// Add newly found local logins and refresh the credentials of known ones, keeping
 /// what the user set by hand (label, billing, notes, banked resets).
 /// `asked`: the user started this search; otherwise accounts they removed stay out.
+/// Counts the logins added, updated, not saved, and left out because the list has the
+/// account in another way (or, unasked, because it was removed).
 async fn merge_discovered(
     state: &AppState,
     discovered: Vec<AccountRecord>,
     asked: bool,
-) -> (usize, usize, usize) {
+) -> (usize, usize, usize, usize) {
     let mut added = 0usize;
     let mut updated = 0usize;
     let mut unsaved = 0usize;
+    let mut known = 0usize;
     for acc in discovered {
         let merged = if asked {
             state.store.merge_discovered_account(acc).await
@@ -1999,14 +2002,32 @@ async fn merge_discovered(
         match merged {
             Ok(Some(true)) => added += 1,
             Ok(Some(false)) => updated += 1,
-            Ok(None) => {}
+            Ok(None) => known += 1,
             Err(error) => {
                 tracing::warn!(%error, "discovered account could not be saved");
                 unsaved += 1;
             }
         }
     }
-    (added, updated, unsaved)
+    (added, updated, unsaved, known)
+}
+
+/// The logins found but not read, counted by provider and reason. Nothing else about them
+/// leaves the server.
+fn skipped_logins(skipped: &[(ProviderKind, providers::SkipReason)]) -> Vec<serde_json::Value> {
+    let mut counts: Vec<(_, usize)> = Vec::new();
+    for login in skipped {
+        match counts.iter_mut().find(|(l, _)| *l == login) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((login, 1)),
+        }
+    }
+    counts
+        .into_iter()
+        .map(|((provider, reason), count)| {
+            serde_json::json!({ "provider": provider, "reason": reason, "count": count })
+        })
+        .collect()
 }
 
 /// Logins are only searched for in the background once the user connected an account or
@@ -2023,7 +2044,10 @@ async fn discover_enabled(
     state: &AppState,
     keychain: bool,
     skip_known: bool,
-) -> Vec<AccountRecord> {
+) -> (
+    Vec<AccountRecord>,
+    Vec<(ProviderKind, providers::SkipReason)>,
+) {
     let current = settings::current();
     let include_keychain = keychain && current.credential_vault;
     // A search the user asks for brings back accounts removed earlier; one on its own does not.
@@ -2033,10 +2057,10 @@ async fn discover_enabled(
     } else {
         Default::default()
     };
-    let mut found =
+    let (mut found, skipped) =
         providers::discover_local_accounts(&state.http, include_keychain, &known, &removed).await;
     found.retain(|acc| !removed.iter().any(|r| r.matches(acc)));
-    found
+    (found, skipped)
 }
 
 async fn post_discover(
@@ -2053,8 +2077,8 @@ async fn post_discover(
     // `credentialVault` off = never touch the OS credential store; `providers.*` off = skip.
     // The user asked for this search: agy may be asked again after a sign-in.
     providers::antigravity::allow_agy_retry();
-    let discovered = discover_enabled(&state, include_keychain, false).await;
-    let (added, updated, unsaved) = merge_discovered(&state, discovered, true).await;
+    let (discovered, skipped) = discover_enabled(&state, include_keychain, false).await;
+    let (added, updated, unsaved, known) = merge_discovered(&state, discovered, true).await;
 
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
@@ -2062,6 +2086,8 @@ async fn post_discover(
         "added": added,
         "updated": updated,
         "unsaved": unsaved,
+        "known": known,
+        "skipped": skipped_logins(&skipped),
         "dashboard": advisor::build_dashboard(&persisted, news_snap, lang),
     }))
 }
@@ -2554,7 +2580,8 @@ async fn get_claude_login(
     };
     let keychain = settings::current().credential_vault;
     let mut found = Vec::new();
-    for mut acc in providers::claude::discover_local_all(keychain, &[]).await {
+    let (logins, _) = providers::claude::discover_local_all(keychain, &[]).await;
+    for mut acc in logins {
         providers::sync_account(&state.http, &mut acc).await;
         found.push(acc);
     }
@@ -5896,6 +5923,25 @@ mod tests {
         assert!(!save_account_refresh(&store, &before, result).await.unwrap());
         assert!(store.snapshot().await.accounts.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn skipped_logins_are_counted_by_provider_and_reason() {
+        use providers::SkipReason::*;
+        let (claude, agy) = (ProviderKind::Claude, ProviderKind::Antigravity);
+        assert_eq!(
+            json!(skipped_logins(&[
+                (agy, Unreachable),
+                (claude, Expired),
+                (claude, CredentialStore),
+                (claude, Expired),
+            ])),
+            json!([
+                { "provider": "antigravity", "reason": "unreachable", "count": 1 },
+                { "provider": "claude", "reason": "expired", "count": 2 },
+                { "provider": "claude", "reason": "credential_store", "count": 1 },
+            ])
+        );
     }
 
     #[tokio::test]

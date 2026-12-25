@@ -528,6 +528,48 @@ mod link_tests {
     }
 }
 
+/// Tracking is about the quota: the account chosen to run on works without it.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn the_chosen_account_runs_while_it_is_not_tracked() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::json;
+    if crate::keep_awake::run_isolated() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(crate::store::Store::load_from(dir.path()));
+    init(dir.path(), store.clone(), reqwest::Client::new());
+    let claims = json!({"https://api.openai.com/auth": {"chatgpt_account_id": "team"},
+        "exp": chrono::Utc::now().timestamp() + 3600});
+    let token = format!("a.{}.b", URL_SAFE_NO_PAD.encode(claims.to_string()));
+    let account: AccountRecord = serde_json::from_value(json!({
+        "id": "codex-untracked", "label": "x", "provider": "codex", "source": "o_auth",
+        "enabled": false,
+        "credentials": {"access_token": token, "external_account_id": "team"},
+    }))
+    .unwrap();
+    store.upsert_account(account).await.unwrap();
+    let saved = json!({"account_id": "codex-untracked", "workspace": "team"});
+    save(Some(serde_json::from_value(saved).unwrap())).unwrap();
+    let Some(Saved::Quota(target)) = selection().unwrap() else {
+        panic!("the chosen account is not read");
+    };
+    let login = target.tokens(None, false).await;
+    assert_eq!(
+        login.map(|l| l.params["accessToken"].clone()),
+        Ok(json!(token))
+    );
+    // The delegate command and terminals, and what Account limits shows.
+    let accounts = store.snapshot().await.accounts;
+    assert_eq!(
+        delegation_account_id(&accounts).as_deref(),
+        Some("codex-untracked")
+    );
+    let status = json!(quota::status(&accounts).unwrap());
+    assert_eq!(status["eligible"], json!(["codex-untracked"]));
+}
+
 #[test]
 fn delegation_follows_the_selected_workspace_member() {
     use serde_json::json;

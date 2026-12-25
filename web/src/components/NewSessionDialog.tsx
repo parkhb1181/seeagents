@@ -11,7 +11,7 @@ import type { BoardProvider } from '../types';
 import { ArrowUp, CornerDownLeft, Settings2, X } from 'lucide-react';
 import { newTerminalRef } from '../lib/terminals';
 import { readDraft, sameDraft, saveDraft, watchDraft } from '../lib/composerDraft';
-import { clearNewSessionDraft, draftFolder, draftPicks, finishNewSessionDraft, rememberPhoneDraft } from '../lib/draftPane';
+import { clearNewSessionDraft, draftFolder, draftPicks, finishNewSessionDraft, rememberPhoneDraft, starts, type StartResult } from '../lib/draftPane';
 import { attachmentLines } from '../lib/attach';
 import { errorText, isAttachmentMissing } from '../lib/apiError';
 import { DraftAttachments } from './MessageImages';
@@ -30,9 +30,7 @@ import { initialFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { useSessionMeta, useSettings } from '../state/app';
 import { sessionKey } from '../lib/status';
 
-// Browser Back can replace the form while its request is still in flight.
-interface StartResult { open?: LayoutPane; started?: boolean; error?: string }
-const starts = new Map<string, { finish?: (result: StartResult) => void }>();
+// Browser Back can replace the form while its request is still in flight (see `starts`).
 // No form was open when these ended (Settings, say): the draft's next form takes the result.
 const settled = new Map<string, StartResult>();
 
@@ -51,8 +49,10 @@ interface DraftOptions {
   created: WorktreeCreated | null;
 }
 
-export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, initialProvider, focused, onFocus, style, enabled = true }: {
+export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, onOpen, initialProvider, focused, onFocus, style, enabled = true }: {
   draftId: string;
+  /** Its place in the workspace layout, where sessions can be dropped on it. */
+  index?: number;
   folders: string[];
   /** The folder of the session in view when this draft was opened (first choice for a new draft). */
   initialCwd?: string | null;
@@ -248,7 +248,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
     }
   };
   return (
-    <section ref={pane} tabIndex={-1} className={`pane draft-pane${focused ? ' focused' : ''}`} style={style}
+    <section ref={pane} tabIndex={-1} data-pane={index} className={`pane draft-pane${focused ? ' focused' : ''}`} style={style}
       aria-label={t('library.newSession')} onKeyDown={e => {
         if (e.defaultPrevented || e.target === input.current || (e.key !== 'Enter' && e.key !== ' ')) return;
         const target = e.target;

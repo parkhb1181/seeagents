@@ -521,6 +521,13 @@
     "discoverNone": "无本地登录",
     "discoverResult": "新增 {added} · 更新 {updated}",
     "discoverUnsaved": "找到 {n} 个登录，但无法保存。请检查磁盘可用空间和应用数据文件夹后重试。",
+    "discoverKnown": "已在列表中 {n}",
+    "skipped": {
+      "expired": "{app}：找到 {n} 个，但登录已过期。请使用一次 {app} 或重新登录，然后再次检测。",
+      "credential_store": "{app}：找到 {n} 个，但凭据存储拒绝访问或没有响应。请再次检测，并在 macOS 询问时选择“允许”。",
+      "unreachable": "{app}：找到 {n} 个，但服务没有响应，无法确认登录。请检查网络连接，然后再次检测。",
+      "other": "{app}：找到 {n} 个，但无法读取登录信息。请打开 {app}，确认已是最新版本并已登录，然后再次检测。"
+    },
     "oauthTitle": "浏览器登录",
     "oauthBody": "不保存密码",
     "agyHint": "Antigravity：先用官方 agy CLI 登录（在终端运行 agy 并按提示登录），然后点击“{detect}”。",

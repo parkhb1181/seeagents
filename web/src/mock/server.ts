@@ -182,7 +182,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
 
   const selectionFor = (p: ProviderKind) => ({
     active: selectedAccounts[p] ?? null,
-    eligible: accounts.filter(a => a.enabled && a.provider === p && a.source !== 'manual').map(a => a.id),
+    eligible: accounts.filter(a => a.provider === p && a.source !== 'manual').map(a => a.id),
     customized: !!selectedAccounts[p],
   });
   if (path === '/api/accounts/selections') return { codex: selectionFor('codex'), claude: selectionFor('claude'), antigravity: selectionFor('antigravity') };
@@ -340,7 +340,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   if (seg[0] === 'discover') {
     const added = accounts.length === 0 ? 4 : 0;
     if (added) accounts = buildAccounts();
-    return { added, updated: added ? 0 : accounts.length, dashboard: dashboard() };
+    return { added, updated: added ? 0 : accounts.length, unsaved: 0, known: 0, skipped: [], dashboard: dashboard() };
   }
   if (seg[0] === 'news') return dashboard().news;
   if (seg[0] === 'update') {

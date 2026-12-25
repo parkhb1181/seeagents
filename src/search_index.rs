@@ -54,8 +54,8 @@ const BYTE_PAUSE: Duration = Duration::from_millis(15);
 static PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// One full pass has finished (in this run or an earlier one): searches use the index.
 static READY: AtomicBool = AtomicBool::new(false);
-/// A pass is running right now.
 static FAILED: AtomicBool = AtomicBool::new(false);
+/// A pass is due or running.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The server is shutting down: a pass in progress stops between files.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -66,12 +66,13 @@ static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Where the index lives. Called when the server starts; nothing is read until the
 /// background job runs.
-pub fn init(data_dir: &Path) {
+pub fn init(data_dir: &Path, background: bool) {
     if let Ok(mut path) = PATH.lock() {
         *path = Some(data_dir.join(FILE_NAME));
     }
     READY.store(false, Ordering::Relaxed);
-    STOP.store(false, Ordering::Relaxed);
+    RUNNING.store(false, Ordering::Relaxed);
+    STOP.store(!background, Ordering::Relaxed);
     FAILED.store(false, Ordering::Relaxed);
     // An index finished by an earlier run is usable at once (and brought up to date
     // by the first pass).
@@ -86,7 +87,7 @@ pub fn init(data_dir: &Path) {
     }
 }
 
-/// The index can be built or refreshed. Called only after an indexed search failed.
+/// The index can be built or refreshed.
 pub fn building() -> bool {
     current_path().is_some()
         && !STOP.load(Ordering::Relaxed)
@@ -109,6 +110,7 @@ impl Drop for StopOnDrop {
 /// seconds after a search asks for fresher results). Aborting the task stops a pass in
 /// progress between two files.
 pub fn spawn(lease: std::sync::Arc<crate::server::DataDirLease>) -> tokio::task::JoinHandle<()> {
+    RUNNING.store(true, Ordering::Relaxed); // The startup pass is already scheduled.
     tokio::spawn(async move {
         let _stop = StopOnDrop;
         // Let the board, quotas and the window load first.
@@ -974,25 +976,30 @@ fn rfc3339(ms: i64) -> String {
 }
 
 /// Search the index. `None` while it is not built yet (the caller scans instead).
-pub fn search(roots: &Roots, query: &str, limit: usize) -> Option<SearchPage> {
+pub fn search(roots: &Roots, query: &str, limit: usize, refresh: bool) -> Option<SearchPage> {
     let _reader = READERS.read().ok()?;
     if !READY.load(Ordering::Relaxed) {
         return None;
     }
+    // Sample before opening the snapshot: a pass can finish during the query.
+    let pending = RUNNING.load(Ordering::Relaxed);
+    let refresh = refresh && !STOP.load(Ordering::Relaxed);
     let mut conn = open_read(&current_path()?)?;
     // All rows and snippets come from the same WAL snapshot during a writer pass.
     let tx = conn.transaction().ok()?;
     if meta(&tx, "roots").as_deref() != Some(roots_key(roots).as_str()) {
         READY.store(false, Ordering::Relaxed);
-        WAKE.notify_one();
+        if refresh {
+            WAKE.notify_one();
+        }
         return None;
     }
-    let page = search_in(&tx, roots, query, limit, Local::now()).ok()?;
+    let mut page = search_in(&tx, roots, query, limit, Local::now()).ok()?;
     tx.commit().ok()?;
-    // Fresher results next time: a pass picks up what changed since the last one.
-    if !RUNNING.load(Ordering::Relaxed) {
+    if refresh && !pending && !RUNNING.swap(true, Ordering::Relaxed) {
         WAKE.notify_one();
     }
+    page.indexing = pending || refresh;
     Some(page)
 }
 
@@ -1336,6 +1343,37 @@ mod tests {
                 .hits
                 .is_empty()
         );
+        f.cleanup();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_search_tracks_the_pass_it_requests() {
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        let mut f = fixture("open-search");
+        pass(&mut f);
+        init(&f.dir, false);
+        assert!(!search(&f.roots, "almond", 20, true).unwrap().indexing);
+        init(&f.dir, true);
+        write_jsonl(
+            &f.dir.join("claude/-work-billing/aaaa-1111.jsonl"),
+            &[claude_user("almond receipt")],
+        );
+        let first = search(&f.roots, "almond", 20, true).unwrap();
+        assert!(first.hits.is_empty());
+        assert!(
+            first.indexing,
+            "a refresh is due even before the worker starts"
+        );
+        let waiting = crate::library::search("almond", 20, false);
+        assert!(waiting.indexing && waiting.partial && waiting.hits.is_empty());
+        assert_eq!(run_pass(&f.roots).unwrap().read, 1);
+        let last = search(&f.roots, "almond", 20, false).unwrap();
+        assert_eq!(last.hits.len(), 1);
+        assert!(!last.indexing);
+        assert!(!building());
         f.cleanup();
     }
 

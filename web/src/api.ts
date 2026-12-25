@@ -293,7 +293,7 @@ export const api = {
     exclude?.length ? post<HistoryPage>('/api/history', { q, limit, past, folder, exclude, hide_agent_runs: hideAgentRuns }) :
       request<HistoryPage>(`/api/history?q=${enc(q)}&limit=${limit}${past ? '&past=true' : ''}${hideAgentRuns ? '&hide_agent_runs=true' : ''}${folder ? '&folder=' + enc(folder) : ''}`),
   // ── library: search, artifacts, skills and plugins, schedules ──
-  search: (q: string, limit = 40) => request<SearchPage>(`/api/search?q=${enc(q)}&limit=${limit}`),
+  search: (q: string, limit = 40, refresh = true) => request<SearchPage>(`/api/search?q=${enc(q)}&limit=${limit}&refresh=${refresh}`),
   getArtifacts: (days = 14) => request<Artifact[]>(`/api/artifacts?days=${days}`),
   getExtensions: () => request<Extension[]>('/api/extensions'),
   nativeTerminal: (provider: string, id: string) =>

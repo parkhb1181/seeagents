@@ -482,7 +482,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     });
     crate::schedules::init(&data_dir);
     crate::attachments::init(&data_dir);
-    crate::search_index::init(&data_dir);
+    crate::search_index::init(&data_dir, opts.background_tasks);
     crate::worktree_setup::init(&data_dir);
     owned::open();
     // Before anything can spawn an owned process: what the last run left behind.
@@ -2527,8 +2527,10 @@ async fn get_claude_login(
     let Some(dir) = crate::profiles::login_dir(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(email) = crate::profiles::login_email(&dir) else {
-        return Json(serde_json::json!({ "status": "waiting" })).into_response();
+    let email = match crate::profiles::login_email(&dir) {
+        Ok(Some(email)) => email,
+        Ok(None) => return Json(serde_json::json!({ "status": "waiting" })).into_response(),
+        Err(code) => return error_json(StatusCode::FORBIDDEN, code, "credentialVault is off"),
     };
     let keychain = settings::current().credential_vault;
     let mut found = Vec::new();
@@ -2786,6 +2788,7 @@ async fn get_models() -> impl IntoResponse {
 #[derive(Deserialize, Default)]
 struct SearchQuery {
     q: Option<String>,
+    refresh: Option<bool>,
     limit: Option<usize>,
 }
 
@@ -2793,7 +2796,8 @@ struct SearchQuery {
 async fn get_search(Query(q): Query<SearchQuery>) -> impl IntoResponse {
     let query = q.q.unwrap_or_default();
     let limit = q.limit.unwrap_or(40);
-    let page = tokio::task::spawn_blocking(move || crate::library::search(&query, limit))
+    let refresh = q.refresh.unwrap_or(true);
+    let page = tokio::task::spawn_blocking(move || crate::library::search(&query, limit, refresh))
         .await
         .unwrap_or(crate::library::SearchPage {
             hits: Vec::new(),

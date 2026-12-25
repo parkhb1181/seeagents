@@ -636,7 +636,7 @@ pub(super) fn bytes_before(mut file: &File, end: u64) -> Vec<u8> {
     bytes
 }
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
+pub(super) fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -679,8 +679,8 @@ pub(super) fn scan_file_cached_at(
         return stats;
     }
     if let Ok(mut guard) = cache().lock() {
-        if guard.len() > 4096 {
-            guard.clear();
+        if guard.len() >= 4096 && !guard.contains_key(path) {
+            return stats;
         }
         guard.insert(
             path.to_path_buf(),

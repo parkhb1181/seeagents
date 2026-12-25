@@ -45,7 +45,7 @@ impl ClaudeTitles {
 }
 
 #[derive(Clone, Default)]
-struct Entry {
+pub(super) struct Entry {
     len: u64,
     modified: Option<SystemTime>,
     identity: Option<(u64, u64)>,
@@ -54,7 +54,7 @@ struct Entry {
     titles: ClaudeTitles,
 }
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, Entry>> {
+pub(super) fn cache() -> &'static Mutex<HashMap<PathBuf, Entry>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -124,8 +124,8 @@ pub(super) fn claude_titles(path: &Path) -> ClaudeTitles {
     (entry.len, entry.modified, entry.identity) = (len, modified, identity);
     let result = entry.titles.clone();
     if let Ok(mut cache) = cache().lock() {
-        if cache.len() >= 20_000 {
-            cache.clear();
+        if cache.len() >= 20_000 && !cache.contains_key(path) {
+            return result;
         }
         cache.insert(path.to_owned(), entry);
     }

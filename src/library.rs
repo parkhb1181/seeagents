@@ -163,8 +163,7 @@ pub struct SearchPage {
     pub hits: Vec<SearchHit>,
     /// `true` when the time or file budget ran out before every session was read.
     pub partial: bool,
-    /// The search index is still being built: these results come from the slower
-    /// scan of the transcripts (Antigravity is not searched until the index is ready).
+    /// An index pass is due or running. Poll without requesting another pass.
     pub indexing: bool,
 }
 
@@ -295,13 +294,22 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
 
 /// `GET /api/search`: from the search index once it is built (`crate::search_index`),
 /// before that from a time-boxed scan of the transcripts.
-pub fn search(query: &str, limit: usize) -> SearchPage {
+pub fn search(query: &str, limit: usize, refresh: bool) -> SearchPage {
+    // A poll needs no results until the pass finishes.
+    if !refresh && crate::search_index::building() {
+        return SearchPage {
+            hits: Vec::new(),
+            partial: true,
+            indexing: true,
+        };
+    }
     let roots = Roots::from_settings(&crate::settings::current());
-    if let Some(page) = crate::search_index::search(&roots, query, limit) {
+    if let Some(page) = crate::search_index::search(&roots, query, limit, refresh) {
         return page;
     }
+    let indexing = crate::search_index::building();
     let mut page = search_from(&roots, query, limit, Duration::from_secs(4));
-    page.indexing = crate::search_index::building();
+    page.indexing = indexing;
     page
 }
 

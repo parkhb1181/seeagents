@@ -158,8 +158,8 @@ fn cached_light(kind: LogKind, path: &Path) -> Option<Light> {
     }
     let read = read_light(kind, path);
     if let Ok(mut guard) = light_cache().lock() {
-        if guard.len() > 20_000 {
-            guard.clear();
+        if guard.len() >= 20_000 && !guard.contains_key(path) {
+            return read;
         }
         guard.insert(
             path.to_path_buf(),
@@ -205,6 +205,11 @@ pub(crate) fn files_in_root_order(
         }
     }
 
+    if !stop() {
+        super::retain_scanned(light_cache(), &seen);
+        // Locating pinned Codex sessions can read IDs well outside the board age window.
+        super::retain_scanned(&super::CODEX_IDS, &seen);
+    }
     out
 }
 

@@ -1,8 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { translate } from '../i18n';
+import { I18nContext, LANGS, translate } from '../i18n';
 import type { PublicAccount } from '../types';
 import { EditAccountDialog } from './AccountDialogs';
+import { ClaudeCliLogin } from './ClaudeCliLogin';
 
 vi.mock('../state/app', async () => {
   const { DEFAULT_SETTINGS } = await import('../state/defaults');
@@ -12,6 +13,7 @@ vi.mock('./ui', () => ({
   Dialog: ({ children }: { children: unknown }) => children,
   ProviderMark: () => null,
   Switch: () => null,
+  CopyButton: () => null,
 }));
 
 let view: ReactTestRenderer;
@@ -41,4 +43,29 @@ it.each([
   expect(shown).toContain(translate('en', key));
   expect(shown).not.toContain(message);
   expect(onClose).not.toHaveBeenCalled();
+});
+
+it.each(LANGS)('stops polling and names the setting blocking Claude sign-in in %s', async lang => {
+  vi.useFakeTimers();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(Response.json({ id: 'login-test', opened: true, cli_found: true, command: 'claude' }))
+    .mockImplementation(async () => Response.json({ error: 'credential_vault_disabled' }, { status: 403 }));
+  vi.stubGlobal('fetch', fetch);
+  const onDone = vi.fn();
+  try {
+    await act(async () => {
+      view = create(
+        <I18nContext.Provider value={{ lang, t: (key, params) => translate(lang, key, params) }}>
+          <ClaudeCliLogin onDone={onDone} onCancel={vi.fn()} />
+        </I18nContext.Provider>,
+      );
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
+    expect(JSON.stringify(view.toJSON())).toContain(translate(lang, 'set.vault'));
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(onDone).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
 });

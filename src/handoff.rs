@@ -215,7 +215,85 @@ fn current_login(
     Ok((id.into_iter().collect(), email))
 }
 
-pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, String> {
+/// How the last event of a transcript is noted (`Continuation::source_marker`).
+fn marker_of(e: &ChatEvent) -> String {
+    format!("{}:{}:{}", e.offset, e.index, e.timestamp)
+}
+
+/// Whether the session can still be opened.
+fn exists(provider: ProviderKind, id: &str) -> bool {
+    crate::sessions::owns_session(provider, id)
+        || crate::board::transcript_path(provider_name(provider), id).is_some()
+}
+
+/// Whether the work of `session` went on in another session, which is still there, and
+/// nothing happened in this one since.
+pub async fn continued(provider: ProviderKind, session: &str) -> bool {
+    if !crate::profiles::supported(provider) {
+        return false;
+    }
+    // Also waits for a handoff that is under way.
+    let known = DONE.lock().await.get(session).cloned();
+    let id = session.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let link = known.or_else(|| crate::profiles::continuations().ok()?.remove(&id));
+        link.is_some_and(|link| {
+            let page = crate::board::session_events(provider_name(provider), &id, None, 200);
+            let last = page.as_ref().and_then(|p| p.events.last());
+            went_on(&link, last, |next| exists(provider, next))
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// `last`: the last event of the continued session now.
+fn went_on(link: &Continuation, last: Option<&ChatEvent>, exists: impl Fn(&str) -> bool) -> bool {
+    link.source_marker.is_some() && last.map(marker_of) == link.source_marker && exists(&link.next)
+}
+
+/// The work went on elsewhere: what the limit banner scheduled for `session` is not sent.
+async fn withdraw_scheduled(provider: ProviderKind, session: String) {
+    let withdrawn =
+        tokio::task::spawn_blocking(move || crate::schedules::withdraw_limit(provider, &session));
+    if let Ok(Err(error)) = withdrawn.await {
+        // Refused at its time (`continued`).
+        tracing::warn!(%error, "could not withdraw the scheduled continuation");
+    }
+}
+
+/// The model, effort and speed chosen for a session (`meta`, its entry in `sessionMeta`)
+/// that a new one of the provider can use on `account`: not a model whose own limit is
+/// used up there.
+fn carried(
+    meta: Option<&serde_json::Value>,
+    offered: &crate::sessions::ProviderModels,
+    account: &AccountRecord,
+) -> [Option<String>; 3] {
+    let chosen = |name: &str| {
+        let value = meta?.get(name)?.as_str()?.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    };
+    let used_up = |model: &str| {
+        account.windows.iter().any(|w| {
+            !crate::advisor::primary_window(w)
+                && w.label.to_ascii_lowercase().contains(model)
+                && w.remaining_percent.is_some_and(|left| left < MIN_LEFT)
+        })
+    };
+    [
+        chosen("model").filter(|m| offered.models.iter().any(|x| x.id == *m) && !used_up(m)),
+        chosen("effort").filter(|e| offered.efforts.contains(e)),
+        chosen("fast").filter(|f| offered.fast.iter().any(|x| x.id == *f)),
+    ]
+}
+
+/// `keep` saves the model, effort and speed of the new session.
+pub async fn handoff(
+    store: &Store,
+    req: HandoffReq,
+    keep: &crate::schedules::Keep,
+) -> Result<HandoffResp, String> {
     if !crate::profiles::supported(req.provider) {
         return Err(format!(
             "{} sessions cannot continue on another account yet",
@@ -249,7 +327,7 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         let marker = page
             .events
             .last()
-            .map(|e| format!("{}:{}:{}", e.offset, e.index, e.timestamp))
+            .map(marker_of)
             .ok_or("The session transcript is not available")?;
         let mut cursor = page.next_before;
         let mut events = page.events;
@@ -296,13 +374,11 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         }
         check_account(store, req.provider, Some(&link.account)).await?;
         let next = link.next.clone();
-        let still_exists = tokio::task::spawn_blocking(move || {
-            crate::sessions::owns_session(provider, &next)
-                || crate::board::session_owner(provider_s, &next).found
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let still_exists = tokio::task::spawn_blocking(move || exists(provider, &next))
+            .await
+            .map_err(|e| e.to_string())?;
         if still_exists {
+            withdraw_scheduled(provider, key).await;
             return Ok(HandoffResp {
                 ok: true,
                 session_id: Some(link.next.clone()),
@@ -369,6 +445,13 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         .ok_or("Unknown account")?;
     check_account(store, req.provider, Some(&account_id)).await?;
 
+    let session = crate::sessions::owned::key(provider, &key);
+    let offered = tokio::task::spawn_blocking(crate::sessions::claude_models)
+        .await
+        .map_err(|e| e.to_string())?;
+    let settings = crate::settings::current();
+    let meta = settings.extra.get("sessionMeta");
+    let [model, effort, fast] = carried(meta.and_then(|m| m.get(&session)), &offered, account);
     let prompt = summary_prompt(&events, &cwd);
     let mut permission = crate::sessions::permission_state(provider, &key)?.picks;
     permission
@@ -378,16 +461,18 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         provider: req.provider,
         cwd: Some(cwd.clone()),
         prompt,
-        model: None,
-        effort: None,
-        fast: None,
+        model: model.clone(),
+        effort: effort.clone(),
+        fast: fast.clone(),
         worktree: None,
         worktree_base: None,
         permission: Some(permission),
         account: Some(account.id.clone()),
     })
     .await?;
+    withdraw_scheduled(provider, key.clone()).await;
     if let Some(next) = started.session_id.as_ref() {
+        crate::schedules::keep_choice(keep, provider, next, [&model, &effort, &fast]);
         let link = Continuation {
             next: next.clone(),
             account: account.id.clone(),
@@ -464,7 +549,10 @@ fn newly_limited(
 /// With `sessions.autoContinueOtherAccount` on, continue owned sessions that stop at
 /// a limit on the next ready account, once per failure. Old transcripts without
 /// an owned registry record from this run are left to the user.
-pub fn spawn_watcher(store: Arc<Store>) -> tokio::task::JoinHandle<()> {
+pub fn spawn_watcher(
+    store: Arc<Store>,
+    keep: crate::schedules::Keep,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut attempts = Attempts::new();
         loop {
@@ -490,7 +578,7 @@ pub fn spawn_watcher(store: Arc<Store>) -> tokio::task::JoinHandle<()> {
                     session_id: id.clone(),
                     account: None,
                 };
-                match handoff(&store, req).await {
+                match handoff(&store, req, &keep).await {
                     Ok(r) => {
                         attempts.insert(id.clone(), (marker, None));
                         tracing::info!(session = %id, next = ?r.session_id, "continued on another account")
@@ -777,6 +865,61 @@ mod tests {
                 assert_eq!(out(&[last, stop], &x), excluded, "{marker:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_continuation_carries_the_choices_the_account_can_use() {
+        let account = |label: &str, left: f64| -> AccountRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": "a", "provider": "claude", "source": "o_auth", "label": "a", "enabled": true,
+                "windows": [
+                    {"id": "seven_day", "label": "Weekly (7d)", "remaining_percent": 60.0},
+                    {"id": "seven_day_opus", "label": label, "remaining_percent": left}
+                ],
+            }))
+            .unwrap()
+        };
+        let offered = crate::sessions::claude_models();
+        let take = |meta: serde_json::Value, account: &AccountRecord| {
+            carried(Some(&meta), &offered, account).map(|v| v.unwrap_or_default())
+        };
+        let chosen = serde_json::json!({"model": "opus", "effort": "high", "fast": "fast"});
+        let free = account("Opus Weekly", 40.0);
+        assert_eq!(take(chosen.clone(), &free), ["opus", "high", "fast"]);
+        // Its own limit is used up there; that of another model does not matter.
+        let spent = account("Opus Weekly", 1.0);
+        assert_eq!(take(chosen.clone(), &spent), ["", "high", "fast"]);
+        let other = account("Sonnet Weekly", 1.0);
+        assert_eq!(take(chosen, &other), ["opus", "high", "fast"]);
+        // Defaults and what Claude does not have.
+        let odd = serde_json::json!({"model": "", "effort": "huge", "fast": "priority"});
+        assert_eq!(take(odd, &free), ["", "", ""]);
+        assert_eq!(carried(None, &offered, &free), [None, None, None]);
+    }
+
+    #[test]
+    fn a_session_counts_as_continued_until_something_happens_in_it() {
+        let stopped = ev("assistant", "limit");
+        let mut link = Continuation {
+            next: "next".into(),
+            account: "a".into(),
+            source_email: None,
+            source_marker: Some(marker_of(&stopped)),
+            cwd: "/work".into(),
+        };
+        assert!(went_on(&link, Some(&stopped), |next| next == "next"));
+        // The new session is gone.
+        assert!(!went_on(&link, Some(&stopped), |_| false));
+        // The user went on here after all: a limit it stops at now is another one.
+        let later = ChatEvent {
+            offset: 900,
+            ..ev("assistant", "limit again")
+        };
+        assert!(!went_on(&link, Some(&later), |_| true));
+        // Written by a version that did not note where the session stopped.
+        link.source_marker = None;
+        assert!(!went_on(&link, Some(&stopped), |_| true));
+        assert!(!went_on(&link, None, |_| true));
     }
 
     #[test]

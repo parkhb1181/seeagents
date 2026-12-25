@@ -18,6 +18,9 @@ const FILE: &str = "schedules.json";
 const MAX_SCHEDULES: usize = 50;
 const MAX_PROMPT: usize = 20_000;
 const LIMIT_CONTINUE: &str = "Continue where you left off before the usage limit stopped you.";
+/// `last_error` of a limit continuation that is not sent: the session was continued on
+/// another account.
+const ALREADY_CONTINUED: &str = "already_continued";
 pub const TICK: std::time::Duration = std::time::Duration::from_secs(30);
 /// A one-time schedule whose automatic run failed tries again this much later…
 const ONCE_RETRY_MINUTES: i64 = 10;
@@ -49,6 +52,9 @@ pub struct Schedule {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    /// Speed tier, as in `SendSessionPromptReq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<String>,
     pub when: When,
     pub enabled: bool,
     /// Continue this session instead of starting a new one (e.g. when a limit resets).
@@ -95,11 +101,38 @@ pub struct ScheduleInput {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default)]
+    pub fast: Option<String>,
     pub when: When,
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default)]
     pub resume: Option<Resume>,
+}
+
+/// Whether this is what the limit banner schedules: the continuation of a stopped session.
+fn limit_kind(prompt: &str, resume: Option<&Resume>, when: &When) -> bool {
+    resume.is_some() && matches!(when, When::Once { .. }) && prompt.trim() == LIMIT_CONTINUE
+}
+
+impl Schedule {
+    fn continues_limit(&self) -> bool {
+        limit_kind(&self.prompt, self.resume.as_ref(), &self.when)
+    }
+}
+
+impl ScheduleInput {
+    fn continues_limit(&self) -> bool {
+        limit_kind(&self.prompt, self.resume.as_ref(), &self.when)
+    }
+
+    /// The model, effort and speed as stored. In a limit continuation an empty one was
+    /// chosen for the session (the default); elsewhere it says nothing.
+    fn choice(&self) -> [Option<String>; 3] {
+        let limit = self.continues_limit();
+        [&self.model, &self.effort, &self.fast]
+            .map(|v| v.clone().filter(|v| limit || !v.trim().is_empty()))
+    }
 }
 
 fn yes() -> bool {
@@ -400,20 +433,18 @@ fn folder(cwd: &str) -> String {
 
 pub fn create(input: ScheduleInput) -> Result<ScheduleView, String> {
     validate(&input)?;
+    let [model, effort, fast] = input.choice();
     with(|list| {
         require_future(&input.when)?;
         // The limit banner can be open in several windows. Return the pending
         // continuation rather than enqueueing the same session twice.
         if input.enabled
-            && input.resume.is_some()
-            && matches!(input.when, When::Once { .. })
-            && input.prompt.trim() == LIMIT_CONTINUE
+            && input.continues_limit()
             && let Some(existing) = list.iter().find(|s| {
                 s.enabled
                     && s.provider == input.provider
                     && s.resume == input.resume
-                    && s.prompt == LIMIT_CONTINUE
-                    && matches!(s.when, When::Once { .. })
+                    && s.continues_limit()
                     && next_run(s).is_some()
             })
         {
@@ -428,8 +459,9 @@ pub fn create(input: ScheduleInput) -> Result<ScheduleView, String> {
             provider: input.provider,
             cwd: folder(&input.cwd),
             prompt: input.prompt.trim().to_owned(),
-            model: input.model.filter(|m| !m.trim().is_empty()),
-            effort: input.effort.filter(|e| !e.trim().is_empty()),
+            model,
+            effort,
+            fast,
             when: input.when,
             enabled: input.enabled,
             resume: input.resume,
@@ -458,8 +490,7 @@ pub fn update(id: &str, input: ScheduleInput) -> Result<ScheduleView, String> {
             s.cwd = folder(&input.cwd);
         }
         s.prompt = input.prompt.trim().to_owned();
-        s.model = input.model.filter(|m| !m.trim().is_empty());
-        s.effort = input.effort.filter(|e| !e.trim().is_empty());
+        [s.model, s.effort, s.fast] = input.choice();
         s.when = input.when;
         s.resume = input.resume;
         // What waits is the old message: a due one starts again with the changes.
@@ -594,6 +625,49 @@ fn delete_saved(id: &str) -> Result<(), String> {
     })
 }
 
+/// `Err`: the limit banner may not schedule this session any more, as its work went on in
+/// another one.
+pub async fn check_continued(input: &ScheduleInput) -> Result<(), String> {
+    match &input.resume {
+        Some(r)
+            if input.continues_limit()
+                && crate::handoff::continued(input.provider, &r.session_id).await =>
+        {
+            Err(ALREADY_CONTINUED.into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The work of `session` goes on in another one: what the limit banner scheduled for it
+/// stays in the list, off, and says why.
+pub(crate) fn withdraw_limit(provider: ProviderKind, session: &str) -> Result<(), String> {
+    with(|list| {
+        for s in list.iter_mut().filter(|s| {
+            (s.enabled || s.claimed_at.is_some())
+                && s.provider == provider
+                && s.continues_limit()
+                && s.resume.as_ref().is_some_and(|r| r.session_id == session)
+        }) {
+            // One that starts right now asks `still_wanted` before anything goes out.
+            s.enabled = false;
+            s.last_error = Some(ALREADY_CONTINUED.into());
+            s.failed_at = Some(Utc::now());
+        }
+        Ok(())
+    })
+}
+
+/// Whether the message of a started schedule should still go out.
+fn still_wanted(id: &str) -> bool {
+    with(|list| {
+        Ok(list
+            .iter()
+            .any(|s| s.id == id && s.last_error.as_deref() != Some(ALREADY_CONTINUED)))
+    })
+    .unwrap_or(true)
+}
+
 /// Persist the reservation before launching, without recording a successful start.
 fn claim(id: &str, now: DateTime<Utc>, only_if_due: bool) -> Result<Schedule, String> {
     with(|list| {
@@ -605,6 +679,8 @@ fn claim(id: &str, now: DateTime<Utc>, only_if_due: bool) -> Result<Schedule, St
             return Err("not_due".into());
         }
         s.claimed_at = Some(now);
+        // Run by hand after all: withdrawn again only by another continuation.
+        s.last_error.take_if(|e| e == ALREADY_CONTINUED);
         Ok(s.clone())
     })
 }
@@ -627,7 +703,13 @@ fn finish_start(
         if let Err(error) = result {
             // The agent may already be working on it: never start it a second time.
             let uncertain = error.uncertain;
-            let mut message: String = error.message.chars().take(300).collect();
+            // Withdrawn while it was starting (`withdraw_limit`): that is why.
+            let withdrawn = !uncertain && s.last_error.as_deref() == Some(ALREADY_CONTINUED);
+            let mut message: String = if withdrawn {
+                ALREADY_CONTINUED.into()
+            } else {
+                error.message.chars().take(300).collect()
+            };
             if uncertain {
                 message.push_str(
                     " The prompt may have been received. Check the session before retrying.",
@@ -637,7 +719,12 @@ fn finish_start(
             s.failed_at = Some(now);
             if once {
                 s.failed_attempts = s.failed_attempts.saturating_add(1);
-                if automatic && !uncertain && !error.stopped && s.failed_attempts < ONCE_MAX_RUNS {
+                if automatic
+                    && !uncertain
+                    && !withdrawn
+                    && !error.stopped
+                    && s.failed_attempts < ONCE_MAX_RUNS
+                {
                     s.when = When::Once {
                         at: now + ChronoDuration::minutes(ONCE_RETRY_MINUTES),
                     };
@@ -662,9 +749,22 @@ fn finish_start(
 /// Start a claimed schedule. `automatic`: started by the ticker, so a failed
 /// one-time run is retried.
 async fn start(s: Schedule, automatic: bool, keep: &Keep) -> Result<(), String> {
-    // Deleted while it waits for its session (another message, a sign-in): not sent then.
+    // Made after the work went on elsewhere, or not withdrawn then (a full disk, say).
+    if let Some(r) = s.resume.as_ref().filter(|_| s.continues_limit())
+        && automatic
+        && crate::handoff::continued(s.provider, &r.session_id).await
+    {
+        let refused = StartFailed {
+            message: ALREADY_CONTINUED.into(),
+            uncertain: false,
+            stopped: true,
+        };
+        return record_start(s, automatic, Err(refused)).await;
+    }
+    // Deleted while it waits for its session (another message, a sign-in), or its work
+    // went on elsewhere: not sent then.
     let id = s.id.clone();
-    let wanted = move || with(|list| Ok(list.iter().any(|s| s.id == id))).unwrap_or(true);
+    let wanted = move || still_wanted(&id);
     match crate::sessions::while_wanted(wanted, launch(&s, keep)).await {
         // Behind a turn that may run for long: it counts as starting until then.
         Ok(Some(later)) => {
@@ -715,7 +815,7 @@ async fn record_start(
     first
 }
 
-/// Saves a settings patch: the model and effort a session was started with, as if they had
+/// Saves a settings patch: the model, effort and speed a session was started with, as if they had
 /// been chosen in its composer, so that its next turns run with them too.
 pub type Keep = std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
@@ -734,7 +834,7 @@ pub(crate) async fn launch(s: &Schedule, keep: &Keep) -> Result<Option<codex::La
             auto_send: true,
             model: s.model.clone(),
             effort: s.effort.clone(),
-            fast: None,
+            fast: s.fast.clone(),
             route: None,
             fork: false,
             resume_at: None,
@@ -753,22 +853,35 @@ pub(crate) async fn launch(s: &Schedule, keep: &Keep) -> Result<Option<codex::La
         prompt: s.prompt.clone(),
         model: s.model.clone(),
         effort: s.effort.clone(),
-        fast: None,
+        fast: s.fast.clone(),
         worktree: None,
         worktree_base: None,
         permission: None,
         account: None,
     };
     let (started, later) = codex::tracked(crate::sessions::try_start_session(req)).await?;
-    let chosen: serde_json::Map<_, _> = [("model", &s.model), ("effort", &s.effort)]
-        .into_iter()
-        .filter_map(|(name, value)| Some((name.to_owned(), value.clone()?.into())))
-        .collect();
-    if let Some(id) = started.session_id.filter(|_| !chosen.is_empty()) {
-        let session = crate::sessions::owned::key(s.provider, &id);
-        keep(serde_json::json!({ "sessionMeta": { session: chosen } }));
+    if let Some(id) = started.session_id {
+        keep_choice(keep, s.provider, &id, [&s.model, &s.effort, &s.fast]);
     }
     Ok(later)
+}
+
+/// Save the model, effort and speed a new session was started with, if any was chosen.
+pub(crate) fn keep_choice(
+    keep: &Keep,
+    provider: ProviderKind,
+    session: &str,
+    choice: [&Option<String>; 3],
+) {
+    let chosen: serde_json::Map<_, _> = ["model", "effort", "fast"]
+        .into_iter()
+        .zip(choice)
+        .filter_map(|(name, value)| Some((name.to_owned(), value.clone()?.into())))
+        .collect();
+    if !chosen.is_empty() {
+        let session = crate::sessions::owned::key(provider, session);
+        keep(serde_json::json!({ "sessionMeta": { session: chosen } }));
+    }
 }
 
 /// Start `id` now, whatever its timing.
@@ -859,6 +972,7 @@ mod tests {
             prompt: prompt.into(),
             model: None,
             effort: None,
+            fast: None,
             when: When::Daily {
                 time: "09:00".into(),
             },
@@ -912,6 +1026,7 @@ mod tests {
             prompt: "p".into(),
             model: None,
             effort: None,
+            fast: None,
             when,
             enabled: true,
             resume: None,
@@ -1174,6 +1289,7 @@ mod tests {
             prompt: "p".into(),
             model: None,
             effort: None,
+            fast: None,
             when: When::Once { at },
             enabled: true,
             resume: None,
@@ -1283,6 +1399,7 @@ mod tests {
             prompt: LIMIT_CONTINUE.into(),
             model: None,
             effort: None,
+            fast: None,
             when: When::Once {
                 at: Utc::now() + chrono::Duration::hours(1),
             },
@@ -1307,6 +1424,64 @@ mod tests {
     }
 
     #[test]
+    fn a_session_continued_elsewhere_withdraws_only_its_limit_continuation() {
+        let dir = std::env::temp_dir().join(format!("seeagents-sched-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        let session = uuid::Uuid::new_v4().to_string();
+        let at = Utc::now() + ChronoDuration::hours(1);
+        let add = |prompt: &str, session: &str| {
+            let input = ScheduleInput {
+                name: "Resume".into(),
+                provider: ProviderKind::Claude,
+                cwd: dir.display().to_string(),
+                prompt: prompt.into(),
+                model: Some("opus".into()),
+                // The default was chosen for the session.
+                effort: Some(String::new()),
+                fast: Some("fast".into()),
+                when: When::Once { at },
+                enabled: true,
+                resume: Some(Resume {
+                    session_id: session.into(),
+                }),
+            };
+            create(input).unwrap().schedule
+        };
+        let mine = add(LIMIT_CONTINUE, &session);
+        let written = add("Check the build", &session);
+        let other = add(LIMIT_CONTINUE, &uuid::Uuid::new_v4().to_string());
+        let choice = |s: &Schedule| [&s.model, &s.effort, &s.fast].map(|v| v.clone());
+        assert_eq!(
+            choice(&mine),
+            ["opus", "", "fast"].map(|v| Some(v.to_owned()))
+        );
+        assert_eq!(written.effort, None, "says nothing elsewhere, as before");
+        let get = |s: &Schedule| {
+            let mut all = list().into_iter().map(|v| v.schedule);
+            all.find(|x| x.id == s.id).unwrap()
+        };
+
+        withdraw_limit(ProviderKind::Claude, &session).unwrap();
+        assert!(!get(&mine).enabled);
+        assert_eq!(get(&mine).last_error.as_deref(), Some(ALREADY_CONTINUED));
+        assert_eq!((get(&written), get(&other)), (written, other));
+        assert!(claim(&mine.id, at, true).is_err());
+
+        // The user can still run it, unless the work goes on elsewhere right then.
+        let run = claim(&mine.id, at, false).unwrap();
+        assert!(still_wanted(&mine.id));
+        withdraw_limit(ProviderKind::Claude, &session).unwrap();
+        assert!(!still_wanted(&mine.id));
+        finish_start(&run, true, Err("Taken back".into()), at).unwrap();
+        let end = get(&mine);
+        assert_eq!(end.last_error.as_deref(), Some(ALREADY_CONTINUED));
+        assert!(!end.enabled && end.claimed_at.is_none(), "not tried again");
+        TEST_STORE.with(|c| c.set(None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn create_edit_and_persist() {
         let dir = std::env::temp_dir().join(format!("seeagents-sched-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1318,6 +1493,7 @@ mod tests {
             prompt: "Summarize yesterday's commits".into(),
             model: None,
             effort: None,
+            fast: None,
             when,
             enabled: true,
             resume: None,
@@ -1408,6 +1584,7 @@ mod tests {
                 prompt: "Continue".into(),
                 model: None,
                 effort: None,
+                fast: None,
                 when: When::Interval { hours: 2 },
                 enabled: true,
                 resume: Some(Resume {

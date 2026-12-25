@@ -337,17 +337,24 @@ Multi-session hosts such as Codex Desktop alone cannot identify a thread.
 |---|---|---|
 | `GET /api/schedules` | — | Array of schedule views. |
 | `GET /api/schedules/lost` | — | `{ lost }`: why some saved schedules are missing from the list, or `null`. |
-| `POST /api/schedules` | Schedule input | Creates a schedule and returns its view. |
+| `POST /api/schedules` | Schedule input | Creates a schedule and returns its view. `400 already_continued`: a limit continuation (below) of a session whose work went on in another one. |
 | `PUT /api/schedules/{id}` | Full schedule input | Replaces editable fields and returns the updated view. A message still waiting behind a running turn is taken back; if the schedule is due, it starts again with the changes. `already_starting`: the message is being sent. |
 | `DELETE /api/schedules/{id}` | — | Deletes the schedule and returns `{ ok: true }`. |
 | `POST /api/schedules/{id}/enabled` | `{ enabled: true }` or `{ enabled: false }` | Returns the updated view. Turning it off also takes back a message still waiting behind a running turn. `already_starting`: the message is being sent, or it was turned on while one waits. |
-| `POST /api/schedules/{id}/run` | — | Attempts a run immediately, even for a disabled schedule. Returns the updated view. Check `last_error` for launch failures. A new session keeps the schedule's model and effort in `sessionMeta`. |
+| `POST /api/schedules/{id}/run` | — | Attempts a run immediately, even for a disabled schedule. Returns the updated view. Check `last_error` for launch failures. A new session keeps the schedule's model, effort and speed in `sessionMeta`. |
 
 Schedule input requires `name`, `provider` (`claude`, `codex` or `antigravity`), an existing `cwd`, a
-nonempty `prompt`, and `when`. Optional fields are `model`, `effort`, `enabled` (default true)
-and `resume: { session_id }`. Resuming needs the
+nonempty `prompt`, and `when`. Optional fields are `model`, `effort`, `fast` (speed tier), `enabled`
+(default true) and `resume: { session_id }`. Resuming needs the
 provider's CLI: a schedule never opens the app or uses the clipboard. A view adds `id`, `created_at`,
-`last_run`, `last_error`, `runs` and `next_run`. An unknown ID returns `404 not_found`.
+`last_run`, `last_error`, `failed_at` (after a failure), `runs` and `next_run`. An unknown ID returns
+`404 not_found`.
+
+A limit continuation is what the banner of a session stopped at a usage limit schedules: a `once`
+schedule with `resume` and the banner's own prompt. It carries the model, effort and speed chosen for
+the session (empty: the default was chosen). Once the session was continued on another account
+(`POST /api/sessions/handoff`, or by itself), it is not sent: it stays in the list, disabled, with
+`last_error` `already_continued`. `run` still sends it. Other schedules of the session are not touched.
 
 While a run is starting or waiting for delivery, the view includes a `claimed_at` timestamp,
 `next_run` is `null` and another run returns `already_starting`. Delivery, failure or withdrawal
@@ -499,7 +506,8 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission?, account?, receipt? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. `receipt` (a UUID; version 7, whose time also tells requests from before a damaged receipt file was replaced) makes a repeated request return the session it already started; `409 start_pending` while that is still starting (repeat the same request), `409 start_unconfirmed` when nobody can say whether it started. |
 | `GET /api/profiles` | — | Account profile views: `account_id, provider, state, dir, login_command, logout_command, login_email, uses_saved_login`. State is `unsupported\|none\|needs_login\|ready\|mismatch\|credential_vault_disabled`. `uses_saved_login` is true when the account is the one chosen in Account limits: a session on this profile then runs on the account's saved login instead of the profile's own. |
 | `POST /api/profiles/{id}` | `{}` | Create a private CLI home, return its profile view and login command. The user signs in directly; no credential is copied. |
-| `POST /api/sessions/handoff` | `{ provider, session_id, account? }` | `{ ok, session_id, account_id, account_label, cwd }`. Claude only. Source must be stopped at a limit; uses the source's recorded folder and redacted recent conversation. Optional account restricts recommendation candidates. Without it, an account chosen in Account limits is the only candidate; `no_ready_account` when that one is not tracked (`enabled` off), must be reconnected, is out of quota or hit the limit. Without `account`, the account on which this session stopped is never picked, and one on which an earlier session of its handoff chain stopped is left out until a successful check later than that stop measures at least 3% left in each of its limits, those of single models included (extra usage aside). An account named in `account` on which this session or an earlier one stopped needs such a check too, but only for the plan limits (5 hours, whole week). |
+| `POST /api/sessions/handoff` | `{ provider, session_id, account? }` | `{ ok, session_id, account_id, account_label, cwd }`. Claude only. Source must be stopped at a limit; uses the source's recorded folder and redacted recent conversation. Optional account restricts recommendation candidates. Without it, an account chosen in Account limits is the only candidate; `no_ready_account` when that one is not tracked (`enabled` off), must be reconnected, is out of quota or hit the limit. Without `account`, the account on which this session stopped is never picked, and one on which an earlier session of its handoff chain stopped is left out until a successful check later than that stop measures at least 3% left in each of its limits, those of single models included (extra usage aside). An account named in `account` on which this session or an earlier one stopped needs such a check too, but only for the plan limits (5 hours, whole week). The new session runs with the model, effort and speed chosen for the source in the app, except a model whose own limit is used up on that account, and with the source's permission picks; without a mode among them it starts in `plan`. A limit continuation scheduled for the source is withdrawn (see Schedules). |
+| `GET /api/sessions/{provider}/{id}/login` | — | The login the session's next turn runs on: `{ login: "default" }` (the CLI's own), `{ login: "profile", login_command }` (that of an account profile, with the command `GET /api/profiles` gives) or `{ login: "saved" }` (that of the account chosen in Account limits). Never a token. Not for phones. |
 | `GET /api/permission-modes` | — | `{ claude, codex, antigravity }`: each a list of axes `{ id, label, default, options: [{ id, label, description, level: safe\|caution\|danger }] }`. Claude: `mode` (manual, acceptEdits, plan, auto, dontAsk, bypassPermissions). Codex: `approval` (untrusted, on-request, auto-review, never) and `sandbox` (read-only, workspace-write, danger-full-access; `default` null = `config.toml`). Antigravity: `mode` (default, accept-edits, plan, auto, bypass = `--dangerously-skip-permissions`). |
 | `GET /api/sessions/{provider}/{id}/permission-mode` | — | `{ picks }`: axis → option picked for the session (kept across restarts; empty = as the CLI runs without one). |
 | `POST /api/sessions/{provider}/{id}/permission-mode` | `{ picks }` | `{ picks, applies: now\|next_turn }`. Claude switches a running process with `set_permission_mode` (bypass restarts it before the next message); Antigravity sets its ACP mode at once (skipping permissions restarts `agy acp` before the next message); Codex applies it on the next `turn/start`. Selecting Claude bypass or Antigravity bypass immediately allows this session’s pending tool requests in SeeAgents. Questions still wait for your answer. Codex `never` declines escalation instead of automatically allowing pending requests. Initial picks are recorded before the first prompt when the new session id is known, or as soon as the CLI reports the id. `400` for a mode the CLI does not offer. |
@@ -732,7 +740,7 @@ Keep both recovery inputs on the local machine.
 
 | Route | Request | Response |
 |---|---|---|
-| `GET /api/setup/status` | | `{ is_macos, accessibility_granted, accounts_count, cli_installed, cli_path, skills_installed, notifications_enabled, launch_at_login, ready_count, total_steps }` |
+| `GET /api/setup/status` | | `{ is_macos, accessibility_granted, accounts_count, cli_installed, cli_path, cli_path_hint?, skills_installed, notifications_enabled, launch_at_login, ready_count, total_steps }`. `cli_path_hint` (Windows only): what to do when the folder of the CLI is not on `PATH`; `cli_installed` is false then. |
 | `POST /api/setup/open-settings` | `{ pane: "accessibility"\|"notifications" }` | `{ ok }` (macOS) |
 | `POST /api/setup/install-cli` | | `{ ok, cli_path, skills_installed, status }` |
 | `POST /api/setup/autostart` | `{ enabled }` | `{ ok, launch_at_login, status }` |

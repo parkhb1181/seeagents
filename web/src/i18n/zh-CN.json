@@ -182,6 +182,7 @@
     "phoneTranscriptUnavailable": "请在桌面端查看 Antigravity 的对话记录。",
     "missingTitle": "会话不在列表中",
     "missingBody": "已结束较久或日志已移动 · 请选择其他会话",
+    "archivedGone": "此会话的记录已不存在，因此已从归档箱中移除。",
     "portTitle": "{command} 正在 {url} 运行：打开",
     "portsMore": "显示另外 {n} 个运行中的端口",
     "more": "更多操作"
@@ -198,6 +199,9 @@
     "interrupted": "回答已中断。",
     "authExpiredTitle": "此电脑上的 Claude Code 登录已过期",
     "authExpiredBody": "打开终端，运行 `claude`，然后输入 `/login` 重新登录。之后再发送一次消息。",
+    "authSessionTitle": "此会话的登录已过期",
+    "authProfileBody": "此会话使用账号配置中的登录运行。请在终端运行下面的命令，重新登录同一账号，然后再发送一次消息。",
+    "authSavedBody": "此会话使用在账户额度中选择的账号登录运行。请在“账号 · 额度”中重新连接该账号，然后再发送一次消息。",
     "authOpenTerminal": "打开终端",
     "authRawError": "原始错误",
     "cut": "记录写入后即可阅读这段回答的剩余部分。",
@@ -960,6 +964,7 @@
       "interval": "请设为 1 到 168 小时之间。",
       "tooMany": "最多可以保留 50 个计划。",
       "starting": "计划的消息正在发送，暂时无法更改。请稍后重试。",
+      "continued": "这项工作正在另一个账号的新会话中继续，因此不会发送计划的消息。",
       "startUnconfirmed": "之前的请求可能已经启动了会话。请先查看会话列表，如果没有再重新启动。",
       "startPending": "会话仍在启动。请稍后重试，不会重复启动。",
       "worktreeName": "分支名只能使用字母、数字和 . _ / -。",
@@ -1050,7 +1055,9 @@
   "limit": {
     "stopped": "已因用量上限停止。",
     "stoppedUntil": "已因用量上限停止，{at} 解除。",
+    "reset": "已因用量上限停止，上限已于 {at} 解除。",
     "continueLater": "解除后继续",
+    "continueSoon": "1 分钟后继续",
     "scheduled": "将在 {at} 继续（已计划）。",
     "otherAccount": "账户与额度",
     "scheduleName": "继续：{title}"
@@ -1420,9 +1427,10 @@
     "unsupported": "此提供商暂不支持独立配置。",
     "emailRequired": "验证 CLI 登录需要账号邮箱。",
     "continue": "使用其他账号继续",
+    "continueHint": "如果没有为此会话选择过权限模式，新会话会以计划模式启动。",
     "noReady": "需要另一个仍有可用额度的推荐账号。请在账号与额度页面打开 Claude 账号详情，检查 CLI 配置的登录状态。",
     "auto": "自动使用其他账号继续",
-    "autoDesc": "受管理的 Claude 会话达到额度上限时，使用下一个已准备好的 Claude 账号开启新会话，并附上隐去敏感信息的对话摘要。如果已在账户额度中手动选择运行账户，则不会切换。",
+    "autoDesc": "受管理的 Claude 会话达到额度上限时，使用下一个已准备好的 Claude 账号开启新会话，并附上隐去敏感信息的对话摘要。如果没有为原会话选择过权限模式，新会话会以计划模式启动。如果已在账户额度中手动选择运行账户，则不会切换。",
     "state": {
       "none": "未设置",
       "needs_login": "需要登录",

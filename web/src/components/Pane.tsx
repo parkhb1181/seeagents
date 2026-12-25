@@ -227,6 +227,18 @@ function PaneView({
   const recovering = followed.current && !session;
   const archive = (phone || boardReady || recovering) && hasTranscript && !session;
   const state = useSessionEvents(paneRef, focused, phoneActive && (!phone || visible) && hasTranscript && (Boolean(session) || archive), session?.status === 'running' || liveRunning, archive && !recovering);
+  // An archived session whose transcript was deleted would stay in the archive for good.
+  // Only the server's own answer counts, and not about an agent that is off: none of its
+  // sessions are found then.
+  const gone = !phone && archive && !recovering && settings.providers[paneRef.provider]
+    && state.error instanceof ApiError && state.error.status === 404 && state.error.message === 'session_not_found';
+  const leaveArchive = gone && meta[here]?.archived === true;
+  const [leftArchive, setLeftArchive] = useState(false);
+  useEffect(() => {
+    if (!leaveArchive) return;
+    setLeftArchive(true);
+    update(here, { archived: false });
+  }, [leaveArchive]);
   const reconnect = useFollowLive(feed, paneRef.provider, paneRef.id,
     followed.current && visible && phoneActive && phoneReady && (!phone || focused && Boolean(session)), state.refresh, focused, visible && Boolean(session || archive));
   const seed = conversation?.links.at(-1)?.marker;
@@ -317,8 +329,9 @@ function PaneView({
   const canTerminal = Boolean(session) && !phone;
   const authHelp = useMemo<AuthHelp>(() => ({
     provider: paneRef.provider,
+    id: phone ? undefined : paneRef.id,
     openTerminal: canTerminal ? () => setTerminal(true) : undefined,
-  }), [paneRef.provider, canTerminal, setTerminal]);
+  }), [paneRef.provider, paneRef.id, phone, canTerminal, setTerminal]);
 
   const childWork = (session?.subagent_counts.running ?? 0) > 0;
   const rootRunning = liveRunning || (session?.root_status ?? session?.status) === 'running';
@@ -463,7 +476,7 @@ function PaneView({
       ) : (
         <div className="pane-missing">
           {boardReady || (archive && state.error instanceof ApiError && state.error.status === 404) ? (
-            <StateCard title={t('pane.missingTitle')} body={t(phone && settings.privacy.localSessionsOnly ? 'phoneApp.notShared' : 'pane.missingBody')} action={{ label: t('pane.close', { n }), onClick: () => onClose(index) }} />
+            <StateCard title={t('pane.missingTitle')} body={t(phone && settings.privacy.localSessionsOnly ? 'phoneApp.notShared' : gone && leftArchive ? 'pane.archivedGone' : 'pane.missingBody')} action={{ label: t('pane.close', { n }), onClick: () => onClose(index) }} />
           ) : (
             <Loading />
           )}

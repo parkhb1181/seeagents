@@ -13,6 +13,7 @@ const ERR_KEYS: Record<string, TKey> = {
   bad_days: 'library.err.days',
   bad_interval: 'library.err.interval',
   too_many: 'library.err.tooMany',
+  already_continued: 'library.err.continued',
 };
 
 /** A schedule the server refused, in words: a known code by name, anything else as given. */

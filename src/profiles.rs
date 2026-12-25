@@ -394,6 +394,37 @@ pub fn account_of(provider: ProviderKind, session: &str) -> Result<Option<String
     Ok(binding(provider, session)?.and_then(|b| b.account))
 }
 
+/// The login the next turn of a session runs on, for help after it was refused. Never a
+/// token.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "login", rename_all = "lowercase")]
+pub enum SessionLogin {
+    /// The CLI's own.
+    Default,
+    /// That of an account's profile; the command is the one its card shows.
+    Profile { login_command: String },
+    /// The saved login of the account chosen in Account limits.
+    Saved,
+}
+
+/// `saved`: the account chosen in Account limits (`provider_login::saved_login_of`),
+/// whose login is used instead of a profile's own.
+pub fn login_of(
+    provider: ProviderKind,
+    session: &str,
+    saved: Option<String>,
+) -> Result<SessionLogin, String> {
+    if saved.is_some() {
+        return Ok(SessionLogin::Saved);
+    }
+    Ok(match account_of(provider, session)? {
+        Some(account) => SessionLogin::Profile {
+            login_command: command(&profile_dir(&account), "auth login"),
+        },
+        None => SessionLogin::Default,
+    })
+}
+
 /// The account and email the session last ran on, as far as they are known.
 pub fn session_login(
     provider: ProviderKind,
@@ -520,6 +551,32 @@ mod tests {
         // Written by an earlier version.
         let old: Bound = serde_json::from_str(r#"{"account":null,"email":"a"}"#).unwrap();
         assert_eq!(old.ran_on(), (None, Some("a".into())));
+    }
+
+    #[test]
+    fn a_refused_session_is_told_the_login_it_runs_on() {
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        let account: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id": "acc", "email": "a@x.org", "provider": "claude", "source": "o_auth",
+            "label": "a", "enabled": true, "windows": [],
+        }))
+        .unwrap();
+        let card = create(&account).unwrap().login_command.unwrap();
+        bind(ProviderKind::Claude, "s", "acc").unwrap();
+        let login = |session, saved: Option<&str>| {
+            login_of(ProviderKind::Claude, session, saved.map(str::to_owned)).unwrap()
+        };
+        let own = SessionLogin::Profile {
+            login_command: card,
+        };
+        assert_eq!(login("s", None), own);
+        assert_eq!(login("other", None), SessionLogin::Default);
+        // The choice in Account limits comes before the profile's own login.
+        assert_eq!(login("s", Some("acc")), SessionLogin::Saved);
+        assert_eq!(login("other", Some("acc")), SessionLogin::Saved);
+        std::fs::remove_dir_all(root()).unwrap();
     }
 
     #[test]

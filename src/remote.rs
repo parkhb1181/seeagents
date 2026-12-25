@@ -3316,6 +3316,7 @@ mod tests {
             ("PUT", "/api/sessions/claude/abc/permission-mode"),
             ("POST", "/api/sessions/gemini/abc/permission-mode"),
             ("POST", "/api/permission-modes"),
+            ("GET", "/api/sessions/claude/abc/login"),
             ("POST", "/api/worktrees"),
             ("POST", "/api/worktrees/remove"),
             ("POST", "/api/worktrees/prune"),

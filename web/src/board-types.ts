@@ -563,6 +563,8 @@ export interface ScheduleInput {
   prompt: string;
   model?: string | null;
   effort?: string | null;
+  /** Speed tier. */
+  fast?: string | null;
   when: ScheduleWhen;
   enabled: boolean;
   /** Continue this session instead of starting a new one. */
@@ -576,6 +578,7 @@ export interface Schedule extends ScheduleInput {
   claimed_at?: string;
   last_run: string | null;
   last_error: string | null;
+  failed_at?: string;
   runs: number;
   next_run: string | null;
 }

@@ -728,7 +728,8 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
     crate::notices::ensure_watcher();
 
     // Account profiles live in this data dir; limited sessions may go on elsewhere.
-    tasks.push(crate::handoff::spawn_watcher(Arc::clone(&state.store)));
+    let store = Arc::clone(&state.store);
+    tasks.push(crate::handoff::spawn_watcher(store, keep_choice(state)));
 
     // Owned sessions idle past `sessions.ownedIdleMinutes` are let go, once a minute.
     tasks.push(tokio::spawn(async {
@@ -994,6 +995,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             "/sessions/{provider}/{id}/permission-mode",
             get(get_session_permission).post(post_session_permission),
         )
+        .route("/sessions/{provider}/{id}/login", get(get_session_login))
         .route("/commands", get(get_commands))
         .route(
             "/sessions/{provider}/{id}/subagents/{agent_id}",
@@ -2844,6 +2846,23 @@ async fn get_session_permission(
     }
 }
 
+/// Which login a session runs on (`profiles::SessionLogin`).
+async fn get_session_login(
+    Path((provider, id)): Path<(String, String)>,
+) -> axum::response::Response {
+    let Some(provider) = parse_provider(&provider) else {
+        return error_json(StatusCode::BAD_REQUEST, "bad_provider", "Unknown provider");
+    };
+    use crate::provider_login::{Run, saved_login_of};
+    let login = tokio::task::spawn_blocking(move || {
+        crate::profiles::login_of(provider, &id, saved_login_of(Run::Session, provider))
+    });
+    match login.await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(login) => Json(login).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
 /// Pick a session's permission mode: the running process switches at once when the
 /// CLI can, else the next message runs with it.
 async fn post_session_permission(
@@ -3162,6 +3181,9 @@ async fn get_lost_schedules() -> impl IntoResponse {
 async fn post_schedule(
     Json(input): Json<crate::schedules::ScheduleInput>,
 ) -> axum::response::Response {
+    if let Err(e) = crate::schedules::check_continued(&input).await {
+        return bad_request(e);
+    }
     schedule_result(
         tokio::task::spawn_blocking(move || crate::schedules::create(input))
             .await
@@ -3206,7 +3228,8 @@ async fn post_schedule_enabled(
     )
 }
 
-/// Where the sessions started by a schedule leave their model and effort.
+/// Where the sessions started by a schedule or a handoff leave their model, effort and
+/// speed.
 fn keep_choice(state: &Arc<AppState>) -> crate::schedules::Keep {
     let state = Arc::clone(state);
     Arc::new(move |patch| {
@@ -3217,7 +3240,7 @@ fn keep_choice(state: &Arc<AppState>) -> crate::schedules::Keep {
                 settings_saved(&remote, old, new);
             });
             if let Err(error) = saved.await {
-                tracing::warn!(?error, "could not save the model of a scheduled session");
+                tracing::warn!(?error, "could not save the model of a started session");
             }
         });
     })
@@ -3915,7 +3938,11 @@ async fn post_session_handoff(
     State(state): State<Arc<AppState>>,
     Json(req): Json<crate::handoff::HandoffReq>,
 ) -> axum::response::Response {
-    match crate::handoff::handoff(&state.store, req).await {
+    // On its own: a client that goes away must not leave the session started but not
+    // noted as the continuation.
+    let keep = keep_choice(&state);
+    let run = tokio::spawn(async move { crate::handoff::handoff(&state.store, req, &keep).await });
+    match run.await.unwrap_or_else(|e| Err(e.to_string())) {
         Ok(r) => Json(r).into_response(),
         Err(e) => bad_request(e),
     }

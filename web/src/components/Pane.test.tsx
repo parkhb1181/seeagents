@@ -27,6 +27,51 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+const store = vi.hoisted(() => ({ meta: null as Record<string, object> | null, update: vi.fn(), providers: {} }));
+vi.mock('../state/app', async original => {
+  const actual = await original<typeof import('../state/app')>();
+  return {
+    ...actual,
+    useSessionMeta: () => store.meta ? { ...actual.useSessionMeta(), meta: store.meta, update: store.update } : actual.useSessionMeta(),
+    useSettings: () => {
+      const state = actual.useSettings();
+      return { ...state, settings: { ...state.settings, providers: { ...state.settings.providers, ...store.providers } } };
+    },
+  };
+});
+
+it.each([
+  ['gone', new ApiError(404, 'session_not_found'), true, {}, true],
+  ['of an agent that is off', new ApiError(404, 'session_not_found'), true, { claude: false }, false],
+  ['not archived', new ApiError(404, 'session_not_found'), false, {}, false],
+  ['another 404', new ApiError(404, 'Not found'), true, {}, false],
+  ['an error', new ApiError(500, 'internal'), true, {}, false],
+  ['offline', new ApiError(0, 'network error'), true, {}, false],
+] as const)('takes an opened archived session off the archive only when it is gone (%s)', async (_, error, archived, providers, leaves) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('location', new URL('http://localhost/'));
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { setInterval, clearInterval, setTimeout, clearTimeout }));
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { hasFocus: () => false }));
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+  vi.spyOn(api, 'getSessionEvents').mockRejectedValue(error);
+  store.meta = { 'claude:old': { archived } };
+  store.update.mockReset().mockImplementation((key: string, change: object) => { store.meta = { [key]: change }; });
+  store.providers = providers;
+  const ref = { provider: 'claude' as const, id: 'old' };
+  const pane = (boardReady: boolean) => <Pane paneRef={ref} session={undefined} index={0} count={1} focused={false} boardReady={boardReady} showClose
+    getSessions={() => []} onFocus={vi.fn()} onClose={vi.fn()} onSwitch={vi.fn()} onOpenBranch={vi.fn()} refreshBoard={vi.fn()} />;
+  try {
+    await act(async () => { view = create(pane(true)); });
+    await act(async () => { await new Promise(done => setTimeout(done, 20)); });
+    if (leaves) expect(store.update).toHaveBeenCalledExactlyOnceWith('claude:old', { archived: false });
+    else expect(store.update).not.toHaveBeenCalled();
+    expect(JSON.stringify(view.toJSON()).includes(translate('en', 'pane.archivedGone'))).toBe(leaves);
+  } finally {
+    store.meta = null;
+    store.providers = {};
+  }
+});
+
 let exit: (code?: number) => void;
 async function open() {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

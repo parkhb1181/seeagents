@@ -166,6 +166,43 @@ async fn a_scheduled_session_keeps_the_choice_it_was_started_with() {
 }
 
 #[tokio::test]
+async fn a_scheduled_message_runs_with_the_speed_chosen_for_its_session() {
+    if crate::keep_awake::run_isolated() {
+        return;
+    }
+    let fake = FakeClaude::new(
+        r#"
+printf '%s\n' "$@" > args
+while IFS= read -r line; do echo '{"type":"result","is_error":false}'; done
+"#,
+    );
+    fake.start("first").await;
+    wait_for("the first turn to end", || {
+        crate::sessions::owned::owned_idle(ProviderKind::Claude, &fake.id)
+    })
+    .await;
+    let mut settings = crate::Settings::default();
+    settings.sessions.claude_path = Some(fake.dir.join("claude").display().to_string());
+    crate::settings::set_current(settings);
+    fs::remove_file(fake.dir.join("args")).unwrap();
+    let schedule = serde_json::from_value(json!({
+        "id": "s", "name": "S", "provider": "claude", "cwd": fake.dir, "prompt": "go on",
+        "model": "haiku", "effort": "high", "fast": "fast",
+        "resume": {"session_id": fake.id},
+        "when": {"kind": "once", "at": "2026-01-01T00:00:00Z"}, "enabled": true,
+        "created_at": "2026-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    let keep: crate::schedules::Keep = Arc::new(|_| {});
+    crate::schedules::launch(&schedule, &keep).await.unwrap();
+    let args = fake.dir.join("args");
+    wait_for("the process of the scheduled message", || args.is_file()).await;
+    let args = fs::read_to_string(args).unwrap();
+    assert!(args.contains("--model\nhaiku\n--effort\nhigh\n"), "{args}");
+    assert!(args.contains(r#"{"fastMode":true}"#), "{args}");
+}
+
+#[tokio::test]
 async fn new_claude_has_initial_permissions_before_the_first_prompt() {
     let fake = FakeClaude::new(
         r#"

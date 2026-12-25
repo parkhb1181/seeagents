@@ -867,6 +867,7 @@
     "phoneNoAddress": "电脑没有这部手机可以访问的地址。请在电脑上开启 Tailscale，或在“设置 › 手机”中允许同一 Wi-Fi 连接。",
     "phoneOld": "电脑上的 SeeAgents 是没有此功能的旧版本。请在电脑上更新。",
     "errPort": "此端口正由 SeeAgents 或智能体使用，无法向手机开放。",
+    "errUnknown": "无法确认哪个程序正在使用此端口，因此未向手机开放。在 Linux 上，请安装 lsof 后重试。",
     "errMany": "向手机开放的开发服务器过多。请先结束一个，然后重试。",
     "hours_one": "1 小时"
   },

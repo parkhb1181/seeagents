@@ -52,6 +52,7 @@ const KNOWN: Record<string, TKey> = {
   preview_phone_off: 'preview.needAccess',
   preview_no_phone: 'preview.needPhone',
   preview_port_refused: 'preview.errPort',
+  preview_ports_unknown: 'preview.errUnknown',
   too_many_previews: 'preview.errMany',
   git_timeout: 'apiError.timeout',
   gh_timeout: 'apiError.timeout',

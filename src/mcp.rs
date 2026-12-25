@@ -32,8 +32,19 @@ fn fmt_local_time(dt: DateTime<Utc>, lang: Lang) -> String {
 }
 
 fn append_refresh_warning(out: &mut String, acc: &PublicAccount, lang: Lang) {
-    if acc.last_error.is_none() {
-        return;
+    let Some(error) = &acc.last_error else { return };
+    // Never echo raw provider or process output in agent responses.
+    if let Some(code) = error.split_once("HTTP ").and_then(|(_, s)| s.get(..3))
+        && code.bytes().all(|c| c.is_ascii_digit())
+    {
+        out.push_str(&format!("  HTTP {code} ·"));
+    } else if providers::auth_failure(error) {
+        out.push_str(lang.pick([
+            "  로그인 필요 ·",
+            "  Sign-in required ·",
+            "  ログインが必要です ·",
+            "  需要登录 ·",
+        ]));
     }
     if let Some(at) = acc.last_synced_at {
         out.push_str(&lang.fill(
@@ -121,6 +132,29 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
                 "接続済みのアカウントがありません。{0} でこの端末のログインを検出するか、アカウントを追加してください。",
                 "还没有已连接的账号。请打开 {0} 检测本机登录或添加账号。",
             ], &[&server::local_server_url()])
+        } else if stale_count > 0
+            && task_clean.as_ref().is_none_or(|task| {
+                dash.accounts.iter().any(|a| {
+                    a.enabled && a.task_tags.iter().any(|tag| tag.eq_ignore_ascii_case(task))
+                })
+            })
+            && dash
+                .accounts
+                .iter()
+                .all(|a| !a.enabled || !a.quota_eligible)
+        {
+            if stale_count == 1
+                && let Some(a) = dash.accounts.iter().find(|a| a.enabled)
+            {
+                append_refresh_warning(&mut out, a, lang);
+            }
+            lang.pick([
+                "모든 계정의 한도 확인에 실패해 추천할 수 없습니다.",
+                "All quota checks failed. No account can be recommended.",
+                "すべてのアカウントで利用枠を確認できないため、おすすめはありません。",
+                "所有账号的额度检查均失败，暂无推荐账号。",
+            ])
+            .into()
         } else if task_clean.is_some() {
             lang.pick([
                 "이 작업에 맞는 추천 계정이 없습니다. 작업 필터를 지우고 다시 확인하세요.",

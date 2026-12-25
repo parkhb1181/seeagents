@@ -13,6 +13,11 @@ export function syncTimeText(account: PublicAccount, t: TFn, lang: Lang) {
     : t('acct.syncTimeUnknown');
 }
 
+export function syncErrorText(error: string, t: TFn, mask: boolean) {
+  const code = error.match(/HTTP (401|403)\b/)?.[1];
+  return code ? `${t('gpt.unavailable')} (HTTP ${code})` : maskEmails(error, mask);
+}
+
 /** Plot real readings against a uniform-use guideline, not fabricated history. */
 export function pacePoints(p: WindowPace) {
   const start = Date.parse(p.started_at);

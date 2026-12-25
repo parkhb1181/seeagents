@@ -995,6 +995,65 @@ fn confirmed_account<'a>(
     ))
 }
 
+fn initialize_params() -> Value {
+    json!({ "capabilities": {"experimentalApi": true}, "clientInfo": {
+        "name": "seeagents",
+        "title": "SeeAgents",
+        "version": env!("CARGO_PKG_VERSION"),
+    }})
+}
+
+/// Read only the native login's limits. Never attach this process to the
+/// session registry, and discard stderr and RPC error bodies.
+pub(crate) async fn local_limits(home: &Path) -> Option<Value> {
+    use std::process::Stdio;
+    let bin = crate::sessions::find_cli_binary("codex")?;
+    let mut cmd = crate::platform::cli_command(&bin);
+    crate::gpt_accounts::configure_auth(&mut cmd, home, false);
+    crate::sessions::prepare_process_tree(&mut cmd);
+    cmd.env("PATH", enriched_path())
+        .current_dir(home)
+        .arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id()?;
+    let read = async {
+        let tx = super::writer(child.stdin.take()?);
+        let mut out = BufReader::new(child.stdout.take()?);
+        let mut buf = Vec::new();
+        tx.send(request_line(1, "initialize", &initialize_params()))
+            .ok()?;
+        let mut id = 1;
+        loop {
+            buf.clear();
+            if super::read_frame(&mut out, &mut buf).await.ok()? == 0 {
+                return None;
+            }
+            let Frame::Response { id: reply, result } = classify(std::str::from_utf8(&buf).ok()?)
+            else {
+                continue;
+            };
+            if reply != id {
+                continue;
+            }
+            let result = result.ok()?;
+            if id == 2 {
+                return result.get("rateLimits").cloned();
+            }
+            tx.send(notification_line("initialized")).ok()?;
+            id = 2;
+            tx.send(request_line(id, "account/rateLimits/read", &json!({})))
+                .ok()?;
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), read).await;
+    crate::sessions::kill_process_tree(pid).await;
+    let _ = child.kill().await;
+    result.ok().flatten()
+}
+
 /// Start the shared app-server when it is not running.
 async fn ensure(bin: &Path) -> Result<(), String> {
     // Keep the reader handle across handshakes. If its runtime was cancelled,
@@ -1078,11 +1137,7 @@ async fn ensure(bin: &Path) -> Result<(), String> {
     );
 
     // Nothing else is sent before the handshake: the lock is held until it is done.
-    let client = json!({ "capabilities": {"experimentalApi": true}, "clientInfo": {
-        "name": "seeagents",
-        "title": "SeeAgents",
-        "version": env!("CARGO_PKG_VERSION"),
-    }});
+    let client = initialize_params();
     let init = call(&tx, "initialize", client, None, Duration::from_secs(30)).await;
     // `close` gave up on the handshake meanwhile (the app quits): this server is
     // being ended, never kept.

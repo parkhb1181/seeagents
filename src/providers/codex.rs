@@ -12,13 +12,8 @@ const RESET_CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit
 const PROFILE_URL: &str = "https://chatgpt.com/backend-api/wham/profiles/me";
 
 pub fn discover_local() -> Option<AccountRecord> {
-    let dir = std::env::var_os("CODEX_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
-    let path = dir.join("auth.json");
-    let raw = std::fs::read_to_string(&path).ok()?;
-    local_account(&serde_json::from_str(&raw).ok()?)
+    let home = crate::gpt_accounts::primary().ok()?;
+    local_account(&crate::gpt_accounts::read_auth(&home)?)
 }
 
 pub(crate) fn local_account(v: &Value) -> Option<AccountRecord> {
@@ -27,7 +22,14 @@ pub(crate) fn local_account(v: &Value) -> Option<AccountRecord> {
     if access_token.is_empty() {
         return None;
     }
+    local_identity(v, Some(access_token))
+}
 
+fn local_identity(v: &Value, access_token: Option<String>) -> Option<AccountRecord> {
+    if !matches!(v["auth_mode"].as_str(), None | Some("chatgpt")) {
+        return None;
+    }
+    let tokens = v.get("tokens")?;
     let id_token = tokens.get("id_token").and_then(Value::as_str);
     let claims = id_token.and_then(decode_jwt_claims);
 
@@ -74,7 +76,7 @@ pub(crate) fn local_account(v: &Value) -> Option<AccountRecord> {
         failed_sync_started_at: None,
         enabled: true,
         credentials: Some(AccountCredentials {
-            access_token: Some(access_token),
+            access_token,
             refresh_token: None, // Never take ownership of native refresh token
             id_token: id_token.map(str::to_owned),
             external_account_id: Some(account_id),
@@ -169,11 +171,64 @@ pub(crate) fn matching_local_login(account: &AccountRecord, local: &AccountRecor
         && person_matches(account, user_id(local).as_deref(), local.email.as_deref()) == Some(true)
 }
 
+// A separate, short-lived server uses the CLI's own file login. The shared
+// session server may be running on a different, explicitly selected account.
+async fn try_app_server(account: &mut AccountRecord) -> Option<bool> {
+    use std::{collections::HashMap, sync::LazyLock, time::Instant};
+    static FAILED: LazyLock<tokio::sync::Mutex<HashMap<String, Instant>>> =
+        LazyLock::new(Default::default);
+    let mut failed = FAILED.try_lock().ok()?;
+    failed.retain(|_, at| at.elapsed().as_secs() < 30 * 60);
+    if super::backoff_until(&account.id, Utc::now()).is_some() || failed.contains_key(&account.id) {
+        return None;
+    }
+    let home = crate::gpt_accounts::primary().ok()?.canonicalize().ok()?;
+    let matches = || {
+        crate::gpt_accounts::read_auth(&home)
+            .and_then(|v| local_identity(&v, None))
+            .is_some_and(|a| matching_local_login(account, &a))
+    };
+    if !matches() {
+        return None;
+    }
+    failed.insert(account.id.clone(), Instant::now());
+    let limits = crate::sessions::owned::codex::local_limits(&home).await?;
+    if !matches() {
+        return None;
+    }
+    let window = |key: &str| -> Option<Value> {
+        let w = &limits[key];
+        if w.is_null() {
+            return Some(Value::Null);
+        }
+        let used = w["usedPercent"]
+            .as_f64()
+            .filter(|u| (0.0..=100.0).contains(u))?;
+        Some(serde_json::json!({
+            "used_percent": used,
+            "limit_window_seconds": w["windowDurationMins"].as_u64().and_then(|m| m.checked_mul(60)),
+            "reset_at": w["resetsAt"].as_i64()
+        }))
+    };
+    let (primary, secondary) = (window("primary")?, window("secondary")?);
+    if primary.is_null() && secondary.is_null() {
+        return None;
+    }
+    let usage = serde_json::json!({"rate_limit":{"primary_window":primary,"secondary_window":secondary},
+        "credits":{"balance":account.extra_credits_balance}});
+    let read = parse_usage(&usage, account).ok()?;
+    failed.remove(&account.id);
+    Some(read)
+}
+
 async fn try_local_usage(
     client: &Client,
     account: &mut AccountRecord,
     original: String,
 ) -> Result<bool, String> {
+    if super::is_rate_limited(&original) {
+        return Err(original);
+    }
     if let Some(local) = discover_local()
         && matching_local_login(account, &local)
         && let Some(creds) = local.credentials
@@ -186,19 +241,22 @@ async fn try_local_usage(
         );
         let usage = match usage {
             Ok(usage) => usage,
+            Err(err) if unauthorized(&err) => return try_app_server(account).await.ok_or(original),
             Err(err) => return Err(local_usage_error(original, err)),
         };
         if let Ok(has_limits) = parse_usage(&usage, account) {
             apply_extras(credits, profile, account);
             return Ok(has_limits);
         }
+    } else {
+        return try_app_server(account).await.ok_or(original);
     }
     Err(original)
 }
 
 fn local_usage_error(original: String, fallback: String) -> String {
     if super::is_rate_limited(&fallback) {
-        fallback
+        format!("{original} · {fallback}")
     } else {
         original
     }
@@ -222,7 +280,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<bool, 
     // For LocalAuto, always re-read latest token from ~/.codex/auth.json first
     if account.source == AccountSource::LocalAuto
         && let Some(fresh) = discover_local()
-        && crate::models::same_login(account, &fresh)
+        && matching_local_login(account, &fresh)
     {
         account.credentials = fresh.credentials;
     }
@@ -244,10 +302,13 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<bool, 
             .credentials
             .as_ref()
             .ok_or_else(|| "No Codex credentials".to_owned())?;
-        let at = creds
-            .access_token
-            .clone()
-            .ok_or_else(|| "No access token".to_owned())?;
+        let Some(at) = creds.access_token.clone().filter(|s| !s.is_empty()) else {
+            let err = "No access token".to_owned();
+            if account.source == AccountSource::OAuth {
+                return try_local_usage(client, account, err).await;
+            }
+            return Err(err);
+        };
         let aid = creds
             .external_account_id
             .clone()
@@ -290,7 +351,8 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<bool, 
 }
 
 fn unauthorized(err: &str) -> bool {
-    err.starts_with("Codex API HTTP 401 ") || err.starts_with("HTTP 401 ")
+    let http = err.strip_prefix("Codex API ").unwrap_or(err);
+    http.starts_with("HTTP 401 ") || http.starts_with("HTTP 403 ")
 }
 
 async fn retry_unauthorized(
@@ -324,6 +386,10 @@ pub(crate) async fn refresh_oauth_token(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "No refresh token: sign in again".to_owned())?;
 
+    #[cfg(test)]
+    if let Some(reply) = super::fallback_tests::refresh(account, &refresh_token) {
+        return reply;
+    }
     let resp = client
         .post(CODEX_TOKEN_URL)
         .form(&[
@@ -361,6 +427,10 @@ pub(crate) async fn refresh_oauth_token(
 }
 
 async fn fetch_usage(client: &Client, token: &str, account_id: &str) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(reply) = super::fallback_tests::response(USAGE_URL, token) {
+        return reply;
+    }
     let resp = client
         .get(USAGE_URL)
         .header("Authorization", format!("Bearer {token}"))
@@ -384,6 +454,10 @@ async fn fetch_reset_credits(
     token: &str,
     account_id: &str,
 ) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(reply) = super::fallback_tests::response(RESET_CREDITS_URL, token) {
+        return reply;
+    }
     let resp = client
         .get(RESET_CREDITS_URL)
         .header("Authorization", format!("Bearer {token}"))
@@ -535,6 +609,10 @@ async fn fetch_profile_stats(
     token: &str,
     account_id: &str,
 ) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(reply) = super::fallback_tests::response(PROFILE_URL, token) {
+        return reply;
+    }
     let resp = client
         .get(PROFILE_URL)
         .header("Authorization", format!("Bearer {token}"))
@@ -748,10 +826,11 @@ mod tests {
     }
 
     #[test]
-    fn local_usage_only_replaces_the_original_error_for_backoff() {
+    fn local_usage_keeps_the_auth_error_and_signals_backoff() {
         let original = "Codex API HTTP 401 Unauthorized";
         let limited = "Codex API HTTP 429 Too Many Requests";
-        assert_eq!(local_usage_error(original.into(), limited.into()), limited);
+        let combined = local_usage_error(original.into(), limited.into());
+        assert!(combined.contains(original) && super::super::is_rate_limited(&combined));
         assert_eq!(
             local_usage_error(original.into(), "HTTP 500".into()),
             original

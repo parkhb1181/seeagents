@@ -293,7 +293,11 @@ fn account_quota(accounts: &[AccountRecord], target: Target, identity: &str) -> 
     // A separately connected copy of the same login can also have a fresh snapshot.
     let account = accounts
         .iter()
-        .filter(|a| a.enabled && a.provider == target.provider() && a.last_error.is_none())
+        .filter(|a| {
+            a.provider == target.provider()
+                && crate::advisor::quota_eligible(a, chrono::Utc::now())
+                && crate::models::listed_login(a, accounts)
+        })
         .filter(|a| match target {
             Target::Claude => a
                 .email
@@ -1826,6 +1830,11 @@ mod tests {
         accounts[1].last_synced_at = Some(chrono::Utc::now());
         assert_eq!(account_quota(&accounts, Target::Codex, "local"), Some(0.0));
         assert_eq!(account_quota(&accounts, Target::Codex, "team"), None);
+        // Unknown, not refused: such a login comes after a measured one.
+        accounts[1].last_error = Some("HTTP 401".into());
+        assert_eq!(account_quota(&accounts, Target::Codex, "other"), None);
+        accounts[1].last_error = Some("HTTP 429".into());
+        assert_eq!(account_quota(&accounts, Target::Codex, "other"), Some(98.));
     }
 
     #[test]

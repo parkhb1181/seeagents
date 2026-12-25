@@ -111,6 +111,7 @@ export interface PublicAccount {
   token_estimate: TokenEstimate;
   last_synced_at: string | null;
   last_error: string | null;
+  quota_eligible?: boolean;
   has_credentials: boolean;
   enabled: boolean;
   burn_score: number;

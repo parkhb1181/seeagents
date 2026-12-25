@@ -248,6 +248,7 @@ pub struct TrayQuota {
     pub provider: String,
     pub weekly: bool,
     pub remaining: u8,
+    valid_until: Option<chrono::DateTime<chrono::Utc>>,
     pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -269,8 +270,7 @@ fn select_tray_quota(
     accounts
         .iter()
         .filter(|a| {
-            a.enabled
-                && a.last_error.is_none()
+            crate::advisor::quota_eligible(a, now)
                 && settings.provider_enabled(a.provider)
                 && listed_login(a, accounts)
         })
@@ -299,6 +299,11 @@ fn select_tray_quota(
             Some(TrayQuota {
                 provider: a.provider.display_name().to_owned(),
                 weekly: five.is_none(),
+                valid_until: a
+                    .last_error
+                    .as_ref()
+                    .and(a.last_synced_at)
+                    .map(|at| at + crate::advisor::QUOTA_GRACE),
                 remaining: w.remaining_percent?.clamp(0.0, 100.0).round() as u8,
                 resets_at: w.resets_at,
             })
@@ -311,6 +316,7 @@ pub fn tray_quota() -> Option<TrayQuota> {
         .lock()
         .ok()
         .and_then(|q| q.clone())
+        .filter(|q| q.valid_until.is_none_or(|t| t > chrono::Utc::now()))
         .filter(|q| q.resets_at.is_none_or(|r| r > chrono::Utc::now()))
 }
 
@@ -328,9 +334,19 @@ mod tests {
                 {"id":"codex-add-0-p","label":"Spark Session","remaining_percent":5,"window_seconds":18000,"resets_at":now+chrono::Duration::hours(2)}
             ]
         })).unwrap();
-        let quota = select_tray_quota(&[account], now, &crate::Settings::default()).unwrap();
+        let mut account = account;
+        let select = |a: &crate::models::AccountRecord, at| {
+            select_tray_quota(std::slice::from_ref(a), at, &crate::Settings::default())
+        };
+        let quota = select(&account, now).unwrap();
         assert!(quota.weekly);
         assert_eq!(quota.remaining, 30);
+        account.last_synced_at = Some(now);
+        account.last_error = Some("HTTP 401".into());
+        assert!(select(&account, now).is_none());
+        account.last_error = Some("HTTP 429".into());
+        assert!(select(&account, now).is_some());
+        assert!(select(&account, now + crate::advisor::QUOTA_GRACE).is_none());
     }
 
     #[test]

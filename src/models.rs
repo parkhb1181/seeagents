@@ -281,6 +281,7 @@ pub struct PublicAccount {
     pub last_error: Option<String>,
     pub has_credentials: bool,
     pub enabled: bool,
+    pub quota_eligible: bool,
     pub burn_score: f64,
     pub burn_reasons: Vec<String>,
 }

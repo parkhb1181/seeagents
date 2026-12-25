@@ -599,7 +599,7 @@ export function buildAccounts(): PublicAccount[] {
 
 export function buildDashboard(accounts: PublicAccount[], lang: string): DashboardResponse {
   const text = REC_TEXT[lang] ?? REC_TEXT.en;
-  const order = [accounts[0], accounts[3], accounts[1], accounts[2], accounts[4]].filter((a) => a?.enabled);
+  const order = [accounts[0], accounts[3], accounts[1], accounts[2], accounts[4]].filter((a) => a?.enabled && !a.last_error);
   const recommendations: BurnRecommendation[] = order.map((a, i) => ({
     rank: i + 1,
     account_id: a.id,

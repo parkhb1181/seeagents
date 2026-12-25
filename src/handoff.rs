@@ -297,13 +297,7 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
     let candidates: Vec<_> = dash
         .recommendations
         .into_iter()
-        .filter(|r| match req.account.as_deref() {
-            Some(id) => id == r.account_id,
-            // Not picked on its own while its last check failed: what it shows is old.
-            None => accounts
-                .iter()
-                .any(|a| a.id == r.account_id && a.last_error.is_none()),
-        })
+        .filter(|r| req.account.as_ref().is_none_or(|id| *id == r.account_id))
         .collect();
     let account_id = pick(
         &candidates,

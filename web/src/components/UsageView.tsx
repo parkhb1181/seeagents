@@ -7,9 +7,9 @@ import { usePoll } from '../lib/poll';
 import { shareSnapshot } from '../lib/share';
 import { useT } from '../i18n';
 import type { UsageRow } from '../types';
-import { QuotaDetails, syncTimeText } from './QuotaDetails';
+import { QuotaDetails, syncErrorText, syncTimeText } from './QuotaDetails';
 import { useDashboard, useSettings } from '../state/app';
-import { maskEmail, maskEmails, accountName, fmtCompact as compact, numberFormat } from '../lib/format';
+import { allQuotaFailed, maskEmail, maskEmails, accountName, fmtCompact as compact, numberFormat } from '../lib/format';
 import { ProviderMark, Skeleton, SlowSkeleton, StateCard } from './ui';
 
 const tokensOf = (r: UsageRow) => r.input + r.output + r.cache_write + r.cache_read;
@@ -71,6 +71,7 @@ function CurrentQuotaSection() {
         </div>
       </header>
       {dashboard.error && <InlineError>{t('common.failed', { msg: dashboard.error.message })} <button type="button" className="link-btn" onClick={dashboard.refresh}>{t('common.retry')}</button></InlineError>}
+      {allQuotaFailed(accounts) && <p className="muted small" role="status">{t('acct.allFailed')}</p>}
       {!dashboard.data ? !dashboard.error && <Skeleton lines={3} /> : accounts.length === 0 ? (
         <p className="muted small">{t('usage.noActiveAccounts')}</p>
       ) : (
@@ -89,8 +90,8 @@ function CurrentQuotaSection() {
                   </div>
                 </div>
                 <span className="muted small">
-                  {a.last_error && <span className="quota-sync-warning" title={maskEmails(a.last_error, mask)}>{t('usage.syncFailed')} · </span>}
-                  {syncTimeText(a, t, lang)}
+                  {a.last_error && <span className="quota-sync-warning" title={syncErrorText(a.last_error, t, mask)}>{t('usage.syncFailed')} · </span>}
+                  {syncTimeText(a, t, lang)}{a.last_error && ` · ${syncErrorText(a.last_error, t, mask)}`}
                 </span>
               </header>
               <QuotaDetails account={a} clock={settings.clock} compact />

@@ -1,11 +1,11 @@
-import { syncTimeText } from '../components/QuotaDetails';
+import { syncErrorText, syncTimeText } from '../components/QuotaDetails';
 import { SessionLabel } from '../components/SessionLabel';
 import { useState } from 'react';
 import { ExternalLink, Power, RefreshCw, Settings as Gear } from 'lucide-react';
 import { api } from '../api';
 import { Mark, QuotaBar, Skeleton, StatusDot, Wordmark } from '../components/ui';
 import { useT } from '../i18n';
-import { fmtDate, maskEmails, modelName, fmtPercent, fmtRelative, overallQuota, pickWindows, rankedAccounts } from '../lib/format';
+import { fmtDate, maskEmails, modelName, fmtPercent, fmtRelative, overallQuota, pickWindows, displayAccounts, allQuotaFailed, topRecommendation } from '../lib/format';
 import { allSessions, byUrgency, countStatuses, folderOf, sessionKey } from '../lib/status';
 import { useData, useSettings } from '../state/app';
 
@@ -25,8 +25,8 @@ export function Tray() {
   const sessions = allSessions(board.data);
   const counts = countStatuses(sessions);
   const attention = byUrgency(sessions.filter((s) => s.status !== 'done')).slice(0, 5);
-  const accounts = data ? rankedAccounts(data.accounts, data.recommendations) : [];
-  const top = data?.recommendations[0];
+  const accounts = data ? displayAccounts(data.accounts, data.recommendations) : [];
+  const top = data && topRecommendation(accounts, data.recommendations);
   const overall = data ? overallQuota(data.accounts) : null;
 
   const sync = () => {
@@ -84,6 +84,7 @@ export function Tray() {
           </div>
         )}
 
+        {!initialLoading && allQuotaFailed(accounts) && <p className="muted small" role="status">{t('acct.allFailed')}</p>}
         {!initialLoading && top && (
           <section className="tray-pick" aria-labelledby="t-pick">
             <h2 id="t-pick">{t('acct.useNext')}</h2>
@@ -134,7 +135,7 @@ export function Tray() {
                     <span className="tray-acct wrap-anywhere">
                       {modelName(a, data?.accounts ?? [], !loaded || settings.privacy.mask)}
                       {banked && <span className="muted small"> · {t('acct.banked', { n: a.banked_resets.length, when: fmtDate(banked, lang) })}</span>}
-                      {a.last_error && <span className="muted small block">{t('usage.syncFailed')} · {syncTimeText(a, t, lang)}</span>}
+                      {a.last_error && <span className="muted small block">{t('usage.syncFailed')} · {syncTimeText(a, t, lang)} · {syncErrorText(a.last_error, t, !loaded || settings.privacy.mask)}</span>}
                     </span>
                     <QuotaBar label={t('acct.fiveShort')} remaining={five?.remaining_percent} />
                     <QuotaBar label={t('acct.weekShort')} remaining={week?.remaining_percent} />

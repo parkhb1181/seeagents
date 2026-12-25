@@ -48,9 +48,18 @@ export function usePinnedDrag(
       if (zone?.dataset.drop === 'unpin') return { kind: 'unpin' as const };
       return null;
     };
+    const end = () => {
+      press.current = null;
+      dragKeyRef.current = null;
+      setDragKey(null);
+      setDrop(null);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') end(); };
     const onMove = (e: MouseEvent) => {
       const p = press.current;
       if (!p) return;
+      // The button was released where this window could not see it.
+      if (!(e.buttons & 1)) { end(); return; }
       if (!dragKeyRef.current) {
         if (Math.hypot(e.clientX - p.x, e.clientY - p.y) <= 5) return;
         dragKeyRef.current = p.key;
@@ -64,10 +73,7 @@ export function usePinnedDrag(
     const onUp = () => {
       const key = dragKeyRef.current;
       const target = dropRef.current;
-      press.current = null;
-      dragKeyRef.current = null;
-      setDragKey(null);
-      setDrop(null);
+      end();
       if (!key || !target) return;
       if (target.kind === 'unpin') {
         update(key, { pinned: false, pinGroup: '' });
@@ -77,9 +83,13 @@ export function usePinnedDrag(
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', end);
     return () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', end);
     };
   }, [placePin, update]);
   const start = useCallback((session: BoardSession, e: ReactMouseEvent) => {

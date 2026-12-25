@@ -218,6 +218,8 @@ struct Scan {
     has_user: bool,
     model: String,
     first_ts: String,
+    /// `created_at` of the last USER_INPUT.
+    turn_at: Option<chrono::DateTime<chrono::Utc>>,
     input: u64,
     output: u64,
     cache_read: u64,
@@ -319,6 +321,10 @@ impl Scan {
                     self.request_lines = request_lines(&visible);
                 }
                 self.question = None;
+                self.turn_at = record["created_at"]
+                    .as_str()
+                    .and_then(|at| at.parse().ok())
+                    .or(self.turn_at);
             }
             "PLANNER_RESPONSE" => {
                 if let Some(model) = record.get("model").and_then(Value::as_str)
@@ -988,6 +994,7 @@ pub(super) fn board_sessions(
             events: lines,
             started_at: started.map(iso),
             updated_at: iso(last),
+            turn_at: scan.turn_at.filter(|_| scan.last_kind != "USER_INPUT"),
             age_seconds: age as u64,
             elapsed_seconds: seconds_between(end, started.unwrap_or(last)) as u64,
             tool_calls: subagents.iter().fold(scan.tool_calls, |sum, child| {

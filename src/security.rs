@@ -577,6 +577,7 @@ pub async fn guard(State(guard): State<Guard>, request: Request, next: Next) -> 
         guard
             .last_api_request
             .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+        crate::desktop::note_api_request();
     }
     let mut response = next.run(request).await;
     let headers = response.headers_mut();

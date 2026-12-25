@@ -247,6 +247,11 @@ is at least 0.8 seconds old. A request waits for a build when its `all` setting 
 board yet. The desktop app warms the default board at startup. Settings changes invalidate
 the cached boards.
 
+The tray and the notices look at this board every two seconds. They have it rebuilt at each look
+while a session runs or waits for the user, a turn SeeAgents runs is busy, an approval is pending
+or the API was used in the last five seconds. Otherwise it is rebuilt every ten seconds, so a
+session started in another app can be noticed up to that much later.
+
 ```
 BoardSnapshot {
   generated_at, counts: { running, needs, failed, stopped, unknown, done },
@@ -260,7 +265,9 @@ BoardSession {
   needs: null | { source, kind, tool, command },   // only when status = "needs"
   doing, researching,                       // last card line, whether a lookup is in progress
   events: [ { text, kind, file } ],          // newest 6 card lines
-  started_at, updated_at, age_seconds, elapsed_seconds, tool_calls,
+  started_at, updated_at,
+  turn_at?: string,                         // when the newest turn started, once it finished or failed
+  age_seconds, elapsed_seconds, tool_calls,
   tokens, own_tokens,                       // TokenUsage; tokens includes subagents, de-duplicated
   context: null | { used, window },         // context tokens in the latest request
   subagents: [SubagentSummary], subagent_counts, orphan_subagent,
@@ -305,9 +312,9 @@ Multi-session hosts such as Codex Desktop alone cannot identify a thread.
 
 | Route | Request | Result |
 |---|---|---|
-| `GET /api/history` | Optional exact `folder` key, `hide_agent_runs=true` to exclude non-interactive Codex runs, `past=true` (more than 30 days inactive, filtered before limiting), `q`, `provider` (`claude`, `codex` or `antigravity`), `limit` (default 60, range 1–200) | `{ items: [{ provider, id, title, cwd, folder, updated_at }], total }`. Matches every query word against title, folder, path, ID or provider across main sessions. Newest first, with the total before limiting. |
+| `GET /api/history` | Optional exact `folder` key, `hide_agent_runs=true` to exclude non-interactive Codex runs, `past=true` (more than 30 days inactive, filtered before limiting), `q`, `provider` (`claude`, `codex` or `antigravity`), `limit` (default 60, range 1–200) | `{ items: [{ provider, id, title, cwd, folder, updated_at }], total }`. Matches every query word against title, folder, path, ID or provider across main sessions, whether accented letters and Hangul are stored composed or decomposed. Newest first, with the total before limiting. |
 | `POST /api/history` | JSON with the same filters, an optional exact `folder` key, and `exclude` (array of folder keys). Keys are `project:<cwd>` or `unknown:<label>`. | Same history page. Folder filters apply before the result limit. |
-| `GET /api/search` | `q` (at least two characters), optional `limit` (default 40, range 1–100), `refresh` (default true), filters `provider:claude|codex|antigravity`, `project:<folder>`, `date:today|yesterday|7d|YYYY-MM-DD|YYYY-MM` (date ranges use `A..B`) | `{ hits: [{ provider, id, title, cwd, updated_at, role, snippet, matches }], partial, indexing }`. Searches user and assistant messages in main Claude/Codex/Antigravity transcripts via a local SQLite FTS5 index, skipping subagents and lines over 512 KiB. Each hit groups matches from one session. With filters only, snippets are empty and matches are zero. Before the index is ready, the initial request scans Claude/Codex transcripts for up to four seconds. An unfinished scan sets `partial: true`. When `indexing: true`, a pass is due or running. Repeat with `refresh=false` to avoid starting another pass. With background jobs disabled, no update is requested. Pending polls return `{ hits: [], partial: true, indexing: true }`. Keep the initial results until `indexing` is false. Desktop only. |
+| `GET /api/search` | `q` (at least two characters), optional `limit` (default 40, range 1–100), `refresh` (default true), filters `provider:claude|codex|antigravity`, `project:<folder>`, `date:today|yesterday|7d|YYYY-MM-DD|YYYY-MM` (date ranges use `A..B`). `project:` ignores case and whether letters are stored composed or decomposed | `{ hits: [{ provider, id, title, cwd, updated_at, role, snippet, matches }], partial, indexing }`. Searches user and assistant messages in main Claude/Codex/Antigravity transcripts via a local SQLite FTS5 index, skipping subagents and lines over 512 KiB. Each hit groups matches from one session. With filters only, snippets are empty and matches are zero. Before the index is ready, the initial request scans Claude/Codex transcripts for up to four seconds. An unfinished scan sets `partial: true`. When `indexing: true`, a pass is due or running. Repeat with `refresh=false` to avoid starting another pass. With background jobs disabled, no update is requested. Pending polls return `{ hits: [], partial: true, indexing: true }`. Keep the initial results until `indexing` is false. Desktop only. |
 | `GET /api/artifacts` | Optional `days` (default 14, range 1–90), `limit` (default 300, range 1–1000) | Array of `{ path, name, action, exists, provider, session_id, session_title, cwd, at }` for files agents created, edited or deleted. |
 | `GET /api/extensions` | — | Array of installed skills and plugins with `{ agent, kind, name, description, path, enabled, ours }`. |
 | `POST /api/files/open` | `{ path, reveal? }` | Opens an existing path listed by artifacts or extensions, or shows it in the file manager when `reveal: true`. Returns `{ ok: true }` or `400`. |
@@ -556,7 +563,7 @@ These routes resolve the working directory from the session on the board. File a
 | `POST /api/sessions/{provider}/{id}/git/push` | The object from `GET …/git/push` | Pushes that commit to that branch and sets the upstream the first time. Returns `{ ok: true }`, or the error `push_changed` when the branch, commit or remote is no longer the one given. |
 | `POST /api/sessions/{provider}/{id}/git/pr` | `{ title, body?, branch?, commit? }` | Creates a GitHub pull request with `gh` and returns `{ url }`. With `branch` and `commit` (always both), only while they are current (`push_changed`). |
 | `POST /api/sessions/{provider}/{id}/open-folder` | — | Desktop only: opens the session’s recorded directory in the system file manager. Returns `{ ok: true }` or `404 not_found` if the directory is missing. |
-| `POST /api/sessions/{provider}/{id}/terminal` | — | Issues a single-use `{ ticket, term }`, valid for 30 seconds. Reopening a collapsed drawer uses this route. It reattaches to a running native CLI (`term` starts with `native-`) without starting one. Otherwise the drawer gets the session shell, or `404 not_found` if the folder is missing. Desktop only. |
+| `POST /api/sessions/{provider}/{id}/terminal` | — | Issues a single-use `{ ticket, term }`, valid for 30 seconds. Reopening a collapsed drawer uses this route. It reattaches to a running native CLI (`term` starts with `native-`) without starting one. Otherwise the drawer gets the session shell: the one still running, in the folder it was opened in even if the session has moved since, or a new one in the session folder. `404 not_found` if the session is unknown, or its folder is missing and no shell runs. Desktop only. |
 | `POST /api/sessions/{provider}/{id}/native-terminal` | — | Explicitly starts or reattaches to the provider CLI and returns `{ ticket, term }`. The drawer uses this route for Open again after a CLI exits. An unsent command still requires a click. Desktop only. |
 | `POST /api/terminal/ticket` | `{id,cwd}` | Issues `{ticket,term}` for a standalone terminal. ID must start with `term-`; cwd must be an existing absolute directory. |
 | `DELETE /api/terminal/{id}` | — | Ends the shell or CLI named by `term` and cancels its pending tickets. Returns `{closed}`. |
@@ -739,7 +746,7 @@ Errors: `ServerError::NotLoopback(ip)` | `ServerError::Bind { port, source }`.
 
 The shell also uses `seeagents::desktop`: `attach_shell()` (the shell owns launch-at-login; the backend stops
 writing its own login item and `POST /api/setup/autostart` becomes a no-op), `board().await` (ids, status and
-folder name per session, from the same cache as `GET /api/board`), `open_panes()`, `language()` and
+folder name per session, from the same cache as `GET /api/board`, up to ten seconds old while nothing needs it), `open_panes()`, `language()` and
 `quit_requested().await` (resolves on `POST /api/app/quit`).
 
 CLI equivalents: `seeagents [--port N] [--no-port-fallback] [--static-dir DIR] [--data-dir DIR] [--no-background]`;
@@ -799,7 +806,7 @@ and `$XDG_CONFIG_HOME/seeagents` or `~/.config/seeagents` (Linux).
 
 | File | Content |
 |---|---|
-| `store.json` | accounts (with credentials), promos, notification switches, settings. Never read it from tools. A file that can not be parsed is copied to `store.json.corrupt-<time>` before a fresh one is started. |
+| `store.json` | accounts (with credentials), promos, notification switches, settings. Never read it from tools. While it cannot be written, a login renewed by a quota check is kept in memory and saved with the next change. A file that can not be parsed is copied to `store.json.corrupt-<time>` before a fresh one is started. |
 | `chat-recovery.sqlite3` | send receipts and the last saved replies. A damaged file is renamed to `chat-recovery.sqlite3.corrupt-<time>` and a fresh one is started. |
 | `server.json` | port and pid of the running server |
 | `logs/seeagents.log` | JSON lines, rotated at 2 MiB, 5 old files kept (`.1` … `.5`) |

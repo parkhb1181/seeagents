@@ -89,12 +89,20 @@ pub fn native_open(provider: &str, id: &str) -> bool {
 /// Restore only an existing CLI. A native ticket cannot spawn a process on attach.
 pub(crate) fn native_ticket(provider: &str, id: &str) -> Option<(String, String)> {
     let term = native_id(provider, id);
-    let cwd = registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&term)?
-        .cwd
-        .clone();
+    Some((issue(term.clone(), live_cwd(&term)?), term))
+}
+
+/// The folder terminal `term` was opened in, while it runs.
+fn live_cwd(term: &str) -> Option<PathBuf> {
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.get(term).map(|t| t.cwd.clone())
+}
+
+/// A ticket for the session's own terminal: the one running, in the folder it was opened
+/// in even when the session has moved since, or a new one in `cwd`, the session's folder.
+pub(crate) fn session_ticket(provider: &str, id: &str, cwd: &str) -> Option<(String, String)> {
+    let term = session_term_id(provider, id);
+    let cwd = live_cwd(&term).or_else(|| checked_dir(cwd))?;
     Some((issue(term.clone(), cwd), term))
 }
 
@@ -1121,6 +1129,40 @@ mod tests {
             "a file is not a folder"
         );
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_session_shell_is_attached_again_after_its_session_moved() {
+        let _gate = crate::sessions::owned::test_gate::slot().await;
+        let session = uuid::Uuid::new_v4().to_string();
+        let id = session_term_id("claude", &session);
+        let (first, moved) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let first_dir = checked_dir(first.path().to_str().unwrap()).unwrap();
+        let shell = |slave: &dyn SlavePty, cwd: &Path| {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.arg("-i");
+            cmd.env_clear();
+            cmd.cwd(cwd);
+            slave.spawn_command(cmd).map_err(|e| e.to_string())
+        };
+        let term = open_with_shell(&id, &first_dir, shell).unwrap();
+        let moved_to = moved.path().to_str().unwrap().to_owned();
+        let attached = |cwd: &str| {
+            let _guard = TICKET_TEST.lock().unwrap();
+            let (ticket, _) = session_ticket("claude", &session, cwd).unwrap();
+            attach(&redeem(&ticket).unwrap())
+        };
+        let again = attached(&moved_to).map(|again| Arc::ptr_eq(&term, &again));
+        assert_eq!(again, Ok(true));
+        // The folder the session is in now can be gone while its shell works on.
+        drop(moved);
+        let again = attached(&moved_to).map(|again| Arc::ptr_eq(&term, &again));
+        assert_eq!(again, Ok(true));
+        // A live shell is still not handed out for another folder.
+        assert!(open(&id, Path::new("/")).is_err());
+        assert!(close(&id));
+        assert!(session_ticket("claude", &session, &moved_to).is_none());
     }
 
     #[cfg(unix)]

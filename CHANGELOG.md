@@ -41,7 +41,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ### Fixed
 - When indexing finishes, search updates snippets and counts, removes stale results and adds new matches below the remaining results in their original order.
-- Board refreshes keep a stable set of cached transcripts even when more than 2,048 sessions are recent.
+- Board refreshes keep a stable set of cached transcripts even when more than 2,048 sessions are recent. While nothing runs, waits or is on screen, the tray and notices have the board rebuilt every 10 seconds instead of 2, and still report a turn that began and ended in between.
 - On macOS, Claude sign-in stops waiting when Credential store access is off. Existing sessions can still resume in their original profile when the saved email matches.
 - If the branch or commit changes during review, Commit refreshes the changes and keeps your message without staging or committing anything.
 - Commit staged no longer leaves the reverse of a formatter’s edits staged. Folder checks and updates after hooks include staged submodule changes even when Git hides them. Changes staged while hooks run are preserved.
@@ -50,13 +50,13 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Notifications about limits, Banked Resets, renewals and Codex reset forecasts are in the app language.
 - New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. New session checks for changes from other tabs before creating a worktree and again before sending.
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
-- Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps the CLI running and returns unsent queued commands to the queue for retry or removal. × ends the CLI.
+- Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps the CLI running and returns unsent queued commands to the queue for retry or removal. × ends the CLI. The drawer’s shell also reconnects after its session moved to another folder.
 - On phones, New session reopens the draft for that desktop with its attachments, options and sending status. Choose a folder before sending if none was saved or the saved folder is unavailable.
 - Phone creation and history controls follow changes to Local session mode without a reload. If the phone detects this mode before sending a fork, it keeps the draft. If the desktop refuses a send, the outbox shows why and lets you retry the original message or fork, or copy it to the composer when an attachment is gone.
 - Sharing a conversation with a phone in one window no longer undoes sharing changes made in another.
 - Selecting a conversation in the sidebar brings its pane back into view even if it already has focus. Finished conversations stay unread until at least part of their focused pane is on screen. Desktop completion notifications follow the same rule.
 - Reconnecting to the relay respects current sharing, privacy and notification settings and keeps the original notification time.
-- Codex logins for different people in the same ChatGPT workspace now keep separate credentials, billing and quota.
+- Codex logins for different people in the same ChatGPT workspace now keep separate credentials, billing and quota. A login renewed while the disk is full stays in use and is saved once there is space.
 - Overlapping quota checks and account searches keep the latest reading. Codex credit updates no longer make old percentages look current, and reconnecting clears limits Codex explicitly removed.
 - Claude messages with shell output and attachments leave the queue, fork delivery warnings follow the message, queued Codex turns show their own result, and Usage rolls over at local midnight.
 - `seeagents delegate --help` shows usage without starting an agent. Invalid options before the task are reported.
@@ -108,7 +108,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - A scheduled message no longer opens the provider's app or uses the clipboard when its CLI is missing.
 - `/new` and `/fork` picked for a draft are still set after a restart or a handoff (with the permissions for `/new`, except in another provider), and a draft never joins a shell command.
 - A handoff takes along only the queued messages its question named, not one added while it was open.
-- Search finds messages typed while Claude was working; History shows the newest copy of a session.
+- Search finds messages typed while Claude was working; History shows the newest copy of a session. The sidebar, History and `project:` find folder names whose letters are stored decomposed, as macOS can do with Hangul.
 
 ## [1.0.0] - 2026-11-29
 

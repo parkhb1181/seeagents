@@ -25,6 +25,7 @@ use crate::board::{
 };
 use crate::library::{LINE_CAP, SearchHit, SearchPage, message_texts, provider_name, snippet_of};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, params, params_from_iter, types::Value as SqlValue,
 };
@@ -784,11 +785,19 @@ fn index_into(
 
 // ── query ────────────────────────────────────────────────────────────────────
 
+/// The form names are compared in: lower case, and composed, so a decomposed Hangul folder
+/// name (macOS) is found by typing it. Only for comparing; nothing is stored or opened so.
+pub(crate) fn comparable(text: &str) -> String {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(&text.to_lowercase())
+        .into_owned()
+}
+
 /// `provider:`, `project:` and `date:` terms of a query.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filters {
     pub provider: Option<&'static str>,
-    /// Matched against the working folder, case-insensitively.
+    /// Matched against the working folder, both as [`comparable`] has them.
     pub project: Option<String>,
     /// Milliseconds since the epoch: `from <= updated < to`.
     pub from: Option<i64>,
@@ -807,7 +816,7 @@ impl Filters {
     pub fn project_ok(&self, cwd: &str) -> bool {
         self.project
             .as_ref()
-            .is_none_or(|p| cwd.to_lowercase().contains(p.as_str()))
+            .is_none_or(|p| comparable(cwd).contains(p.as_str()))
     }
 
     pub fn time_ok(&self, t: SystemTime) -> bool {
@@ -908,7 +917,7 @@ pub fn parse_query(query: &str, now: DateTime<Local>) -> ParsedQuery {
                     out.filters.provider = Some(p);
                 }),
                 "project" | "folder" | "repo" => {
-                    out.filters.project = Some(v.to_owned());
+                    out.filters.project = Some(comparable(v));
                     Some(())
                 }
                 "date" | "when" => date_range(v, now).map(|(from, to)| {
@@ -1036,7 +1045,16 @@ fn search_in(
         args.push(SqlValue::Text(p.to_owned()));
     }
     if let Some(project) = &filters.project {
-        session_where.push("s.cwd_folded LIKE ? ESCAPE '\\'".into());
+        conn.create_scalar_function(
+            "comparable",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(comparable(ctx.get_raw(0).as_str()?)),
+        )?;
+        session_where.push(
+            "s.skey IN (SELECT skey FROM sessions WHERE comparable(cwd_folded) LIKE ? ESCAPE '\\')"
+                .into(),
+        );
         args.push(SqlValue::Text(like_pattern(project)));
     }
     if let Some(from) = filters.from {
@@ -1343,6 +1361,31 @@ mod tests {
                 .hits
                 .is_empty()
         );
+        f.cleanup();
+    }
+
+    #[test]
+    fn a_project_is_found_however_its_letters_are_composed() {
+        let mut f = fixture("nfc");
+        let (composed, split) = (
+            "ÉTÉ한글",
+            "E\u{301}TE\u{301}\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}",
+        );
+        for (id, name) in [("nfc-1", composed), ("nfd-1", split)] {
+            let mut row = claude_user("almond receipt");
+            row["cwd"] = json!(format!("/work/{name}_x"));
+            write_jsonl(&f.dir.join(format!("claude/-w/{id}.jsonl")), &[row]);
+        }
+        pass(&mut f);
+        for name in [composed, split] {
+            let name = name.to_lowercase();
+            assert_eq!(find(&f, &format!("project:{name}")).len(), 2);
+            assert_eq!(find(&f, &format!("almond project:{name}_x")).len(), 2);
+            assert!(find(&f, &format!("project:{name}%")).is_empty());
+            // The scan used before the index is ready.
+            let filters = parse_query(&format!("project:{name}"), Local::now()).filters;
+            assert!(filters.project_ok(composed) && filters.project_ok(split));
+        }
         f.cleanup();
     }
 

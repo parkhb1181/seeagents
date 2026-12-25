@@ -372,6 +372,22 @@ describe('groupByProject', () => {
   });
 });
 
+describe('searching names', () => {
+  it('finds a name whether its letters are composed or not', () => {
+    const composed = '프로젝트';
+    const split = composed.normalize('NFD');
+    expect(split).not.toBe(composed);
+    const list = [composed, split].map((name, i) => session(String(i), 'done', { project: name, cwd: `/w/${name}` }));
+    const pins = { [`project:/pins/${split}`]: 1 };
+    for (const query of [composed, split]) {
+      expect(groupSessions(list, query)[0]?.sessions).toHaveLength(2);
+      // The folder keys stay as they are stored.
+      expect(groupByProject(list, {}, query, {}, pins).groups.map(g => g.key).sort())
+        .toEqual([`project:/pins/${split}`, `project:/w/${composed}`, `project:/w/${split}`].sort());
+    }
+  });
+});
+
 describe('isUnseen', () => {
   const done = { status: 'done' as const, updated_at: '2033-01-02T00:00:00Z' };
   it('is blue when it finished after the last look', () => {

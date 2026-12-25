@@ -137,6 +137,7 @@ mod tests {
                 state: SessionState::Needs,
                 project: project.map(str::to_owned),
                 title: None,
+                turn_at: None,
             },
         };
         assert_eq!(

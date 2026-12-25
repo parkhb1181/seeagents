@@ -247,6 +247,11 @@ is at least 0.8 seconds old. A request waits for a build when its `all` setting 
 board yet. The desktop app warms the default board at startup. Settings changes invalidate
 the cached boards.
 
+A rebuild reads only logs that changed. What the board shows of the others (the title, prompt lines,
+newest card lines, status and token counts, never whole transcripts) stays in memory for up to 20,000
+files of each kind, about 16 KB a session, until the file is deleted or no longer listed. Changing
+`privacy.redactSecrets` has every log read again.
+
 The tray and the notices look at this board every two seconds. They have it rebuilt at each look
 while a session runs or waits for the user, a turn SeeAgents runs is busy, an approval is pending
 or the API was used in the last five seconds. Otherwise it is rebuilt every ten seconds, so a

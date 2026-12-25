@@ -579,7 +579,7 @@ fn scan(path: &Path) -> Option<Arc<Scan>> {
     state.lines.reverse();
     let state = Arc::new(state);
     if let Ok(mut guard) = scan_cache().lock() {
-        if guard.len() >= 1024 && !guard.contains_key(path) {
+        if guard.len() >= super::MAX_CACHED_FILES && !guard.contains_key(path) {
             return Some(state);
         }
         guard.insert(

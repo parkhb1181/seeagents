@@ -215,8 +215,8 @@ pub(crate) fn files_in_root_order(
 
     if !stop() {
         super::retain_scanned(light_cache(), &seen);
-        // Not in a board scan: that skips the files past its age window, and finding
-        // a title again reads the whole file.
+        // By every file, not only those a board lists: finding a title again reads the
+        // whole file.
         super::retain_scanned(super::titles::cache(), &seen);
         // Locating pinned Codex sessions can read IDs well outside the board age window.
         super::retain_scanned(&super::CODEX_IDS, &seen);

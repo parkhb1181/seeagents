@@ -901,10 +901,13 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                 }
                 let persisted = st.store.snapshot().await;
                 let news_snap = st.news.read().await.clone();
-                let dash = advisor::build_dashboard(&persisted, news_snap, "en");
-                let mut notify = persisted.notifications.clone();
-                notify.banked_expiry_24h &= current.notifications.banked_expiry;
-                st.notifier.evaluate(&dash, &notify).await;
+                let lang = crate::desktop::language();
+                let dash = advisor::build_dashboard(&persisted, news_snap, lang.code());
+                let notify = crate::notifier::switched_on(
+                    persisted.notifications.clone(),
+                    &current.notifications,
+                );
+                st.notifier.evaluate(&dash, &notify, lang).await;
             }
         }));
     }
@@ -2444,7 +2447,7 @@ async fn patch_notifications(
 }
 
 async fn post_test_notification(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.notifier.send_test().await {
+    match state.notifier.send_test(crate::desktop::language()).await {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

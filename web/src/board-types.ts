@@ -249,6 +249,8 @@ export interface Settings {
     limitLow: boolean;
     limitLowLevels: number[];
     bankedExpiry: boolean;
+    renewal: boolean;
+    codexForecast: boolean;
     resetCountdown: boolean;
     quotaEvaporation: boolean;
     quietHours: { enabled: boolean; start: string; end: string };

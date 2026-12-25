@@ -241,6 +241,15 @@ pub fn language() -> Lang {
     }
 }
 
+/// The text of a desktop notice, without emails when `mask` (`privacy.mask`) is on.
+pub fn notice_text(text: &str, mask: bool) -> String {
+    if mask {
+        crate::board::redact::mask_emails(text)
+    } else {
+        text.to_owned()
+    }
+}
+
 /// A credential-free summary for the menu bar. Select the most depleted headline
 /// window among enabled, unique accounts; a weekly-only plan stays weekly-only.
 #[derive(Debug, Clone, PartialEq)]

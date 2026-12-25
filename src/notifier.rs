@@ -1,5 +1,6 @@
 use crate::i18n::Lang;
 use crate::models::{AccountRecord, DashboardResponse, NotificationSettings, QuotaWindow};
+use crate::settings::NotifySettings;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use tokio::process::Command;
@@ -34,6 +35,16 @@ pub struct Notifier {
     sent_file: Option<std::path::PathBuf>,
 }
 
+/// The notices `evaluate` may send: the older `/api/notifications` values and the
+/// switches in Settings must both be on.
+pub fn switched_on(mut saved: NotificationSettings, n: &NotifySettings) -> NotificationSettings {
+    saved.banked_expiry_24h &= n.banked_expiry;
+    saved.renewal_d3 &= n.renewal;
+    saved.codex_reset_signal &= n.codex_forecast;
+    saved.session_recovery &= n.reset_countdown;
+    saved
+}
+
 /// A failed delivery (no notification service, PowerShell refused) waits this long
 /// before the same alert is tried again, instead of every clock tick.
 const FAILED_RETRY_SECONDS: i64 = 5 * 60;
@@ -63,15 +74,34 @@ impl Notifier {
         }
     }
 
-    pub async fn send_test(&self) -> Result<(), String> {
+    pub async fn send_test(&self, lang: Lang) -> Result<(), String> {
         send_desktop_notification(
-            "seeagents Alert Test",
-            "You'll receive alerts like this for expiring Banked Resets, D-3 renewals, and global reset spikes.",
+            lang.pick([
+                "SeeAgents 알림 테스트",
+                "SeeAgents notification test",
+                "SeeAgents 通知テスト",
+                "SeeAgents 通知测试",
+            ]),
+            lang.pick([
+                "한도와 리셋권, 재결제 소식을 이렇게 알려 드립니다.",
+                "Limits, Banked Resets and renewals are announced like this.",
+                "利用枠、Banked Reset、更新日はこのようにお知らせします。",
+                "额度、Banked Reset 和续费会这样提醒你。",
+            ]),
         )
         .await
     }
 
-    pub async fn evaluate(&self, dashboard: &DashboardResponse, settings: &NotificationSettings) {
+    pub async fn evaluate(
+        &self,
+        dashboard: &DashboardResponse,
+        settings: &NotificationSettings,
+        lang: Lang,
+    ) {
+        // A limit that came back while this was off is not news once it is on again.
+        if !(settings.enabled && settings.session_recovery) {
+            self.prev_session.lock().await.clear();
+        }
         if !settings.enabled {
             return;
         }
@@ -90,14 +120,29 @@ impl Notifier {
                 && hrs <= 24.0
             {
                 let key = format!("banked-24h-{}", acc.id);
-                self.send_if_due(&key, now, 12, send_desktop_notification(
-                                &format!("Banked Reset Expiring · {}", acc.label),
-                                &format!(
-                                    "{} Banked Reset expires in ~{:.0}h. Burn your current quota and trigger it before it evaporates.",
-                                    acc.token_estimate.tier_label,
-                                    hrs.max(1.0)
-                                ),
-                            )).await;
+                let title = lang.fill(
+                    [
+                        "리셋권 만료 임박 · {0}",
+                        "Banked Reset expiring · {0}",
+                        "Banked Reset がまもなく失効 · {0}",
+                        "Banked Reset 即将到期 · {0}",
+                    ],
+                    &[&acc.label],
+                );
+                let body = lang.fill(
+                    [
+                        "{0} 리셋권이 약 {1}시간 뒤 만료됩니다. 남은 한도를 먼저 쓰고 만료 전에 리셋권을 사용하세요.",
+                        "{0}: a Banked Reset expires in about {1}h. Use up your current quota, then trigger it in time.",
+                        "{0} の Banked Reset が約{1}時間後に失効します。現在の枠を使い切り、その前に発動してください。",
+                        "{0} 的 Banked Reset 将在约 {1} 小时后到期。请先用完当前额度，再及时触发。",
+                    ],
+                    &[
+                        &acc.token_estimate.tier_label,
+                        &format!("{:.0}", hrs.max(1.0)),
+                    ],
+                );
+                self.send_if_due(&key, now, 12, send_desktop_notification(&title, &body))
+                    .await;
             }
 
             // 2. Billing renewal D-3
@@ -110,19 +155,35 @@ impl Notifier {
                     acc.id,
                     acc.next_renewal_iso.as_deref().unwrap_or("")
                 );
-                self.send_if_due(
-                    &key,
-                    now,
-                    24,
-                    send_desktop_notification(
-                        &format!("Renewal D-{} · {}", days, acc.label),
-                        &format!(
-                            "{} ({}) renews in {}d. Check your remaining quota before billing.",
-                            acc.provider_name, acc.token_estimate.tier_label, days
-                        ),
-                    ),
-                )
-                .await;
+                let title = lang.fill(
+                    [
+                        "재결제 D-{0} · {1}",
+                        "Renewal D-{0} · {1}",
+                        "更新 D-{0} · {1}",
+                        "续费 D-{0} · {1}",
+                    ],
+                    &[&days, &acc.label],
+                );
+                let body = lang.fill(
+                    if days == 0 {
+                        [
+                            "{0} ({1}) 재결제일이 오늘입니다. 남은 한도를 확인하세요.",
+                            "{0} ({1}) renews today. Check your remaining quota.",
+                            "{0}（{1}）は今日更新されます。残りの枠を確認してください。",
+                            "{0}（{1}）今天续费。请查看剩余额度。",
+                        ]
+                    } else {
+                        [
+                            "{0} ({1}) 재결제까지 {2}일 남았습니다. 결제 전에 남은 한도를 확인하세요.",
+                            "{0} ({1}) renews in {2}d. Check your remaining quota before billing.",
+                            "{0}（{1}）は{2}日後に更新されます。請求前に残りの枠を確認してください。",
+                            "{0}（{1}）将在 {2} 天后续费。请在扣款前查看剩余额度。",
+                        ]
+                    },
+                    &[&acc.provider_name, &acc.token_estimate.tier_label, &days],
+                );
+                self.send_if_due(&key, now, 24, send_desktop_notification(&title, &body))
+                    .await;
             }
 
             // 3. 5h session recovery (from <=15% to >=95%)
@@ -142,19 +203,26 @@ impl Notifier {
                 };
                 if let Some(curr) = pending {
                     let key = format!("recovery-{}", acc.id);
+                    let title = lang.fill(
+                        [
+                            "5시간 한도 회복 · {0}",
+                            "5h limit recovered · {0}",
+                            "5時間枠が回復 · {0}",
+                            "5 小时额度已恢复 · {0}",
+                        ],
+                        &[&acc.label],
+                    );
+                    let body = lang.fill(
+                        [
+                            "{0}의 5시간 한도가 다시 {1}% 남았습니다.",
+                            "{0}: the 5h limit is back to {1}% left.",
+                            "{0} の5時間枠は残り {1}% に戻りました。",
+                            "{0} 的 5 小时额度现在剩余 {1}%。",
+                        ],
+                        &[&acc.provider_name, &format!("{curr:.0}")],
+                    );
                     if self
-                        .send_if_due(
-                            &key,
-                            now,
-                            3,
-                            send_desktop_notification(
-                                &format!("5h Quota Recovered · {}", acc.label),
-                                &format!(
-                                    "{} 5-hour quota is back to {:.0}% remaining.",
-                                    acc.provider_name, curr
-                                ),
-                            ),
-                        )
+                        .send_if_due(&key, now, 3, send_desktop_notification(&title, &body))
                         .await
                         && let Some(recovery) = self.prev_session.lock().await.get_mut(&acc.id)
                         && recovery.pending == pending
@@ -175,16 +243,23 @@ impl Notifier {
             && prob >= 50
         {
             let key = "codex-prob-50".to_owned();
-            self.send_if_due(
-                &key,
-                now,
-                12,
-                send_desktop_notification(
-                    &format!("Codex Global Reset Odds {}%", prob),
-                    "codex-reset.com 24h odds are elevated — cook your remaining Codex quota now.",
-                ),
-            )
-            .await;
+            let title = lang.fill(
+                [
+                    "Codex 전체 초기화 확률 {0}%",
+                    "Codex global reset odds {0}%",
+                    "Codex 全体リセットの確率 {0}%",
+                    "Codex 全局重置概率 {0}%",
+                ],
+                &[&prob],
+            );
+            let body = lang.pick([
+                "codex-reset.com의 24시간 예측이 높습니다. 남은 Codex 한도를 먼저 쓰세요.",
+                "The 24h forecast of codex-reset.com is high. Use your remaining Codex quota first.",
+                "codex-reset.com の24時間予測が高くなっています。残りの Codex 枠を先に使ってください。",
+                "codex-reset.com 的 24 小时预测偏高。请先使用剩余的 Codex 额度。",
+            ]);
+            self.send_if_due(&key, now, 12, send_desktop_notification(&title, body))
+                .await;
         }
     }
 
@@ -622,7 +697,16 @@ $notifier.Show($toast)
 }
 
 pub async fn send_desktop_notification(title: &str, message: &str) -> Result<(), String> {
-    // Tests see the alert's key, not a notice on the developer's screen.
+    #[cfg(not(test))]
+    let mask = crate::settings::current().privacy.mask;
+    #[cfg(test)]
+    let mask = tests::MASK.get();
+    // Account names are often emails: this is the one way out for all of these notices.
+    let [title, message] = [title, message].map(|text| crate::desktop::notice_text(text, mask));
+    let (title, message) = (title.as_str(), message.as_str());
+    // Tests see the alert's key and text, not a notice on the developer's screen.
+    #[cfg(test)]
+    tests::SENT.with_borrow_mut(|sent| sent.push(format!("{title}\n{message}")));
     if cfg!(test) {
         return Ok(());
     }
@@ -698,6 +782,168 @@ mod tests {
             window_seconds: Some(secs),
             resets_at: Some(reset),
             extra_note: None,
+        }
+    }
+
+    thread_local! {
+        /// What would have been shown, and `privacy.mask`, for the test on this thread.
+        pub(super) static SENT: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        pub(super) static MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Runs `evaluate` with every notice due: the 5-hour limit has just come back.
+    async fn send_all(notifier: &Notifier, lang: Lang, on: &NotificationSettings) -> Vec<String> {
+        let now = Utc::now();
+        let mut account = acc(vec![win("five_hour", 18000, 0.0, now + Duration::hours(4))]);
+        account.label = "alice@example.com".into();
+        account.last_synced_at = Some(now);
+        account.api_banked_resets = vec![crate::models::BankedResetCredit {
+            id: "b".into(),
+            label: "Banked Reset".into(),
+            expires_at: Some(now + Duration::hours(5)),
+            source: "claude_api".into(),
+        }];
+        account.billing.next_renewal_date = Some(
+            (chrono::Local::now().date_naive() + Duration::days(2))
+                .format("%Y-%m-%d")
+                .to_string(),
+        );
+        let mut store = crate::models::PersistedStore {
+            accounts: vec![account],
+            ..Default::default()
+        };
+        SENT.take();
+        for left in [0.0, 100.0] {
+            store.accounts[0].windows[0].remaining_percent = Some(left);
+            let mut dash = crate::advisor::build_dashboard(&store, Default::default(), lang.code());
+            dash.news.codex_forecast =
+                serde_json::from_value(serde_json::json!({ "prob_24h": 70 })).unwrap();
+            notifier.evaluate(&dash, on, lang).await;
+        }
+        SENT.take()
+    }
+
+    #[tokio::test]
+    async fn every_notice_is_written_in_the_language_of_the_app() {
+        for (lang, words, test_word) in [
+            (Lang::Ko, ["만료", "확률", "회복", "재결제"], "알림"),
+            (Lang::En, ["expires", "odds", "recovered", "renews"], "test"),
+            (Lang::Ja, ["失効", "確率", "回復", "更新"], "通知"),
+            (Lang::ZhCn, ["到期", "概率", "恢复", "续费"], "通知"),
+        ] {
+            let notifier = Notifier::new();
+            let sent = send_all(&notifier, lang, &NotificationSettings::default()).await;
+            assert_eq!(sent.len(), 4, "{sent:?}");
+            for word in words {
+                assert_eq!(
+                    sent.iter().filter(|text| text.contains(word)).count(),
+                    1,
+                    "{lang:?} {word}: {sent:?}"
+                );
+            }
+            notifier.send_test(lang).await.unwrap();
+            let test = SENT.take();
+            assert!(test[0].contains(test_word), "{lang:?}: {test:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_and_the_older_values_must_both_allow_a_notice() {
+        async fn kinds(change: serde_json::Value, saved: NotificationSettings) -> String {
+            let settings = crate::settings::apply_patch(
+                &crate::Settings::default(),
+                &serde_json::json!({ "notifications": change }),
+            )
+            .unwrap();
+            let notifier = Notifier::new();
+            let on = switched_on(saved, &settings.notifications);
+            send_all(&notifier, Lang::En, &on).await;
+            let sent = notifier.retry_at.lock().await;
+            let mut kinds: Vec<&str> = sent.keys().filter_map(|k| k.split('-').next()).collect();
+            kinds.sort();
+            kinds.join(" ")
+        }
+        use serde_json::json;
+        let saved = NotificationSettings::default;
+        // The recovery follows the reset switch, which is off until asked for.
+        assert_eq!(kinds(json!({}), saved()).await, "banked codex renewal");
+        assert_eq!(
+            kinds(json!({ "resetCountdown": true }), saved()).await,
+            "banked codex recovery renewal"
+        );
+        assert_eq!(
+            kinds(json!({ "renewal": false }), saved()).await,
+            "banked codex"
+        );
+        assert_eq!(
+            kinds(json!({ "codexForecast": false }), saved()).await,
+            "banked renewal"
+        );
+        let old = NotificationSettings {
+            renewal_d3: false,
+            codex_reset_signal: false,
+            session_recovery: false,
+            ..saved()
+        };
+        assert_eq!(
+            kinds(json!({ "resetCountdown": true }), old).await,
+            "banked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recovery_while_the_switch_was_off_is_not_announced_later() {
+        let now = Utc::now();
+        let notifier = Notifier::new();
+        let on = NotificationSettings::default();
+        let off = NotificationSettings {
+            session_recovery: false,
+            ..on.clone()
+        };
+        let mut account = acc(vec![win("five_hour", 18000, 0.0, now + Duration::hours(4))]);
+        account.last_synced_at = Some(now);
+        let mut store = crate::models::PersistedStore {
+            accounts: vec![account],
+            ..Default::default()
+        };
+        for (left, switches) in [(0.0, &on), (100.0, &off), (100.0, &on)] {
+            store.accounts[0].windows[0].remaining_percent = Some(left);
+            let dash = crate::advisor::build_dashboard(&store, Default::default(), "en");
+            notifier.evaluate(&dash, switches, Lang::En).await;
+        }
+        assert!(notifier.retry_at.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn screen_safe_mode_keeps_emails_out_of_every_notice() {
+        let now = Utc::now();
+        let mut low = acc(vec![win("five_hour", 18000, 8.0, now + Duration::hours(3))]);
+        low.label = "alice@example.com".into();
+        let mut other = acc(vec![win(
+            "five_hour",
+            18000,
+            90.0,
+            now + Duration::hours(3),
+        )]);
+        other.id = "a2".into();
+        other.label = "bob@example.com".into();
+        let accounts = [low, other];
+        for mask in [false, true] {
+            MASK.set(mask);
+            let notifier = Notifier::new();
+            let mut sent = send_all(&notifier, Lang::Ko, &NotificationSettings::default()).await;
+            notifier
+                .quota_clock(&accounts, now, true, true, &[10], Lang::Ko)
+                .await;
+            sent.extend(SENT.take());
+            assert_eq!(sent.len(), 5, "{sent:?}");
+            let text = sent.join("\n");
+            for email in ["alice@example.com", "bob@example.com"] {
+                assert_eq!(text.contains(email), !mask, "{text}");
+            }
+            assert!(text.contains("의 5시간 한도가 8% 남았습니다."), "{text}");
+            assert!(notifier.retry_at.lock().await.contains_key("banked-24h-a1"));
         }
     }
 
@@ -789,7 +1035,7 @@ mod tests {
             .await
             .insert("a1".into(), empty);
         notifier
-            .evaluate(&dash, &NotificationSettings::default())
+            .evaluate(&dash, &NotificationSettings::default(), Lang::En)
             .await;
         let sent = notifier.retry_at.lock().await;
         assert!(sent.contains_key("banked-24h-a1"));

@@ -149,7 +149,7 @@ The full `Settings` object with defaults filled in. Defaults:
   "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
   "notifications": {
     "needsInput": true, "failed": true, "done": false, "limitLow": true, "limitLowLevels": [20, 10], "bankedExpiry": true,
-    "resetCountdown": false, "quotaEvaporation": false,
+    "renewal": true, "codexForecast": true, "resetCountdown": false, "quotaEvaporation": false,
     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
   },
   "refresh": { "quota": "adaptive" },
@@ -169,10 +169,12 @@ settings that did not take effect; sending them again tries again.
 - `400 { "error": "invalid_settings", "field": "sessions.staleMinutes", "code": "out_of_range", "message": "…" }`
   (`code`: `wrong_type` `not_allowed` `out_of_range` `invalid_path` `invalid_time` `invalid_id` `too_many` `invalid_rows` `invalid_sizes` `invalid_heights` `invalid`).
   A body that is not a JSON object: `400 { "error": "invalid_json" }` or `invalid_settings` with `field: ""`.
+- Open windows read the whole object again every 15 seconds and show it under their own unsaved changes. A paired phone does so while
+  visible and keeps the preferences set on it. The tray also reads it when it is shown again, before it shows an email.
 
 | Field | Allowed | Effect in the backend |
 |---|---|---|
-| `language` | `system` `ko` `en` `ja` `zh-CN` | default `lang` of advisor text |
+| `language` | `system` `ko` `en` `ja` `zh-CN` | default `lang` of advisor text, and the language of desktop notices |
 | `theme`, `defaultView`, `trayIcon`, `clock`, `sessions.restoreLayout`, `updates.channel` | see defaults | stored for the UI / shell |
 | `sendKey` | `enter` (default) `shiftEnter` `modEnter` | Desktop windows follow saved changes unless a local edit is pending. The shortcut also sends a nonempty first message from any field of the new-session dialog. IME composition never submits. `modEnter` uses Cmd+Enter on macOS and Ctrl+Enter elsewhere. Alt+Enter always inserts a newline. |
 | `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 16 session `{provider,id}` or terminal `{provider:"terminal",id,cwd}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
@@ -182,7 +184,7 @@ settings that did not take effect; sending them again tries again.
 | `credentialVault` | bool | When off, discovery and Claude profile checks skip the OS credential store. File-based logins still work. On macOS, a Claude profile with a matching saved email and no credentials file reports `credential_vault_disabled`. A session already bound to that email can resume in its original CLI home. New sessions and handoffs that require an unchecked profile return `400 credential_vault_disabled`. |
 | `autoDelegate`, `phoneApprovals` | bool | manages the cross-agent delegation skill and the Claude Code phone approval hook, respectively |
 | `privacy.localSessionsOnly` | bool | When enabled, paired phones can access only sessions in `phoneSessions`. Turning it off keeps the list but allows the whole board. The phone reads this flag on its normal 15-second settings poll while visible. Only the desktop can change it. |
-| `phoneSessions` | Up to 50 keys of the form `claude:id`, `codex:id` or `antigravity:id`. IDs use 1–128 ASCII letters, digits, underscores or hyphens. | Send `{"phoneSessions":{"codex:abc":true}}` to share one session or `false` to stop sharing it. The server applies exactly one key under the settings lock. Repeating the same change has no effect. An array replaces the entire list. Desktop responses contain the array. Phone RPC omits it. Desktop windows follow changes on their preference poll. |
+| `phoneSessions` | Up to 50 keys of the form `claude:id`, `codex:id` or `antigravity:id`. IDs use 1–128 ASCII letters, digits, underscores or hyphens. | Send `{"phoneSessions":{"codex:abc":true}}` to share one session or `false` to stop sharing it. The server applies exactly one key under the settings lock. Repeating the same change has no effect. An array replaces the entire list. Desktop responses contain the array. Phone RPC omits it. Desktop windows follow changes on their settings poll. |
 | `phoneNotify.*` | booleans, plus `mutedProjects` (folder names) | Selects push kinds, whether to push while active and whether to observe desktop quiet hours. The desktop rechecks sharing, kinds, muted projects, quiet hours and user activity (unless `whenActive` is on) before relay delivery. It sends immediately when a phone is free and spaces all subsequent pushes to that phone beyond the relay’s 10-second window, including across reconnects. Pending approvals go first, grouped into sealed envelopes of up to 3,000 bytes. Only approvals in a successfully written frame leave that phone’s retry queue. The three newest ordinary notices wait for a free slot and go out newest first. They keep their original time and expire after 15 minutes. The phone shows the first notice and a count of the others. Only a single eligible approval offers lock-screen actions. Open phone pages receive all notices for sessions they can see without waiting for a push slot. |
 | `externalNotify.kind`, `externalNotify.url` | `off`, `ntfy` or `webhook`, and a destination URL | forwards selected notices when configured. Not checked on save: a URL that is not `https` (or `http` to `localhost` / `127.0.0.1`) is stored but never sent to |
 | `sessions.extraClaudeRoots` / `extraCodexRoots` | ≤ 16 absolute paths (or `~/…`) | scanned in addition to `~/.claude/projects` / `~/.codex/sessions`; the folder itself or its parent is accepted |
@@ -196,12 +198,12 @@ settings that did not take effect; sending them again tries again.
 | `sessions.processProbe` | bool | disables process-table evidence when off. Recent writes can still mark a session running. Direct signals such as Codex approval events, pending owned approvals and Antigravity questions can still produce `needs`. |
 | `sessions.ownedIdleMinutes`, `sessions.ownedMax` | 5–240 min, 1–32 processes | releases idle agent processes and caps how many SeeAgents runs |
 | `sessions.autoCompact`, `sessions.compactIdleMinutes`, `sessions.compactMinTokens` | bool, 5–240 min, 100000–2000000 tokens | automatic compaction of supported owned sessions. With automatic compaction enabled, the idle threshold must be shorter than `ownedIdleMinutes`. |
-| `notifications.bankedExpiry`, `resetCountdown`, `quotaEvaporation` | bool | controls banked reset, reset countdown and expiring quota notices |
+| `notifications.bankedExpiry`, `renewal`, `codexForecast`, `resetCountdown`, `quotaEvaporation` | bool | Controls desktop notices for banked resets, a renewal within 3 days, a Codex reset forecast of 50% or more, limit resets and expiring quota. `resetCountdown` covers the countdown and a recovered 5-hour limit. The first three and the recovery also need their value of `PATCH /api/notifications`. |
 | `notifications.limitLow`, `notifications.limitLowLevels` | bool, array of up to 4 integers (1–90) | alerts when remaining quota falls to a threshold; empty thresholds disable this alert |
 | `prices` | array of up to 40 objects `{model,input,output,cacheWrite?,cacheRead?}` | USD per million tokens; longest model prefix wins. Optional cache rates default to input. |
 | `notifications.quietHours` | `{enabled, start, end}` | `enabled` is boolean. Start and end are local times in `HH:MM` format. |
 | `refresh.quota` | `"adaptive"` or `60` `120` `300` `900` `1800` (seconds) | background quota refresh interval; adaptive = 10 min while the API is in use, 15 min otherwise; an account that answers 429 is left alone for 15 min, doubling up to 2 h |
-| `privacy.mask` | bool | hides identifying details in the UI and masks email addresses in Markdown exports |
+| `privacy.mask` | bool | hides identifying details in the UI and masks email addresses in Markdown exports and desktop notices |
 | `privacy.redactSecrets` | bool | controls masking on board, transcript events and Markdown exports. See Redaction for the legacy list and detail exceptions. |
 | `privacy.telemetry` | must be `false` | there is no telemetry |
 | `updates.auto` | bool | toggles the desktop shell's background update check/download and stores the backend updater preferences |
@@ -578,7 +580,7 @@ when the drawer reconnects. Terminal routes are desktop/local only.
 | `POST /api/news/refresh` | | `NewsSnapshot` |
 | `POST /api/promos` | `{ provider?, title, description, event_type, expires_at?, url? }` | `201 PromoEvent` |
 | `DELETE /api/promos/{id}` | | `200`, `404` |
-| `PATCH /api/notifications` | `{ enabled, banked_expiry_24h, renewal_d3, codex_reset_signal, session_recovery }` (booleans) | replaces the saved object and returns it. Each omitted field defaults to `true`. |
+| `PATCH /api/notifications` | `{ enabled, banked_expiry_24h, renewal_d3, codex_reset_signal, session_recovery }` (booleans) | changes the fields sent and returns the whole saved object. All are `true` until changed. A notice also needs its switch in `notifications` of `/api/settings`: `bankedExpiry`, `renewal`, `codexForecast` and, for `session_recovery`, `resetCountdown`. |
 | `POST /api/notifications/test` | | `{ ok: true }` |
 
 For a manual quota window, send `session_remaining` with optional `session_resets_at`,

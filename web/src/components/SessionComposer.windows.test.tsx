@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { api, ApiError } from '../api';
@@ -352,7 +353,86 @@ it('keeps phone attachments when editing a restored new session and includes the
   expect(phoneDraftPane('claude').id).not.toBe(id);
 });
 
-it('follows only the desktop privacy mode on the normal phone settings poll', async () => {
+/** A window with its settings loaded. `renders` counts how often its context changed. */
+async function openWindow(onPhone = false) {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(onPhone);
+  location.hash = '#/temporary';
+  Object.assign(document, { documentElement: { dataset: {}, classList: { toggle: vi.fn() } } });
+  const win = { ctx: undefined as unknown as ReturnType<typeof app.useSettings>, renders: 0 };
+  const Probe = memo(() => { win.ctx = app.useSettings(); win.renders++; return null; });
+  await act(async () => { view = create(<app.AppProviders><Probe /></app.AppProviders>); });
+  return win;
+}
+const poll = () => act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+
+it.each([false, true])('applies every setting another window saved, and renders only for a change (phone: %s)', async onPhone => {
+  const read = vi.spyOn(api, 'getSettings').mockImplementation(async () => structuredClone(DEFAULT_SETTINGS));
+  const win = await openWindow(onPhone);
+  await poll();
+  const before = win.renders;
+  await poll();
+  expect(win.renders).toBe(before);
+  const saved = {
+    ...DEFAULT_SETTINGS, language: 'ko' as const, clock: '12h' as const,
+    privacy: { ...DEFAULT_SETTINGS.privacy, mask: true },
+    sessionMeta: { 'claude:a': { title: 'Renamed', pinned: true } }, pinnedFolders: { 'project:/a': 1 },
+    prices: [{ model: 'gpt-6', input: 1, output: 2 }],
+  };
+  const layout = { ...DEFAULT_SETTINGS.layout, panes: [{ provider: 'claude', id: 'elsewhere' }] };
+  read.mockImplementation(async () => structuredClone({ ...saved, layout }) as never);
+  await poll();
+  // The panes open there stay there.
+  expect(win.ctx.settings).toEqual(saved);
+  expect(win.ctx.pricesApplied).toEqual(saved.prices);
+  // What was removed there is gone here too.
+  read.mockImplementation(async () => structuredClone({ ...saved, sessionMeta: {} }) as never);
+  await poll();
+  expect(win.ctx.settings.sessionMeta).toEqual({});
+});
+
+it('keeps unsaved and in-flight changes over an older answer, and drops one read before a save', async () => {
+  const read = vi.spyOn(api, 'getSettings').mockResolvedValue(DEFAULT_SETTINGS);
+  const win = await openWindow();
+  let finish!: (saved: typeof DEFAULT_SETTINGS) => void;
+  vi.spyOn(api, 'patchSettings').mockImplementation(() => new Promise(resolve => { finish = resolve as never; }));
+  const other = { ...DEFAULT_SETTINGS, language: 'ja' as const };
+  read.mockResolvedValue(other);
+  await act(async () => win.ctx.patch({ clock: '12h', sessionMeta: { 'claude:a': { title: 'Mine' } } }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+  await act(async () => win.ctx.patch({ privacy: { mask: true } }));
+  const mine = { clock: '12h', language: 'ja', privacy: { mask: true }, sessionMeta: { 'claude:a': { title: 'Mine' } } };
+  // Both are still on their way: one sent, one waiting for it.
+  await poll();
+  expect(win.ctx.settings).toMatchObject(mine);
+  // An answer read before the save, which arrives after it.
+  let late!: (saved: typeof DEFAULT_SETTINGS) => void;
+  read.mockImplementation(() => new Promise(resolve => { late = resolve; }));
+  await poll();
+  await act(async () => finish({ ...other, clock: '12h', sessionMeta: { 'claude:a': { title: 'Mine' } } }));
+  await act(async () => late(other));
+  expect(win.ctx.settings).toMatchObject(mine);
+});
+
+it('does not let a sharing answer from before a save undo that save', async () => {
+  const read = vi.spyOn(api, 'getSettings').mockResolvedValue(DEFAULT_SETTINGS);
+  const win = await openWindow();
+  const saved = { ...DEFAULT_SETTINGS, clock: '12h' as const, phoneSessions: ['claude:a'] };
+  let share!: () => void;
+  vi.spyOn(api, 'patchSettings').mockImplementation(async patch => {
+    if (!('phoneSessions' in patch)) return saved;
+    await new Promise<void>(resolve => { share = resolve; });
+    return { ...DEFAULT_SETTINGS, phoneSessions: ['claude:a'] };
+  });
+  let sharing!: Promise<boolean>;
+  await act(async () => { sharing = win.ctx.setPhoneShared('claude:a', true); });
+  await act(async () => win.ctx.patch({ clock: '12h' }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+  read.mockResolvedValue(saved);
+  await act(async () => { share(); await sharing; });
+  expect(win.ctx.settings).toMatchObject({ clock: '12h', phoneSessions: ['claude:a'] });
+});
+
+it('follows the desktop on the phone settings poll except for what the phone chose itself', async () => {
   vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
   location.hash = '#/temporary';
   Object.assign(document, { documentElement: { dataset: {}, classList: { toggle: vi.fn() } } });

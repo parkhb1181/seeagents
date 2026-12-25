@@ -42,6 +42,8 @@ export const DEFAULT_SETTINGS: Settings = {
     limitLow: true,
     limitLowLevels: [20, 10],
     bankedExpiry: true,
+    renewal: true,
+    codexForecast: true,
     resetCountdown: false,
     quotaEvaporation: false,
     quietHours: { enabled: false, start: '22:00', end: '08:00' },

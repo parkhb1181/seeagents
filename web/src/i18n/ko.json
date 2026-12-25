@@ -1126,6 +1126,7 @@
     "perDay": "일별 토큰",
     "byModel": "모델",
     "byProject": "프로젝트",
+    "others": "기타 {n}개",
     "empty": "아직 사용량이 없습니다",
     "emptyBody": "이 기간의 세션이 생기면 여기에 보입니다."
   },

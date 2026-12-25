@@ -1104,7 +1104,6 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
     }
     retain_scanned(parse_cache(), &seen);
     retain_scanned(title_cache(), &seen);
-    retain_scanned(titles::cache(), &seen);
     retain_scanned(subagents::tail_cache(), &seen);
     retain_scanned(tokens::cache(), &seen);
     found
@@ -2913,6 +2912,40 @@ mod tests {
         assert_eq!(discover(&roots, later).len(), 1);
         assert_eq!(parse_cache().lock().unwrap().len(), 1);
         assert!(parse_cache().lock().unwrap().contains_key(&pinned));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Finding a title reads the whole file, so a board scan, which skips files
+    /// past its age window, must not throw their titles away.
+    #[cfg(unix)]
+    #[test]
+    fn a_board_scan_keeps_the_titles_of_old_files_until_they_are_gone() {
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        let (base, roots) = temp_roots("old-titles");
+        let old = roots
+            .claude_projects
+            .clone()
+            .unwrap()
+            .join("-w/old-title.jsonl");
+        write(
+            &old,
+            &[
+                json!({"type":"user","cwd":"/w","message":{"content":"hello"}}),
+                json!({"type":"ai-title","aiTitle":"Old work"}),
+            ],
+            90 * 86400,
+        );
+        let cached = || titles::cache().lock().unwrap().contains_key(&old);
+        let listed = || history::history_from(&roots, "", None, 10).total;
+        assert_eq!(listed(), 1);
+        assert!(cached());
+        assert!(discover(&roots, SystemTime::now()).is_empty());
+        assert!(cached(), "the next search reads the file from its start");
+        std::fs::remove_file(&old).unwrap();
+        assert_eq!(listed(), 0);
+        assert!(!cached(), "a file that is gone leaves nothing behind");
         std::fs::remove_dir_all(base).unwrap();
     }
 

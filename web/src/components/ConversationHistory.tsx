@@ -5,7 +5,7 @@ import { buildBlocks, earlierCursor, mergeEvents } from '../lib/blocks';
 import { agentNames, isSeedMessage, type Conversation } from '../lib/conversations';
 import { sessionKey } from '../lib/status';
 import type { ChatEvent, PaneRef } from '../types';
-import { ActivityGroup, BlockView, TranscriptProviderContext, transcriptRows } from './TranscriptBlocks';
+import { ActivityGroup, BlockView, OpenActivities, OpenActivitiesContext, TranscriptProviderContext, transcriptRows } from './TranscriptBlocks';
 import { ImageSessionContext } from './MessageImages';
 import { ProviderMark } from './ui';
 
@@ -16,6 +16,7 @@ function PastSegment({ segment, seed, changesOnly }: { segment: PaneRef; seed?: 
   const [request, setRequest] = useState<{ before?: number }>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
+  const [openActivities] = useState(() => new OpenActivities());
   const requests = useRef(new Set<AbortController>());
   useEffect(() => {
     const active = requests.current;
@@ -55,7 +56,9 @@ function PastSegment({ segment, seed, changesOnly }: { segment: PaneRef; seed?: 
     {!error && !loading && before !== undefined && <button className="link-btn" type="button" onClick={() => setRequest({ before })}>{t('tx.loadEarlier')}</button>}
     <TranscriptProviderContext.Provider value={segment.provider}>
       <ImageSessionContext.Provider value={{ session: segment }}>
-        {rows.map(b => Array.isArray(b) ? <ActivityGroup key={b[0].key} blocks={b} active={false} /> : <BlockView key={b.key} block={b} readMore={readMore} />)}
+        <OpenActivitiesContext.Provider value={openActivities}>
+          {rows.map(b => Array.isArray(b) ? <ActivityGroup key={b[0].key} blocks={b} active={false} /> : <BlockView key={b.key} block={b} readMore={readMore} />)}
+        </OpenActivitiesContext.Provider>
       </ImageSessionContext.Provider>
     </TranscriptProviderContext.Provider>
   </section>;

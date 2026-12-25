@@ -896,18 +896,21 @@ mod tests {
         };
         let trees = repo.with_file_name("app.worktrees");
 
+        // As a path: Git and Windows write the separators differently.
+        let at = |value: &Value| PathBuf::from(value.as_str().unwrap());
+
         // Where it was asked for, inside the new checkout.
         let (status, body) = make(&web, "one", false).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["path"], json!(trees.join("one")));
-        assert_eq!(body["cwd"], json!(trees.join("one/packages/web")));
+        assert_eq!(at(&body["path"]), trees.join("one"));
+        assert_eq!(at(&body["cwd"]), trees.join("one/packages/web"));
         assert_eq!(body["folder_missing"], json!(null));
         // Never committed, so it is not in there: the top, and it says so.
         let (_, body) = make(&new, "two", false).await;
-        assert_eq!(body["cwd"], json!(trees.join("two")));
+        assert_eq!(at(&body["cwd"]), trees.join("two"));
         assert_eq!(body["folder_missing"], "packages/new");
         let (_, body) = make(&repo, "three", false).await;
-        assert_eq!(body["cwd"], json!(trees.join("three")));
+        assert_eq!(at(&body["cwd"]), trees.join("three"));
         assert_eq!(body["folder_missing"], json!(null));
 
         // Only the folder is gone: the branch still has the name.

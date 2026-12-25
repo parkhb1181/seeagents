@@ -493,9 +493,12 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, Roots) {
         let dir = tempfile::tempdir().unwrap();
+        // Apart: files written in the same instant are found in any order.
+        let codex = dir.path().join("codex");
+        std::fs::create_dir(&codex).unwrap();
         let roots = Roots {
             claude_projects: Some(dir.path().into()),
-            codex_sessions: Some(dir.path().into()),
+            codex_sessions: Some(codex),
             ..Default::default()
         };
         (dir, roots)
@@ -585,7 +588,7 @@ mod tests {
             json!({"type":"event_msg","payload":{"type":"user_message","message":"[SeeAgents handoff other]\nkeep this"}}),
             json!({"type":"event_msg","payload":{"type":"agent_message","message":"late reply"}}),
         ]);
-        std::fs::write(dir.path().join("rollout-demo.jsonl"), jsonl(&rows)).unwrap();
+        std::fs::write(dir.path().join("codex/rollout-demo.jsonl"), jsonl(&rows)).unwrap();
         let md = markdown(&roots, "codex").await;
         let mut rest = md.as_str();
         for part in [
@@ -676,7 +679,7 @@ mod tests {
             json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"functions.exec","call_id":"patch","input":r#"text(await tools.apply_patch("change")); text(await tools.web__run({search_query:[{q:"check"}]}));"#}}),
             json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"patch","output":{"exit_code":1,"output":"patch failed"}}}),
         ]);
-        std::fs::write(dir.path().join("rollout-demo.jsonl"), jsonl(&rows)).unwrap();
+        std::fs::write(dir.path().join("codex/rollout-demo.jsonl"), jsonl(&rows)).unwrap();
         let md = markdown(&roots, "codex").await;
         assert!(
             md.contains("Rust docs") && md.contains("pwd") && !md.contains("web only"),
@@ -710,7 +713,7 @@ mod tests {
             json!({"type":"event_msg","payload":{"type":"web_search_begin","call_id":"i","query":"stale"}}),
             json!({"type":"response_item","payload":{"type":"function_call","name":"web.run","call_id":"batch","arguments":{"search_query":[{"q":"first query"},{"q":"second query"}]}}}),
         ]);
-        std::fs::write(dir.path().join("rollout-demo.jsonl"), jsonl(&rows)).unwrap();
+        std::fs::write(dir.path().join("codex/rollout-demo.jsonl"), jsonl(&rows)).unwrap();
         let md = markdown(&roots, "codex").await;
         assert_eq!(md.matches("web_search\n").count(), 1);
         assert!(md.find("Rust docs").unwrap() < md.find("checking").unwrap());

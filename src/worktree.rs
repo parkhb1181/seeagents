@@ -439,7 +439,10 @@ pub(crate) mod own_git {
     /// A repository `<temp>/app` with `files` in its first commit.
     pub fn repo(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().canonicalize().unwrap().join("app");
+        let base = temp.path().canonicalize().unwrap();
+        // Git takes the `\\?\` form Windows gives here for the name of a host.
+        let base = base.to_str().unwrap();
+        let repo = Path::new(base.strip_prefix(r"\\?\").unwrap_or(base)).join("app");
         std::fs::create_dir(&repo).unwrap();
         sh(&repo, &["init", "-q"]);
         for (file, text) in files {

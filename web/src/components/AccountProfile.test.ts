@@ -33,6 +33,21 @@ describe('CLI account profiles', () => {
     expect(selectedAccount(readyAccounts('claude', profiles, failed), null)).toBe('');
   });
 
+  it('lists a login to reconnect with a note but never defaults to it', () => {
+    const marked = { ...dash, accounts: accounts.map(a => a.id === claude[0].id ? { ...a, needs_reconnect: true } : a) };
+    const ready = readyAccounts('claude', profiles, marked);
+    expect(ready.map(a => a.id)).toEqual([claude[1].id, claude[0].id]);
+    expect(selectedAccount(ready, null)).toBe(claude[1].id);
+    expect(selectedAccount(ready, claude[0].id)).toBe(claude[0].id);
+    for (const lang of LANGS) {
+      const html = renderToStaticMarkup(
+        h(I18nContext.Provider, { value: { lang, t: (key, params) => translate(lang, key, params) } },
+          h(AccountField, { ready, value: claude[1].id, onChange: () => {} })),
+      );
+      expect(html.split(translate(lang, 'gpt.reconnect'))).toHaveLength(2);
+    }
+  });
+
   it('defaults to the first ranked profile and respects explicit selection', () => {
     expect(selectedAccount(claude, null)).toBe(claude[0].id);
     expect(selectedAccount(claude, claude[1].id)).toBe(claude[1].id);

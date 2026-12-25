@@ -99,6 +99,24 @@ pub fn summary_prompt(events: &[ChatEvent], cwd: &str) -> String {
     out
 }
 
+/// The account the user picked, or every one that may be picked without asking: not one
+/// whose own login has to be reconnected.
+fn candidates(
+    dash: crate::models::DashboardResponse,
+    picked: Option<&str>,
+) -> Vec<BurnRecommendation> {
+    let accounts = dash.accounts;
+    dash.recommendations
+        .into_iter()
+        .filter(|r| match picked {
+            Some(id) => id == r.account_id,
+            None => !accounts
+                .iter()
+                .any(|a| a.id == r.account_id && a.needs_reconnect),
+        })
+        .collect()
+}
+
 /// The account to continue on: the advisor's order, ready profiles only, not the one
 /// (or the login) that hit the limit, and not itself out of quota.
 pub fn pick(
@@ -294,13 +312,8 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         ancestor = parent.clone();
     }
     let dash = crate::advisor::build_dashboard(&persisted, NewsSnapshot::default(), "en");
-    let candidates: Vec<_> = dash
-        .recommendations
-        .into_iter()
-        .filter(|r| req.account.as_ref().is_none_or(|id| *id == r.account_id))
-        .collect();
     let account_id = pick(
-        &candidates,
+        &candidates(dash, req.account.as_deref()),
         req.provider,
         &states,
         &exclude_ids,
@@ -619,6 +632,29 @@ mod tests {
             pick(&recs, ProviderKind::Codex, &ready, &none, None),
             Err("no_ready_account")
         );
+    }
+
+    #[test]
+    fn an_account_to_reconnect_is_only_continued_on_when_picked() {
+        let mut store = crate::models::PersistedStore::default();
+        for (id, left, needs_reconnect) in [("refused", 95.0, true), ("works", 40.0, false)] {
+            store.accounts.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "provider": "claude", "source": "o_auth", "label": id,
+                    "enabled": true, "needs_reconnect": needs_reconnect,
+                    "windows": [{"id": "w", "label": "Weekly", "remaining_percent": left}]
+                }))
+                .unwrap(),
+            );
+        }
+        let ids = |picked| {
+            let dash = crate::advisor::build_dashboard(&store, NewsSnapshot::default(), "en");
+            assert_eq!(dash.recommendations.len(), 2, "its quota is still current");
+            let found = candidates(dash, picked);
+            found.into_iter().map(|r| r.account_id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(None), ["works"]);
+        assert_eq!(ids(Some("refused")), ["refused"]);
     }
 
     #[test]

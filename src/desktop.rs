@@ -299,11 +299,7 @@ fn select_tray_quota(
             Some(TrayQuota {
                 provider: a.provider.display_name().to_owned(),
                 weekly: five.is_none(),
-                valid_until: a
-                    .last_error
-                    .as_ref()
-                    .and(a.last_synced_at)
-                    .map(|at| at + crate::advisor::QUOTA_GRACE),
+                valid_until: crate::advisor::last_reading_until(a),
                 remaining: w.remaining_percent?.clamp(0.0, 100.0).round() as u8,
                 resets_at: w.resets_at,
             })
@@ -345,8 +341,10 @@ mod tests {
         account.last_error = Some("HTTP 401".into());
         assert!(select(&account, now).is_none());
         account.last_error = Some("HTTP 429".into());
-        assert!(select(&account, now).is_some());
-        assert!(select(&account, now + crate::advisor::QUOTA_GRACE).is_none());
+        let shown = select(&account, now).unwrap();
+        assert_eq!(shown.valid_until, Some(now + chrono::Duration::hours(3)));
+        assert!(select(&account, now + chrono::Duration::minutes(175)).is_some());
+        assert!(select(&account, now + chrono::Duration::hours(3)).is_none());
     }
 
     #[test]

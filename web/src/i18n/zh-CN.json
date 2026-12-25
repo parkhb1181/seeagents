@@ -494,6 +494,7 @@
     "syncTimeUnknown": "上次成功同步的时间未知",
     "allFailed": "所有账号的额度检查均失败，暂无推荐账号。",
     "syncError": "同步失败：{msg}",
+    "asleep": "打开或运行一次 {app} 即可重新检查额度",
     "refresh": "刷新",
     "edit": "编辑",
     "emptyTitle": "无账号",

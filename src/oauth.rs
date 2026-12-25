@@ -507,6 +507,7 @@ impl OAuthManager {
             last_synced_at: None,
             last_error: None,
             failed_sync_started_at: None,
+            needs_reconnect: false,
             enabled: true,
             credentials: Some(AccountCredentials {
                 access_token: Some(access_token),
@@ -593,6 +594,7 @@ impl OAuthManager {
             last_synced_at: None,
             last_error: None,
             failed_sync_started_at: None,
+            needs_reconnect: false,
             enabled: true,
             credentials: Some(AccountCredentials {
                 access_token: Some(tokens.access_token),
@@ -689,6 +691,7 @@ impl OAuthManager {
             last_synced_at: None,
             last_error: None,
             failed_sync_started_at: None,
+            needs_reconnect: false,
             enabled: true,
             credentials: Some(AccountCredentials {
                 access_token: Some(tokens.access_token),
@@ -857,6 +860,7 @@ fn merge_reconnected(existing: &mut AccountRecord, new: &AccountRecord, explicit
     // Any saved failure, even a later one, belongs to the login that was just replaced.
     existing.last_error.clone_from(&new.last_error);
     existing.failed_sync_started_at = new.failed_sync_started_at;
+    existing.needs_reconnect = new.needs_reconnect;
     if new.last_synced_at.is_some() && new.last_synced_at < existing.last_synced_at {
         return;
     }
@@ -1258,8 +1262,10 @@ mod tests {
         new.extra_credits_balance = Some(5.0);
         old.last_error = Some("sign in again".into());
         old.failed_sync_started_at = previous.map(|at| at + chrono::Duration::days(1));
+        old.needs_reconnect = true;
         merge_reconnected(&mut old, &new, false);
         assert!(old.last_error.is_none() && old.failed_sync_started_at.is_none());
+        assert!(!old.needs_reconnect);
         assert_eq!(old.windows.len(), 1);
         assert_eq!(old.last_synced_at, previous);
         assert_eq!(old.extra_credits_balance, Some(5.0));

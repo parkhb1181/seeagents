@@ -598,7 +598,7 @@ BurnRecommendation { rank, account_id, provider, provider_name, label, email, ti
 PublicAccount { id, provider, provider_name, source: "local_auto"|"o_auth"|"manual", label, email, plan, native_app_note,
                 task_tags, billing, next_renewal_iso, renewal_days_left, banked_resets, earliest_banked_expiry_hours,
                 windows: [{ id, label, remaining_percent, used_percent, window_seconds, resets_at, extra_note }],
-                extra_credits_balance, window_paces: [WindowPace], token_estimate, last_synced_at, last_error, quota_eligible, has_credentials, enabled,
+                extra_credits_balance, window_paces: [WindowPace], token_estimate, last_synced_at, last_error, quota_eligible, needs_reconnect, has_credentials, enabled,
                 burn_score, burn_reasons }
 WindowPace { window_id, label, kind, remaining_percent, window_seconds, started_at, resets_at,
              pct_per_hour, even_pct_per_hour, empty_at, status, basis, samples: [{at, remaining}] }
@@ -610,24 +610,36 @@ credentials stay in the account store. `last_synced_at` is the time of the last 
 quota reading, or `null` if unknown. A failed refresh keeps the previous reading and its time.
 
 `quota_eligible` is the advisor's decision at `generated_at`. Only eligible accounts
-contribute to portfolio totals and recommendations. Automatic delegation treats the quota
-of the others as unknown and prefers a measured login. Schedules run regardless. Disabled
-accounts, rejected logins and unknown failures are excluded immediately. For network
-timeouts, temporary service errors and HTTP 429, an enabled account stays eligible
-only while its last successful reading is less than 15 minutes old. Repeated failures
-never extend that interval. Eligibility alone does not guarantee a recommendation.
+contribute to quota totals and recommendations. Dates and money (banked resets, renewals,
+monthly cost, the timeline) include every enabled account. Automatic delegation treats the
+quota of the others as unknown and prefers a measured login. Schedules run regardless.
+Disabled accounts, rejected logins and unknown failures are excluded immediately. For
+network failures, timeouts, HTTP 408, 429 and any 5xx, an enabled account stays eligible
+only while its last successful reading is less than 3 hours old. Repeated failures never
+extend that interval, and a temporary failure does not clear an earlier rejection of the
+same login.
+
+A login found on this computer can also be asleep: the Claude Code or Codex access token
+expired while the app was not used, or the Antigravity app is not running. `last_error` is
+then `Local login asleep. Open or run <app> once.` and the last reading stays eligible until
+its weekly window resets (else the 5-hour or model window, or 3 hours without a reset time).
+Eligibility alone does not guarantee a recommendation.
 The full dashboard keeps excluded rows. Cook Order returns an empty recommendations
 list when no account qualifies.
 
 For refused OAuth logins, Codex can read usage with a matching local access token.
 If that token is unavailable or rejected, SeeAgents can ask a temporary
 `codex app-server` for `account/rateLimits/read`. The workspace and person in
-`CODEX_HOME` must match before and after. The probe runs one at a time, times out
-after five seconds, respects 429 backoff and waits 30 minutes after a failed probe
+`CODEX_HOME` must match before and after. The probe runs one at a time and times out
+after 30 seconds. Its input is then closed, and it is killed only if it has not ended
+3 seconds later. It respects 429 backoff and waits 30 minutes after a failed probe
 for that account. The CLI owns its refresh token. Session logs are never a quota source.
 Claude checks the local token's Anthropic profile UUID against the OAuth account
 before reading usage, and looks in Keychain only while `credentialVault` is on.
-Neither fallback replaces the saved OAuth login.
+Neither fallback replaces the saved OAuth login. `needs_reconnect` is then true: the quota
+is current, but sessions cannot start on the saved login. Automatic delegation treats such
+an account's quota as unknown, and automatic handoff skips it. A successful read or token
+refresh with its own login, or a reconnect, clears the mark.
 
 Overlapping refreshes and discovery keep the latest reading together with its timestamp.
 A failure that started before that reading cannot set `last_error`, and a later failure

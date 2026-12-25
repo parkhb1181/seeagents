@@ -288,6 +288,7 @@ async fn discover_in(
         last_synced_at: None,
         last_error: None,
         failed_sync_started_at: None,
+        needs_reconnect: false,
         enabled: true,
         credentials: Some(AccountCredentials {
             access_token: Some(access_token),
@@ -380,7 +381,11 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         && let Some(token) = local.credentials.and_then(|c| c.access_token)
     {
         match fetch_usage(client, &token).await {
-            Ok(usage) => return apply_usage(&usage, account),
+            Ok(usage) => {
+                apply_usage(&usage, account)?;
+                account.needs_reconnect = true;
+                return Ok(());
+            }
             Err(e) if super::is_rate_limited(&e) => return Err(format!("{error} · {e}")),
             _ => {}
         }
@@ -437,6 +442,7 @@ async fn sync_saved(client: &Client, account: &mut AccountRecord) -> Result<(), 
     };
 
     apply_usage(&usage_val, account)?;
+    account.needs_reconnect = false;
     let active_token = account
         .credentials
         .as_ref()
@@ -582,6 +588,7 @@ pub(crate) async fn refresh_oauth_token(
         }
         creds.expires_at = Some(Utc::now().timestamp() + body.expires_in.unwrap_or(3600));
     }
+    account.needs_reconnect = false;
     Ok(())
 }
 

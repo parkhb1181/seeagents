@@ -14,6 +14,8 @@ export function syncTimeText(account: PublicAccount, t: TFn, lang: Lang) {
 }
 
 export function syncErrorText(error: string, t: TFn, mask: boolean) {
+  const app = error.match(/^Local login asleep\. Open or run (.+) once\.$/)?.[1];
+  if (app) return t('acct.asleep', { app });
   const code = error.match(/HTTP (401|403)\b/)?.[1];
   return code ? `${t('gpt.unavailable')} (HTTP ${code})` : maskEmails(error, mask);
 }

@@ -296,6 +296,7 @@ fn account_quota(accounts: &[AccountRecord], target: Target, identity: &str) -> 
         .filter(|a| {
             a.provider == target.provider()
                 && crate::advisor::quota_eligible(a, chrono::Utc::now())
+                && !a.needs_reconnect
                 && crate::models::listed_login(a, accounts)
         })
         .filter(|a| match target {
@@ -1835,6 +1836,10 @@ mod tests {
         assert_eq!(account_quota(&accounts, Target::Codex, "other"), None);
         accounts[1].last_error = Some("HTTP 429".into());
         assert_eq!(account_quota(&accounts, Target::Codex, "other"), Some(98.));
+        // Read with another login: this one cannot start a session.
+        accounts[1].last_error = None;
+        accounts[1].needs_reconnect = true;
+        assert_eq!(account_quota(&accounts, Target::Codex, "other"), None);
     }
 
     #[test]

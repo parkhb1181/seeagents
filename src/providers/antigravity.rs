@@ -201,6 +201,7 @@ async fn probe_local_rpc(
         last_synced_at: Some(Utc::now()),
         last_error: None,
         failed_sync_started_at: None,
+        needs_reconnect: false,
         enabled: true,
         credentials: None,
     })
@@ -269,6 +270,7 @@ pub async fn discover_keychain() -> Option<AccountRecord> {
         last_synced_at: None,
         last_error: None,
         failed_sync_started_at: None,
+        needs_reconnect: false,
         enabled: true,
         credentials: Some(AccountCredentials {
             access_token,
@@ -290,7 +292,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
     if account.source == AccountSource::LocalAuto && account.credentials.is_none() {
         let probed = discover_local_rpc(client)
             .await
-            .ok_or_else(|| "No running Antigravity app was found".to_owned())?;
+            .ok_or_else(|| super::asleep_error(ProviderKind::Antigravity))?;
         if let (Some(expected), Some(actual)) = (&account.email, &probed.email)
             && !expected.eq_ignore_ascii_case(actual)
         {
@@ -1006,6 +1008,7 @@ fn agy_account(usage: AgyUsage) -> AccountRecord {
         last_synced_at: Some(Utc::now()),
         last_error: None,
         failed_sync_started_at: None,
+        needs_reconnect: false,
         enabled: true,
         credentials: None,
     }

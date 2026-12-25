@@ -146,14 +146,16 @@ impl Stop {
     }
 }
 
-/// Whether a successful check after `stopped` measured quota. Every limit counts, also
-/// that of one model: a new session would stop at it again. Extra usage and the limit
-/// of other apps do not stop a session while the plan has quota.
-fn has_quota_since(a: &AccountRecord, stopped: Option<DateTime<Utc>>) -> bool {
+/// Whether a successful check after `stopped` measured quota. The limit of one model
+/// counts too, as a new session could stop at it again, but not for an account the user
+/// `named`. Extra usage and the limit of other apps do not stop a session while the plan
+/// has quota.
+fn has_quota_since(a: &AccountRecord, stopped: Option<DateTime<Utc>>, named: bool) -> bool {
     let mut left = a
         .windows
         .iter()
         .filter(|w| !["claude-extra-usage", "seven_day_oauth_apps"].contains(&w.id.as_str()))
+        .filter(|w| !named || crate::advisor::primary_window(w))
         .filter_map(|w| w.remaining_percent)
         .peekable();
     matches!((a.last_synced_at, stopped), (Some(checked), Some(at)) if checked > at)
@@ -161,14 +163,17 @@ fn has_quota_since(a: &AccountRecord, stopped: Option<DateTime<Utc>>) -> bool {
         && left.all(|x| x >= MIN_LEFT)
 }
 
-/// The accounts that hit a limit in this chain, until a newer check says otherwise.
-fn exhausted(stops: &[Stop], accounts: &[AccountRecord]) -> HashSet<String> {
+/// The accounts that hit a limit in this chain, until a newer check says otherwise. That
+/// of the session being continued (the first of `stops`) always, unless the user `named`
+/// the account to use: this is about another account.
+fn exhausted(stops: &[Stop], accounts: &[AccountRecord], named: bool) -> HashSet<String> {
     accounts
         .iter()
         .filter(|a| {
             stops
                 .iter()
-                .any(|s| s.ran_on(a) && !has_quota_since(a, s.at))
+                .enumerate()
+                .any(|(i, s)| s.ran_on(a) && (i == 0 && !named || !has_quota_since(a, s.at, named)))
         })
         .map(|a| a.id.clone())
         .collect()
@@ -356,7 +361,7 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         &candidates(dash, req.account.as_deref(), saved.as_deref()),
         req.provider,
         &states,
-        &exhausted(&stops, &accounts),
+        &exhausted(&stops, &accounts, req.account.is_some()),
     )?;
     let account = accounts
         .iter()
@@ -695,43 +700,61 @@ mod tests {
             .unwrap()
         };
         let left = |five, week| [("five_hour", five), ("seven_day", week)];
-        let out = |stops: &[Stop], a: &AccountRecord| {
-            exhausted(stops, std::slice::from_ref(a)).contains(&a.id)
+        let excluded = |stops: &[Stop], a: &AccountRecord, named: bool| {
+            exhausted(stops, std::slice::from_ref(a), named).contains(&a.id)
         };
+        let out = |stops: &[Stop], a: &AccountRecord| excluded(stops, a, false);
+        let named_out = |stops: &[Stop], a: &AccountRecord| excluded(stops, a, true);
         // Its 5 hours are over. The reading of y is from before it stopped.
         assert!(!out(&stops, &account("x", "15:05", &left(100.0, 60.0))));
         assert!(out(&stops, &account("y", "15:05", &left(4.0, 60.0))));
+        assert!(named_out(&stops, &account("y", "15:05", &left(4.0, 60.0))));
         assert!(!out(&stops, &account("other", "09:00", &left(4.0, 60.0))));
-        // The session being continued follows the same rule.
-        assert!(!out(&stops, &account("y", "20:15", &left(100.0, 40.0))));
+        // The session being continued goes to another account, unless the user names its own.
+        let back = account("y", "20:15", &left(100.0, 40.0));
+        assert!(out(&stops, &back));
+        assert!(!named_out(&stops, &back));
         // Nothing newer says that the quota is back.
         for x in [
             account("x", "09:59", &left(100.0, 60.0)),
             account("x", "10:00", &left(100.0, 60.0)),
             account("x", "10:05", &left(2.0, 60.0)),
-            account(
-                "x",
-                "10:05",
-                &[("seven_day", 60.0), ("seven_day_opus", 0.0)],
-            ),
-            account(
-                "x",
-                "10:05",
-                &[("seven_day", 60.0), ("claude-limit-0", 0.0)],
-            ),
+            account("x", "10:05", &left(100.0, 2.0)),
             account("x", "10:05", &[]),
         ] {
             assert!(out(&stops, &x), "{:?} {:?}", x.last_synced_at, x.windows);
+            assert!(
+                named_out(&stops, &x),
+                "{:?} {:?}",
+                x.last_synced_at,
+                x.windows
+            );
+        }
+        // The used up limit of one model does not keep the user from naming the account.
+        for model in ["seven_day_opus", "seven_day_sonnet", "claude-limit-0"] {
+            let windows = [("five_hour", 100.0), ("seven_day", 60.0), (model, 0.0)];
+            let x = account("x", "15:05", &windows);
+            assert!(out(&stops, &x), "{model}");
+            assert!(!named_out(&stops, &x), "{model}");
+            let y = account("y", "20:15", &windows);
+            assert!(!named_out(&stops, &y), "{model}");
+            // Alone it says nothing about the plan.
+            assert!(named_out(&stops, &account("x", "15:05", &[(model, 60.0)])));
         }
         // Used up extra usage is no limit while the plan has quota.
         let extra = [("seven_day", 60.0), ("claude-extra-usage", 0.0)];
         assert!(!out(&stops, &account("x", "15:05", &extra)));
+        assert!(!named_out(&stops, &account("x", "15:05", &extra)));
         // Back on x, which then stopped again: the later stop counts.
         let again = [
             Stop::new(ids("x"), None, Some(&marker("15:30"))),
             Stop::new(ids("x"), None, Some(&marker("10:00"))),
         ];
-        assert!(out(&again, &account("x", "15:05", &left(100.0, 60.0))));
+        let x = account("x", "15:05", &left(100.0, 60.0));
+        assert!(out(&again, &x) && named_out(&again, &x));
+        // Also when x stopped both earlier in the chain and last.
+        let x = account("x", "20:15", &left(100.0, 60.0));
+        assert!(out(&again, &x) && !named_out(&again, &x));
 
         // Known by email, or stopped at an unknown time.
         let x = account("x", "15:05", &left(100.0, 60.0));
@@ -743,8 +766,16 @@ mod tests {
         ] {
             let by_id = Stop::new(ids("x"), None, marker.as_deref());
             let by_email = Stop::new(HashSet::new(), Some("X@x.org".into()), marker.as_deref());
-            assert_eq!(out(&[by_id], &x), excluded, "{marker:?}");
-            assert_eq!(out(&[by_email], &x), excluded, "{marker:?}");
+            for stop in [by_id, by_email] {
+                assert_eq!(
+                    named_out(std::slice::from_ref(&stop), &x),
+                    excluded,
+                    "{marker:?}"
+                );
+                assert!(out(std::slice::from_ref(&stop), &x), "{marker:?}");
+                let last = Stop::new(ids("y"), None, None);
+                assert_eq!(out(&[last, stop], &x), excluded, "{marker:?}");
+            }
         }
     }
 

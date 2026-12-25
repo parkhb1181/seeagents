@@ -86,7 +86,8 @@ fn clamp_day(year: i32, month: u32, day: u32) -> NaiveDate {
     }
 }
 
-fn primary_window(w: &QuotaWindow) -> bool {
+/// Not the limit of a single model.
+pub(crate) fn primary_window(w: &QuotaWindow) -> bool {
     !["agy-m-", "codex-add-", "claude-limit-", "seven_day_"]
         .iter()
         .any(|p| w.id.starts_with(p))

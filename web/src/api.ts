@@ -30,6 +30,7 @@ import type {
   ModelsResp,
   ShellResp,
   AccountProfile,
+  SessionLogin,
   HandoffResp,
   SlashCommand,
   Meta,
@@ -525,6 +526,8 @@ export const api = {
   switchConversation: (source: PaneRef, target: BoardProvider) => post<ConversationLink>('/api/conversations/switch', { source, target }),
   handoffSession: (payload: { provider: BoardProvider; session_id: string; account?: string }) =>
     post<HandoffResp>('/api/sessions/handoff', payload),
+  sessionLogin: (provider: BoardProvider, id: string) =>
+    request<SessionLogin>(`/api/sessions/${enc(provider)}/${enc(id)}/login`),
   getProfiles: () => request<AccountProfile[]>('/api/profiles'),
   createProfile: (accountId: string) => post<AccountProfile>(`/api/profiles/${enc(accountId)}`, {}),
   focusWindow: (provider: BoardProvider, id: string) =>

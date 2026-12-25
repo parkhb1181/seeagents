@@ -3958,12 +3958,40 @@ pub struct ModelsResp {
     pub antigravity: ProviderModels,
 }
 
-/// `GET /api/models`: what the model and effort pickers offer. Claude takes
-/// aliases for its latest models; Codex lists what its own model cache says.
+/// The models, efforts and speeds Claude is offered with: aliases for its latest models.
+/// The defaults are not filled in.
+pub(crate) fn claude_models() -> ProviderModels {
+    ProviderModels {
+        models: [
+            ("fable", "Fable"),
+            ("opus", "Opus"),
+            ("sonnet", "Sonnet"),
+            ("haiku", "Haiku"),
+        ]
+        .into_iter()
+        .map(|(id, label)| ModelChoice {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            efforts: Vec::new(),
+            fast: Vec::new(),
+        })
+        .collect(),
+        efforts: ["low", "medium", "high", "xhigh", "max"]
+            .map(str::to_owned)
+            .to_vec(),
+        fast: vec![FastTier {
+            id: "fast".into(),
+            name: "Fast".into(),
+            description: "Faster output, uses more of the plan".into(),
+        }],
+        default_model: None,
+        default_effort: None,
+    }
+}
+
+/// `GET /api/models`: what the model and effort pickers offer. Codex lists what its own
+/// model cache says.
 pub fn available_models() -> ModelsResp {
-    let claude_efforts: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
-        .map(str::to_owned)
-        .to_vec();
     let config_dir = |variable, fallback| {
         std::env::var_os(variable)
             .filter(|p| !p.is_empty())
@@ -3981,31 +4009,12 @@ pub fn available_models() -> ModelsResp {
             .map(str::to_owned)
     };
     let claude = ProviderModels {
-        models: [
-            ("fable", "Fable"),
-            ("opus", "Opus"),
-            ("sonnet", "Sonnet"),
-            ("haiku", "Haiku"),
-        ]
-        .into_iter()
-        .map(|(id, label)| ModelChoice {
-            id: id.to_owned(),
-            label: label.to_owned(),
-            efforts: Vec::new(),
-            fast: Vec::new(),
-        })
-        .collect(),
-        efforts: claude_efforts,
-        fast: vec![FastTier {
-            id: "fast".into(),
-            name: "Fast".into(),
-            description: "Faster output, uses more of the plan".into(),
-        }],
         default_model: std::env::var("ANTHROPIC_MODEL")
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| claude_value("model")),
         default_effort: claude_value("effortLevel"),
+        ..claude_models()
     };
 
     let codex_dir = config_dir("CODEX_HOME", ".codex");

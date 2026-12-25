@@ -129,7 +129,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
                 {s.last_run && ` · ${t('library.lastRun', { at: fmt.format(new Date(s.last_run)) })}`}
               </span>
               <span className="library-snippet">{s.prompt}</span>
-              {s.last_error && <InlineError as="span" className="small" announce={false}>{t('common.failed', { msg: s.last_error })}</InlineError>}
+              {s.last_error && <InlineError as="span" className="small" announce={false}>{scheduleError(t, s.last_error)}</InlineError>}
             </li>
           ))}
         </ul>
@@ -201,6 +201,10 @@ export function ScheduleForm({
   const [prompt, setPrompt] = useState(initial?.prompt ?? '');
   const [model, setModel] = useState(initial?.model ?? '');
   const [effort, setEffort] = useState(initial?.effort ?? '');
+  // Only a continuation from the limit banner has one.
+  const [fast, setFast] = useState(initial?.fast ?? undefined);
+  // An empty one there is the default, chosen for its session.
+  const chosen = (value: string | undefined, saved: string | null | undefined) => value || (saved === '' ? '' : null);
   const w = initial?.when;
   const [kind, setKind] = useState<ScheduleWhen['kind']>(w?.kind ?? 'daily');
   const [time, setTime] = useState(w && 'time' in w ? w.time : '09:00');
@@ -226,8 +230,9 @@ export function ScheduleForm({
     provider,
     cwd,
     prompt,
-    model: model || null,
-    effort: effort || null,
+    model: chosen(model, initial?.model),
+    effort: chosen(effort, initial?.effort),
+    ...(fast === undefined ? {} : { fast }),
     when: when(),
     enabled: true,
   }, initial);
@@ -255,14 +260,14 @@ export function ScheduleForm({
           <span>{t('library.name')}</span>
           <input className="input" value={name} placeholder={t('library.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
         </label>
-        <ProviderField options={providers} value={provider} onChange={(p) => { if (p !== provider) { setProvider(p); setModel(''); setEffort(''); } }} />
+        <ProviderField options={providers} value={provider} onChange={(p) => { if (p !== provider) { setProvider(p); setModel(''); setEffort(''); setFast(undefined); } }} />
         {initial?.resume ? <div className="field"><span>{t('library.folder')}</span><span className="muted">{cwd}</span></div>
           : <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />}
         <label className="field">
           <span>{t('library.prompt')}</span>
           <textarea className="input" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
         </label>
-        <ModelFields models={models} provider={provider} model={model} effort={effort} onChange={(n) => { if (n.model !== undefined) setModel(n.model); if (n.effort !== undefined) setEffort(n.effort); }} />
+        <ModelFields models={models} provider={provider} model={model} effort={effort} fast={fast} onChange={(n) => { if (n.model !== undefined) setModel(n.model); if (n.effort !== undefined) setEffort(n.effort); if (n.fast !== undefined && fast !== undefined) setFast(n.fast); }} />
         <SegmentedControl label={t('library.repeat')} value={kind} onChange={setKind}
           options={(['once', 'daily', 'weekly', 'interval'] as const).map(k => ({ value: k, label: t(`library.kindOf.${k}`) }))} />
         {kind === 'once' && (

@@ -412,6 +412,11 @@ export interface AccountProfile {
   uses_saved_login?: boolean;
 }
 
+/** `GET /api/sessions/{provider}/{id}/login`: the login the session's next turn runs on. */
+export type SessionLogin =
+  | { login: 'default' | 'saved' }
+  | { login: 'profile'; login_command: string };
+
 export interface HandoffResp {
   ok: boolean;
   session_id: string | null;

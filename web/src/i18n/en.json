@@ -182,6 +182,7 @@
     "phoneTranscriptUnavailable": "Antigravity history is available on the desktop.",
     "missingTitle": "Session not in list",
     "missingBody": "Ended a while ago or log moved · pick another session",
+    "archivedGone": "The log of this session no longer exists, so it was taken off the archive.",
     "portTitle": "{command} is serving {url}: open",
     "portsMore": "Show {n} more running ports",
     "more": "More actions"
@@ -198,6 +199,9 @@
     "interrupted": "Reply interrupted.",
     "authExpiredTitle": "Claude Code sign-in on this PC has expired",
     "authExpiredBody": "Open a terminal, run `claude`, and type `/login` to sign in again. Then send your message again.",
+    "authSessionTitle": "The sign-in of this session has expired",
+    "authProfileBody": "This session runs on the login of an account profile. Run the command below in a terminal, sign in to the same account again, then send your message again.",
+    "authSavedBody": "This session runs on the login of the account chosen in Account limits. Reconnect that account in Accounts · limits, then send your message again.",
     "authOpenTerminal": "Open terminal",
     "authRawError": "Original error",
     "cut": "The rest of this reply will be available in the transcript.",
@@ -960,6 +964,7 @@
       "interval": "Hours must be between 1 and 168.",
       "tooMany": "You can keep up to 50 schedules.",
       "starting": "The scheduled message is being sent right now, so it cannot be changed. Try again in a moment.",
+      "continued": "This work goes on in a new session on another account, so the scheduled message is not sent.",
       "startUnconfirmed": "An earlier request may already have started this session. Check the session list first; if it is not there, start again.",
       "startPending": "The session is still starting. Try again in a moment; it will not start twice.",
       "worktreeName": "Use letters, digits and . _ / - for the branch name.",
@@ -1050,7 +1055,9 @@
   "limit": {
     "stopped": "Stopped: usage limit reached.",
     "stoppedUntil": "Stopped: usage limit reached, resets {at}.",
+    "reset": "Stopped at the usage limit, which reset at {at}.",
     "continueLater": "Continue when it resets",
+    "continueSoon": "Continue in a minute",
     "scheduled": "Will continue at {at} (Scheduled).",
     "otherAccount": "Accounts and limits",
     "scheduleName": "Continue: {title}"
@@ -1420,9 +1427,10 @@
     "unsupported": "Separate profiles are not supported for this provider yet.",
     "emailRequired": "An account email is required to verify the CLI login.",
     "continue": "Continue on another account",
+    "continueHint": "If no permission mode was chosen for this session, the new one starts in plan mode.",
     "noReady": "You need another recommended account with quota. Open a Claude account’s details in Accounts · limits and check its CLI profile login.",
     "auto": "Automatically continue on another account",
-    "autoDesc": "When a managed Claude session hits a usage limit, start a new session on the next ready Claude account with a redacted conversation summary. Not while you have chosen another account to run on in Account limits.",
+    "autoDesc": "When a managed Claude session hits a usage limit, start a new session on the next ready Claude account with a redacted conversation summary. If no permission mode was chosen for the old session, the new one starts in plan mode. Not while you have chosen another account to run on in Account limits.",
     "state": {
       "none": "Not set up",
       "needs_login": "Sign-in needed",

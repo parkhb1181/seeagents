@@ -1,12 +1,16 @@
-import { createContext, useContext } from 'react';
+import { createContext, useContext, useEffect, useState } from 'react';
 import { KeyRound, SquareTerminal } from 'lucide-react';
+import { api } from '../api';
 import { useT } from '../i18n';
-import type { BoardProvider } from '../types';
+import type { BoardProvider, SessionLogin } from '../types';
 import { Button } from './common';
+import { CopyButton } from './ui';
 
 /** What a pane's transcript knows to help with a failed sign-in. */
 export interface AuthHelp {
   provider: BoardProvider;
+  /** The session, where the server can be asked which login it runs on (not on a phone). */
+  id?: string;
   /** Fold out the session folder's terminal, when this pane has one. */
   openTerminal?: () => void;
 }
@@ -18,23 +22,51 @@ function WithCode({ text }: { text: string }) {
   return <>{text.split(/`([^`]+)`/).map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}</>;
 }
 
+/** Undefined while it is not known yet; the CLI's own login when it cannot be found out. */
+function useSessionLogin(provider: BoardProvider | undefined, id: string | undefined): SessionLogin | undefined {
+  const own: SessionLogin = { login: 'default' };
+  const ask = provider === 'claude' && id !== undefined;
+  const [login, setLogin] = useState<SessionLogin>();
+  useEffect(() => {
+    if (!ask) return;
+    let live = true;
+    setLogin(undefined);
+    api.sessionLogin(provider, id).then(found => { if (live) setLogin(found); }, () => { if (live) setLogin(own); });
+    return () => { live = false; };
+  }, [ask, provider, id]);
+  return ask ? login : own;
+}
+
 /**
- * A Claude turn that failed because Claude Code's login on this computer expired:
- * say so plainly and how to sign in again, keeping the raw error underneath.
+ * A Claude turn that failed because the login it ran on expired: say so plainly and how
+ * to sign in again to that login (Claude Code's own, an account profile's, or the one
+ * chosen in Account limits), keeping the raw error underneath.
  * Never signs in by itself. Returns null outside a Claude pane.
  */
 export function AuthNotice({ raw, blockKey }: { raw: string; blockKey?: string }) {
   const { t } = useT();
   const help = useContext(AuthHelpContext);
+  const login = useSessionLogin(help?.provider, help?.id);
   if (help?.provider !== 'claude') return null;
   return (
     <div className="tx-auth" role="note" data-block-key={blockKey}>
       <p className="tx-auth-title">
         <KeyRound size={14} aria-hidden="true" />
-        <strong>{t('tx.authExpiredTitle')}</strong>
+        <strong>{t(login?.login === 'default' ? 'tx.authExpiredTitle' : 'tx.authSessionTitle')}</strong>
       </p>
-      <p className="tx-auth-body"><WithCode text={t('tx.authExpiredBody')} /></p>
-      {help.openTerminal && (
+      {login?.login === 'default' && <p className="tx-auth-body"><WithCode text={t('tx.authExpiredBody')} /></p>}
+      {login?.login === 'saved' && <>
+        <p className="tx-auth-body">{t('tx.authSavedBody')}</p>
+        <a className="link-btn small" href="#/accounts">{t('limit.otherAccount')}</a>
+      </>}
+      {login?.login === 'profile' && <>
+        <p className="tx-auth-body">{t('tx.authProfileBody')}</p>
+        <div className="profile-cmd">
+          <code>{login.login_command}</code>
+          <CopyButton text={login.login_command} label={t('profile.copy')} />
+        </div>
+      </>}
+      {help.openTerminal && login && login.login !== 'saved' && (
         <Button type="button" small onClick={help.openTerminal}>
           <SquareTerminal size={14} aria-hidden="true" />
           {t('tx.authOpenTerminal')}

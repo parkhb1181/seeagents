@@ -5,6 +5,7 @@ import { api } from '../api';
 import type { Schedule } from '../types';
 import { onceAt, ScheduleForm, ScheduledView } from './ScheduledView';
 
+vi.mock('react-dom', async original => ({ ...await original<object>(), createPortal: (node: unknown) => node }));
 vi.mock('../state/app', async () => {
   const { DEFAULT_SETTINGS } = await import('../state/defaults');
   return { useSettings: () => ({ settings: { ...DEFAULT_SETTINGS, providers: { codex: true, claude: false, antigravity: true } } }) };
@@ -76,6 +77,42 @@ it('allows saving a future one-time schedule', () => {
   const html = form(3600_000);
   expect(html).not.toContain('Choose a date and time in the future.');
   expect(html).toMatch(/<button(?![^>]*disabled)[^>]*>Save<\/button>/);
+});
+
+it('keeps the choices of a limit continuation when it is edited, and says why one is not sent', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('window', new EventTarget());
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { activeElement: null, getElementById: () => null }));
+  const at = new Date(Date.now() + 3600_000).toISOString();
+  const row: Schedule = {
+    id: 's', name: 'Continue', provider: 'claude', cwd: '/project', prompt: 'Continue',
+    model: '', effort: 'high', fast: 'fast', enabled: false, when: { kind: 'once', at }, created_at: at,
+    resume: { session_id: 'x' }, last_run: null, last_error: 'already_continued', runs: 0, next_run: null,
+  };
+  vi.spyOn(api, 'lostSchedules').mockResolvedValue({ lost: null });
+  vi.spyOn(api, 'getSchedules').mockResolvedValue([row]);
+  vi.spyOn(api, 'getModels').mockRejectedValue(new Error('offline'));
+  const save = vi.spyOn(api, 'updateSchedule').mockResolvedValue(row);
+  let view!: ReactTestRenderer;
+  const saved = async (initial: Schedule) => {
+    await act(async () => { view = create(<ScheduleForm initial={initial} folders={[]} onClose={vi.fn()} onSaved={vi.fn()} />); });
+    await act(async () => view.root.findAllByType('button').find(b => b.children.join('') === 'Save')!.props.onClick());
+    await act(async () => view.unmount());
+    return save.mock.lastCall![1];
+  };
+  try {
+    expect(await saved(row)).toMatchObject({ model: '', effort: 'high', fast: 'fast' });
+    // One written in Schedules: as before.
+    const plain = await saved({ ...row, model: null, effort: null, fast: undefined, resume: null });
+    expect(plain).toMatchObject({ model: null, effort: null });
+    expect(plain).not.toHaveProperty('fast');
+    await act(async () => { view = create(<ScheduledView folders={[]} />); });
+    expect(JSON.stringify(view.toJSON())).toContain('goes on in a new session on another account');
+    await act(async () => view.unmount());
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
 });
 
 it('keeps the exact saved time when the date field was not touched', () => {

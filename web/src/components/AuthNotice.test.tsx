@@ -1,6 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { expect, it, vi } from 'vitest';
-import { AuthHelpContext, type AuthHelp } from './AuthNotice';
+import { api } from '../api';
+import { AuthHelpContext, AuthNotice, type AuthHelp } from './AuthNotice';
 import { Transcript, type SessionEventsState } from './Transcript';
 import type { ChatEvent } from '../types';
 
@@ -35,6 +37,38 @@ it('shows the advice without a terminal button where none can open', () => {
   const html = render([event('assistant', RAW)], { provider: 'claude' });
   expect(html).toContain('Claude Code sign-in on this PC has expired');
   expect(html).not.toContain('Open terminal');
+});
+
+it.each([
+  ['profile', { login: 'profile', login_command: "CLAUDE_CONFIG_DIR='/p/a' claude auth login" }],
+  ['saved', { login: 'saved' }],
+  ['default', { login: 'default' }],
+  ['failed', null],
+] as const)('says how to sign in to the login the session runs on (%s)', async (kind, login) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let answer!: () => void;
+  const asked = vi.spyOn(api, 'sessionLogin').mockReturnValue(new Promise((resolve, reject) => {
+    answer = () => login ? resolve(login) : reject(new Error('offline'));
+  }));
+  const help: AuthHelp = { provider: 'claude', id: 's', openTerminal: vi.fn() };
+  let view!: ReactTestRenderer;
+  await act(async () => { view = create(<AuthHelpContext.Provider value={help}><AuthNotice raw={RAW} /></AuthHelpContext.Provider>); });
+  const text = () => JSON.stringify(view.toJSON());
+  try {
+    // Not the wrong advice in the meantime.
+    expect(text()).not.toContain('/login');
+    expect(text()).toContain(RAW);
+    await act(async () => answer());
+    expect(asked).toHaveBeenCalledExactlyOnceWith('claude', 's');
+    expect(text().includes('CLAUDE_CONFIG_DIR')).toBe(kind === 'profile');
+    expect(text().includes('#/accounts')).toBe(kind === 'saved');
+    expect(text().includes('/login')).toBe(kind === 'default' || kind === 'failed');
+    expect(text().includes('Open terminal')).toBe(kind !== 'saved');
+  } finally {
+    await act(async () => view.unmount());
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
 });
 
 it('also explains a failed result line', () => {

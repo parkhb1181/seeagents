@@ -30,19 +30,20 @@ pub struct FileState {
 
 /// Changed paths in (and under) `dir`.
 pub async fn file_states(dir: &Path) -> Result<Vec<FileState>, String> {
-    let raw = git(
-        dir,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-            "--",
-            ".",
-        ],
-    )
-    .await?;
+    status(dir, &[]).await
+}
+
+async fn status(dir: &Path, options: &[&str]) -> Result<Vec<FileState>, String> {
+    let mut args = vec![
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+    ];
+    args.extend_from_slice(options);
+    args.extend(["--", "."]);
+    let raw = git(dir, &args).await?;
     Ok(parse_status(&raw))
 }
 
@@ -132,7 +133,7 @@ async fn pick(dir: &Path, paths: &[String]) -> Result<Vec<FileState>, String> {
     if paths.is_empty() || paths.len() > MAX_PATHS {
         return Err("bad_paths".into());
     }
-    let states = file_states(dir).await?;
+    let states = status(dir, &["--ignore-submodules=none"]).await?;
     let mut seen = std::collections::HashSet::new();
     paths
         .iter()
@@ -196,7 +197,7 @@ pub async fn files_dir(
         Action::Discard => {
             let top = toplevel(dir).await?;
             let trash = trash.ok_or("no_trash")?;
-            let mut restore = vec!["restore", "--worktree", "--"];
+            let mut restore = vec!["restore", "--worktree", "--no-recurse-submodules", "--"];
             // Refuse directories/submodules and symlinks rather than copying their targets.
             for s in &picked {
                 regular_inside(&top, &s.path)?;
@@ -216,7 +217,7 @@ pub async fn files_dir(
                     restore.push(p.as_str());
                 }
             }
-            if restore.len() > 3 {
+            if restore.len() > 4 {
                 // With the repository's filters, as `add` above: without its smudge
                 // filter a Git LFS file would be written back as pointer text.
                 git_plain(dir, &restore)
@@ -416,6 +417,7 @@ pub async fn hunk_dir(
     }
     let mut args = vec![
         "diff",
+        "--ignore-submodules=none",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",

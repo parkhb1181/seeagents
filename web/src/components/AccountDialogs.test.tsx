@@ -4,6 +4,7 @@ import { I18nContext, LANGS, translate } from '../i18n';
 import type { PublicAccount } from '../types';
 import { EditAccountDialog } from './AccountDialogs';
 import { ClaudeCliLogin } from './ClaudeCliLogin';
+import { ProfileSection } from './AccountProfile';
 
 vi.mock('../state/app', async () => {
   const { DEFAULT_SETTINGS } = await import('../state/defaults');
@@ -43,6 +44,23 @@ it.each([
   expect(shown).toContain(translate('en', key));
   expect(shown).not.toContain(message);
   expect(onClose).not.toHaveBeenCalled();
+});
+
+it.each(LANGS)('explains an unchecked Claude profile without asking for sign-in in %s', async lang => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('fetch', async () => Response.json([{
+    account_id: account.id, state: 'credential_vault_disabled', login_command: 'claude auth login',
+  }]));
+  await act(async () => {
+    view = create(
+      <I18nContext.Provider value={{ lang, t: (key, params) => translate(lang, key, params) }}>
+        <ProfileSection account={{ ...account, provider: 'claude' }} />
+      </I18nContext.Provider>,
+    );
+  });
+  const shown = JSON.stringify(view.toJSON());
+  expect(shown).toContain(translate(lang, 'set.vault'));
+  expect(shown).not.toContain('claude auth login');
 });
 
 it.each(LANGS)('stops polling and names the setting blocking Claude sign-in in %s', async lang => {

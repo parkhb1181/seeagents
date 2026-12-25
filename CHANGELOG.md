@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- Claude profiles now show when Credential store access prevents SeeAgents from checking a Keychain login.
 - Scripts can use `GET /api/search` with `refresh=false` to check an index update without requesting another one.
 - Review shows the commit ID alongside the branch. Scripts can send both values from the diff when committing.
 - A queued `/fork` stays with its first message. Copying an unconfirmed fork into an empty composer restores the fork choice.
@@ -36,11 +37,11 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
-- An open search adds newly indexed conversations once and keeps the results you’re reading in place.
+- When indexing finishes, search updates snippets and counts, removes stale results and adds new matches below the remaining results in their original order.
 - Board refreshes keep a stable set of cached transcripts even when more than 2,048 sessions are recent.
-- On macOS, Claude sign-in now explains when Credential store access is off and stops waiting for a Keychain login.
+- On macOS, Claude sign-in stops waiting when Credential store access is off. Existing sessions can still resume in their original profile when the saved email matches.
 - If the branch or commit changes during review, Commit refreshes the changes and keeps your message without staging or committing anything.
-- Commit staged no longer leaves the reverse of a formatter’s edits staged. Changes staged while hooks run are preserved.
+- Commit staged no longer leaves the reverse of a formatter’s edits staged. Folder checks and updates after hooks include staged submodule changes even when Git hides them. Changes staged while hooks run are preserved.
 - Email masking now covers the tray recommendation, session and folder names, and refresh errors, including while settings load.
 - New sessions recover the saved folder and options with a late draft. Text and attachments recovered or edited during a send stay open as a draft. New session checks for changes from other tabs before creating a worktree and again before sending.
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.

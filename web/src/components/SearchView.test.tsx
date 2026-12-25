@@ -24,6 +24,25 @@ const hit = (id: string) => ({
 });
 const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
+it('replaces surviving hits in place by provider and id when indexing finishes', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('window', new EventTarget());
+  seedSearch('almond');
+  const other = { ...hit('same'), provider: 'claude' as const, title: 'Claude' };
+  vi.spyOn(api, 'search')
+    .mockResolvedValueOnce({ hits: [hit('same'), hit('gone'), other], partial: true, indexing: true })
+    .mockResolvedValueOnce({ hits: [hit('new'), other, { ...hit('same'), snippet: 'fresh almond', matches: 5 }], partial: false, indexing: false });
+  await act(async () => { view = create(<SearchView onOpenSession={vi.fn()} />); });
+  await tick(300);
+  await tick(5300);
+  await tick(300);
+  expect(view.root.findAllByProps({ className: 'library-title' }).map(n => n.children[0])).toEqual(['same', 'Claude', 'new']);
+  const snippet = view.root.findAllByProps({ className: 'library-snippet' })[0];
+  expect(snippet.children).toContain('fresh almond');
+  expect(snippet.findAllByProps({ className: 'muted' })[1].children.join('')).toContain(translate('en', 'library.more', { n: 4 }));
+});
+
 it.each([false, true])('refreshes once without moving existing results (has hits: %s)', async hasHits => {
   vi.useFakeTimers();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

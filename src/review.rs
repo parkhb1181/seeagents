@@ -719,6 +719,7 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
         &[
             "diff",
             "--cached",
+            "--ignore-submodules=none",
             "--no-renames",
             "--no-relative",
             "--name-only",
@@ -735,6 +736,7 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
         &[
             "diff",
             "--cached",
+            "--ignore-submodules=none",
             "--no-renames",
             "--no-relative",
             "--name-only",
@@ -768,7 +770,14 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
 /// Apply only the hook's edits, and only to entries still at the staged version.
 async fn reconcile_staged(dir: &Path, tree: &str, head: &str) -> Result<(), String> {
     let top = crate::git_ops::toplevel(dir).await?;
-    let names = ["diff", "--name-only", "--no-renames", "-z", tree];
+    let names = [
+        "diff",
+        "--ignore-submodules=none",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        tree,
+    ];
     let changed = git(&top, &[&names[..], &[head, "--"]].concat()).await?;
     if changed.is_empty() {
         return Ok(());
@@ -1669,6 +1678,98 @@ mod tests {
         run(dir, &["config", "user.email", "test@invalid"]);
         run(dir, &["config", "commit.gpgSign", "false"]);
         run(dir, &["config", "core.hooksPath", ".git/no-hooks"]);
+    }
+
+    fn ignored_submodule(dir: &Path, path: &str) {
+        test_repo(dir);
+        let module = dir.join(path);
+        test_repo(&module);
+        run(&module, &["commit", "--allow-empty", "-qm", "one"]);
+        std::fs::write(
+            dir.join(".gitmodules"),
+            format!("[submodule \"vendor\"]\npath = {path}\nignore = all\n"),
+        )
+        .unwrap();
+        run(dir, &["add", ".gitmodules", path]);
+        run(dir, &["commit", "-qm", "base"]);
+        run(&module, &["commit", "--allow-empty", "-qm", "two"]);
+        run(dir, &["add", "-f", path]);
+    }
+
+    #[tokio::test]
+    async fn ignored_submodule_outside_a_staged_commit_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        ignored_submodule(dir, "vendor");
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("one"), "inside").unwrap();
+        run(dir, &["add", "sub"]);
+        assert_eq!(
+            commit_staged_dir(&sub, "inside").await.unwrap_err(),
+            "staged_outside"
+        );
+    }
+
+    #[tokio::test]
+    async fn ignored_submodule_inside_a_staged_commit_is_included() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        ignored_submodule(dir, "sub/vendor");
+        commit_staged_dir(&dir.join("sub"), "inside").await.unwrap();
+        assert_eq!(
+            revision(dir, "HEAD:sub/vendor").await.unwrap(),
+            revision(&dir.join("sub/vendor"), "HEAD").await.unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn ignored_submodule_reconciliation_keeps_later_staging() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        ignored_submodule(dir, "vendor");
+        let staged = SavedIndex::read(dir)
+            .await
+            .unwrap()
+            .tree(dir)
+            .await
+            .unwrap();
+        let staged = std::str::from_utf8(&staged).unwrap().trim();
+        reconcile_staged(dir, staged, "HEAD").await.unwrap();
+        let original = revision(dir, "HEAD:vendor").await.unwrap();
+        assert_eq!(revision(dir, ":vendor").await.unwrap(), original);
+        run(
+            &dir.join("vendor"),
+            &["commit", "--allow-empty", "-qm", "three"],
+        );
+        run(dir, &["add", "-f", "vendor"]);
+        let later = revision(dir, ":vendor").await.unwrap();
+        assert_ne!(later, original);
+        reconcile_staged(dir, staged, "HEAD").await.unwrap();
+        assert_eq!(revision(dir, ":vendor").await.unwrap(), later);
+    }
+
+    #[tokio::test]
+    async fn ignored_submodule_is_rechecked_before_discard() {
+        use crate::git_ops::{Action, files_dir};
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        ignored_submodule(dir, "vendor");
+        run(dir, &["restore", "--staged", "vendor"]);
+        let result = files_dir(dir, Action::Discard, &["vendor".into()], Some(dir)).await;
+        assert_eq!(result.err().as_deref(), Some("unsupported_discard_path"));
+        // Restoring a missing path must not check out the submodule or move its HEAD.
+        run(dir, &["submodule", "absorbgitdirs", "vendor"]);
+        run(dir, &["config", "submodule.vendor.active", "true"]);
+        run(dir, &["config", "submodule.recurse", "true"]);
+        std::fs::rename(dir.join("vendor"), dir.join("kept")).unwrap();
+        let head = || std::fs::read(dir.join(".git/modules/vendor/HEAD")).unwrap();
+        let before = head();
+        files_dir(dir, Action::Discard, &["vendor".into()], Some(dir))
+            .await
+            .unwrap();
+        assert!(!dir.join("vendor/.git").exists());
+        assert_eq!(head(), before);
     }
 
     #[tokio::test]

@@ -41,6 +41,8 @@ it('forgets the computer shown, on this phone only and after a question', async 
   await act(async () => { view = create(<HostSwitcher />); });
   await press('Remove computer from this phone');
   expect(view.root.findByProps({ role: 'dialog' }).props['aria-label']).toBe('Remove Office?');
+  // Ending its notices can fail: said before, not after.
+  expect(view.root.findAllByType('p').map(p => p.children.join('')).join()).toContain('notifications may go on until you remove this phone on the computer');
   await press('Cancel');
   expect(view.root.findAllByProps({ role: 'dialog' })).toHaveLength(0);
   expect(stored().hosts).toHaveLength(2);

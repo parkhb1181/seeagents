@@ -2,7 +2,7 @@ import { Trash2 } from 'lucide-react';
 import { Button, IconButton, InlineError } from './common';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
-import { APK_HOST, APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel } from '../lib/phone';
+import { APK_HOST, APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel, pushWanted } from '../lib/phone';
 import { errorText } from '../lib/apiError';
 import { phonePairingError } from '../lib/pairing';
 import { useBoard } from '../state/app';
@@ -185,7 +185,7 @@ function PhoneBridge() {
     if (creds) void workerHosts(readHosts().hosts);
     // Already allowed: register again on every start, so a new pairing or a subscription
     // the push service dropped does not leave the phone silently without pushes.
-    if (creds && creds.via !== 'lan' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    if (pushWanted()) {
       enablePush().then((ok) => !ok && setPush('off'), () => setPush('off'));
     }
   }, []);

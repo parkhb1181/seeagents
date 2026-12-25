@@ -7,7 +7,7 @@ import { phoneMode } from '../lib/phone';
 import { openWebLink } from '../lib/recentPrs';
 import { useT, type TFn, type TKey } from '../i18n';
 import { fencedBlock, splitDraft } from '../lib/diff';
-import { errorText } from '../lib/apiError';
+import { describeError, errorText } from '../lib/apiError';
 import { reviewDraft, type ReviewDraft, type ReviewDraftStore } from '../lib/reviewNotes';
 import type { BoardSession, ChatEvent, GitStatus, PaneRef, PrComment, ReviewResp } from '../types';
 
@@ -49,6 +49,10 @@ export function GitBar({
 }) {
   const { t } = useT();
   const errText = (e: unknown) => errorText(t, e);
+  const failure = (e: unknown): ReviewDraft['msg'] => {
+    const { text, said } = describeError(t, e);
+    return { ok: false, text, said };
+  };
   const [git, setGit] = useState<GitStatus | null>(null);
   const [ownDraft] = useState(reviewDraft);
   const written = keptDraft ?? ownDraft;
@@ -104,14 +108,14 @@ export function GitBar({
     written.set({ busy: true, msg: null });
     // At once, so the buttons are not free before the review loads what it changed.
     const end = (msg: ReviewDraft['msg']) => written.set({ busy: false, msg, done: written.get().done + 1 });
-    p.then((v) => end({ ok: true, text: ok(v) }), (e: unknown) => end({ ok: false, text: errText(e) }));
+    p.then((v) => end({ ok: true, text: ok(v) }), (e: unknown) => end(failure(e)));
   };
   const ask = (kind: 'push' | 'pr') => {
     setBusy(true);
     setMsg(null);
     api.gitPushTarget(pane.provider, pane.id).then(
       (to) => setConfirm({ kind, to }),
-      (e: unknown) => setMsg({ ok: false, text: errText(e) }),
+      (e: unknown) => setMsg(failure(e)),
     ).finally(() => setBusy(false));
   };
   const checks = git.pr?.checks ?? [];
@@ -237,6 +241,7 @@ export function GitBar({
       {draft && <span className="muted small" role="status">{t('git.draftWaiting')} <Button onClick={() => written.set({ asked: null })}>{t('common.cancel')}</Button></span>}
       {busy && <span className="muted small" role="status">{t('agents.running')}</span>}
       {msg && <span className={msg.ok ? 'muted small' : 'inline-error small'}>{msg.text}</span>}
+      {msg?.said && <pre className="git-said small" tabIndex={0} role="group" aria-label={t('git.pushSaid')}>{msg.said}</pre>}
       {confirm && <Dialog title={t(confirm.kind === 'push' ? 'git.push' : 'git.openPr')} onClose={() => setConfirm(null)}>
         <p>{confirm.kind === 'push' ? t('git.confirmPush', { branch: confirm.to.branch }) : t('git.confirmPr', { branch: confirm.to.branch, title: prTitle })}</p>
         <dl className="handoff-folder small">

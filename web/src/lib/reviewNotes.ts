@@ -121,7 +121,7 @@ export interface ReviewDraft {
   /** An operation of the git bar runs. */
   busy: boolean;
   /** How the last one ended. */
-  msg: { ok: boolean; text: string } | null;
+  msg: { ok: boolean; text: string; said?: string } | null;
   /** What is asked about is what is sent: the server refuses when it changed meanwhile. */
   confirm: { kind: 'push' | 'pr'; to: PushTarget } | null;
   /** How many operations that can change the repository have ended. */

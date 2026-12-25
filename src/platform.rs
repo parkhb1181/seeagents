@@ -384,9 +384,26 @@ pub fn find_cli_binary(name: &str) -> Option<PathBuf> {
 /// joined with the platform separator.
 pub fn enriched_path() -> String {
     let mut parts = extra_bin_dirs();
-    if let Some(existing) = std::env::var_os("PATH") {
-        parts.extend(std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
-    }
+    parts.extend(inherited_path());
+    join_dirs(parts)
+}
+
+/// The same folders with the inherited PATH first, so that the user's own choice of a
+/// tool (`node` from nvm) wins.
+pub fn inherited_path_first() -> String {
+    let mut parts = inherited_path();
+    parts.extend(extra_bin_dirs());
+    join_dirs(parts)
+}
+
+fn inherited_path() -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
+fn join_dirs(mut parts: Vec<PathBuf>) -> String {
     let mut seen = std::collections::HashSet::new();
     parts.retain(|p| seen.insert(p.clone()));
     std::env::join_paths(parts)

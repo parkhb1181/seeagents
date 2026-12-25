@@ -675,6 +675,16 @@ it('puts an unconfirmed restored send before a later recorded answer and preserv
   expect(html).toContain('tx-pending-fail');
 });
 
+it('offers a refused message that cannot be retried for the composer, with the reason', () => {
+  const render = (copy?: boolean) => renderToStaticMarkup(<Transcript state={state} changesOnly={false} live={false}
+    pending={[{ id: 4, key: 'codex:refused', at: 1000, text: 'look', state: 'failed', error: 'notes.txt is gone', copy }]} />);
+  expect(render(true)).toContain('Not sent: notes.txt is gone');
+  expect(render(true)).toContain('Copy to composer');
+  expect(render(true)).not.toMatch(/Retry|Delivery unconfirmed/);
+  expect(render()).toContain('Retry');
+  expect(render()).not.toContain('Copy to composer');
+});
+
 it('keeps the interrupted turn visible after restart, including after its answer was recorded', async () => {
   const { createLiveStore } = await import('../lib/useLive');
   const event = (offset: number, kind: string, text: string) => ({

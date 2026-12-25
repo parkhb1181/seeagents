@@ -110,7 +110,7 @@ function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: nu
           <span className="tx-pending-fail" role="alert">
             <span>▲ {p.state === 'unconfirmed' ? t('tx.unconfirmed') : t('tx.notSent', { msg: p.error ?? '' })}</span>
             <button type="button" className="link-btn" onClick={() => onRetry(p.id)}>
-              {t(p.state === 'unconfirmed' ? 'tx.copyDraft' : 'common.retry')}
+              {t(p.state === 'unconfirmed' || p.copy ? 'tx.copyDraft' : 'common.retry')}
             </button>
             <button type="button" className="link-btn" onClick={() => onDiscard(p.id)}>
               {t('tx.discard')}

@@ -57,8 +57,9 @@ export interface Outbox {
   uncertain?: (id: number) => void;
   interrupt?: () => void;
   discard: (id: number) => void;
-  /** It did not: keep it on screen, marked, with `retry` behind the Retry button. */
-  failed: (id: number, msg: string, retry: () => void) => void;
+  /** It did not: keep it on screen, marked, with `retry` behind the Retry button. Without
+   * one it can be copied to the composer instead. */
+  failed: (id: number, msg: string, retry?: () => void) => void;
 }
 
 function writerLabelKey(app: string | null | undefined): TKey | null {
@@ -645,10 +646,11 @@ export const SessionComposer = memo(function SessionComposer({
           }
           // The failed message (with Retry) holds it now, as for the other agents.
           if (holdDraft && !localCopyMissing) clearSubmitted();
-          if (onPhone && e instanceof ApiError && e.status === 403 && (e.message === 'local_session_creation' || isNotShared(e))) {
+          if (isAttachmentMissing(e)) outbox.failed(pendingId, errorText(t, e));
+          else if (onPhone && e instanceof ApiError && e.status === 403 && (e.message === 'local_session_creation' || isNotShared(e))) {
             outbox.failed(pendingId, errorText(t, e), deliver);
           } else if (receipt && outbox.uncertain) outbox.uncertain(pendingId);
-          else outbox.failed(pendingId, isAttachmentMissing(e) ? errorText(t, e) : e instanceof Error ? e.message : String(e), deliver);
+          else outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
         })
         .finally(() => { sendLock.current = false; setBusy(false); });
     };

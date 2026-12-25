@@ -14,6 +14,7 @@ use crate::models::{AccountRecord, BurnRecommendation, NewsSnapshot, ProviderKin
 use crate::profiles::{Continuation, VAULT_DISABLED};
 use crate::provider_login;
 use crate::store::Store;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -122,14 +123,64 @@ fn candidates(
         .collect()
 }
 
-/// The account to continue on: the advisor's order, ready profiles only, not the one
-/// (or the login) that hit the limit, and not itself out of quota.
+/// A session of the chain that stopped at a limit: the login it ran on, and when it stopped.
+struct Stop {
+    ids: HashSet<String>,
+    email: Option<String>,
+    at: Option<DateTime<Utc>>,
+}
+
+impl Stop {
+    /// `marker`: `offset:index:timestamp` of the last event (`Continuation::source_marker`).
+    fn new(ids: HashSet<String>, email: Option<String>, marker: Option<&str>) -> Self {
+        let at = marker
+            .and_then(|m| m.splitn(3, ':').nth(2))
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Utc));
+        Self { ids, email, at }
+    }
+
+    fn ran_on(&self, a: &AccountRecord) -> bool {
+        self.ids.contains(&a.id)
+            || matches!((&self.email, &a.email), (Some(x), Some(y)) if x.eq_ignore_ascii_case(y))
+    }
+}
+
+/// Whether a successful check after `stopped` measured quota. Every limit counts, also
+/// that of one model: a new session would stop at it again. Extra usage and the limit
+/// of other apps do not stop a session while the plan has quota.
+fn has_quota_since(a: &AccountRecord, stopped: Option<DateTime<Utc>>) -> bool {
+    let mut left = a
+        .windows
+        .iter()
+        .filter(|w| !["claude-extra-usage", "seven_day_oauth_apps"].contains(&w.id.as_str()))
+        .filter_map(|w| w.remaining_percent)
+        .peekable();
+    matches!((a.last_synced_at, stopped), (Some(checked), Some(at)) if checked > at)
+        && left.peek().is_some()
+        && left.all(|x| x >= MIN_LEFT)
+}
+
+/// The accounts that hit a limit in this chain, until a newer check says otherwise.
+fn exhausted(stops: &[Stop], accounts: &[AccountRecord]) -> HashSet<String> {
+    accounts
+        .iter()
+        .filter(|a| {
+            stops
+                .iter()
+                .any(|s| s.ran_on(a) && !has_quota_since(a, s.at))
+        })
+        .map(|a| a.id.clone())
+        .collect()
+}
+
+/// The account to continue on: the advisor's order, ready profiles only, not one that
+/// hit the limit (`exhausted`), and not itself out of quota.
 pub fn pick(
     recs: &[BurnRecommendation],
     provider: ProviderKind,
     states: &BTreeMap<String, &str>,
     exclude_ids: &HashSet<String>,
-    exclude_email: Option<&str>,
 ) -> Result<String, &'static str> {
     let low = |v: Option<f64>| v.is_some_and(|x| x < MIN_LEFT);
     let mut ranked: Vec<&BurnRecommendation> = recs.iter().collect();
@@ -139,9 +190,6 @@ pub fn pick(
         .into_iter()
         .filter(|r| r.provider == provider)
         .filter(|r| !exclude_ids.contains(&r.account_id))
-        .filter(|r| {
-            !matches!((exclude_email, r.email.as_deref()), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
-        })
         .filter(|r| !low(r.session_remaining) && !low(r.weekly_remaining))
     {
         match states.get(&r.account_id).copied() {
@@ -280,7 +328,6 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
     })
     .await
     .map_err(|e| e.to_string())??;
-    let (mut exclude_ids, exclude_email) = (exclude_ids, exclude_email);
     if exclude_ids.is_empty() && exclude_email.is_none() && req.account.is_none() {
         return Err(
             "The original login cannot be identified. Choose the destination account manually."
@@ -288,6 +335,7 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         );
     }
     // Do not bounce between exhausted accounts in a continuation chain.
+    let mut stops = vec![Stop::new(exclude_ids, exclude_email.clone(), Some(&marker))];
     let mut ancestor = key.clone();
     let mut visited = HashSet::new();
     while visited.insert(ancestor.clone()) {
@@ -298,19 +346,8 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         let (ran_on, _) = tokio::task::spawn_blocking(move || current_login(provider, &parent_id))
             .await
             .map_err(|e| e.to_string())??;
-        exclude_ids.extend(ran_on);
-        if let Some(email) = &link.source_email {
-            exclude_ids.extend(
-                accounts
-                    .iter()
-                    .filter(|a| {
-                        a.email
-                            .as_deref()
-                            .is_some_and(|e| e.eq_ignore_ascii_case(email))
-                    })
-                    .map(|a| a.id.clone()),
-            );
-        }
+        let stopped = link.source_marker.as_deref();
+        stops.push(Stop::new(ran_on, link.source_email.clone(), stopped));
         ancestor = parent.clone();
     }
     let dash = crate::advisor::build_dashboard(&persisted, NewsSnapshot::default(), "en");
@@ -319,8 +356,7 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         &candidates(dash, req.account.as_deref(), saved.as_deref()),
         req.provider,
         &states,
-        &exclude_ids,
-        exclude_email.as_deref(),
+        &exhausted(&stops, &accounts),
     )?;
     let account = accounts
         .iter()
@@ -612,29 +648,104 @@ mod tests {
         ];
         let mut ready = BTreeMap::from(["a", "b", "c", "d"].map(|id| (id.to_owned(), "ready")));
         let none = HashSet::new();
-        // The default login (me@x.com) hit the limit: not `a`, `b` is empty → `c`.
+        // `a` hit the limit, `b` is empty → `c`.
+        let hit = HashSet::from(["a".to_owned()]);
         assert_eq!(
-            pick(&recs, ProviderKind::Claude, &ready, &none, Some("ME@x.com")).unwrap(),
+            pick(&recs, ProviderKind::Claude, &ready, &hit).unwrap(),
             "c"
         );
-        let excl: HashSet<String> = ["c".to_string()].into();
+        let both = HashSet::from(["a".to_owned(), "c".to_owned()]);
         assert_eq!(
-            pick(&recs, ProviderKind::Claude, &ready, &excl, Some("me@x.com")).unwrap(),
+            pick(&recs, ProviderKind::Claude, &ready, &both).unwrap(),
             "d"
         );
         ready.insert("c".into(), VAULT_DISABLED);
-        let choose = |states: &BTreeMap<String, &str>| {
-            pick(&recs, ProviderKind::Claude, states, &none, Some("me@x.com"))
-        };
+        let choose =
+            |states: &BTreeMap<String, &str>| pick(&recs, ProviderKind::Claude, states, &hit);
         assert_eq!(choose(&ready).unwrap(), "d");
         ready.remove("d");
         assert_eq!(choose(&ready), Err(VAULT_DISABLED));
         ready.remove("c");
         assert_eq!(choose(&ready), Err("no_ready_account"));
         assert_eq!(
-            pick(&recs, ProviderKind::Codex, &ready, &none, None),
+            pick(&recs, ProviderKind::Codex, &ready, &none),
             Err("no_ready_account")
         );
+    }
+
+    #[test]
+    fn an_account_that_hit_a_limit_is_back_once_a_newer_check_measures_quota() {
+        // S1 stopped on x at 10:00; S2, which continued it on y, at 15:10.
+        let marker = |time: &str| format!("120:0:2026-12-25T{time}:00.000Z");
+        let ids = |id: &str| HashSet::from([id.to_owned()]);
+        let stops = [
+            Stop::new(ids("y"), None, Some(&marker("15:10"))),
+            Stop::new(ids("x"), None, Some(&marker("10:00"))),
+        ];
+        let account = |id: &str, checked: &str, windows: &[(&str, f64)]| -> AccountRecord {
+            let windows = windows.iter().map(
+                |(id, left)| serde_json::json!({"id": id, "label": id, "remaining_percent": left}),
+            );
+            serde_json::from_value(serde_json::json!({
+                "id": id, "email": format!("{id}@x.org"), "provider": "claude",
+                "source": "o_auth", "label": id, "enabled": true,
+                "last_synced_at": format!("2026-12-25T{checked}:00Z"),
+                "windows": windows.collect::<Vec<_>>(),
+            }))
+            .unwrap()
+        };
+        let left = |five, week| [("five_hour", five), ("seven_day", week)];
+        let out = |stops: &[Stop], a: &AccountRecord| {
+            exhausted(stops, std::slice::from_ref(a)).contains(&a.id)
+        };
+        // Its 5 hours are over. The reading of y is from before it stopped.
+        assert!(!out(&stops, &account("x", "15:05", &left(100.0, 60.0))));
+        assert!(out(&stops, &account("y", "15:05", &left(4.0, 60.0))));
+        assert!(!out(&stops, &account("other", "09:00", &left(4.0, 60.0))));
+        // The session being continued follows the same rule.
+        assert!(!out(&stops, &account("y", "20:15", &left(100.0, 40.0))));
+        // Nothing newer says that the quota is back.
+        for x in [
+            account("x", "09:59", &left(100.0, 60.0)),
+            account("x", "10:00", &left(100.0, 60.0)),
+            account("x", "10:05", &left(2.0, 60.0)),
+            account(
+                "x",
+                "10:05",
+                &[("seven_day", 60.0), ("seven_day_opus", 0.0)],
+            ),
+            account(
+                "x",
+                "10:05",
+                &[("seven_day", 60.0), ("claude-limit-0", 0.0)],
+            ),
+            account("x", "10:05", &[]),
+        ] {
+            assert!(out(&stops, &x), "{:?} {:?}", x.last_synced_at, x.windows);
+        }
+        // Used up extra usage is no limit while the plan has quota.
+        let extra = [("seven_day", 60.0), ("claude-extra-usage", 0.0)];
+        assert!(!out(&stops, &account("x", "15:05", &extra)));
+        // Back on x, which then stopped again: the later stop counts.
+        let again = [
+            Stop::new(ids("x"), None, Some(&marker("15:30"))),
+            Stop::new(ids("x"), None, Some(&marker("10:00"))),
+        ];
+        assert!(out(&again, &account("x", "15:05", &left(100.0, 60.0))));
+
+        // Known by email, or stopped at an unknown time.
+        let x = account("x", "15:05", &left(100.0, 60.0));
+        for (marker, excluded) in [
+            (Some(marker("10:00")), false),
+            (Some(marker("15:10")), true),
+            (Some("120:0:".to_owned()), true),
+            (None, true),
+        ] {
+            let by_id = Stop::new(ids("x"), None, marker.as_deref());
+            let by_email = Stop::new(HashSet::new(), Some("X@x.org".into()), marker.as_deref());
+            assert_eq!(out(&[by_id], &x), excluded, "{marker:?}");
+            assert_eq!(out(&[by_email], &x), excluded, "{marker:?}");
+        }
     }
 
     #[test]
@@ -675,7 +786,7 @@ mod tests {
             let dash = crate::advisor::build_dashboard(&store, NewsSnapshot::default(), "en");
             let found = candidates(dash, None, Some(saved));
             let hit = HashSet::from([hit.to_owned()]);
-            pick(&found, ProviderKind::Claude, &ready, &hit, None)
+            pick(&found, ProviderKind::Claude, &ready, &hit)
         };
         assert_eq!(next("works", "spent").as_deref(), Ok("works"));
         for (saved, hit) in [("refused", "works"), ("spent", "works"), ("works", "works")] {

@@ -5,7 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
-- Codex and Claude can recover quota through a verified local login, and the account then shows that its own login needs reconnecting. Failed checks keep the last reading and its age, except for a limit that has reset since, which shows no data. A refused login leaves Cook Order and quota totals at once, a temporary failure after 3 hours, and a local login whose app has not run for a while when its limit resets. Automatic delegation prefers an account with a current reading. Automatic delegation passes over a login that needs reconnecting only when it would run on it. Automatic handoff uses only the account chosen in Account limits, if there is one.
+- Codex and Claude can recover quota through a verified local login, and the account then shows that its own login needs reconnecting. Failed checks keep the last reading and its age, except for a limit that has reset since, which shows no data. A refused login leaves Cook Order and quota totals at once, a temporary failure after 3 hours, and a local login whose app has not run for a while when its limit resets. Automatic delegation prefers an account with a current reading. Automatic delegation passes over a login that needs reconnecting only when it would run on it. Automatic handoff uses only the account chosen in Account limits, if there is one. An account that hit its limit earlier in the chain can be used again once a newer check measures quota.
 - Claude profiles now show when Credential store access prevents SeeAgents from checking a Keychain login.
 - Scripts can use `GET /api/search` with `refresh=false` to check an index update without requesting another one.
 - Review shows the commit ID alongside the branch. Scripts can send both values from the diff when committing.
@@ -52,7 +52,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Run now stays disabled while a scheduled message awaits delivery, even after the request returns.
 - Returning from Settings reconnects the session drawer to its running CLI. Collapsing the drawer keeps the CLI running and returns unsent queued commands to the queue for retry or removal. × ends the CLI.
 - On phones, New session reopens the draft for that desktop with its attachments, options and sending status. Choose a folder before sending if none was saved or the saved folder is unavailable.
-- Phone creation and history controls follow changes to Local session mode without a reload. If the phone detects this mode before sending a fork, it keeps the draft. If the desktop refuses a send, the outbox shows why and lets you retry the original message or fork.
+- Phone creation and history controls follow changes to Local session mode without a reload. If the phone detects this mode before sending a fork, it keeps the draft. If the desktop refuses a send, the outbox shows why and lets you retry the original message or fork, or copy it to the composer when an attachment is gone.
 - Sharing a conversation with a phone in one window no longer undoes sharing changes made in another.
 - Selecting a conversation in the sidebar brings its pane back into view even if it already has focus. Finished conversations stay unread until at least part of their focused pane is on screen. Desktop completion notifications follow the same rule.
 - Reconnecting to the relay respects current sharing, privacy and notification settings and keeps the original notification time.

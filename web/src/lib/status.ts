@@ -54,7 +54,7 @@ export function folderOf(s: Pick<BoardSession, 'project' | 'cwd' | 'provider'>):
 }
 
 /** The form names are compared in when searching: a folder name on macOS can be decomposed Hangul. */
-const searchable = (text?: string | null) => (text ?? '').toLowerCase().normalize('NFC');
+export const searchable = (text?: string | null) => (text ?? '').toLowerCase().normalize('NFC');
 
 export function matchesQuery(s: BoardSession, query: string): boolean {
   const q = searchable(query.trim());

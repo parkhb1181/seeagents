@@ -18,8 +18,10 @@ pub struct Target {
     pub(super) account_id: String,
     pub(super) workspace: String,
 }
+/// `None`: sessions cannot run on this account. `enabled` does not count: it is about the
+/// quota, and the account is chosen by hand.
 fn target(a: &AccountRecord) -> Option<Target> {
-    if a.provider != ProviderKind::Codex || a.source == AccountSource::Manual || !a.enabled {
+    if a.provider != ProviderKind::Codex || a.source == AccountSource::Manual {
         return None;
     }
     let c = a.credentials.as_ref()?;

@@ -1,14 +1,14 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { I18nContext, LANGS, translate } from '../i18n';
+import { I18nContext, LANGS, translate, type Lang } from '../i18n';
 import type { PublicAccount } from '../types';
-import { EditAccountDialog } from './AccountDialogs';
+import { AddAccountDialog, EditAccountDialog } from './AccountDialogs';
 import { ClaudeCliLogin } from './ClaudeCliLogin';
 import { ProfileSection } from './AccountProfile';
 
 vi.mock('../state/app', async () => {
   const { DEFAULT_SETTINGS } = await import('../state/defaults');
-  return { useSettings: () => ({ settings: DEFAULT_SETTINGS }), useDashboard: () => ({ refresh: () => {} }) };
+  return { useSettings: () => ({ settings: DEFAULT_SETTINGS }), useDashboard: () => ({ refresh: () => {}, set: () => {} }) };
 });
 vi.mock('./ui', () => ({
   Dialog: ({ children }: { children: unknown }) => children,
@@ -44,6 +44,42 @@ it.each([
   expect(shown).toContain(translate('en', key));
   expect(shown).not.toContain(message);
   expect(onClose).not.toHaveBeenCalled();
+});
+
+describe('searching for local logins', () => {
+  const search = async (lang: Lang, answer: object) => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('fetch', async () => Response.json({ added: 0, updated: 0, unsaved: 0, known: 0, skipped: [], dashboard: {}, ...answer }));
+    await act(async () => {
+      view = create(
+        <I18nContext.Provider value={{ lang, t: (key, params) => translate(lang, key, params) }}>
+          <AddAccountDialog onClose={vi.fn()} />
+        </I18nContext.Provider>,
+      );
+    });
+    await press(translate(lang, 'onboard.detect'));
+    return view.root.findAllByProps({ role: 'status' })[0].children.join('');
+  };
+  const reasons = ['expired', 'credential_store', 'unreachable', 'other'] as const;
+
+  it.each(LANGS)('says what to do for each login that was not added in %s', async lang => {
+    const skipped = reasons.map((reason, i) => ({ provider: i ? 'claude' : 'antigravity', reason, count: i + 2 }));
+    for (const added of [0, 1]) {
+      const shown = await search(lang, { added, skipped });
+      reasons.forEach((reason, i) =>
+        expect(shown).toContain(translate(lang, `add.skipped.${reason}`, { app: i ? 'Claude Code' : 'Antigravity', n: i + 2 })));
+      expect(shown).not.toContain(translate(lang, 'add.discoverNone'));
+      expect(shown.includes(translate(lang, 'add.discoverResult', { added: 1, updated: 0 }))).toBe(added === 1);
+      if (!added) await act(async () => { view.unmount(); });
+    }
+  });
+
+  it('says that none was found only when none was', async () => {
+    const none = translate('en', 'add.discoverNone');
+    expect(await search('en', {})).toBe(none);
+    await act(async () => { view.unmount(); });
+    expect(await search('en', { known: 1 })).toBe(translate('en', 'add.discoverKnown', { n: 1 }));
+  });
 });
 
 it.each(LANGS)('explains an unchecked Claude profile without asking for sign-in in %s', async lang => {

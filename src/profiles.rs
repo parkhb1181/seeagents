@@ -330,11 +330,13 @@ pub fn create(account: &AccountRecord) -> Result<ProfileView, String> {
     })?;
     Ok(view(account, true))
 }
+/// The profile of an account asked for by name, tracked or not. Nothing is picked here:
+/// automatic choices go by the recommendations, which hold tracked accounts only.
 pub fn ready_dir(
     account: &AccountRecord,
     registered: &BTreeMap<String, String>,
 ) -> Result<PathBuf, String> {
-    if !account.enabled || !supported(account.provider) {
+    if !supported(account.provider) {
         return Err("Account is not available".into());
     }
     let v = views(std::slice::from_ref(account), registered)

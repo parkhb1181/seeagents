@@ -131,9 +131,10 @@ fn native_agy(a: &AccountRecord) -> bool {
         && a.source == AccountSource::LocalAuto
         && a.id == antigravity::AGY_ACCOUNT_ID
 }
+/// Whether sessions can run on this account. `enabled` does not count: it is about the
+/// quota, and the account is chosen by hand.
 fn eligible(a: &AccountRecord) -> bool {
     lock(a.provider).is_some()
-        && a.enabled
         && a.source != AccountSource::Manual
         && (native_agy(a)
             || a.credentials
@@ -150,9 +151,7 @@ pub fn status(p: ProviderKind, accounts: &[AccountRecord]) -> Result<Value, Stri
     let ids: Vec<_> = visible.iter().map(|a| &a.id).collect();
     let current = match &selected {
         Some(id) => accounts.iter().find(|a| a.provider == p && &a.id == id),
-        None => accounts
-            .iter()
-            .find(|a| a.provider == p && native_agy(a) && a.enabled),
+        None => accounts.iter().find(|a| a.provider == p && native_agy(a)),
     };
     // Report the canonical card only for a verified match. An unidentified CLI
     // must never mark a different login as active just because it is the only one.
@@ -474,6 +473,38 @@ mod tests {
         assert!(wants_new_token(&soon, now), "a newer token is looked for");
         assert!(!needs_new_token(&soon, now), "the current one still works");
         assert!(!wants_new_token(&account(now + RENEW_BEFORE + 60), now));
+    }
+
+    /// Tracking is about the quota: the account chosen to run on works without it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_chosen_account_runs_while_it_is_not_tracked() {
+        if crate::keep_awake::run_isolated() {
+            return;
+        }
+        use crate::models::ProviderKind::Claude;
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::store::Store::load_from(dir.path()));
+        super::init(dir.path(), &store, &reqwest::Client::new());
+        let account: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id": "claude-untracked", "label": "x", "provider": "claude", "source": "o_auth",
+            "enabled": false, "credentials": {"access_token": "fixture"},
+        }))
+        .unwrap();
+        store.upsert_account(account).await.unwrap();
+        super::choose(Claude, Some("claude-untracked"))
+            .await
+            .unwrap();
+        let status = super::status(Claude, &store.snapshot().await.accounts).unwrap();
+        assert_eq!(status["active"], "claude-untracked");
+        let mut cmd = tokio::process::Command::new("unused");
+        super::configure(&mut cmd, Claude).await.unwrap();
+        let token = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "CLAUDE_CODE_OAUTH_TOKEN")
+            .and_then(|(_, v)| v);
+        assert_eq!(token, Some("fixture".as_ref()));
     }
 
     #[test]

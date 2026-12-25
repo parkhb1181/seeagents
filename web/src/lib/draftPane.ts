@@ -28,6 +28,18 @@ export function clearNewSessionDraft(id: string) {
   saveValue('folder:' + id);
 }
 
+export interface StartResult { open?: LayoutPane; started?: boolean; error?: string }
+/** Drafts whose session or worktree is being made. */
+export const starts = new Map<string, { finish?: (result: StartResult) => void }>();
+
+/** Whether taking this new session off the screen would lose something: what was written or
+ * attached, a start under way, or the worktree made for it. */
+export function draftHasWork(id: string): boolean {
+  const draft = readDraft(id);
+  return Boolean(draft?.text.trim() || draft?.images.length) || starts.has(id)
+    || Boolean(savedValue<{ created?: unknown }>('options:' + id)?.created);
+}
+
 // Recovery appends text with joinMoved and can renumber images. Match each sent path once.
 export function finishNewSessionDraft(id: string, sent: ComposerDraft) {
   const current = readDraft(id);

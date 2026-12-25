@@ -77,6 +77,14 @@ describe('CommandPalette', () => {
     expect(p.onSession).toHaveBeenCalledWith({ provider: 'claude', id: 'older' });
   });
 
+  it('finds a name whether its letters are composed or not', () => {
+    const composed = '프로젝트';
+    const names = [composed, composed.normalize('NFD')];
+    expect(names[1]).not.toBe(composed);
+    const items = names.map(label => ({ id: label, label, icon: null, run: vi.fn() }));
+    for (const query of names) expect(filterCommands(items, query)).toHaveLength(2);
+  });
+
   it('wraps keyboard selection at both ends and handles empty lists', () => {
     expect(moveSelection(0, 4, -1)).toBe(3);
     expect(moveSelection(3, 4, 1)).toBe(0);

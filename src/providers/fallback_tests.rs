@@ -17,6 +17,12 @@ pub(super) fn refresh(a: &mut AccountRecord, token: &str) -> Option<Result<(), S
 pub(super) fn response(url: &str, token: &str) -> Option<Result<Value, String>> {
     FAKE.get()?;
     Some(if url.ends_with("/profile") {
+        match token {
+            "refused" => return Some(Err("HTTP 401 Unauthorized".into())),
+            "offline" => return Some(Err("error sending request for url (private)".into())),
+            "nameless" => return Some(Ok(json!({}))),
+            _ => {}
+        }
         let uuid = if token == "live" { "alice" } else { "other" };
         Ok(json!({"account":{"uuid":uuid,"email":"same@example.org"}}))
     } else if token == "live" {
@@ -32,6 +38,101 @@ pub(super) fn response(url: &str, token: &str) -> Option<Result<Value, String>> 
         };
         Err(format!("{provider} API HTTP 401 Unauthorized"))
     })
+}
+
+type Secret = Result<Option<Vec<u8>>, SkipReason>;
+static KEYCHAIN: std::sync::Mutex<(usize, Secret)> = std::sync::Mutex::new((0, Ok(None)));
+
+/// What the credential store of a fixture answers, counting how often it is asked.
+pub(super) fn keychain() -> Option<Secret> {
+    FAKE.get()?;
+    let mut store = KEYCHAIN.lock().unwrap();
+    store.0 += 1;
+    Some(store.1.clone())
+}
+
+/// A login that is on this computer but cannot be read is not the same as none.
+#[tokio::test]
+async fn discovery_says_why_a_login_was_skipped() {
+    if !fixture("discovery_says_why_a_login_was_skipped") {
+        return;
+    }
+    let mut settings = crate::Settings::default();
+    settings.providers.codex = false;
+    settings.providers.antigravity = false;
+    settings.credential_vault = true;
+    crate::settings::set_current(settings);
+    let default = std::path::PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").unwrap());
+    let client = Client::new();
+    let discover = async || {
+        let (found, skipped) = discover_local_accounts(&client, true, &[], &[]).await;
+        assert!(skipped.iter().all(|(p, _)| *p == ProviderKind::Claude));
+        let reasons: Vec<_> = skipped.into_iter().map(|(_, reason)| reason).collect();
+        (found.len(), reasons)
+    };
+    let login = |dir: &std::path::Path, token: &str, expires: i64, email: &str| {
+        fs::write(
+            dir.join(".credentials.json"),
+            json!({"claudeAiOauth":{"accessToken":token,"expiresAt":expires * 1000}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".claude.json"),
+            json!({"oauthAccount":{"emailAddress":email}}).to_string(),
+        )
+        .unwrap();
+    };
+
+    // No file: the credential store is asked once.
+    for (answer, reasons) in [
+        (Ok(None), vec![]),
+        (
+            Err(SkipReason::CredentialStore),
+            vec![SkipReason::CredentialStore],
+        ),
+        (Ok(Some(b"broken".to_vec())), vec![SkipReason::Other]),
+        (Ok(Some(br#"{"mcpOAuth":{}}"#.to_vec())), vec![]),
+    ] {
+        *KEYCHAIN.lock().unwrap() = (0, answer);
+        assert_eq!(discover().await, (0, reasons));
+        assert_eq!(KEYCHAIN.lock().unwrap().0, 1);
+    }
+
+    let (past, later) = (1, Utc::now().timestamp() + 3600);
+    for (token, expires, reason) in [
+        ("refused", later, SkipReason::Expired),
+        ("offline", past, SkipReason::Expired),
+        ("offline", later, SkipReason::Unreachable),
+        ("nameless", later, SkipReason::Other),
+    ] {
+        login(&default, token, expires, "same@example.org");
+        assert_eq!(discover().await, (0, vec![reason]), "{token}");
+    }
+
+    // The same account signed in in another folder is one account, read or not.
+    let mut account = test_account(ProviderKind::Claude);
+    account.email = Some("same@example.org".into());
+    let folder = crate::profiles::create(&account).unwrap().dir.unwrap();
+    let folder = std::path::Path::new(&folder);
+    login(&default, "refused", past, "Same@example.org");
+    login(folder, "refused", past, "same@example.org");
+    assert_eq!(discover().await, (0, vec![SkipReason::Expired]));
+    login(folder, "live", later, "same@example.org");
+    assert_eq!(discover().await, (1, vec![]));
+    login(&default, "refused", past, "else@example.org");
+    assert_eq!(discover().await, (1, vec![SkipReason::Expired]));
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn only_a_missing_keychain_item_is_no_login() {
+    let answer = |code| keychain_answer(code, b"secret".to_vec());
+    assert_eq!(answer(Some(0)), Ok(Some(b"secret".to_vec())));
+    assert_eq!(answer(Some(44)), Ok(None));
+    // Cancelled, refused, locked without a prompt, killed.
+    for code in [Some(128), Some(51), Some(36), None] {
+        assert_eq!(answer(code), Err(SkipReason::CredentialStore));
+    }
 }
 
 // Isolate the provider homes, test endpoints and CLI override from other tests.

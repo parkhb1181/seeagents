@@ -8,7 +8,7 @@ import { api } from '../api';
 import { useT } from '../i18n';
 import { useSessionMeta, useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
-import { folderOf, sessionKey } from '../lib/status';
+import { folderOf, searchable, sessionKey } from '../lib/status';
 import { folderName, isTerminal, newTerminalRef, type TerminalState } from '../lib/terminals';
 import { isDraftPane } from '../lib/draftPane';
 import { paneKey } from '../lib/layout';
@@ -332,7 +332,7 @@ export function AddMenu({
 
   const open = useMemo(() => new Set(panes.map(paneKey)), [panes]);
   const matches = useMemo(() => {
-    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const words = searchable(query).split(/\s+/).filter(Boolean);
     const items: (BoardSession | HistoryItem)[] = [...sessions];
     const seen = new Set(sessions.map(sessionKey));
     for (const h of history) if (!seen.has(sessionKey(h))) {
@@ -343,7 +343,7 @@ export function AddMenu({
       .sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? ''))
       .filter((s) => {
         if (!query.trim() && sessionMeta?.[sessionKey(s)]?.archived) return false;
-        const hay = `${('status' in s ? folderOf(s) : s.folder) ?? ''} ${s.title} ${s.cwd ?? ''} ${s.provider} ${s.id}`.toLowerCase();
+        const hay = searchable(`${('status' in s ? folderOf(s) : s.folder) ?? ''} ${s.title} ${s.cwd ?? ''} ${s.provider} ${s.id}`);
         return words.every((w) => hay.includes(w));
       })
       .slice(0, 60);

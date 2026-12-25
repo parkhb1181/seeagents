@@ -7,7 +7,7 @@ import { maskEmails } from '../lib/format';
 import { openWebLink, recentPrs } from '../lib/recentPrs';
 import type { BoardProvider, BoardSession, HistoryItem, PaneRef, ThemeSetting } from '../types';
 import { Dialog, ProviderMark } from './ui';
-import { folderOf, sessionKey } from '../lib/status';
+import { folderOf, searchable, sessionKey } from '../lib/status';
 import './CommandPalette.css';
 
 export const PALETTE_KEY = 'seeagents:pane-command';
@@ -26,9 +26,9 @@ export interface PaletteItem {
 }
 
 export function filterCommands(items: PaletteItem[], query: string) {
-  const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const words = searchable(query).trim().split(/\s+/).filter(Boolean);
   return items.filter((item) => {
-    const text = [item.label, item.detail, item.terms].join(' ').toLowerCase();
+    const text = searchable([item.label, item.detail, item.terms].join(' '));
     return words.every((word) => text.includes(word));
   }).slice(0, 80);
 }

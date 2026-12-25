@@ -1,5 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { api } from '../api';
+import { MenuItemButton } from './Menu';
 import { AddMenu, TabStrip, type TabStripProps } from './TabStrip';
 import { TerminalPane } from './TerminalPane';
 import { I18nContext, LANGS, translate } from '../i18n';
@@ -88,6 +91,27 @@ it('filters disabled providers out of the add menu', () => {
     expect(html).not.toContain(translate('en', 'tabs.newSession', { agent: 'Codex' }));
     expect(html).toContain(translate('en', 'tabs.newSession', { agent: 'Claude' }));
   } finally { remote.codexEnabled = true; }
+});
+
+it('finds an existing session whether the letters of its folder are composed or not', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.spyOn(api, 'getHistory').mockResolvedValue({ items: [], total: 0 });
+  const composed = '프로젝트';
+  const names = [composed, composed.normalize('NFD')];
+  const sessions = names.map((name, i) => ({ id: 's' + i, provider: 'claude', title: 'Work ' + i, project: name, cwd: '/w/' + name, status: 'done', updated_at: '' }) as BoardSession);
+  let view!: ReactTestRenderer;
+  try {
+    await act(async () => { view = create(<AddMenu {...props} sessions={sessions} onDone={vi.fn()} />); });
+    await act(async () => view.root.findAllByType(MenuItemButton).at(-1)!.props.onClick());
+    for (const query of names) {
+      await act(async () => view.root.findByProps({ type: 'search' }).props.onChange({ target: { value: query } }));
+      expect(view.root.findAllByType(MenuItemButton)).toHaveLength(2);
+    }
+  } finally {
+    await act(async () => view?.unmount());
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
 });
 
 it('limits terminal resizing to the visible drawer cap', () => {

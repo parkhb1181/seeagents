@@ -16,7 +16,10 @@ const PROVIDERS: { id: ProviderKind; name: string }[] = [
   { id: 'antigravity', name: 'Antigravity' },
 ];
 
-/** Shared "Detect local logins" action (onboarding, add-account dialog). */
+/** The app a local login belongs to. */
+const APPS: Record<ProviderKind, string> = { codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity' };
+
+/** Shared "Detect local logins" action (onboarding, add-account dialog). The text can have several lines. */
 export function useDiscover() {
   const { t, lang } = useT();
   const { settings } = useSettings();
@@ -34,9 +37,16 @@ export function useDiscover() {
       .then(
         (r) => {
           dashboard.set(r.dashboard);
-          setResult(r.unsaved ? { tone: 'error', text: t('add.discoverUnsaved', { n: r.unsaved }) } : {
-            tone: 'ok',
-            text: r.added + r.updated === 0 ? t('add.discoverNone') : t('add.discoverResult', { added: r.added, updated: r.updated }),
+          const read = r.added + r.updated;
+          const lines = [
+            r.unsaved ? t('add.discoverUnsaved', { n: r.unsaved }) : '',
+            read ? t('add.discoverResult', { added: r.added, updated: r.updated }) : '',
+            r.known ? t('add.discoverKnown', { n: r.known }) : '',
+            ...r.skipped.map(s => t(`add.skipped.${s.reason}`, { app: APPS[s.provider], n: s.count })),
+          ].filter(Boolean);
+          setResult({
+            tone: r.unsaved || (r.skipped.length && !read) ? 'error' : 'ok',
+            text: lines.join('\n') || t('add.discoverNone'),
           });
         },
         (e: unknown) => setResult({ tone: 'error', text: t('common.failed', { msg: errorText(t, e) }) }),
@@ -188,7 +198,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
           </Button>
           <span className="muted small">{t('add.discoverBody')}</span>
         </div>
-        <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted small'} role="status">
+        <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted small'} style={{ whiteSpace: 'pre-line' }} role="status">
           {discover.result?.text}
         </p>
       </section>

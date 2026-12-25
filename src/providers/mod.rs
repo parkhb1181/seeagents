@@ -226,7 +226,68 @@ fn finish_sync(
     }
 }
 
-/// Discovers locally signed-in accounts across Codex, Claude, and Antigravity (read-only).
+/// Why a login found on this computer could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// Only its own app can renew it.
+    Expired,
+    /// The OS credential store refused access or did not answer.
+    CredentialStore,
+    /// The provider could not be asked whose login it is.
+    Unreachable,
+    Other,
+}
+
+/// `expired`: the login's own expiry has passed. Without a connection too, it has to be renewed.
+fn skip_reason(error: &str, expired: bool) -> SkipReason {
+    if expired || auth_failure(error) {
+        SkipReason::Expired
+    } else if temporary_failure(error) {
+        SkipReason::Unreachable
+    } else {
+        SkipReason::Other
+    }
+}
+
+/// The secret of the macOS Keychain item `args` select; `None` when there is no such item
+/// (other platforms have none).
+async fn keychain_item(args: &[&str]) -> Result<Option<Vec<u8>>, SkipReason> {
+    #[cfg(test)]
+    if let Some(answer) = fallback_tests::keychain() {
+        return answer;
+    }
+    if !cfg!(target_os = "macos") {
+        return Ok(None);
+    }
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tokio::process::Command::new("/usr/bin/security")
+            .kill_on_drop(true)
+            .arg("find-generic-password")
+            .args(args)
+            .arg("-w")
+            .output(),
+    )
+    .await;
+    match out {
+        Ok(Ok(out)) => keychain_answer(out.status.code(), out.stdout),
+        _ => Err(SkipReason::CredentialStore),
+    }
+}
+
+fn keychain_answer(code: Option<i32>, secret: Vec<u8>) -> Result<Option<Vec<u8>>, SkipReason> {
+    /// `errSecItemNotFound` (-25300), as `security` exits with it.
+    const NOT_FOUND: i32 = 44;
+    match code {
+        Some(0) => Ok(Some(secret).filter(|s| !s.is_empty())),
+        Some(NOT_FOUND) => Ok(None),
+        _ => Err(SkipReason::CredentialStore),
+    }
+}
+
+/// Discovers locally signed-in accounts across Codex, Claude, and Antigravity (read-only),
+/// and says for each login that was found but could not be read why not.
 /// Accounts in `known` are not synced here: the periodic refresh reads their quota, and
 /// a discovered record without a reading keeps the stored limits when merged. Nor are the
 /// logins in `removed`, which the caller leaves out, once it is clear that it is them.
@@ -235,9 +296,10 @@ pub async fn discover_local_accounts(
     include_keychain: bool,
     known: &[AccountRecord],
     removed: &[crate::models::RemovedLogin],
-) -> Vec<AccountRecord> {
+) -> (Vec<AccountRecord>, Vec<(ProviderKind, SkipReason)>) {
     let settings = crate::settings::current();
     let mut found = Vec::new();
+    let mut skipped = Vec::new();
     let sync_new = |acc: &AccountRecord| {
         // An id a removed login had too does not say which of the two this is.
         let known =
@@ -259,31 +321,39 @@ pub async fn discover_local_accounts(
         // The official `agy` CLI first: no Google token of ours is used. Where agy is
         // installed, the Keychain token (refreshed with Antigravity's own OAuth client)
         // is never used; agy is read once the user searches or refreshes.
-        if let Some(acc) = antigravity::discover_agy().await {
+        let agy = antigravity::discover_agy().await;
+        if let Ok(Some(acc)) = agy {
             found.push(acc);
         } else if let Some(acc) = antigravity::discover_local_rpc(client).await {
             found.push(acc);
-        } else if include_keychain
-            && !antigravity::agy_installed()
-            && let Some(mut acc) = antigravity::discover_keychain().await
-        {
-            if sync_new(&acc) {
-                sync_account(client, &mut acc).await;
+        } else if let Err(reason) = agy {
+            skipped.push((ProviderKind::Antigravity, reason));
+        } else if include_keychain && !antigravity::agy_installed() {
+            match antigravity::discover_keychain().await {
+                Ok(Some(mut acc)) => {
+                    if sync_new(&acc) {
+                        sync_account(client, &mut acc).await;
+                    }
+                    found.push(acc);
+                }
+                Ok(None) => {}
+                Err(reason) => skipped.push((ProviderKind::Antigravity, reason)),
             }
-            found.push(acc);
         }
     }
 
     if settings.provider_enabled(ProviderKind::Claude) {
-        for mut acc in claude::discover_local_all(include_keychain, known).await {
+        let (logins, unread) = claude::discover_local_all(include_keychain, known).await;
+        for mut acc in logins {
             if sync_new(&acc) {
                 sync_account(client, &mut acc).await;
             }
             found.push(acc);
         }
+        skipped.extend(unread.into_iter().map(|r| (ProviderKind::Claude, r)));
     }
 
-    found
+    (found, skipped)
 }
 
 #[cfg(test)]

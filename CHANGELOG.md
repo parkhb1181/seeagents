@@ -41,7 +41,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ### Fixed
 - When indexing finishes, search updates snippets and counts, removes stale results and adds new matches below the remaining results in their original order.
-- Board refreshes keep a stable set of cached transcripts even when more than 2,048 sessions are recent. While nothing runs, waits or is on screen, the tray and notices have the board rebuilt every 10 seconds instead of 2, and still report a turn that began and ended in between.
+- Board refreshes keep a stable set of cached transcripts even when more than 2,048 sessions are recent. While nothing runs, waits or is on screen, the tray and notices have the board rebuilt every 10 seconds instead of 2, and still report a turn that began with your message and ended in between.
 - On macOS, Claude sign-in stops waiting when Credential store access is off. Existing sessions can still resume in their original profile when the saved email matches.
 - If the branch or commit changes during review, Commit refreshes the changes and keeps your message without staging or committing anything.
 - Commit staged no longer leaves the reverse of a formatter’s edits staged. Folder checks and updates after hooks include staged submodule changes even when Git hides them. Changes staged while hooks run are preserved.

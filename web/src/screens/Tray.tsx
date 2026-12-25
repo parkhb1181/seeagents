@@ -6,6 +6,7 @@ import { api } from '../api';
 import { Mark, QuotaBar, Skeleton, StatusDot, Wordmark } from '../components/ui';
 import { useT } from '../i18n';
 import { fmtDate, maskEmails, modelName, fmtPercent, fmtRelative, overallQuota, pickWindows, displayAccounts, allQuotaFailed, topRecommendation } from '../lib/format';
+import { currentWindows } from '../lib/quota';
 import { allSessions, byUrgency, countStatuses, folderOf, sessionKey } from '../lib/status';
 import { useData, useSettings } from '../state/app';
 
@@ -128,7 +129,7 @@ export function Tray() {
             <h2 id="t-lim">{t('tray.limits')}</h2>
             <ul className="tray-limits">
               {accounts.map((a) => {
-                const { five, week } = pickWindows(a.windows);
+                const { five, week } = pickWindows(currentWindows(a));
                 const banked = a.banked_resets.map((b) => b.expires_at).filter((v): v is string => Boolean(v)).sort()[0];
                 return (
                   <li key={a.id}>

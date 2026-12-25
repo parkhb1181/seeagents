@@ -107,6 +107,25 @@ pub fn selection(p: ProviderKind) -> Result<Option<String>, String> {
         .transpose()
         .map(Option::flatten)
 }
+/// How a run is started, which decides the login it gets.
+#[derive(Clone, Copy)]
+pub(crate) enum Run {
+    /// A session started here, on an account profile or on the CLI's own login.
+    Session,
+    /// `seeagents delegate`.
+    Delegation,
+}
+/// The account whose saved login a run of this kind would use. `None`: it runs on a
+/// profile's or the CLI's own login, so `needs_reconnect` says nothing about it. An
+/// unreadable choice is `None` too: the run itself reports that.
+pub(crate) fn saved_login_of(run: Run, p: ProviderKind) -> Option<String> {
+    match (run, p) {
+        (_, ProviderKind::Codex) => crate::gpt_accounts::chosen_account(),
+        (Run::Session, _) => selection(p).ok().flatten(),
+        // Delegated Claude and Antigravity always run on the CLI's own login.
+        (Run::Delegation, _) => None,
+    }
+}
 fn native_agy(a: &AccountRecord) -> bool {
     a.provider == ProviderKind::Antigravity
         && a.source == AccountSource::LocalAuto

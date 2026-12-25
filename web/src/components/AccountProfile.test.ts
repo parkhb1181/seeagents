@@ -33,9 +33,13 @@ describe('CLI account profiles', () => {
     expect(selectedAccount(readyAccounts('claude', profiles, failed), null)).toBe('');
   });
 
-  it('lists a login to reconnect with a note but never defaults to it', () => {
+  it('notes a login to reconnect, and does not default to it, only where a session would use it', () => {
     const marked = { ...dash, accounts: accounts.map(a => a.id === claude[0].id ? { ...a, needs_reconnect: true } : a) };
-    const ready = readyAccounts('claude', profiles, marked);
+    const own = readyAccounts('claude', profiles, marked);
+    expect(selectedAccount(own, null)).toBe(claude[0].id);
+    expect(renderToStaticMarkup(h(AccountField, { ready: own, value: '', onChange: () => {} }))).not.toContain(translate('en', 'gpt.reconnect'));
+    const saved = profiles.map(p => ({ ...p, uses_saved_login: p.account_id === claude[0].id }));
+    const ready = readyAccounts('claude', saved, marked);
     expect(ready.map(a => a.id)).toEqual([claude[1].id, claude[0].id]);
     expect(selectedAccount(ready, null)).toBe(claude[1].id);
     expect(selectedAccount(ready, claude[0].id)).toBe(claude[0].id);
@@ -44,7 +48,7 @@ describe('CLI account profiles', () => {
         h(I18nContext.Provider, { value: { lang, t: (key, params) => translate(lang, key, params) } },
           h(AccountField, { ready, value: claude[1].id, onChange: () => {} })),
       );
-      expect(html.split(translate(lang, 'gpt.reconnect'))).toHaveLength(2);
+      expect(html.split(` · ${translate(lang, 'gpt.reconnect')}`)).toHaveLength(2);
     }
   });
 

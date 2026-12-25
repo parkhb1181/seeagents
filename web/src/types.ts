@@ -406,6 +406,8 @@ export interface AccountProfile {
   login_command: string | null;
   logout_command: string | null;
   login_email: string | null;
+  /** A session on this profile would run on the account's saved login (Account limits). */
+  uses_saved_login?: boolean;
 }
 
 export interface HandoffResp {

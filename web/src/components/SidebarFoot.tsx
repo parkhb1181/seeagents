@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { AlertTriangle, Gauge, Settings as Gear, Zap } from 'lucide-react';
 import { useT } from '../i18n';
 import { dateFormat, fmtPercent, fmtTime, maskEmails, quotaLevel, displayAccounts, quotaEligible, topRecommendation, secondsUntil, type Lang } from '../lib/format';
-import { percentLeft, accountHeadline, headlineWindow, windowLabel } from '../lib/quota';
+import { percentLeft, accountHeadline, currentWindows, headlineWindow, windowLabel } from '../lib/quota';
 import { syncErrorText, syncTimeText } from './QuotaDetails';
 import { QuotaRing, useWindowNames } from './QuotaRing';
 import { useDashboard, useSettings } from '../state/app';
@@ -39,7 +39,7 @@ export function SidebarFoot({ compact, accountsOpen, agents }: { compact: boolea
   // The lowest headline limit colours the rail's gauge when it runs low.
   const lowest = ranked
     .filter(quotaEligible)
-    .map((a) => percentLeft(headlineWindow(a.windows)))
+    .map((a) => percentLeft(headlineWindow(currentWindows(a))))
     .filter((v): v is number => typeof v === 'number')
     .sort((x, y) => x - y)[0];
   const railLevel = quotaLevel(lowest);
@@ -61,7 +61,7 @@ export function SidebarFoot({ compact, accountsOpen, agents }: { compact: boolea
       {accounts.length > 0 && (
         <ul className="foot-quota" aria-label={t('nav.accounts')}>
           {accounts.map((a) => {
-            const { win, pooled, exhausted } = accountHeadline(a.windows);
+            const { win, pooled, exhausted } = accountHeadline(currentWindows(a));
             const pct = percentLeft(win);
             const level = quotaLevel(pct);
             const name = footName(a, data?.accounts ?? []);

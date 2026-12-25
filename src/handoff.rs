@@ -12,6 +12,7 @@ use crate::board::redact::redact_always;
 use crate::board::transcript::ChatEvent;
 use crate::models::{AccountRecord, BurnRecommendation, NewsSnapshot, ProviderKind};
 use crate::profiles::{Continuation, VAULT_DISABLED};
+use crate::provider_login;
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -100,19 +101,22 @@ pub fn summary_prompt(events: &[ChatEvent], cwd: &str) -> String {
 }
 
 /// The account the user picked, or every one that may be picked without asking: not one
-/// whose own login has to be reconnected.
+/// whose saved login has to be reconnected when the session would run on it (`saved`).
 fn candidates(
     dash: crate::models::DashboardResponse,
     picked: Option<&str>,
+    saved: Option<&str>,
 ) -> Vec<BurnRecommendation> {
-    let accounts = dash.accounts;
+    let refused = dash
+        .accounts
+        .into_iter()
+        .find(|a| a.needs_reconnect && saved == Some(a.id.as_str()))
+        .map(|a| a.id);
     dash.recommendations
         .into_iter()
         .filter(|r| match picked {
             Some(id) => id == r.account_id,
-            None => !accounts
-                .iter()
-                .any(|a| a.id == r.account_id && a.needs_reconnect),
+            None => refused.as_ref() != Some(&r.account_id),
         })
         .collect()
 }
@@ -312,8 +316,9 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         ancestor = parent.clone();
     }
     let dash = crate::advisor::build_dashboard(&persisted, NewsSnapshot::default(), "en");
+    let saved = provider_login::saved_login_of(provider_login::Run::Session, req.provider);
     let account_id = pick(
-        &candidates(dash, req.account.as_deref()),
+        &candidates(dash, req.account.as_deref(), saved.as_deref()),
         req.provider,
         &states,
         &exclude_ids,
@@ -635,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn an_account_to_reconnect_is_only_continued_on_when_picked() {
+    fn a_refused_saved_login_is_skipped_only_when_the_session_would_run_on_it() {
         let mut store = crate::models::PersistedStore::default();
         for (id, left, needs_reconnect) in [("refused", 95.0, true), ("works", 40.0, false)] {
             store.accounts.push(
@@ -647,14 +652,17 @@ mod tests {
                 .unwrap(),
             );
         }
-        let ids = |picked| {
+        let ids = |picked, saved| {
             let dash = crate::advisor::build_dashboard(&store, NewsSnapshot::default(), "en");
             assert_eq!(dash.recommendations.len(), 2, "its quota is still current");
-            let found = candidates(dash, picked);
+            let found = candidates(dash, picked, saved);
             found.into_iter().map(|r| r.account_id).collect::<Vec<_>>()
         };
-        assert_eq!(ids(None), ["works"]);
-        assert_eq!(ids(Some("refused")), ["refused"]);
+        // Its profile has a login of its own.
+        assert_eq!(ids(None, None), ["refused", "works"]);
+        assert_eq!(ids(None, Some("works")), ["refused", "works"]);
+        assert_eq!(ids(None, Some("refused")), ["works"]);
+        assert_eq!(ids(Some("refused"), Some("refused")), ["refused"]);
     }
 
     #[test]

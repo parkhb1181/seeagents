@@ -476,6 +476,8 @@ export const api = {
     fast?: string;
     /** Claude: into the running turn, also when it runs with other settings. */
     join?: boolean;
+    /** Claude: now, though it needs a new process and so ends the session's background tasks. */
+    end_tasks?: boolean;
     /** `live`: into the program that has the session open. Default: resume here. */
     route?: 'live';
     /** Claude: continue as a new branch of the conversation. */

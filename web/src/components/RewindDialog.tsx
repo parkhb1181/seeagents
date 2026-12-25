@@ -123,7 +123,7 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       setError(target?.after && message.includes('conversation_unsupported') ? t('chapter.forkUnsupported')
-        : message === 'session_busy' ? errorText(t, e) : message);
+        : message === 'session_busy' || message.startsWith('folder_missing;') ? errorText(t, e) : message);
     }
     finally { setPending(false); }
   };
@@ -138,7 +138,7 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
     {result ? <>
       {result.restored && <p role="status">{t('rewind.completed', { written: result.restored.written, removed: result.restored.removed, n: result.restored.undo })}</p>}
       {result.restored?.failed.map((f, i) => <InlineError announce={false} key={i}>{f}</InlineError>)}
-      {result.error && <InlineError>{t('rewind.failed')}: {result.error}</InlineError>}
+      {result.error && <InlineError>{t('rewind.failed')}: {errorText(t, result.error)}</InlineError>}
       <div className="dialog-actions">
         <Button onClick={onClose}>{t('common.close')}</Button>
         {result.session_id && <Button variant="primary" onClick={() => onBranch(result.session_id!)}>{t('rewind.openBranch')}</Button>}

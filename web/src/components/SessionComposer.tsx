@@ -3,7 +3,7 @@ import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
 import { CornerDownLeft, Plus, Sparkles, Square, SquareArrowOutUpRight, X } from 'lucide-react';
-import { bindQueuedFork, canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, watchQueue, type Dispatched, type QueueEntry } from '../lib/sessionQueue';
+import { bindQueuedFork, canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, waitsForTasks, watchQueue, type Dispatched, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
 import { VoiceInput } from './VoiceInput';
@@ -36,7 +36,7 @@ import { startSession } from '../lib/startSession';
 import { freshInsert, readDraft, sameDraft, saveDraft, type ComposerDraft, type DraftImage, joinMoved, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
-import { errorText, isAttachmentMissing, isRefusedSend, isTurnSettings } from '../lib/apiError';
+import { errorText, isAttachmentMissing, isBackgroundTasks, isRefusedSend, isTurnSettings } from '../lib/apiError';
 
 /** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
 export interface ComposerInsert {
@@ -402,12 +402,15 @@ export const SessionComposer = memo(function SessionComposer({
   const localCommands: SlashCommand[] = appNames.map(name => ({ name, kind: 'app', scope: 'app', description: '', insert: '' }));
   const catalog = [...localCommands, ...(commands ?? []).filter(c => !appNames.includes(c.name) &&
     c.kind !== 'app' && (!onPhone || c.kind !== 'native'))];
+  // The name typed in full, then those that begin with it: Enter picks the first one.
+  const slashRank = (name: string, query: string) => name === query ? 0 : name.startsWith(query) ? 1 : 2;
   const shown =
     slashQuery === null
       ? []
       : catalog
           // `/handoff` still runs when typed; the footer's agent marks are the visible way.
-          .filter((c) => c.name !== 'handoff' && c.name.toLowerCase().includes(slashQuery));
+          .filter((c) => c.name !== 'handoff' && c.name.toLowerCase().includes(slashQuery))
+          .sort((a, b) => slashRank(a.name.toLowerCase(), slashQuery) - slashRank(b.name.toLowerCase(), slashQuery));
   const activeSlash = Math.min(slashAt, shown.length - 1);
   useEffect(() => setSlashAt(0), [slashQuery]);
   useEffect(() => {
@@ -559,8 +562,12 @@ export const SessionComposer = memo(function SessionComposer({
       }
       return;
     }
-    // "Join now" is the user's word: the running turn's settings are fine.
-    if (immediate && session.provider === 'claude') payload.join = true;
+    // "Join now" is the user's word: the running turn's settings are fine. So is "End tasks
+    // and send" for what runs in the background.
+    if (immediate && session.provider === 'claude') {
+      if (waitingForTurn) payload.join = true;
+      else if (waitsForTasks(queued)) payload.end_tasks = true;
+    }
     // Ahead of anything queued while it is on its way, also in the same millisecond.
     const sentAt = Date.now() - 1;
     // On screen at once; the composer is free for the next message.
@@ -596,7 +603,7 @@ export const SessionComposer = memo(function SessionComposer({
     let manualPaste = false;
     // Still held by its queue entry (not by a Retry after that).
     let held = Boolean(queued);
-    let waits = false;
+    let waits: Dispatched;
     const deliver = () => {
       if (sendLock.current) {
         outbox.failed(pendingId, t('composer.resendDraft'), deliver);
@@ -649,16 +656,18 @@ export const SessionComposer = memo(function SessionComposer({
             return;
           }
           // The running turn has other settings, or cannot take what was told to join it:
-          // the message starts the next turn.
-          const differs = isTurnSettings(e);
+          // the message starts the next turn. Or it would end background tasks: it waits
+          // for them, or until the user says so.
+          const tasks = isBackgroundTasks(e);
+          const differs = tasks || isTurnSettings(e);
           if (!differs) fail(e);
           if (held && (differs || (immediate && dispatch.current.waitingForTurn && isRefusedSend(e)))) {
             outbox.discard(pendingId);
-            waits = true;
+            waits = tasks ? 'tasks' : 'wait';
             return;
           }
           if (differs) {
-            if (saveToQueue({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: false }, sentAt)) {
+            if (saveToQueue({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: false, ...(tasks ? { tasks } : {}) }, sentAt)) {
               if (holdDraft) clearSubmitted();
               outbox.discard(pendingId);
             } else outbox.failed(pendingId, t('composer.queueUnsaved'), deliver);
@@ -686,7 +695,7 @@ export const SessionComposer = memo(function SessionComposer({
     return done.then((): Dispatched => {
       if (delivering.get(key)?.done === done) delivering.delete(key);
       if (manualPaste) throw new Error(t('composer.manualPaste'));
-      if (waits) return 'wait';
+      return waits;
     });
   };
 
@@ -945,7 +954,8 @@ export const SessionComposer = memo(function SessionComposer({
     setRequestCompact(true);
     setNotice(null);
     return api.compactSession(session.provider, session.id).then(
-      () => setNotice({ tone: 'ok', text: t('ctx.started') }),
+      // What the session reports (summarising, done) says the rest; a notice would hide it.
+      () => undefined,
       (e: unknown) => {
         const msg = e instanceof Error ? e.message : String(e);
         setNotice({ tone: 'error', text: msg === 'not_compacted' ? t('ctx.notCompacted') : errorText(t, e) });
@@ -1055,7 +1065,8 @@ export const SessionComposer = memo(function SessionComposer({
     waitingForTurn: waitingForTurn || busy || shellBusy,
   }) : 'next';
   const sendNowText = (entry: Extract<QueueEntry, { kind: 'message' }>) =>
-    !waitingForTurn ? { label: t('composer.sendNow'), title: t('composer.sendNowTip') }
+    !waitingForTurn ? waitsForTasks(entry) ? { label: t('composer.queueEndTasks'), title: t('composer.queueEndTasksTip') }
+      : { label: t('composer.sendNow'), title: t('composer.sendNowTip') }
       : session.provider === 'antigravity' ? { label: t('composer.sendNow'), title: t('composer.sendNowAgyTip') }
         : session.managed && canJoinRunningTurn({ ...entry, joinTurn: true })
           ? { label: t('composer.queueJoinNow'), title: t('composer.queueJoinNowTip') }
@@ -1074,6 +1085,7 @@ export const SessionComposer = memo(function SessionComposer({
           try {
             const snap = await api.liveSnapshot(session.provider, session.id, abort.signal);
             if (snap.compacting || snap.approvals?.length) return false;
+            if (snap.background_tasks && waitsForTasks(queueEntries(key)[0])) return false;
             if (snap.running ? !dispatch.current.joinHead : dispatch.current.waitingForTurn) return false;
           } catch (error) {
             if (dispatch.current.waitingForTurn || !(error instanceof ApiError && error.status === 404)) return false;

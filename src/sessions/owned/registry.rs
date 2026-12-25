@@ -72,6 +72,9 @@ pub struct Record {
     pub state: State,
     #[serde(default)]
     evicting: bool,
+    /// Background tasks run in the process, which would end with it.
+    #[serde(skip)]
+    held: bool,
     /// Unix milliseconds.
     pub last_used: i64,
     #[serde(default)]
@@ -96,6 +99,7 @@ impl Record {
             cwd: None,
             state: State::Starting,
             evicting: false,
+            held: false,
             last_used: now_ms(),
             last_error: None,
         }
@@ -406,6 +410,13 @@ pub fn set_busy(key: &str, busy: bool) {
     }
 }
 
+/// Whether background tasks run in the session's process (the cap then keeps it).
+pub(super) fn set_held(key: &str, held: bool) {
+    if let Some(rec) = records().get_mut(key) {
+        rec.held = held;
+    }
+}
+
 pub fn set_error(key: &str, msg: &str) {
     if let Some(rec) = records().get_mut(key) {
         rec.last_error = Some(msg.chars().take(400).collect());
@@ -487,12 +498,13 @@ pub enum Room {
     Free,
     /// Let go of this record's process first.
     Evict(String),
-    /// Every process is busy.
+    /// Every process is busy, or has background tasks running.
     Full,
 }
 
 /// Whether one more owned process fits under `max`; if not, the least recently used
-/// process with no turn running (a server counts as busy while any of its threads is).
+/// process with no turn or background task running (a server counts as busy while any of
+/// its threads is).
 /// Follows Orca (stablyai/orca, MIT): src/main/daemon/admission/terminal-spawn-gate.ts
 #[cfg(test)]
 pub fn room(records: &[Record], max: usize) -> Room {
@@ -516,7 +528,7 @@ pub fn room_with(records: &[Record], max: usize, pending: usize) -> Room {
                             t.host.as_deref() == Some(r.key.as_str()) && t.state == State::Running
                         })
                 }
-                _ => r.state == State::Running || r.state == State::Starting,
+                _ => r.held || r.state == State::Running || r.state == State::Starting,
             }
     };
     procs
@@ -529,7 +541,7 @@ pub fn room_with(records: &[Record], max: usize, pending: usize) -> Room {
 /// The error a caller gets when every owned process is busy.
 pub fn full_error(max: usize) -> String {
     format!(
-        "SeeAgents is already running {max} agent sessions (sessions.ownedMax) and all are busy; stop one or wait for a turn to finish"
+        "SeeAgents is already running {max} agent sessions (sessions.ownedMax) and all are busy or have background tasks running; stop one or wait for it to finish"
     )
 }
 
@@ -911,6 +923,12 @@ mod tests {
         );
         let busy = vec![rec("a", State::Running, 1), rec("b", State::Starting, 2)];
         assert_eq!(room(&busy, 2), Room::Full);
+        // Background tasks go on in an idle process.
+        let mut held = rec("held", State::Idle, 0);
+        held.held = true;
+        let both = [held.clone(), rec("other", State::Idle, 1)];
+        assert_eq!(room(&both, 2), Room::Evict("claude:other".into()));
+        assert_eq!(room(&[held], 1), Room::Full);
         // Ended records and threads do not count.
         let mut gone = rec("d", State::Exited, 1);
         gone.pid = None;

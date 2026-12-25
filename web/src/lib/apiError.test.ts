@@ -89,6 +89,17 @@ it.each(['en', 'ko', 'ja', 'zh-CN'] as const)('names the attachments that are go
   expect(text).not.toContain(id);
 });
 
+it.each(['en', 'ko', 'ja', 'zh-CN'] as const)('names the folder of a session that is not there any more (%s)', lang => {
+  const t: TFn = (k, p) => translate(lang, k, p);
+  const folder = '/Users/me/옛 폴더; a';
+  const text = t('apiError.folderMissing', { folder });
+  expect(text).toContain(folder);
+  expect(errorText(t, new ApiError(400, `folder_missing; folder: ${folder}`))).toBe(text);
+  // As a schedule or a rewind keeps it: the text alone.
+  expect(errorText(t, `folder_missing; folder: ${folder}`)).toBe(text);
+  expect(errorText(t, new ApiError(400, 'background_tasks_running'))).toBe(t('apiError.backgroundTasks'));
+});
+
 describe.each(['en', 'ko', 'ja', 'zh-CN'] as const)('a refused review operation (%s)', lang => {
   const t: TFn = (k, p) => translate(lang, k, p);
   it.each([

@@ -14,6 +14,8 @@
     "rateLimited": "Too many requests. Try again in a moment.",
     "server": "The server ran into an error. Try again in a moment.",
     "badRequest": "The request could not be processed.",
+    "folderMissing": "The session's folder is not there any more: {folder}. Put it back, or start a new session in the new place.",
+    "backgroundTasks": "The session still has background tasks running, such as a dev server, and this message would end them. Try again once they have finished or you have stopped them.",
     "sessionBusy": "The session is working or is open somewhere else, such as a terminal. Wait for the turn to end or close it there, then try again.",
     "detail": "Details: {detail}"
   },
@@ -444,7 +446,10 @@
     "queueJoinNowTip": "Skips the queue and adds this message to the running turn now.",
     "sendNowTip": "Skips the queue and sends this message now.",
     "sendNowAgyTip": "Hands it to Antigravity now. Antigravity runs it after the current turn ends.",
+    "queueEndTasks": "End tasks and send",
+    "queueEndTasksTip": "Sends this message now and ends the session's background tasks.",
     "queueWait": {
+      "tasks": "This message restarts the session. It sends when the background tasks, such as a dev server, have ended.",
       "sending": "Sending…",
       "check": "Couldn't confirm item 1 was delivered. Retry it if it isn't in the conversation; remove it if it is.",
       "join": "Joining the running turn.",
@@ -1233,7 +1238,6 @@
     "ring": "Context {pct}% · {used} / {size}",
     "compactNow": "Summarise now",
     "compacting": "Summarising the conversation…",
-    "started": "Summary started.",
     "done": "Conversation summarised{sizes}",
     "doneAuto": "Summarised automatically while idle{sizes}",
     "setAuto": "Summarise idle conversations",

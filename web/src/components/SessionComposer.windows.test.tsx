@@ -14,6 +14,7 @@ import { Transcript } from './Transcript';
 import { NewSessionPane } from './NewSessionDialog';
 import { DEFAULT_SETTINGS } from '../state/defaults';
 import { SessionComposer, type Outbox } from './SessionComposer';
+import { ComposerFooter } from './ComposerFooter';
 import { createPendingOutbox } from '../lib/live';
 import * as menu from './Menu';
 import { translate } from '../i18n';
@@ -808,6 +809,32 @@ it('removes the fork with a queued message blocked by Local session mode', async
   expect(savedQueueMode(key)).toBeNull();
 });
 
+it('lists the command typed in full first, then those that begin with it', async () => {
+  vi.spyOn(api, 'getCommands').mockResolvedValue(['code-review', 'reviewer', 're', 'prepare'].map(name => ({ name, kind: 'command', scope: 'user', description: '', insert: '/' + name + ' ' })) as never);
+  document.getElementById = () => null;
+  await mount();
+  const names = () => view.root.findAllByProps({ className: 'slash-name' }).map(n => n.children.join(''));
+  await typeMessage('/re');
+  expect(names()).toEqual(['re', 'rename', 'recap', 'review', 'reviewer', 'code-review', 'prepare']);
+  await typeMessage('/review');
+  expect(names()).toEqual(['review', 'reviewer', 'code-review']);
+});
+
+it('says nothing more once a summary was asked for, but keeps the reason it failed', async () => {
+  vi.spyOn(menu, 'Menu').mockReturnValue(null as never);
+  const compact = vi.spyOn(api, 'compactSession').mockResolvedValue({ ok: true } as never);
+  await mount();
+  await act(async () => view.root.findByProps({ label: translate('en', 'composer.plus') }).props.onClick());
+  const run = () => act(async () => view.root.findByType(menu.Menu).props.items.find((i: menu.MenuItem) => i.key === 'compact').onSelect());
+  const note = () => view.root.findByType(ComposerFooter).props.note;
+  await run();
+  expect(compact).toHaveBeenCalledOnce();
+  expect(note()).toBeNull();
+  compact.mockRejectedValueOnce(new ApiError(409, 'not_compacted'));
+  await run();
+  expect(note()).toEqual({ tone: 'error', text: translate('en', 'ctx.notCompacted') });
+});
+
 const settingsDiffer = () => new ApiError(400, 'turn_settings_differ', undefined, { error: 'turn_settings_differ', sent: false });
 const working = { ...session, status: 'running' as const } as typeof session;
 const turn = (running: boolean) => ({ version: 1, segment: 0, text: '', running, done: !running }) as never;
@@ -860,6 +887,41 @@ it('lets a queued message wait when the turn it was to join runs with other sett
   expect(vi.mocked(api.sendPrompt).mock.calls[2][0]).toMatchObject({ prompt: 'follow up', join: true, receipt: { id } });
   expect(queueEntries(key)).toEqual([]);
   expect(outbox.get()).toMatchObject([{ text: 'follow up', state: 'sent' }]);
+});
+
+it('keeps a message that would end background tasks, and sends it when they ended or when told to', async () => {
+  const running = new ApiError(400, 'background_tasks_running', undefined, { error: 'background_tasks_running', sent: false });
+  const tasks = (n: number) => vi.mocked(api.liveSnapshot).mockResolvedValue({ version: 1, segment: 0, text: '', running: false, done: true, background_tasks: n } as never);
+  const sent = () => vi.mocked(api.sendPrompt).mock.calls.map(([p]) => [p.prompt, p.join, p.end_tasks]);
+  const sendNow = () => view.root.findAllByType('button').filter(b => b.props.title === translate('en', 'composer.queueEndTasksTip'));
+  tasks(1);
+  vi.mocked(api.sendPrompt).mockRejectedValueOnce(running);
+  const outbox = phoneOutbox();
+  await mount(outbox);
+  await typeMessage('other model');
+  await act(async () => { sendButton().onClick(); });
+  await wait(); await wait();
+  // Neither lost, failed nor sent again and again.
+  expect(queueEntries(key)).toMatchObject([{ text: 'other model', phase: 'waiting', tasks: true }]);
+  expect(outbox.get()).toEqual([]);
+  expect(sent()).toEqual([['other model', undefined, undefined]]);
+  expect(JSON.stringify(view.toJSON())).toContain(translate('en', 'composer.queueWait.tasks'));
+  await act(async () => sendNow()[0].props.onClick());
+  expect(sent().slice(1)).toEqual([['other model', undefined, true]]);
+  expect(queueEntries(key)).toEqual([]);
+
+  // One behind another in the queue is asked about as well, not sent with the old settings.
+  vi.mocked(api.sendPrompt).mockClear().mockRejectedValueOnce(running).mockRejectedValueOnce(running);
+  await act(async () => { enqueue(key, message('first')); enqueue(key, message('second')); });
+  await wait();
+  await act(async () => view.root.findAllByType('button').find(b => b.props.title === translate('en', 'composer.sendNowTip'))!.props.onClick());
+  expect(sent()).toEqual([['first', undefined, undefined], ['second', undefined, undefined]]);
+  expect(sendNow()).toHaveLength(2);
+  // They ended by themselves.
+  tasks(0);
+  await wait(); await wait(); await wait();
+  expect(sent().slice(2)).toEqual([['first', undefined, undefined], ['second', undefined, undefined]]);
+  expect(queueEntries(key)).toEqual([]);
 });
 
 it('says a message the server refused was not sent, also after a restart', async () => {

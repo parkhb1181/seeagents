@@ -222,6 +222,12 @@ const asked = async () => {
   return send.mock.lastCall![0].prompt;
 };
 
+it('asks for a draft without naming settings, so the session keeps its process', async () => {
+  await asked();
+  const sent = vi.mocked(api.sendPrompt).mock.lastCall![0];
+  expect([sent.model, sent.effort, sent.fast]).toEqual([undefined, undefined, undefined]);
+});
+
 it('fills in a draft that is answered while the review is closed', async () => {
   const prompt = await asked();
   const tag = /seeagents-draft-[a-z0-9]+-[a-z0-9]+/.exec(prompt)![0];

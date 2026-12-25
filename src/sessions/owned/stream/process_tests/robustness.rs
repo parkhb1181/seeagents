@@ -169,6 +169,77 @@ IFS= read -r finish
 }
 
 #[tokio::test]
+async fn what_a_message_does_not_name_is_no_difference() {
+    let fake = FakeClaude::new(
+        r#"
+echo run >> runs
+IFS= read -r first
+printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"running"}'
+while [ -d "$PWD" ] && [ ! -f go ]; do sleep 0.02; done
+printf '%s\n' '{"type":"result","is_error":false}'
+printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"idle"}'
+IFS= read -r finish
+"#,
+    );
+    let p = ProviderKind::Claude;
+    let args = |model: Option<&str>, effort: Option<&str>, fast: Option<&str>| {
+        crate::sessions::model_args(p, model, effort, fast)
+    };
+    *fake.slot.lock().unwrap() = Some(crate::sessions::owned::test_gate::slot().await);
+    start_claude(
+        &fake.dir.join("claude"),
+        &fake.dir,
+        &fake.id,
+        "first",
+        args(Some("opus"), Some("high"), Some("fast")),
+        &perm::Picks::new(),
+    )
+    .await
+    .unwrap();
+    fake.wait_started().await;
+    // As a request says it: absent, or empty for the default.
+    let kept = async |model: Option<&str>, effort: Option<&str>, fast: Option<&str>| {
+        let mut args = args(model, effort, fast);
+        let named = [model.is_some(), effort.is_some(), fast.is_some()];
+        keep_choice(Cli::Claude, &fake.id, &mut args, named).await;
+        args
+    };
+    for (model, effort, fast, joins) in [
+        (None, None, None, true),
+        (None, Some("high"), None, true),
+        (Some("opus"), None, Some("fast"), true),
+        (Some("haiku"), None, None, false),
+        (Some(""), None, None, false),
+        (None, Some(""), None, false),
+        (None, None, Some(""), false),
+    ] {
+        let args = kept(model, effort, fast).await;
+        assert_eq!(
+            fits_turn(&fake.id, &args).await,
+            joins,
+            "{model:?} {effort:?} {fast:?}"
+        );
+    }
+    fs::write(fake.dir.join("go"), "").unwrap();
+    wait_for("the turn to end", || !is_busy(p, &fake.id)).await;
+    // Idle: the same process goes on, not one with other settings.
+    send(
+        Cli::Claude,
+        &fake.dir.join("claude"),
+        Some(&fake.dir),
+        &fake.id,
+        "finish",
+        kept(None, None, None).await,
+        false,
+    )
+    .await
+    .unwrap();
+    fake.wait_exit().await;
+    let runs = fs::read_to_string(fake.dir.join("runs")).unwrap();
+    assert_eq!(runs.lines().count(), 1);
+}
+
+#[tokio::test]
 async fn an_interrupt_receipt_withdraws_what_it_left_queued() {
     let fake = FakeClaude::new(
         r#"

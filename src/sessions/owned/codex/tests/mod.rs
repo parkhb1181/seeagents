@@ -13,7 +13,8 @@ mod queue;
 mod termination;
 mod timeout;
 
-const LIMIT: Duration = Duration::from_secs(5);
+/// Only how long a broken test takes to fail: a busy computer needs more than a few seconds.
+const LIMIT: Duration = Duration::from_secs(60);
 
 struct FakeServer {
     bin: PathBuf,

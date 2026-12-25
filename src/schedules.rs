@@ -661,11 +661,11 @@ fn finish_start(
 
 /// Start a claimed schedule. `automatic`: started by the ticker, so a failed
 /// one-time run is retried.
-async fn start(s: Schedule, automatic: bool) -> Result<(), String> {
+async fn start(s: Schedule, automatic: bool, keep: &Keep) -> Result<(), String> {
     // Deleted while it waits for its session (another message, a sign-in): not sent then.
     let id = s.id.clone();
     let wanted = move || with(|list| Ok(list.iter().any(|s| s.id == id))).unwrap_or(true);
-    match crate::sessions::while_wanted(wanted, launch(&s)).await {
+    match crate::sessions::while_wanted(wanted, launch(&s, keep)).await {
         // Behind a turn that may run for long: it counts as starting until then.
         Ok(Some(later)) => {
             let id = s.id.clone();
@@ -715,8 +715,12 @@ async fn record_start(
     first
 }
 
+/// Saves a settings patch: the model and effort a session was started with, as if they had
+/// been chosen in its composer, so that its next turns run with them too.
+pub type Keep = std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+
 /// Send the prompt. `Some`: what became of it is not known yet (`codex::outcome`).
-async fn launch(s: &Schedule) -> Result<Option<codex::Later>, StartFailed> {
+pub(crate) async fn launch(s: &Schedule, keep: &Keep) -> Result<Option<codex::Later>, StartFailed> {
     if !crate::settings::current().provider_enabled(s.provider) {
         return Err(format!("{} is turned off in Settings", s.provider.display_name()).into());
     }
@@ -755,17 +759,25 @@ async fn launch(s: &Schedule) -> Result<Option<codex::Later>, StartFailed> {
         permission: None,
         account: None,
     };
-    let (_, later) = codex::tracked(crate::sessions::try_start_session(req)).await?;
+    let (started, later) = codex::tracked(crate::sessions::try_start_session(req)).await?;
+    let chosen: serde_json::Map<_, _> = [("model", &s.model), ("effort", &s.effort)]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_owned(), value.clone()?.into())))
+        .collect();
+    if let Some(id) = started.session_id.filter(|_| !chosen.is_empty()) {
+        let session = crate::sessions::owned::key(s.provider, &id);
+        keep(serde_json::json!({ "sessionMeta": { session: chosen } }));
+    }
     Ok(later)
 }
 
 /// Start `id` now, whatever its timing.
-pub async fn run_now(id: &str) -> Result<ScheduleView, String> {
+pub async fn run_now(id: &str, keep: &Keep) -> Result<ScheduleView, String> {
     let id = id.to_owned();
     let s = tokio::task::spawn_blocking(move || claim(&id, Utc::now(), false))
         .await
         .map_err(|e| e.to_string())??;
-    start(s.clone(), false).await?;
+    start(s.clone(), false, keep).await?;
     Ok(tokio::task::spawn_blocking(list)
         .await
         .unwrap_or_default()
@@ -787,7 +799,7 @@ fn due(list: &[Schedule], now: DateTime<Utc>) -> Vec<String> {
 }
 
 /// Start every due schedule (called by the ticker).
-pub async fn tick() {
+pub async fn tick(keep: &Keep) {
     let now = Utc::now();
     let ids = tokio::task::spawn_blocking(move || {
         store()
@@ -807,7 +819,7 @@ pub async fn tick() {
                 note_claim(claimed);
             }
             if let Ok(Ok(s)) = claimed
-                && let Err(error) = start(s, true).await
+                && let Err(error) = start(s, true, keep).await
             {
                 tracing::error!(%error, "could not record scheduled start");
             }

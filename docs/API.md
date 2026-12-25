@@ -341,7 +341,7 @@ Multi-session hosts such as Codex Desktop alone cannot identify a thread.
 | `PUT /api/schedules/{id}` | Full schedule input | Replaces editable fields and returns the updated view. A message still waiting behind a running turn is taken back; if the schedule is due, it starts again with the changes. `already_starting`: the message is being sent. |
 | `DELETE /api/schedules/{id}` | — | Deletes the schedule and returns `{ ok: true }`. |
 | `POST /api/schedules/{id}/enabled` | `{ enabled: true }` or `{ enabled: false }` | Returns the updated view. Turning it off also takes back a message still waiting behind a running turn. `already_starting`: the message is being sent, or it was turned on while one waits. |
-| `POST /api/schedules/{id}/run` | — | Attempts a run immediately, even for a disabled schedule. Returns the updated view. Check `last_error` for launch failures. |
+| `POST /api/schedules/{id}/run` | — | Attempts a run immediately, even for a disabled schedule. Returns the updated view. Check `last_error` for launch failures. A new session keeps the schedule's model and effort in `sessionMeta`. |
 
 Schedule input requires `name`, `provider` (`claude`, `codex` or `antigravity`), an existing `cwd`, a
 nonempty `prompt`, and `when`. Optional fields are `model`, `effort`, `enabled` (default true)
@@ -536,13 +536,19 @@ and `fork: false`, SeeAgents can queue to the live Codex thread or paste and sub
 matching Claude window on macOS. Local session mode blocks live delivery. The board flags
 the external Codex queue as unavailable in that mode, with a custom execution login or
 while the session is open in SeeAgents’ native terminal. `fork: true` requests a separate session on supported paths.
-`model`, `effort` and `fast` are optional strings for supported provider choices. An empty
-`fast` means standard speed: a Codex session that ran a fast turn here is told so once.
-Without `fast`, Codex keeps the speed the session has.
+`model`, `effort` and `fast` are optional strings for supported provider choices. One that is
+left out stays as the running session has it. For Claude, an empty `model` or `effort` goes
+back to the default. An empty `fast` means standard speed: a Codex session that Codex
+reports as fast, or whose speed is unknown, is told so once.
+
+When a Codex session opened with another sandbox is switched to workspace-write, the
+network access and writable folders come from `sandbox_workspace_write` in the user's Codex
+config for that folder. If Codex does not answer quickly, the turn gets neither.
 
 A message sent while a Claude turn runs joins it only if that turn has the same model,
-effort, speed and permissions. A permission mode Claude can switch to at once does not
-count as different. Otherwise nothing is sent and the answer is
+effort, speed and permissions. A model, effort or speed the request leaves out does not
+count as different, and neither does a permission mode Claude can switch to at once.
+Otherwise nothing is sent and the answer is
 `400 { error: "turn_settings_differ", sent: false }`: send it again once the turn has ended.
 `join: true` joins the turn with the settings it has. A permission mode that needs a new
 Claude process is still refused while the turn runs. A Codex message for other settings waits

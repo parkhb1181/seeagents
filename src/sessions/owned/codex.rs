@@ -40,6 +40,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const ENDED_KEPT: usize = 16;
 /// How long a stop waits for a turn being started to be named.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long a message waits for the user's Codex config (`learn_workspace`).
+const CONFIG_TIMEOUT: Duration = Duration::from_millis(700);
 
 /// Model, effort, service tier and permission policy for a turn (already checked by
 /// `clean_choice` / `perm::clean`).
@@ -47,7 +49,8 @@ const STOP_WAIT: Duration = Duration::from_secs(5);
 pub struct Choice {
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// Empty: standard speed was chosen. `None`: nothing was, the thread's stays.
+    /// Empty: standard speed. `None`: none was chosen and the thread's stays, or, of a
+    /// thread (`applied`), its speed is not known.
     pub service_tier: Option<String>,
     /// `approvalPolicy`: `untrusted` / `on-request` / `never`.
     pub approval: Option<String>,
@@ -75,9 +78,7 @@ fn choice_differs(new: &Choice, applied: &Choice) -> bool {
     let differs = |n: &Option<String>, a: &Option<String>| n.is_some() && n != a;
     differs(&new.model, &applied.model)
         || differs(&new.effort, &applied.effort)
-        // Standard is what a thread without a speed runs with.
-        || new.service_tier.is_some()
-            && new.service_tier.as_deref().unwrap_or("") != applied.service_tier.as_deref().unwrap_or("")
+        || differs(&new.service_tier, &applied.service_tier)
         || differs(&new.approval, &applied.approval)
         || differs(&new.reviewer, &applied.reviewer)
         || differs(&new.sandbox, &applied.sandbox)
@@ -96,9 +97,6 @@ fn merge_choice(applied: &mut Choice, new: &Choice) {
         if n.is_some() {
             a.clone_from(n);
         }
-    }
-    if applied.service_tier.as_deref() == Some("") {
-        applied.service_tier = None;
     }
 }
 
@@ -334,10 +332,12 @@ struct Thread {
     unsure: bool,
     compacting: bool,
     goal_active: bool,
-    /// Model / effort / tier the thread's turns run with, as far as we set them.
+    /// Model / effort / tier the thread's turns run with, as far as we set them or Codex
+    /// said so when it opened the thread.
     applied: Choice,
-    /// The workspace-write policy Codex said the thread opened with: the mode plus what
-    /// the user's config adds (network, extra folders, the temporary folders).
+    /// The workspace-write policy Codex said the thread opened with, or the one of the
+    /// user's config (`learn_workspace`): the mode plus what the config adds (network,
+    /// extra folders, the temporary folders).
     workspace: Option<Value>,
     /// Messages whose choice differs from the running turn's: started in order once
     /// it ends.
@@ -369,7 +369,9 @@ impl Thread {
         let Some(p) = params.as_object_mut() else {
             return;
         };
-        if choice.service_tier.as_deref() == Some("") && self.applied.service_tier.is_none() {
+        if choice.service_tier.as_deref() == Some("")
+            && self.applied.service_tier == choice.service_tier
+        {
             p.remove("serviceTier");
         }
         if choice.sandbox.as_deref() == Some(WORKSPACE_WRITE) {
@@ -2285,11 +2287,69 @@ fn hold_with_cwd(thread: &str, cwd: Option<&Path>) {
 /// counts: a thread the server still had open may keep another policy than was asked for.
 fn hold_opened(thread: &str, opened: &Value, cwd: Option<&Path>) {
     hold_with_cwd(thread, str_at(opened, "/thread/cwd").map(Path::new).or(cwd));
-    if str_at(opened, "/sandbox/type") == Some("workspaceWrite")
-        && let Some(t) = state().threads.get_mut(thread)
-    {
+    let mut st = state();
+    let Some(t) = st.threads.get_mut(thread) else {
+        return;
+    };
+    if str_at(opened, "/sandbox/type") == Some("workspaceWrite") {
         t.workspace = opened.get("sandbox").cloned();
         t.applied.sandbox = Some(WORKSPACE_WRITE.into());
+    }
+    // `null` is standard speed; an older Codex leaves the field out.
+    t.applied.service_tier = match opened.get("serviceTier") {
+        Some(Value::Null) => Some(String::new()),
+        Some(Value::String(tier)) => Some(tier.clone()),
+        _ => None,
+    };
+}
+
+/// The workspace-write policy of a `config/read` answer: only what the config says.
+fn config_workspace(answer: &Value) -> Option<Value> {
+    let own = answer
+        .pointer("/config/sandbox_workspace_write")?
+        .as_object()?;
+    let mut policy = json!({ "type": "workspaceWrite" });
+    for (name, key) in [
+        ("networkAccess", "network_access"),
+        ("excludeTmpdirEnvVar", "exclude_tmpdir_env_var"),
+        ("excludeSlashTmp", "exclude_slash_tmp"),
+    ] {
+        if let Some(value) = own.get(key).filter(|v| v.is_boolean()) {
+            policy[name] = value.clone();
+        }
+    }
+    if let Some(roots) = own.get("writable_roots").and_then(Value::as_array) {
+        // Codex refuses a turn with a folder that is not absolute.
+        policy["writableRoots"] = roots
+            .iter()
+            .filter(|r| r.as_str().is_some_and(|r| Path::new(r).is_absolute()))
+            .cloned()
+            .collect();
+    }
+    Some(policy)
+}
+
+/// Before a turn switches `thread` to workspace-write: what the user's config adds to it
+/// in the thread's folder, unless known. Without an answer the narrow policy goes out.
+async fn learn_workspace(thread: &str, sandbox: Option<&str>, cwd: Option<&str>) {
+    let Some(cwd) = cwd.filter(|_| sandbox == Some(WORKSPACE_WRITE)) else {
+        return;
+    };
+    let unknown = state()
+        .threads
+        .get(thread)
+        .is_some_and(|t| t.workspace.is_none() && t.applied.sandbox.as_deref() != sandbox);
+    if !unknown {
+        return;
+    }
+    let params = json!({ "cwd": cwd, "includeLayers": false, "excludeOrigins": true });
+    match request("config/read", params, None, CONFIG_TIMEOUT).await {
+        Ok(answer) => {
+            if let Some(t) = state().threads.get_mut(thread) {
+                t.workspace = config_workspace(&answer);
+            }
+        }
+        Err(e) => tracing::debug!(thread, error = ?e, "codex config not read"),
     }
 }
 
@@ -2461,6 +2521,13 @@ async fn start_turn(
     // A held thread records the actual app-server cwd when it opens. Without
     // it, decline a snapshot instead of guessing or scanning unrelated logs.
     let checkpoint = crate::checkpoint::begin(cwd.as_deref().map(Path::new), prompt).await;
+    let sandbox = if reserved {
+        queued_choice(choice, &crate::sessions::perm::get(CODEX, thread)).sandbox
+    } else {
+        choice.sandbox.clone()
+    };
+    learn_workspace(thread, sandbox.as_deref(), cwd.as_deref()).await;
+    // Read again: the permissions may have changed while Codex was asked.
     let refreshed;
     let choice = if reserved {
         refreshed = queued_choice(choice, &crate::sessions::perm::get(CODEX, thread));

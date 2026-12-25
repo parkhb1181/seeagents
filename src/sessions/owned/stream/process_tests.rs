@@ -130,6 +130,42 @@ async fn wait_for(description: &str, mut ready: impl FnMut() -> bool) {
 }
 
 #[tokio::test]
+async fn a_scheduled_session_keeps_the_choice_it_was_started_with() {
+    if crate::keep_awake::run_isolated() {
+        return;
+    }
+    let fake =
+        FakeClaude::new("IFS= read -r first\necho '{\"type\":\"result\",\"is_error\":false}'");
+    let mut settings = crate::Settings::default();
+    settings.sessions.claude_path = Some(fake.dir.join("claude").display().to_string());
+    crate::settings::set_current(settings);
+    let started = async |model: Value| {
+        let schedule = serde_json::from_value(json!({
+            "id": "s", "name": "S", "provider": "claude", "cwd": fake.dir, "prompt": "go",
+            "model": model, "when": {"kind": "interval", "hours": 1}, "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = kept.clone();
+        let keep: crate::schedules::Keep = Arc::new(move |patch| seen.lock().unwrap().push(patch));
+        crate::schedules::launch(&schedule, &keep).await.unwrap();
+        std::mem::take(&mut *kept.lock().unwrap())
+    };
+    let patches = started(json!("haiku")).await;
+    let sessions = patches[0]["sessionMeta"].as_object().unwrap();
+    let (session, choice) = sessions.iter().next().unwrap();
+    assert!(session.starts_with("claude:"));
+    assert_eq!(choice, &json!({"model": "haiku"}));
+    // It ran with the defaults: nothing was chosen.
+    assert!(started(Value::Null).await.is_empty());
+    wait_for("both processes to end", || {
+        run_tracker().lock().unwrap().pids.is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn new_claude_has_initial_permissions_before_the_first_prompt() {
     let fake = FakeClaude::new(
         r#"

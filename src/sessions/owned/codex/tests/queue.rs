@@ -172,8 +172,12 @@ async fn standard_speed_after_a_fast_turn_is_said_once() {
             crate::sessions::codex_choice(&None, &None, &Some(fast.into()), &[].into())
         };
         let (standard, fast) = (speed(""), speed("priority"));
-        hold(thread);
-        // No speed was ever set: nothing to clear.
+        // Codex opened it at standard speed: nothing to clear.
+        hold_opened(
+            thread,
+            &json!({"thread": {"id": thread}, "serviceTier": null}),
+            None,
+        );
         let (sent, params) = tokio::join!(
             try_turn(thread, "first", &standard),
             start_params(server, "one")
@@ -206,6 +210,100 @@ async fn standard_speed_after_a_fast_turn_is_said_once() {
             plan(&state().threads[thread], &standard),
             Plan::Steer("four".into())
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn standard_speed_is_said_to_a_thread_opened_fast_or_at_an_unknown_speed() {
+    with_server(async |server| {
+        let standard = crate::sessions::codex_choice(&None, &None, &Some("".into()), &[].into());
+        for (thread, speed) in [("opened-fast", Some("priority")), ("opened-unknown", None)] {
+            // An older Codex says nothing of the speed.
+            let mut opened = json!({"thread": {"id": thread}});
+            if let Some(speed) = speed {
+                opened["serviceTier"] = json!(speed);
+            }
+            hold_opened(thread, &opened, None);
+            for (id, said) in [("one", Some(&Value::Null)), ("two", None)] {
+                let (sent, params) = tokio::join!(
+                    try_turn(thread, "next", &standard),
+                    start_params(server, id)
+                );
+                sent.unwrap();
+                assert_eq!(params.get("serviceTier"), said, "{thread} {id}");
+                complete(server, thread, id, "completed").await;
+                server.barrier().await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn workspace_write_picked_later_asks_for_the_users_config() {
+    with_server(async |server| {
+        let write = crate::sessions::codex_choice(
+            &None,
+            &None,
+            &None,
+            &[("sandbox".into(), "workspace-write".into())].into(),
+        );
+        let inherited = Choice::default();
+        let bare = json!({"type":"workspaceWrite"});
+        let said = json!({"result":{"config":{"service_tier":"fast", "sandbox_mode":"read-only",
+            "sandbox_workspace_write":{"writable_roots":["/extra", "relative"], "network_access":true,
+                "exclude_tmpdir_env_var":true, "exclude_slash_tmp":false}}}});
+        let own = json!({"type":"workspaceWrite", "networkAccess":true, "writableRoots":["/extra"],
+            "excludeTmpdirEnvVar":true, "excludeSlashTmp":false});
+        for (n, (answer, policy)) in [
+            (Some(said), &own),
+            (
+                Some(json!({"result":{"config":{"sandbox_workspace_write":null}}})),
+                &bare,
+            ),
+            (Some(json!({"error":{"code":-32601,"message":"no"}})), &bare),
+            (None, &bare),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let thread = format!("write-later-{n}");
+            hold_opened(
+                &thread,
+                &json!({"thread":{"id":thread, "cwd":"/work/app"}, "sandbox":{"type":"readOnly"}}),
+                None,
+            );
+            // Nothing is asked for a mode the user did not pick.
+            let (sent, params) = tokio::join!(
+                try_turn(&thread, "as it is", &inherited),
+                start_params(server, "one")
+            );
+            sent.unwrap();
+            assert!(params.get("sandboxPolicy").is_none());
+            complete(server, &thread, "one", "completed").await;
+            server.barrier().await;
+
+            let asked = Instant::now();
+            let (sent, params) = tokio::join!(try_turn(&thread, "write", &write), async {
+                let read = server.recv().await;
+                assert_eq!(read["method"], "config/read");
+                assert_eq!(
+                    read["params"],
+                    json!({"cwd":"/work/app", "includeLayers":false, "excludeOrigins":true})
+                );
+                if let Some(mut answer) = answer {
+                    answer["id"] = read["id"].clone();
+                    server.emit(answer).await;
+                }
+                start_params(server, "two").await
+            });
+            sent.unwrap();
+            assert_eq!(&params["sandboxPolicy"], policy, "{n}");
+            assert!(asked.elapsed() < Duration::from_secs(3));
+            complete(server, &thread, "two", "completed").await;
+            server.barrier().await;
+        }
     })
     .await;
 }

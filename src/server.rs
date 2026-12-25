@@ -742,10 +742,11 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
     tasks.push(crate::search_index::spawn(lease));
 
     // Scheduled sessions: start whatever is due, every 30 seconds.
-    tasks.push(tokio::spawn(async {
+    let keep = keep_choice(state);
+    tasks.push(tokio::spawn(async move {
         loop {
             tokio::time::sleep(crate::schedules::TICK).await;
-            crate::schedules::tick().await;
+            crate::schedules::tick(&keep).await;
         }
     }));
 
@@ -3205,9 +3206,30 @@ async fn post_schedule_enabled(
     )
 }
 
-async fn post_schedule_run(Path(id): Path<String>) -> axum::response::Response {
+/// Where the sessions started by a schedule leave their model and effort.
+fn keep_choice(state: &Arc<AppState>) -> crate::schedules::Keep {
+    let state = Arc::clone(state);
+    Arc::new(move |patch| {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let remote = Arc::clone(&state.remote);
+            let saved = state.store.update_settings_then(&patch, move |old, new| {
+                settings_saved(&remote, old, new);
+            });
+            if let Err(error) = saved.await {
+                tracing::warn!(?error, "could not save the model of a scheduled session");
+            }
+        });
+    })
+}
+
+async fn post_schedule_run(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
     // On its own: a client that goes away must not leave it marked as starting.
-    let run = tokio::spawn(async move { crate::schedules::run_now(&id).await });
+    let keep = keep_choice(&state);
+    let run = tokio::spawn(async move { crate::schedules::run_now(&id, &keep).await });
     schedule_result(run.await.unwrap_or_else(|e| Err(e.to_string())))
 }
 

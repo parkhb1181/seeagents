@@ -491,6 +491,7 @@
     "banked": "バンクリセット {n} 個 · 最も早い失効 {when}",
     "banked_one": "バンクリセット 1 個 · {when} 失効",
     "disabled": "一時停止",
+    "serviceOff": "このサービスは設定でオフになっています",
     "dashboardUpdated": "ダッシュボード更新 {when}",
     "synced": "同期 {when}",
     "syncTimeUnknown": "最後に同期に成功した時刻は不明です",

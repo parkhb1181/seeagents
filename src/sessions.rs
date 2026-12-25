@@ -123,14 +123,16 @@ pub struct SendSessionPromptReq {
     pub prompt: String,
     #[serde(default = "default_true")]
     pub auto_send: bool,
-    /// Model for this turn (`--model` / `-m`). None = the session's own.
+    /// Model for this turn (`--model` / `-m`). None = the session's own. Empty: Claude's
+    /// default was chosen.
     #[serde(default)]
     pub model: Option<String>,
-    /// Reasoning effort for this turn (`--effort` / `model_reasoning_effort`).
+    /// Reasoning effort for this turn (`--effort` / `model_reasoning_effort`). None and
+    /// empty as for `model`.
     #[serde(default)]
     pub effort: Option<String>,
     /// Fast mode: Claude `fast`, Codex a service tier id (`priority`, `ultrafast`).
-    /// Empty: standard speed. None = as the session runs (Codex).
+    /// Empty: standard speed. None = as the session runs.
     #[serde(default)]
     pub fast: Option<String>,
     /// `live`: hand the message to the program that has the session open (Codex
@@ -3206,6 +3208,8 @@ async fn send_prompt_inner(
                 req.effort.as_deref(),
                 fast,
             );
+            let named = [&req.model, &req.effort, &req.fast].map(Option::is_some);
+            owned::stream::keep_choice(cli, resume_id, &mut args, named).await;
             args.extend(perm::cli_args(req.provider, &picks));
             // The projects a scratch-workspace session really worked in, connected
             // again so the resumed or forked session does not ask for them.

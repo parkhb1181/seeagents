@@ -11,7 +11,7 @@
 use crate::board::redact::redact_always;
 use crate::board::transcript::ChatEvent;
 use crate::models::{AccountRecord, BurnRecommendation, NewsSnapshot, ProviderKind};
-use crate::profiles::Continuation;
+use crate::profiles::{Continuation, VAULT_DISABLED};
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -104,22 +104,30 @@ pub fn summary_prompt(events: &[ChatEvent], cwd: &str) -> String {
 pub fn pick(
     recs: &[BurnRecommendation],
     provider: ProviderKind,
-    ready: &HashSet<String>,
+    states: &BTreeMap<String, &str>,
     exclude_ids: &HashSet<String>,
     exclude_email: Option<&str>,
-) -> Option<String> {
+) -> Result<String, &'static str> {
     let low = |v: Option<f64>| v.is_some_and(|x| x < MIN_LEFT);
     let mut ranked: Vec<&BurnRecommendation> = recs.iter().collect();
     ranked.sort_by_key(|r| r.rank);
-    ranked
+    let mut reason = "no_ready_account";
+    for r in ranked
         .into_iter()
-        .filter(|r| r.provider == provider && ready.contains(&r.account_id))
+        .filter(|r| r.provider == provider)
         .filter(|r| !exclude_ids.contains(&r.account_id))
         .filter(|r| {
             !matches!((exclude_email, r.email.as_deref()), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
         })
-        .find(|r| !low(r.session_remaining) && !low(r.weekly_remaining))
-        .map(|r| r.account_id.clone())
+        .filter(|r| !low(r.session_remaining) && !low(r.weekly_remaining))
+    {
+        match states.get(&r.account_id).copied() {
+            Some("ready") => return Ok(r.account_id.clone()),
+            Some(VAULT_DISABLED) => reason = VAULT_DISABLED,
+            _ => {}
+        }
+    }
+    Err(reason)
 }
 
 /// Identify the original login only from metadata bound to the session.
@@ -235,15 +243,16 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
     }
     let accounts = persisted.accounts.clone();
     let (provider, session) = (req.provider, req.session_id.clone());
-    let (ready, (exclude_ids, exclude_email)) = tokio::task::spawn_blocking({
+    let (states, (exclude_ids, exclude_email)) = tokio::task::spawn_blocking({
         let accounts = accounts.clone();
         let registered = persisted.account_profiles.clone();
         move || {
             let enabled: Vec<_> = accounts.iter().filter(|a| a.enabled).cloned().collect();
-            let ready: HashSet<String> = crate::profiles::ready_ids(&enabled, &registered)
+            let states = crate::profiles::views(&enabled, &registered)
                 .into_iter()
+                .map(|p| (p.account_id, p.state))
                 .collect();
-            Ok::<_, String>((ready, current_login(provider, &session)?))
+            Ok::<_, String>((states, current_login(provider, &session)?))
         }
     })
     .await
@@ -299,11 +308,10 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
     let account_id = pick(
         &candidates,
         req.provider,
-        &ready,
+        &states,
         &exclude_ids,
         exclude_email.as_deref(),
-    )
-    .ok_or("no_ready_account")?;
+    )?;
     let account = accounts
         .iter()
         .find(|a| a.id == account_id && a.provider == req.provider)
@@ -592,30 +600,31 @@ mod tests {
             rec(3, "c", "c@x.com", Some(40.0)),
             rec(4, "d", "d@x.com", None),
         ];
-        let ready: HashSet<String> = ["a", "b", "c", "d"].map(String::from).into();
+        let mut ready = BTreeMap::from(["a", "b", "c", "d"].map(|id| (id.to_owned(), "ready")));
         let none = HashSet::new();
         // The default login (me@x.com) hit the limit: not `a`, `b` is empty → `c`.
         assert_eq!(
-            pick(&recs, ProviderKind::Claude, &ready, &none, Some("ME@x.com")).as_deref(),
-            Some("c")
+            pick(&recs, ProviderKind::Claude, &ready, &none, Some("ME@x.com")).unwrap(),
+            "c"
         );
         let excl: HashSet<String> = ["c".to_string()].into();
         assert_eq!(
-            pick(&recs, ProviderKind::Claude, &ready, &excl, Some("me@x.com")).as_deref(),
-            Some("d")
+            pick(&recs, ProviderKind::Claude, &ready, &excl, Some("me@x.com")).unwrap(),
+            "d"
         );
-        let only_a: HashSet<String> = ["a".to_string()].into();
+        ready.insert("c".into(), VAULT_DISABLED);
+        let choose = |states: &BTreeMap<String, &str>| {
+            pick(&recs, ProviderKind::Claude, states, &none, Some("me@x.com"))
+        };
+        assert_eq!(choose(&ready).unwrap(), "d");
+        ready.remove("d");
+        assert_eq!(choose(&ready), Err(VAULT_DISABLED));
+        ready.remove("c");
+        assert_eq!(choose(&ready), Err("no_ready_account"));
         assert_eq!(
-            pick(
-                &recs,
-                ProviderKind::Claude,
-                &only_a,
-                &none,
-                Some("me@x.com")
-            ),
-            None
+            pick(&recs, ProviderKind::Codex, &ready, &none, None),
+            Err("no_ready_account")
         );
-        assert_eq!(pick(&recs, ProviderKind::Codex, &ready, &none, None), None);
     }
 
     #[test]

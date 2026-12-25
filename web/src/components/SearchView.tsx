@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
 import { api } from '../api';
 import { maskEmails } from '../lib/format';
+import { sessionKey } from '../lib/status';
 import { useSettings } from '../state/app';
 import { useT } from '../i18n';
 import type { PaneRef, SearchHit } from '../types';
@@ -48,11 +49,12 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) =>
         (page) => {
           if (!live) return;
           if (polls && page.indexing) return;
-          // Keep rows under the pointer in place and append newly found sessions.
+          // Use the finished pass for content, keeping surviving rows ahead of new ones.
           setResult(prev => {
             if (!polls || prev?.query !== query) return { query, hits: page.hits };
-            const added = page.hits.filter(h => !prev.hits.some(p => p.provider === h.provider && p.id === h.id));
-            return { query, hits: [...prev.hits, ...added] };
+            const order = new Map(prev.hits.map((h, i) => [sessionKey(h), i]));
+            const rank = (h: SearchHit) => order.get(sessionKey(h)) ?? order.size;
+            return { query, hits: [...page.hits].sort((a, b) => rank(a) - rank(b)) };
           });
           setPartial(page.partial);
           setIndexing(Boolean(page.indexing));
@@ -91,7 +93,7 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) =>
       {hits && hits.length > 0 && (
         <ul className="library-list" aria-busy={busy}>
           {hits.map((h) => (
-            <li key={`${h.provider}:${h.id}`}>
+            <li key={sessionKey(h)}>
               <button type="button" className="library-row" onClick={() => onOpenSession({ provider: h.provider, id: h.id })}>
                 <span className="library-row-top">
                   <ProviderMark provider={h.provider} />

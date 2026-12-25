@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub const CLAUDE_ENV: &str = "CLAUDE_CONFIG_DIR";
+pub const VAULT_DISABLED: &str = "credential_vault_disabled";
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -135,7 +136,7 @@ fn default_claude_email() -> Option<String> {
 fn has_claude_login(dir: &Path) -> Result<bool, &'static str> {
     let has_file = dir.join(".credentials.json").is_file();
     if cfg!(target_os = "macos") && !has_file && !crate::settings::current().credential_vault {
-        return Err("credential_vault_disabled");
+        return Err(VAULT_DISABLED);
     }
     #[cfg(all(target_os = "macos", not(test)))]
     if !has_file {
@@ -234,13 +235,12 @@ fn state(dir: &Path, expected: Option<&str>) -> &'static str {
         return "needs_login";
     }
     match (claude_login_email(dir), expected) {
-        (Some(email), Some(expected)) if has_claude_login(dir).unwrap_or(false) => {
-            if email.eq_ignore_ascii_case(expected.trim()) {
-                "ready"
-            } else {
-                "mismatch"
-            }
-        }
+        (Some(email), Some(expected)) => match has_claude_login(dir) {
+            Ok(false) => "needs_login",
+            _ if !email.eq_ignore_ascii_case(expected.trim()) => "mismatch",
+            Err(code) => code,
+            Ok(true) => "ready",
+        },
         _ => "needs_login",
     }
 }
@@ -286,7 +286,7 @@ pub fn views(
                 .get(&a.id)
                 .is_some_and(|folder| *folder == folder_name(&a.id));
             let mut v = view(a, linked && ids.contains_key(&a.id));
-            if v.state == "ready"
+            if matches!(v.state, "ready" | VAULT_DISABLED)
                 && !ids.get(&a.id).is_some_and(|expected| {
                     v.login_email
                         .as_deref()
@@ -297,13 +297,6 @@ pub fn views(
             }
             v
         })
-        .collect()
-}
-pub fn ready_ids(accounts: &[AccountRecord], registered: &BTreeMap<String, String>) -> Vec<String> {
-    views(accounts, registered)
-        .into_iter()
-        .filter(|v| v.state == "ready")
-        .map(|v| v.account_id)
         .collect()
 }
 pub fn create(account: &AccountRecord) -> Result<ProfileView, String> {
@@ -336,6 +329,9 @@ pub fn ready_dir(
     let v = views(std::slice::from_ref(account), registered)
         .pop()
         .ok_or("Unknown profile")?;
+    if v.state == VAULT_DISABLED {
+        return Err(v.state.into());
+    }
     if v.state != "ready" {
         return Err("Sign in to this account's profile in Accounts first".into());
     }
@@ -448,7 +444,8 @@ pub fn launch_env(
         return Ok(None);
     };
     let dir = profile_dir(&account);
-    if state(&dir, email.as_deref()) != "ready" {
+    // A bound session can let Claude use its own login when the saved email still matches.
+    if !matches!(state(&dir, email.as_deref()), "ready" | VAULT_DISABLED) {
         return Err("Sign in to the original account profile before resuming".into());
     }
     Ok(Some((CLAUDE_ENV, dir)))

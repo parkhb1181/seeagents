@@ -175,6 +175,9 @@ printf '%s\n' "$next" > next-in-old-process
 
 #[tokio::test]
 async fn profile_home_is_used_on_start_and_resume() {
+    if cfg!(target_os = "macos") && crate::keep_awake::run_isolated() {
+        return;
+    }
     let fake = FakeClaude::new(
         r#"
 IFS= read -r user
@@ -208,6 +211,37 @@ printf '%s\n' '{"type":"result","is_error":false}'
         path.to_string_lossy()
     );
     fs::remove_file(fake.dir.join("profile-home")).unwrap();
+
+    #[cfg(target_os = "macos")]
+    {
+        use crate::profiles::{folder_name, launch_env, ready_dir, views};
+        crate::settings::set_current(crate::Settings {
+            credential_vault: false,
+            ..Default::default()
+        });
+        let registered = [(account.id.clone(), folder_name(&account.id))].into();
+        assert_eq!(ready_dir(&account, &registered).unwrap(), path);
+        fs::remove_file(path.join(".credentials.json")).unwrap();
+        assert_eq!(
+            views(std::slice::from_ref(&account), &registered)[0].state,
+            "credential_vault_disabled"
+        );
+        assert_eq!(
+            ready_dir(&account, &registered).unwrap_err(),
+            "credential_vault_disabled"
+        );
+        let login = path.join(".claude.json");
+        let original = fs::read(&login).unwrap();
+        fs::write(
+            &login,
+            r#"{"oauthAccount":{"emailAddress":"wrong@example.invalid"}}"#,
+        )
+        .unwrap();
+        assert!(launch_env(p, Some(&fake.id)).is_err());
+        fs::remove_file(&login).unwrap();
+        assert!(launch_env(p, Some(&fake.id)).is_err());
+        fs::write(login, original).unwrap();
+    }
 
     fake.send("second").await;
     fake.wait_exit().await;

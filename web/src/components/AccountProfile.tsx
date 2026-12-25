@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
-import { useT } from '../i18n';
+import { useT, type TFn } from '../i18n';
 import { accountName, maskEmail, maskEmails } from '../lib/format';
 import { useDashboard, useSettings } from '../state/app';
 import type { AccountProfile, BoardProvider, PublicAccount, DashboardResponse } from '../types';
@@ -61,6 +61,10 @@ export function useProfiles(): AccountProfile[] | null {
 /** Accounts of `provider` whose profile is signed in, best recommendation first. */
 type ReadyAccount = PublicAccount & { profileRank?: number };
 
+export function profileError(t: TFn, message: string) {
+  return message === 'credential_vault_disabled' ? t('add.claudeCliVault', { setting: t('set.vault') }) : message;
+}
+
 export function useReadyAccounts(provider: BoardProvider): ReadyAccount[] | undefined {
   const profiles = useProfiles();
   const dashboard = useDashboard();
@@ -114,7 +118,7 @@ export function ProfileSection({ account }: { account: PublicAccount }) {
       <p className="profile-head">
         <KeyRound size={13} aria-hidden="true" />
         <span>{t('profile.title')}</span>
-        <span className={`profile-state profile-${state}`}>{t(`profile.state.${state}`)}</span>
+        <span className={`profile-state profile-${state}`}>{state === 'credential_vault_disabled' ? profileError(t, state) : t(`profile.state.${state}`)}</span>
       </p>
       {state === 'none' && (
         <>

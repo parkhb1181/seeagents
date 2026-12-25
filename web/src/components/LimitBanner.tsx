@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Clock } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
+import { profileError } from './AccountProfile';
 import { phoneMode } from '../lib/phone';
 import { dateFormat } from '../lib/format';
 import { SCHEDULES_CHANGED, scheduleError } from '../lib/schedule';
@@ -78,7 +79,7 @@ function SessionLimitBanner({ session, onSwitch }: LimitBannerProps) {
       if (r.session_id) onSwitch({ provider: session.provider, id: r.session_id });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      setError(msg.includes('no_ready_account') ? t('profile.noReady') : msg);
+      setError(msg.includes('no_ready_account') ? t('profile.noReady') : profileError(t, msg));
     } finally {
       setContinuing(false);
     }

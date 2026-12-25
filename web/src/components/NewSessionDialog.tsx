@@ -20,7 +20,7 @@ import { useUnsaved } from '../lib/useUnsaved';
 import type { LayoutPane } from '../types';
 import type { PermPicks } from '../lib/perm';
 import type { ModelPick } from './ModelCard';
-import { AccountField, selectedAccount, useReadyAccounts } from './AccountProfile';
+import { AccountField, profileError, selectedAccount, useReadyAccounts } from './AccountProfile';
 import { errText } from './libraryFormat';
 import { agentNames, FolderField, ModelFields, ProviderField } from './SessionFields';
 import { useModelCatalog } from './useModelCatalog';
@@ -171,7 +171,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
     setBusy(false);
     if (open) return onOpen(open);
     if (started) return setStarted(true);
-    if (error) setError(error);
+    if (error) setError(profileError(t, error));
     reloadDraft();
     recoverOptions();
   };

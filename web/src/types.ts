@@ -398,7 +398,7 @@ export interface WorktreeSetupJob {
 export interface AccountProfile {
   account_id: string;
   provider: ProviderKind;
-  state: 'unsupported' | 'none' | 'needs_login' | 'ready' | 'mismatch';
+  state: 'unsupported' | 'none' | 'needs_login' | 'ready' | 'mismatch' | 'credential_vault_disabled';
   dir: string | null;
   login_command: string | null;
   logout_command: string | null;

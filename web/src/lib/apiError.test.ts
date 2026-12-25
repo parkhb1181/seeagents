@@ -72,8 +72,15 @@ describe('describeError', () => {
   it.each([['push_behind', 'git.pushBehind'], ['push_refused', 'git.pushRefused'], ['push_hook', 'git.pushHook']] as const)('explains %s, with what Git said', (code, key) => {
     const git = '[rejected] (fetch first)';
     const e = new ApiError(409, `${code}; git: ${git}`);
-    expect(describeError(ko, e)).toEqual({ text: translate('ko', key, { git }), detail: `409 ${e.message}` });
-    expect(errorText(ko, new ApiError(409, `${code}; git: `))).toBe(translate('ko', key, { git: '—' }));
+    expect(describeError(ko, e)).toEqual({ text: translate('ko', key), said: git, detail: `409 ${e.message}` });
+    expect(errorText(ko, new ApiError(409, `${code}; git: `))).toBe(`${translate('ko', key)}\n—`);
+  });
+
+  it.each([['ko', '보호'], ['en', 'protected'], ['ja', '保護'], ['zh-CN', '保护']] as const)('guesses no reason for a push the remote refused (%s)', (lang, guess) => {
+    const said = '[remote rejected] (push declined due to repository rule violations)\n- Push cannot contain secrets';
+    const { text } = describeError((k, p) => translate(lang, k, p), new ApiError(400, `push_refused; git: ${said}`));
+    expect(text).not.toContain(guess);
+    expect(text).not.toContain('PR');
   });
 
   it('feeds schedule errors: known codes by name, others localized', () => {

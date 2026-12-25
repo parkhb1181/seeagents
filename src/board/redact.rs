@@ -41,7 +41,10 @@ fn build(pattern: &str) -> Regex {
 }
 
 static ANSI: LazyLock<Regex> =
-    LazyLock::new(|| build(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"));
+    // The last one selects a character set: `tput sgr0` ends a colour with `ESC ( B`.
+    LazyLock::new(|| {
+        build(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Z])")
+    });
 static CONTROL: LazyLock<Regex> = LazyLock::new(|| build(r"[\x00-\x08\x0b-\x1f\x7f-\x{9f}]"));
 static PEM: LazyLock<Regex> = LazyLock::new(|| {
     build(concat!(
@@ -736,6 +739,7 @@ mod tests {
         let long = format!("{} password=hunter2", "x".repeat(65));
         assert!(!summary(&long, 80).contains("hunter"));
         assert_eq!(redact("\x1b[31m빨강\x1b[0m\x1b]0;hidden\x07"), "빨강");
+        assert_eq!(redact("\x1b[31mred\x1b(B\x1b[m (B)"), "red (B)");
         let cut = summary(&"가".repeat(100), 80);
         assert_eq!(cut.chars().count(), 80);
         assert!(cut.ends_with('…'));

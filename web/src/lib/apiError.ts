@@ -4,6 +4,8 @@ import { attachedFilename } from './attach';
 export interface ErrorDescription {
   /** What to show: a localized sentence, or the server's own message when it wrote one. */
   text: string;
+  /** What Git and the server or a hook printed, which `text` points to: lines to show below it. */
+  said?: string;
   /** The raw status and message behind a localized `text` (for a tooltip), else null. */
   detail: string | null;
 }
@@ -146,7 +148,7 @@ export function describeError(t: TFn, e: unknown): ErrorDescription {
   const [, cli] = /^cli_missing; cli: (\w+)$/.exec(message) ?? [];
   if (cli) return { text: cliMissingText(t, cli), detail: status == null ? message : `${status} ${message}` };
   const [, refused, git] = /^(push_\w+); git: ([\s\S]*)$/.exec(message) ?? [];
-  if (PUSH[refused]) return { text: t(PUSH[refused], { git: git.trim() || '—' }), detail: status == null ? message : `${status} ${message}` };
+  if (PUSH[refused]) return { text: t(PUSH[refused]), said: git.trim() || '—', detail: status == null ? message : `${status} ${message}` };
   const known = KNOWN[message.trim()];
   if (known) return { text: t(known), detail: status == null ? message : `${status} ${message}` };
   if (isAttachmentMissing(e)) {
@@ -166,7 +168,8 @@ export function describeError(t: TFn, e: unknown): ErrorDescription {
   return { text: t(statusKey(status, message, body)), detail: status ? `${status} ${message}` : message };
 }
 
-/** describeError() as one line of text (detail dropped). */
+/** describeError() as text alone (detail dropped). */
 export function errorText(t: TFn, e: unknown): string {
-  return describeError(t, e).text;
+  const { text, said } = describeError(t, e);
+  return said ? `${text}\n${said}` : text;
 }

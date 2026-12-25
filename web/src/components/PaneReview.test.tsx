@@ -130,6 +130,21 @@ it('pushes a commit while other changes are left, and says that they stay', asyn
   expect(text(view.root as never)).not.toContain(LEFT);
 });
 
+it('shows what the server said about a refused push in lines of its own', async () => {
+  const said = '[remote rejected] (rule violations)\n- Push cannot contain secrets\n     path: a.ts:4';
+  const to = { branch: 'topic', commit: 'a'.repeat(40), remote: 'origin', url: 'https://example.invalid/r.git', target: 'refs/heads/topic' };
+  vi.spyOn(api, 'gitPushTarget').mockResolvedValue(to);
+  vi.spyOn(api, 'gitPush').mockRejectedValue(new ApiError(400, `push_refused; git: ${said}`));
+  await open();
+  await press('Push');
+  await act(async () => buttons('Push').at(-1)!.props.onClick());
+  expect(text(view.root.findByProps({ className: 'inline-error small' }) as never)).toBe('The remote repository refused the push. Resolve the reason below, then push again.');
+  expect(text(view.root.findByType('pre') as never)).toBe(said);
+  // Gone with the message at the next try.
+  await press('Push');
+  expect(view.root.findAllByType('pre')).toHaveLength(0);
+});
+
 it.each(['MERGED', 'CLOSED', 'OPEN'])('offers another pull request only for commits after a finished one (%s)', async state => {
   const pr = { number: 7, title: 'x', state, url: 'https://example.invalid/pull/7', checks: [], new_commits: false };
   const git = { branch: 'topic', gh: true, ahead: 0, behind: 0 };

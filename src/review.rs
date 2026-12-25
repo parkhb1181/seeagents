@@ -476,11 +476,12 @@ async fn capture_command(
     let job = crate::terminal::resume_in_job(&child).map_err(|e| format!("{name}: {e}"))?;
     let stdout = child.stdout.take().ok_or("missing stdout")?;
     let stderr = child.stderr.take().ok_or("missing stderr")?;
+    let error_limit = if tail { limit } else { 4096 };
     let result = tokio::time::timeout(timeout, async {
         tokio::try_join!(
             child.wait(),
             capture_pipe(stdout, limit, tail),
-            capture_pipe(stderr, 4096, false)
+            capture_pipe(stderr, error_limit, tail)
         )
     })
     .await;
@@ -1254,8 +1255,9 @@ async fn push_confirmed(dir: &Path, confirmed: &PushTarget) -> Result<(), String
         &remote,
         &refspec,
     ];
-    // A hook may print more than is kept: the push goes on all the same.
-    let (out, _) = run_plain(dir, &push, None).await?;
+    // A hook may print more than is kept: the push goes on all the same, and how it ended
+    // comes last.
+    let (out, _) = run_plain(dir, &push, None, true).await?;
     if !out.status.success() {
         return Err(push_refusal(&out));
     }
@@ -1276,39 +1278,74 @@ async fn push_confirmed(dir: &Path, confirmed: &PushTarget) -> Result<(), String
 /// Why a push failed. A refusal is `<code>; git: <what Git and the server said>`, which the
 /// app has a sentence for; anything else (no network, no login) stays Git's own text.
 fn push_refusal(out: &std::process::Output) -> String {
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = printed(&out.stdout);
+    let stderr = printed(&out.stderr);
     let summary = stdout.lines().find_map(|line| {
         let mut fields = line.strip_prefix("!\t")?.split('\t');
         fields.nth(1)
     });
-    let said = stderr.lines().map(str::trim);
     if let Some(summary) = summary {
-        // What the server printed: its rule, and often where to read more.
-        let rule = said
+        // What the server printed: its rule, and often where to read more. Git writes out the
+        // escape character of what it does not take for a colour (`tput sgr0`).
+        let server = stderr.replace("^[(B", "");
+        let rule = server
+            .lines()
             .filter_map(|line| line.strip_prefix("remote:"))
-            .map(str::trim)
+            .map(|line| line.strip_prefix(' ').unwrap_or(line))
             .filter(|line| !line.is_empty());
         return rejected([summary].into_iter().chain(rule), summary);
     }
-    let said: Vec<_> = said
+    let said: Vec<_> = stderr
+        .lines()
         .filter(|line| !line.starts_with("error: failed to push some refs"))
         .collect();
     // Without a line for the branch and without a fatal error of its own, Git was stopped
     // by the `pre-push` hook of this repository.
     let hook = out.status.code() == Some(1) && !said.iter().any(|line| line.starts_with("fatal:"));
-    let said = said.join("\n");
-    let text = if said.trim().is_empty() {
-        stdout.trim()
-    } else {
-        said.trim()
-    };
-    let text: String = text.chars().take(300).collect();
-    match (hook, text.is_empty()) {
-        (true, _) => format!("push_hook; git: {text}"),
-        (false, true) => "git push failed".into(),
-        (false, false) => text,
+    // Masked before it is cut: half a secret would not be recognized.
+    let mask = |text: &str| crate::board::redact::redact(text).trim().to_owned();
+    let said = mask(&said.join("\n"));
+    if !hook {
+        return match said.is_empty() {
+            true => "git push failed".into(),
+            false => shortened(&said, MAX_SAID / 2, MAX_SAID / 2),
+        };
     }
+    // A hook runs tests: what failed comes last, on one stream or the other.
+    let shown = mask(&stdout);
+    let room = |other: &str| (MAX_SAID - other.chars().count().min(MAX_SAID)).max(MAX_SAID / 2);
+    let parts = [
+        shortened(&shown, 0, room(&said)),
+        shortened(&said, 0, room(&shown)),
+    ];
+    let text = parts.join("\n");
+    format!("push_hook; git: {}", text.trim())
+}
+
+/// How much of what a hook or a server printed is shown (characters).
+const MAX_SAID: usize = 2000;
+
+/// What a program printed, as a terminal would leave it: without escape sequences, and only
+/// the last state of a progress line. Lines keep their indentation.
+fn printed(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let lines = text.lines().map(|line| {
+        let line = line.trim_end_matches('\r');
+        let line = line.rsplit('\r').next().unwrap_or_default();
+        crate::board::redact::plain(line).trim_end().to_owned()
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The first `start` and last `end` characters of a text longer than both.
+fn shortened(text: &str, start: usize, end: usize) -> String {
+    let count = text.chars().count();
+    if count <= start + end {
+        return text.to_owned();
+    }
+    let first: String = text.chars().take(start).collect();
+    let last: String = text.chars().skip(count - end).collect();
+    format!("{first}\n…\n{last}").trim().to_owned()
 }
 
 /// The error for a branch that Git reported as `summary`, one of `[rejected] (fetch first)`,
@@ -1321,7 +1358,8 @@ fn rejected<'a>(said: impl Iterator<Item = &'a str>, summary: &str) -> String {
         "push_refused"
     };
     let said = said.collect::<Vec<_>>().join("\n");
-    let said: String = said.trim().chars().take(300).collect();
+    let said = crate::board::redact::redact(&said);
+    let said = shortened(said.trim(), MAX_SAID / 2, MAX_SAID / 2);
     format!("{code}; git: {said}")
 }
 
@@ -1580,7 +1618,7 @@ async fn git_plain_index(
 ) -> Result<Vec<u8>, String> {
     // A successful commit/push remains successful even when its hook printed
     // more than the retained output limit; drain instead of killing the command.
-    let (out, _) = run_plain(dir, args, index).await?;
+    let (out, _) = run_plain(dir, args, index, false).await?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let outp = String::from_utf8_lossy(&out.stdout);
@@ -1590,11 +1628,13 @@ async fn git_plain_index(
     Ok(out.stdout)
 }
 
-/// What Git answered, and whether more than the limit was left out of it.
+/// What Git answered (with `tail` the end of it, if it is too long), and whether more than the
+/// limit was left out of it.
 async fn run_plain(
     dir: &Path,
     args: &[&str],
     index: Option<&Path>,
+    tail: bool,
 ) -> Result<(std::process::Output, bool), String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(dir)
@@ -1605,7 +1645,7 @@ async fn run_plain(
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
-    capture_command(&mut cmd, git_limit(), MAX_DIFF, false, "git").await
+    capture_command(&mut cmd, git_limit(), MAX_DIFF, tail, "git").await
 }
 
 #[cfg(test)]
@@ -2353,6 +2393,92 @@ git update-index --force-remove sub/remove
             assert!(said.starts_with("push_behind; git: [rejected]"), "{said}");
         }
         assert_eq!(there().await, theirs);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_push_keeps_the_part_that_names_the_cause() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, origin) = pushed_repo(&temp.path().canonicalize().unwrap());
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let script = |name: &str, text: &str| {
+            let file = temp.path().join(name);
+            std::fs::write(&file, text).unwrap();
+            format!("cat '{}'", file.display())
+        };
+        let short = |said: &str| assert!(said.chars().count() < 2100, "{said}");
+
+        // As GitHub words it: the commit and the file come last. The key it found is hidden,
+        // also where a colour code splits it.
+        let key = concat!("ghp_", "0123456789abcdefghijABCDEFGHIJ012345");
+        let commit = "8728dbe67a2f0a3e5d5f1c9b7a6e4d3c2b1a0f9e";
+        let sent = format!(
+            "\x1b[31merror: GH013: Repository rule violations found\x1b(B\x1b[m\n\n- Push cannot contain secrets\n{}\n  found ghp_\x1b[1m{}\n   - commit: {commit}\n     path: config/keys.md:4\n",
+            "  a line about the rule\n".repeat(200),
+            &key[4..],
+        );
+        hook(
+            &origin,
+            "pre-receive",
+            &format!("{} >&2; exit 1", script("server", &sent)),
+        );
+        let said = push_dir(&repo).await.unwrap_err();
+        assert!(
+            said.starts_with("push_refused; git: [remote rejected]"),
+            "{said}"
+        );
+        for part in [
+            "\nerror: GH013: Repository rule violations found\n",
+            "- Push cannot contain secrets",
+            &format!("\n   - commit: {commit}\n     path: config/keys.md:4"),
+        ] {
+            assert!(said.contains(part), "{part:?} in {said}");
+        }
+        assert!(!said.contains("0123456789abc"), "{said}");
+        assert!(!said.contains('\x1b'), "{said}");
+        short(&said);
+        std::fs::remove_file(origin.join("hooks/pre-receive")).unwrap();
+
+        // Tests run by a hook: what failed is at the end, on either stream.
+        let out = format!(
+            "{}10%\r100%\r\nFAILED adds_up\n",
+            "test some_test ... ok\n".repeat(1000)
+        );
+        let err = format!(
+            "{}error: test failed\n",
+            "   Compiling some_crate\n".repeat(1000)
+        );
+        hook(
+            &repo.join(".git"),
+            "pre-push",
+            &format!(
+                "{}; {} >&2; exit 1",
+                script("out", &out),
+                script("err", &err)
+            ),
+        );
+        run(&repo, &["config", "core.hooksPath", ".git/hooks"]);
+        let said = push_dir(&repo).await.unwrap_err();
+        assert!(said.starts_with("push_hook; git: "), "{said}");
+        assert!(said.contains("\n100%\nFAILED adds_up\n"), "{said}");
+        assert!(said.ends_with("\nerror: test failed"), "{said}");
+        short(&said);
+
+        // One that prints a lot and lets the push through does not hide a refusal after it.
+        hook(
+            &repo.join(".git"),
+            "pre-push",
+            "head -c 3000000 /dev/zero | tr '\\0' 'x'; echo",
+        );
+        run(&repo, &["config", "core.hooksPath", ".git/hooks"]);
+        hook(
+            &origin,
+            "pre-receive",
+            "echo 'GitLab: not allowed' >&2; exit 1",
+        );
+        let said = push_dir(&repo).await.unwrap_err();
+        assert!(said.starts_with("push_refused; git: "), "{said}");
+        assert!(said.ends_with("\nGitLab: not allowed"), "{said}");
     }
 
     #[tokio::test]

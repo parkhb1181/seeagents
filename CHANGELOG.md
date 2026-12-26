@@ -4,11 +4,15 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ## [Unreleased]
 
+### Added
+- Connect a phone directly to this computer from anywhere, without running a relay. Turn on **Connect directly to this computer** on the Mobile page: Tailscale (free, on the computer only) gives it a public HTTPS address, and the phone just scans the QR. The page leads through installing Tailscale, signing in and allowing Funnel once. Messages stay end-to-end encrypted, app notifications work, and the address closes when you turn it off or quit SeeAgents.
+
 ### Changed
-- Phone access is marked as experimental, and the Mobile page says what it needs: a relay you run yourself, or same-Wi-Fi access. The ready-made Android app only works with the author's own relay.
+- Phone access is marked as experimental, and the Mobile page says what it needs: direct access, a relay you run yourself, or same-Wi-Fi access. The ready-made Android app only works with the author's own relay.
 
 ### Security
 - A phone can no longer switch a session, or start one, in a mode that runs without asking (Claude Bypass, Codex Never and Full access, Antigravity Skip permissions). Only the computer can.
+- The relay no longer links OpenSSL; it encrypts and signs push notices with the RustCrypto libraries.
 
 ## [1.1.0] - 2026-12-26
 

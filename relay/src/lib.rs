@@ -51,6 +51,9 @@ pub struct Settings {
     pub static_dir: Option<PathBuf>,
     /// Take the client address from the last `X-Forwarded-For` entry (only behind a proxy you run).
     pub trust_proxy: bool,
+    /// Serve this desktop id alone; every other one is refused. The desktop app runs the
+    /// relay for itself this way, on an address anyone can reach.
+    pub only_desktop: Option<String>,
     /// rpc + pair + push-subscribe requests per minute per client IP.
     pub ip_requests_per_minute: u32,
     /// Pairing attempts per minute per client IP.
@@ -80,6 +83,7 @@ impl Default for Settings {
             hsts: false,
             static_dir: None,
             trust_proxy: false,
+            only_desktop: None,
             ip_requests_per_minute: 120,
             pair_per_minute: 10,
             registrations_per_hour: 10,
@@ -433,7 +437,7 @@ impl Relay {
             );
             return;
         };
-        let Ok(sub) = serde_json::from_value::<web_push::SubscriptionInfo>(stored.clone()) else {
+        let Ok(sub) = serde_json::from_value::<push::SubscriptionInfo>(stored.clone()) else {
             return;
         };
         // Coalesce repeated wakeups of one device: one push already tells the phone to look.
@@ -682,12 +686,16 @@ pub async fn serve(
     relay: Arc<Relay>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let sweeper = relay.clone();
+    // Weak: the sweep ends with the relay, which the desktop app starts and stops.
+    let sweeper = Arc::downgrade(&relay);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(HOUR);
         loop {
             tick.tick().await;
-            sweeper.expire_stale();
+            let Some(relay) = sweeper.upgrade() else {
+                return;
+            };
+            relay.expire_stale();
         }
     });
     axum::serve(
@@ -756,6 +764,10 @@ async fn desktop_ws(
 ) -> Response {
     if !valid_id(&desktop, 'd') {
         return status(StatusCode::BAD_REQUEST);
+    }
+    let only = relay.settings.only_desktop.as_deref();
+    if only.is_some_and(|only| only != desktop) {
+        return status(StatusCode::FORBIDDEN);
     }
     let secret = headers
         .get(header::AUTHORIZATION)
@@ -1160,7 +1172,7 @@ async fn push_subscribe(
     if let Err(res) = authenticate(&relay, &desktop, &req.device, header_token(&headers)) {
         return res;
     }
-    let Ok(sub) = serde_json::from_value::<web_push::SubscriptionInfo>(req.subscription) else {
+    let Ok(sub) = serde_json::from_value::<push::SubscriptionInfo>(req.subscription) else {
         return status(StatusCode::BAD_REQUEST);
     };
     // The relay will POST to this URL: only the known browser push services.
@@ -1193,7 +1205,7 @@ mod desktop_event_tests {
 
     struct NoPush;
     impl PushSender for NoPush {
-        fn send(&self, _: web_push::SubscriptionInfo, _: Option<Vec<u8>>) -> push::PushFuture {
+        fn send(&self, _: push::SubscriptionInfo, _: Option<Vec<u8>>) -> push::PushFuture {
             Box::pin(async { PushOutcome::Sent })
         }
     }

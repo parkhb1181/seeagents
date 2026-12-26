@@ -5067,6 +5067,38 @@ body.is-tray {
 }
 
 /* Mobile connect page: the QR beside the steps, phones below. */
+.direct-access {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 24px;
+  margin-bottom: 20px;
+  padding: 16px;
+}
+
+.direct-access > .grow {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.direct-access h2 {
+  margin: 0 0 4px;
+}
+
+.direct-access p {
+  margin: 0 0 4px;
+}
+
+.direct-detail {
+  overflow-wrap: anywhere;
+}
+
+.direct-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .mobile-grid {
   display: flex;
   flex-wrap: wrap;

@@ -38,6 +38,12 @@ execute commands through the API, or make SeeAgents send data off the machine.
   or trust. Serving the phone client from an independent origin or as a signed app would remove
   this trust; it is not done yet.
 
+- **Direct access puts a page on the internet.** With it on, anyone who knows the computer's
+  `*.ts.net` address reaches the relay that runs inside SeeAgents: the phone page, and rate-limited
+  endpoints that answer only paired phones. It serves this computer's id alone, and the local API
+  is never published. TLS ends on your computer. The address is off by default, and closes when you
+  turn it off or quit; after a crash it can stay up, leading nowhere, until SeeAgents starts again.
+
 ## Supported versions
 
 Only the latest released version receives security fixes.

@@ -73,6 +73,13 @@ non-GET requests carry `X-SeeAgents: 1`.
 
 ## Relay transport (`https://<relay>`)
 
+The relay is a separate server, or runs inside the desktop app (**direct access**, `src/direct.rs`):
+the app serves it on a loopback port for its own `desktop_id` only (`403` for any other) and connects
+to it there, while `tailscale funnel` in the foreground publishes that port as
+`https://<computer>.<tailnet>.ts.net`. Phones see no difference; `<relay origin>` is that address. The
+public port (443, 8443 or 10000, the first one no other serve setting uses) is kept from then on,
+because phones store their key under the origin.
+
 Desktop side, one WebSocket: `GET /v1/desktop/<desktop_id>` with
 `Authorization: Bearer <desktop_secret>`. The first successful connection for an id
 registers `sha256(desktop_secret)`; later connections must match (401 otherwise). A new valid

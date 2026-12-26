@@ -86,8 +86,19 @@ it('also explains a failed result line', () => {
   expect(html).not.toContain('class="tx-error"');
 });
 
+it('says how to sign in to Codex when its turn was refused', () => {
+  const raw = 'Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.';
+  // Beside a command that was never answered.
+  const html = render([event('command', 'ls'), { ...event('result', raw, true), tool_use_id: 'turn:t' }], { provider: 'codex', openTerminal: vi.fn() });
+  expect(html).toContain('<code>codex login</code>');
+  expect(html).toContain('Open terminal');
+  expect(html).toContain(raw);
+  expect(html).not.toContain('Claude');
+  expect(render([event('assistant', raw)], { provider: 'codex' })).not.toContain('tx-auth');
+});
+
 it('leaves other providers, unknown panes and ordinary replies unchanged', () => {
-  expect(render([event('assistant', RAW)], { provider: 'codex' })).not.toContain('tx-auth');
+  expect(render([event('assistant', RAW)], { provider: 'antigravity' })).not.toContain('tx-auth');
   expect(render([event('assistant', RAW)], null)).not.toContain('tx-auth');
   const normal = render([event('assistant', 'All done.')], { provider: 'claude' });
   expect(normal).not.toContain('tx-auth');

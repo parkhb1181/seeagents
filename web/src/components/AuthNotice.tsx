@@ -17,6 +17,10 @@ export interface AuthHelp {
 
 export const AuthHelpContext = createContext<AuthHelp | null>(null);
 
+/** Whether a failed turn in this pane can be explained as a failed sign-in. Claude Code also
+ * says so in a reply; a reply of Codex only talks about one. */
+export const hasAuthNotice = (help: AuthHelp | null): help is AuthHelp => help?.provider === 'claude' || help?.provider === 'codex';
+
 /** `a \`b\` c` with the back-quoted parts as code. */
 function WithCode({ text }: { text: string }) {
   return <>{text.split(/`([^`]+)`/).map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}</>;
@@ -25,7 +29,7 @@ function WithCode({ text }: { text: string }) {
 /** Undefined while it is not known yet; the CLI's own login when it cannot be found out. */
 function useSessionLogin(provider: BoardProvider | undefined, id: string | undefined): SessionLogin | undefined {
   const own: SessionLogin = { login: 'default' };
-  const ask = provider === 'claude' && id !== undefined;
+  const ask = (provider === 'claude' || provider === 'codex') && id !== undefined;
   const [login, setLogin] = useState<SessionLogin>();
   useEffect(() => {
     if (!ask) return;
@@ -38,29 +42,31 @@ function useSessionLogin(provider: BoardProvider | undefined, id: string | undef
 }
 
 /**
- * A Claude turn that failed because the login it ran on expired: say so plainly and how
- * to sign in again to that login (Claude Code's own, an account profile's, or the one
+ * A Claude or Codex turn that failed because the login it ran on expired: say so plainly and
+ * how to sign in again to that login (the CLI's own, an account profile's, or the one
  * chosen in Account limits), keeping the raw error underneath.
- * Never signs in by itself. Returns null outside a Claude pane.
+ * Never signs in by itself. Returns null in other panes.
  */
 export function AuthNotice({ raw, blockKey }: { raw: string; blockKey?: string }) {
   const { t } = useT();
   const help = useContext(AuthHelpContext);
   const login = useSessionLogin(help?.provider, help?.id);
-  if (help?.provider !== 'claude') return null;
+  if (!hasAuthNotice(help)) return null;
+  const codex = help.provider === 'codex';
   // Nothing to run in a terminal: Accounts is where that login can be replaced.
   const inAccounts = login?.login === 'local' || login?.login === 'saved';
   return (
     <div className="tx-auth" role="note" data-block-key={blockKey}>
       <p className="tx-auth-title">
         <KeyRound size={14} aria-hidden="true" />
-        <strong>{t(login?.login === 'default' ? 'tx.authExpiredTitle' : 'tx.authSessionTitle')}</strong>
+        <strong>{t(login?.login !== 'default' ? 'tx.authSessionTitle' : codex ? 'tx.authCodexTitle' : 'tx.authExpiredTitle')}</strong>
       </p>
-      {login?.login === 'default' && <p className="tx-auth-body"><WithCode text={t('tx.authExpiredBody')} /></p>}
+      {login?.login === 'default' && <p className="tx-auth-body"><WithCode text={t(codex ? 'tx.authCodexBody' : 'tx.authExpiredBody')} /></p>}
       {inAccounts && <>
         <p className="tx-auth-body">{t(login.login === 'local' ? 'tx.authLocalBody' : 'tx.authSavedBody', {
           accounts: t('acct.title'), add: t('acct.add'), browser: t('add.oauthTitle'),
-          use: t('gpt.use'), restore: t('gpt.restore', { provider: 'Claude' }),
+          use: t('gpt.use'), restore: t('gpt.restore', { provider: codex ? 'Codex' : 'Claude' }),
+          provider: codex ? 'Codex' : 'Claude',
         })}</p>
         <a className="link-btn small" href="#/accounts">{t('limit.otherAccount')}</a>
       </>}

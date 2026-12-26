@@ -148,6 +148,22 @@ it('leaves the focus in the message when the number of its new session is presse
   expect(focusSection).not.toHaveBeenCalled();
 });
 
+it('moves the focus to the pane that is left when one is closed from the keyboard', async () => {
+  await openWith('text');
+  await click();
+  const draft = view.root.findAll(n => typeof n.props.draftId === 'string' && typeof n.props.onFocus === 'function')[0];
+  await act(async () => draft.props.onFocus(draft.props.index));
+  expect(sessionShown() && draftShown()).toBe(true);
+  focusSection.mockClear();
+  // Only one of the two is the shortcut of this system.
+  for (const [ctrlKey, metaKey] of [[true, false], [false, true]]) {
+    if (draftShown()) await act(async () => { window.dispatchEvent(Object.assign(new Event('keydown'), { key: 'w', code: 'KeyW', ctrlKey, metaKey })); });
+  }
+  expect(draftShown()).toBe(false);
+  expect(sessionShown()).toBe(true);
+  expect(focusSection).toHaveBeenCalledOnce();
+});
+
 it.each(['itself', 'an earlier part of it'])('opens a session at the message a search found in %s', async where => {
   const from = { provider: 'codex' as const, id: 'before-the-switch' };
   const to = { provider: done.provider, id: done.id };

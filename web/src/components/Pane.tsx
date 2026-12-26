@@ -363,7 +363,7 @@ function PaneView({
     focusHere();
     fileDrop.current?.add(files, directory);
   });
-  // A failed Claude sign-in in the transcript offers this folder's terminal to log in again.
+  // A failed sign-in in the transcript offers this folder's terminal to log in again.
   const canTerminal = Boolean(session) && !phone;
   const authHelp = useMemo<AuthHelp>(() => ({
     provider: paneRef.provider,

@@ -1058,6 +1058,23 @@ impl EventParser {
                         }
                         None
                     }
+                    // A turn that failed (signed out, a usage limit) says so only here. An
+                    // earlier turn can still end after the next one began.
+                    Some("task_complete" | "turn_complete") => {
+                        let ended = payload["turn_id"].as_str();
+                        let stale = ended
+                            .zip(self.turn_id.as_deref())
+                            .is_some_and(|(ended, current)| ended != current);
+                        if let Some(why) = payload.pointer("/error/message").and_then(Value::as_str)
+                            && !stale
+                        {
+                            // An id of its own: not the result of a command left unanswered.
+                            emit.tool_use_id = format!("turn:{}", ended.unwrap_or_default());
+                            emit.add("result", why, "", true);
+                            emit.tool_use_id.clear();
+                        }
+                        None
+                    }
                     Some("user_message") => Some("user"),
                     Some("agent_message") => Some("assistant"),
                     _ => None,
@@ -2775,6 +2792,22 @@ pub(crate) mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "interrupted");
         assert_eq!(events[0].turn_id.as_deref(), Some("actual"));
+    }
+
+    #[test]
+    fn a_codex_turn_that_failed_shows_why() {
+        let ended = |error: Value| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":null,"error":error}});
+        let rows = [
+            ended(json!({"message":"Your access token could not be refreshed."})),
+            ended(Value::Null),
+            json!({"type":"turn_context","payload":{"turn_id":"next"}}),
+            ended(json!({"message":"late"})),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        assert_eq!(events.len(), 1);
+        assert!(events[0].kind == "result" && events[0].failed);
+        assert_eq!(events[0].tool_use_id, "turn:t");
+        assert_eq!(events[0].text, "Your access token could not be refreshed.");
     }
 
     #[test]

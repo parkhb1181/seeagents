@@ -326,8 +326,15 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                         continue;
                     }
                     aborted = false;
-                    final_response = true;
-                    ended_with_error = false;
+                    let error = payload.get("error").filter(|e| !e.is_null());
+                    final_response = error.is_none();
+                    ended_with_error = error.is_some();
+                    if let Some(error) = error {
+                        let at = str_of(record, "timestamp")
+                            .parse()
+                            .unwrap_or_else(|_| chrono::Utc::now());
+                        limit = super::limits::limit_reset(str_of(error, "message"), at);
+                    }
                     outstanding.clear();
                     approvals.clear();
                 }
@@ -1043,6 +1050,21 @@ mod tests {
                 Status::Stopped
             );
         }
+    }
+
+    #[test]
+    fn a_codex_turn_that_ended_with_an_error_failed() {
+        let mut rows = codex_rows("codex-one");
+        rows.pop();
+        rows.push(json!({"type":"event_msg","payload":{"type":"task_complete","error":{"message":"Your access token could not be refreshed."}}}));
+        let tail = tail_state(&items(rows.clone()));
+        assert!(tail.ended_with_error && !tail.final_response);
+        assert_eq!(
+            classify_native(300.0, Writer::Absent, &tail),
+            Status::Failed
+        );
+        rows.push(json!({"type":"event_msg","payload":{"type":"task_complete","error":null}}));
+        assert!(!tail_state(&items(rows)).ended_with_error);
     }
 
     #[test]

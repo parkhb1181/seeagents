@@ -15,6 +15,16 @@ it('recognizes Claude Code login failures regardless of case', () => {
   ]) expect(isAuthFailure(text), text).toBe(true);
 });
 
+it('recognizes the login failures of Codex', () => {
+  for (const text of [
+    'unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses',
+    'Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.',
+    'Your authentication session could not be refreshed automatically. Please log out and sign in again.',
+    'Not logged in. Run `codex login` or set CODEX_API_KEY.',
+  ]) expect(isAuthFailure(text), text).toBe(true);
+  expect(isAuthFailure('unexpected status 429 Too Many Requests')).toBe(false);
+});
+
 it('leaves ordinary replies and other failures alone', () => {
   for (const text of [
     '',

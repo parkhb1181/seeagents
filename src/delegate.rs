@@ -742,7 +742,20 @@ impl Reply {
                 }
                 Some("turn.failed") => {
                     self.finished = true;
-                    self.error = Some("the delegated turn failed".into());
+                    // Why (signed out, a usage limit, an unknown model): the caller acts on it.
+                    let why = v
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .filter(|why| !why.trim().is_empty());
+                    self.error = Some(why.map_or_else(
+                        || "the delegated turn failed".into(),
+                        |why| {
+                            format!(
+                                "the delegated turn failed: {}",
+                                crate::board::redact::summary(why, 200)
+                            )
+                        },
+                    ));
                 }
                 _ => {}
             }
@@ -1672,6 +1685,26 @@ mod tests {
             ),
             (Some(1200), Some(800), Some(90))
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_codex_turn_says_why() {
+        let read = async |event: &str| {
+            read_reply(event.as_bytes(), Target::Codex, MAX_EVENT_BYTES, |_| {})
+                .await
+                .unwrap()
+                .error
+                .unwrap()
+        };
+        let said = read(r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. password=correcthorse99"}}"#).await;
+        assert!(said.contains("You've hit your usage limit"), "{said}");
+        assert!(!said.contains("correcthorse99"), "{said}");
+        for bare in [
+            r#"{"type":"turn.failed"}"#,
+            r#"{"type":"turn.failed","error":{"message":" "}}"#,
+        ] {
+            assert_eq!(read(bare).await, "the delegated turn failed");
+        }
     }
 
     /// Codex reports the whole session's tokens at the end of a resumed run.

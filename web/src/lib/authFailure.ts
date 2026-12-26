@@ -1,6 +1,6 @@
 /**
- * Claude Code's own messages when its login on this computer no longer works
- * (expired or revoked OAuth session, rejected key, signed out). They reach the
+ * Claude Code's and Codex's own messages when their login on this computer no longer
+ * works (expired or revoked OAuth session, rejected key, signed out). They reach the
  * transcript as a short assistant message or a failed result line.
  */
 const SPECIFIC = [
@@ -16,6 +16,8 @@ const LEADING = [
   /^api error:?\s*40[13]\b/i,
   /^invalid api key\b/i,
   /^not logged in\b/i,
+  /^unexpected status 401\b/i,
+  /^your (?:access token|authentication session) could not be refreshed\b/i,
   /^(?:401|403)\b[^\n]*\b(?:unauthorized|forbidden|login|log in|sign in)/i,
 ];
 

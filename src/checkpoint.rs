@@ -374,7 +374,7 @@ async fn write_tree(repo: &Repo) -> Result<Tree, String> {
         let big = std::fs::symlink_metadata(repo.dir.join(rel))
             .is_ok_and(|m| m.is_file() && m.len() > MAX_UNTRACKED_FILE);
         if big {
-            return Err("large_untracked_file".into());
+            return Err(format!("large_untracked_file; file: {rel}"));
         }
     }
     let (ok, _, err) = git_status(
@@ -647,7 +647,7 @@ pub struct Listing {
     /// Oldest first.
     pub checkpoints: Vec<Checkpoint>,
     /// Why the last checkpoint of this repository could not be saved (an error code
-    /// such as `large_untracked_file`), while that is still so.
+    /// such as `large_untracked_file; file: <path>`), while that is still so.
     pub unavailable: Option<String>,
 }
 

@@ -338,7 +338,9 @@ export function buildBlocks(events: ChatEvent[], record?: (event: ChatEvent, tar
         if (e.failed) record?.(e, target.key);
       } else if (e.failed && !webItems && e.text.trim()) {
         closeAll();
-        blocks.push({ kind: 'error', key, step_index: e.step_index, text: firstLine(e.text) });
+        blocks.push({ kind: 'error', key, step_index: e.step_index,
+          // Why a whole turn failed is shown in full.
+          text: e.tool_use_id?.startsWith('turn:') ? e.text.trim() : firstLine(e.text) });
         record?.(e, key);
       }
     } else if (e.kind === 'diff') {

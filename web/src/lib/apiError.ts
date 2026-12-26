@@ -55,6 +55,13 @@ const KNOWN: Record<string, TKey> = {
   preview_ports_unknown: 'preview.errUnknown',
   too_many_previews: 'preview.errMany',
   git_timeout: 'apiError.timeout',
+  preview_changed: 'rewind.err.changed',
+  restore_conflict: 'rewind.err.conflict',
+  restore_incomplete: 'rewind.err.incomplete',
+  checkpoint_timeout: 'rewind.err.slow',
+  unsupported_info_attributes: 'rewind.err.attributes',
+  unsupported_index_flags: 'rewind.err.indexFlags',
+  unsupported_path: 'rewind.err.path',
   gh_timeout: 'apiError.timeout',
   already_starting: 'library.err.starting',
   already_continued: 'library.err.continued',
@@ -152,6 +159,9 @@ export function describeError(t: TFn, e: unknown): ErrorDescription {
   if (folder !== undefined) return { text: t('apiError.folderMissing', { folder }), detail: status == null ? message : `${status} ${message}` };
   const [, cli] = /^cli_missing; cli: (\w+)$/.exec(message) ?? [];
   if (cli) return { text: cliMissingText(t, cli), detail: status == null ? message : `${status} ${message}` };
+  // A checkpoint was refused: `large_untracked_file; file: <path>`.
+  const [, file] = /^large_untracked_file; file: ([\s\S]*)$/.exec(message) ?? [];
+  if (file !== undefined) return { text: t('rewind.err.largeFile', { file }), detail: status == null ? message : `${status} ${message}` };
   const [, refused, git] = /^(push_\w+); git: ([\s\S]*)$/.exec(message) ?? [];
   if (PUSH[refused]) return { text: t(PUSH[refused]), said: git.trim() || '—', detail: status == null ? message : `${status} ${message}` };
   const known = KNOWN[message.trim()];

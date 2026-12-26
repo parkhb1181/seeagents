@@ -802,6 +802,11 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         } else if (layout.panes.length > 0) {
           e.preventDefault();
           dispatch({ type: 'close', index: focus });
+          // The focus went away with the pane. A new session puts it in its own form.
+          const { panes, focus: at } = reduceLayout(paneLimit, layout, { type: 'close', index: focus });
+          if (!panes[at] || !isDraftPane(panes[at])) requestAnimationFrame(() => {
+            document.querySelector<HTMLElement>(panes.length ? `[data-pane="${at}"]` : '.tab-add, .center-state button')?.focus();
+          });
         }
       } else if (isNextNeedsKey(e)) {
         e.preventDefault();
@@ -810,7 +815,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [byKey, activeSessions, paneNumbers, layout.panes, focus, openNextNeeds, open, openNew, endDrag, openInWindow, palette, showPalette, libraryView]);
+  }, [byKey, activeSessions, paneNumbers, layout, paneLimit, focus, openNextNeeds, open, openNew, endDrag, openInWindow, palette, showPalette, libraryView]);
 
   const focusPane = useCallback((index: number) => dispatch({ type: 'focus', index }), []);
   const closePane = useCallback((index: number) => {

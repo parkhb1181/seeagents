@@ -200,6 +200,8 @@ fn channel() -> &'static tokio::sync::broadcast::Sender<Update> {
 
 /// Board changes and new notices; starts the watcher if it is not running yet.
 pub fn subscribe() -> tokio::sync::broadcast::Receiver<Update> {
+    // In tests it would read every real log of the computer they run on.
+    #[cfg(not(test))]
     ensure_watcher();
     channel().subscribe()
 }

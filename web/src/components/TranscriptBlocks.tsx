@@ -5,7 +5,7 @@ import { RewindAction } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import { createContext, memo, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
 import type { RecapTarget } from '../lib/returnSummary';
-import { AuthHelpContext, AuthNotice } from './AuthNotice';
+import { AuthHelpContext, AuthNotice, hasAuthNotice } from './AuthNotice';
 import { isAuthFailure } from '../lib/authFailure';
 import { Bookmark, Check, GitFork, ChevronDown, ChevronRight, ExternalLink, Globe, LoaderCircle, Monitor, Pencil, RotateCcw, TriangleAlert } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
@@ -390,7 +390,7 @@ export const BlockView = memo(function BlockView({ block, readMore, actions, rew
     case 'interrupted':
       return <p className="small muted" data-block-key={block.key}>{t('tx.interrupted')}</p>;
     case 'error':
-      if (authHelp?.provider === 'claude' && isAuthFailure(block.text)) {
+      if (hasAuthNotice(authHelp) && isAuthFailure(block.text)) {
         return <AuthNotice raw={block.text} blockKey={block.key} />;
       }
       return (

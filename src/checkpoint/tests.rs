@@ -233,7 +233,7 @@ async fn no_repo_and_large_untracked_snapshot_is_refused() {
     let repo = f.repo("").await;
     assert_eq!(
         snapshot(&repo, KIND_TURN, "test").await.unwrap_err(),
-        "large_untracked_file"
+        "large_untracked_file; file: large"
     );
     // The reason stays visible (the rewind dialog lists it) until a snapshot works.
     let failure = || failures().lock().unwrap().get(&repo.top).cloned();

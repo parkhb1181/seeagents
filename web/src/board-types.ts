@@ -258,7 +258,7 @@ export interface Settings {
     quietHours: { enabled: boolean; start: string; end: string };
   };
   refresh: { quota: QuotaRefresh };
-  privacy: { localSessionsOnly: boolean; mask: boolean; redactSecrets: boolean; telemetry: boolean };
+  privacy: { localSessionsOnly: boolean; mask: boolean; redactSecrets: boolean; resetNews: boolean; telemetry: boolean };
   updates: { auto: boolean; channel: 'stable' | 'preview' };
 }
 
@@ -275,6 +275,8 @@ export interface Meta {
   dataDir: string;
   /** When a damaged chat recovery file was replaced (Unix milliseconds). */
   recoveryRenewed?: number | null;
+  /** The agents whose command was found on this computer. */
+  installed?: BoardProvider[] | null;
 }
 
 export interface FocusResp {

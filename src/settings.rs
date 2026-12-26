@@ -382,6 +382,8 @@ pub struct PrivacySettings {
     pub mask: bool,
     /// Mask secrets in everything read from transcripts.
     pub redact_secrets: bool,
+    /// Ask codex-reset.com and Reddit for news about quota resets.
+    pub reset_news: bool,
     /// Always false: SeeAgents sends no telemetry.
     pub telemetry: bool,
 }
@@ -392,6 +394,7 @@ impl Default for PrivacySettings {
             local_sessions_only: false,
             mask: false,
             redact_secrets: true,
+            reset_news: true,
             telemetry: false,
         }
     }
@@ -1344,7 +1347,7 @@ mod tests {
                     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
                 },
                 "refresh": { "quota": "adaptive" },
-                "privacy": { "localSessionsOnly": false, "mask": false, "redactSecrets": true, "telemetry": false },
+                "privacy": { "localSessionsOnly": false, "mask": false, "redactSecrets": true, "resetNews": true, "telemetry": false },
                 "updates": { "auto": true, "channel": "stable" },
                 "prices": []
             })

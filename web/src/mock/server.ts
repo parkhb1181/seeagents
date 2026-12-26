@@ -316,6 +316,8 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     return EMPTY ? { ...board, groups: { running: [], needs: [], failed: [], stopped: [], done: [] }, hidden_done: 0 } : board;
   }
   if (seg[0] === 'meta') return META;
+  if (method === 'GET' && path === '/api/schedules') return [];
+  if (method === 'GET' && path === '/api/schedules/lost') return { lost: null };
   if (seg[0] === 'approvals') {
     if (method === 'POST') return { ok: true };
     if (EMPTY) return [];

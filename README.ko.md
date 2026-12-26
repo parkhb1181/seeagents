@@ -12,7 +12,7 @@ SeeAgents는 Claude Code, Codex, Antigravity(Gemini) 세션을 한 창에서 보
 
 ## 설치
 
-[GitHub Releases](https://github.com/parkhb1181/seeagents/releases/latest)에서 Windows x64 설치 파일(`.exe` 또는 `.msi`)이나 Apple Silicon용 디스크 이미지(`.dmg`, macOS 13 이상)를 받으세요. 위 화면은 `main` 브랜치 기준입니다. 마지막 배포 이후의 변경 사항은 [소스에서 빌드](#소스에서-빌드)해서 써볼 수 있습니다.
+[GitHub Releases](https://github.com/parkhb1181/seeagents/releases/latest)에서 Windows x64 설치 파일(`.exe` 또는 `.msi`)이나 Apple Silicon용 디스크 이미지(`.dmg`, macOS 13 이상)를 받으세요. 마지막 배포 이후의 변경 사항은 [소스에서 빌드](#소스에서-빌드)해서 써볼 수 있습니다.
 
 설치 파일에 아직 유료 인증서 서명이 없어서 처음 열 때 경고가 나옵니다.
 
@@ -20,6 +20,12 @@ SeeAgents는 Claude Code, Codex, Antigravity(Gemini) 세션을 한 창에서 보
 - **macOS:** 앱을 한 번 연 뒤 **시스템 설정 → 개인정보 보호 및 보안**에서 **그래도 열기**를 누르세요.
 
 에이전트를 쓰던 컴퓨터에서 SeeAgents를 열면 로컬 세션 기록을 읽어옵니다. 기록을 다른 폴더에 보관한다면 설정에서 경로를 추가하세요. 계정 한도는 **계정 · 한도**에서 확인합니다. Claude는 Claude Code 로그인으로, Codex는 브라우저 로그인으로 계정을 추가할 수 있습니다. Antigravity는 `agy` CLI에 로그인한 뒤 로컬 계정 찾기를 실행하세요.
+
+## 계정을 연결하기 전에
+
+SeeAgents는 개인이 만든 독립 프로젝트이며, Anthropic, OpenAI, Google과 제휴하거나 이들의 보증을 받지 않았습니다.
+
+한도를 보여 주기 위해 이 컴퓨터에 있는 로그인이나 직접 추가한 로그인으로 각 제공자에 그 계정의 사용량을 물어봅니다. 이때 쓰는 주소는 문서로 공개된 API가 아니라 제공자의 앱이 쓰는 것이고, 요청도 그 앱과 같은 방식으로 자신을 표시합니다. 제공자가 언제든 바꾸거나 막을 수 있으니, 걱정된다면 해당 약관을 확인하세요. 계정을 연결하지 않아도 세션은 볼 수 있고, 제공자마다 설정에서 끌 수 있습니다. 로그인 정보는 이 컴퓨터에만 보관합니다. [저장하고 보내는 정보](PRIVACY.md)
 
 ## 세션 사용법
 
@@ -87,8 +93,10 @@ seeagents usage --days 7 --json  # 최근 일주일의 토큰 사용량
 
 ## 배포 및 코드 서명
 
-GitHub Actions가 태그된 커밋에서 배포용 설치 파일을 빌드합니다. 유지관리자 [parkhb1181](https://github.com/parkhb1181)이 릴리스를 검토하고 승인합니다. 현재 Windows 설치 파일은 서명되지 않았습니다. [릴리스 절차](docs/RELEASE.md) · [보안 문제 제보](SECURITY.md)
+GitHub Actions가 태그된 커밋에서 배포용 설치 파일을 빌드합니다. 유지관리자 [parkhb1181](https://github.com/parkhb1181)이 릴리스를 검토하고 승인합니다. 현재 Windows 설치 파일은 서명되지 않았고, macOS 앱은 Apple 공증을 받지 않았습니다. [릴리스 절차](docs/RELEASE.md) · [보안 문제 제보](SECURITY.md)
 
 ## 라이선스
 
 SeeAgents는 MIT 라이선스로 배포합니다. 계정 추천 기능은 nocap에서, 세션 상태 판별과 대화 기록 처리 로직은 agent-board에서 가져왔습니다. [라이선스](LICENSE) · [저작권 및 출처](NOTICE)
+
+Claude, Codex, Gemini, Antigravity와 각 로고는 해당 소유자의 상표이며, 제품을 구분하는 용도로만 썼습니다.

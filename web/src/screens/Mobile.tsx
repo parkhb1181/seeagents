@@ -102,6 +102,7 @@ export function Mobile() {
             ) : (
               <div className="mobile-qr-empty">
                 <p>{off && !qrError ? t('mobile.off') : expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : t('common.loading')}</p>
+                {!offer && qrError?.startsWith('lan_http_off') && <a className="link-btn" href="#/settings?tab=phone">{t('phone.openSettings')}</a>}
               </div>
             )}
             <div className="mobile-qr-foot">

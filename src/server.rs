@@ -141,7 +141,7 @@ pub type Result<T> = std::result::Result<T, ServerError>;
 /// All writers share this lease. Field drop order releases the file lock before
 /// closing the channel that wakes shutdown.
 pub(crate) struct DataDirLease {
-    _lock: std::fs::File,
+    _lock: DataDirLock,
     released: watch::Sender<()>,
 }
 
@@ -370,7 +370,7 @@ pub fn local_server_url() -> String {
 
 /// Keep the file locked for the entire lifetime of the writer. Never unlink
 /// the lock file: a second opener must lock the same file after a restart.
-pub(crate) fn lock_data_dir(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn lock_data_dir(dir: &std::path::Path) -> std::io::Result<DataDirLock> {
     crate::store::create_private_dir(dir)?;
     let lock = std::fs::File::options()
         .read(true)
@@ -379,12 +379,23 @@ pub(crate) fn lock_data_dir(dir: &std::path::Path) -> std::io::Result<std::fs::F
         .truncate(false)
         .open(dir.join("server.lock"))?;
     lock.try_lock().map_err(std::io::Error::from)?;
-    Ok(lock)
+    Ok(DataDirLock(lock))
+}
+
+/// The lock of [`lock_data_dir`], given up when dropped.
+pub(crate) struct DataDirLock(std::fs::File);
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        // Closing is not enough: a child being started may hold a copy of the file until
+        // it runs its own program.
+        let _ = self.0.unlock();
+    }
 }
 
 /// [`lock_data_dir`], waiting a few seconds for a short-lived holder (an offline
 /// `seeagents cook --refresh` saving its results) before giving up.
-pub(crate) async fn lock_data_dir_waiting(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub(crate) async fn lock_data_dir_waiting(dir: &std::path::Path) -> std::io::Result<DataDirLock> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         match lock_data_dir(dir) {
@@ -7033,7 +7044,11 @@ mod tests {
         stopping.await.unwrap();
         let offline_writer = lock_data_dir(&dir).unwrap();
         assert_contended(&dir).await;
+        // As a child being started does for a moment.
+        let copy = offline_writer.0.try_clone().unwrap();
         drop(offline_writer);
+        drop(lock_data_dir(&dir).unwrap());
+        drop(copy);
         run(quiet(&dir)).await.unwrap().shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -49,6 +49,6 @@ export const DEFAULT_SETTINGS: Settings = {
     quietHours: { enabled: false, start: '22:00', end: '08:00' },
   },
   refresh: { quota: 'adaptive' },
-  privacy: { localSessionsOnly: false, mask: false, redactSecrets: true, telemetry: false },
+  privacy: { localSessionsOnly: false, mask: false, redactSecrets: true, resetNews: true, telemetry: false },
   updates: { auto: true, channel: 'stable' },
 };

@@ -145,6 +145,37 @@ async fn snapshot_restore_and_undo_preserve_head_index_ignored_and_sibling() {
 }
 
 #[tokio::test]
+async fn a_rewind_git_cannot_write_leaves_the_changed_files_in_place() {
+    let f = Fixture::new();
+    f.put("edited", "original");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-qm", "base"]);
+    let blob = f.git(&["rev-parse", "HEAD:edited"]);
+    f.put("edited", "changed");
+    let repo = f.repo("").await;
+    let now = snapshot(&repo, KIND_REWIND, "").await.unwrap();
+    let entries = diff(&repo, &now, "HEAD").await.unwrap();
+    // The earlier version cannot be read any more, as with a damaged or full disk.
+    let object = f.0.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    #[cfg(windows)]
+    {
+        let mut p = fs::metadata(&object).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        fs::set_permissions(&object, p).unwrap();
+    }
+    fs::remove_file(object).unwrap();
+    let (written, removed, failed) = restore_entries(&repo, "HEAD", &entries).await.unwrap();
+    assert_eq!((written, removed), (0, 0));
+    assert!(!failed.is_empty());
+    assert_eq!(f.read("edited"), "changed");
+    assert!(!fs::read_dir(&f.0).unwrap().any(|e| {
+        let name = e.unwrap().file_name();
+        name.to_string_lossy().starts_with(".seeagents-rewind")
+    }));
+}
+
+#[tokio::test]
 async fn rewind_restores_case_only_rename() {
     let f = Fixture::new();
     f.put("Foo.ts", "before");

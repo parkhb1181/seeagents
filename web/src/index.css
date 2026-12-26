@@ -5094,6 +5094,8 @@ body.is-tray {
 }
 .mobile-qr-empty {
   display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
   align-items: center;
   justify-content: center;
   padding: var(--space-8);

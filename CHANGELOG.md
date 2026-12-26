@@ -4,7 +4,19 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-26
+
+### Highlights
+- Antigravity (Gemini) sessions join Claude Code and Codex, and panes go beyond four: up to eight on one display.
+- Review Git changes in a pane: stage, discard, commit, push and open a pull request, with notes for the agent.
+- Hand a conversation to another agent or account and keep the earlier messages in the chat.
+- Rewind files to a point in the conversation, with a preview of what changes.
+- Pair a phone to follow sessions and answer approvals.
+- Search all conversations, schedule prompts, and see token use with an estimate at API prices.
+- A turn that ended with an error now says so, with the reason, instead of looking finished.
+
 ### Added
+- Settings › Privacy › Reset news turns off the requests to codex-reset.com and Reddit. Local session mode turns them off too.
 - Open a dev server of the computer (`http://localhost:…`) on a paired phone. Allow its port for 1, 8 or 24 hours in the port menu of a session or in Settings › Phone, then tap the link in the chat on the phone. The phone must be in the same Tailscale network, or on the same Wi-Fi with that access allowed; the relay does not carry these pages.
 - Codex and Claude can recover quota through a verified local login, and the account then shows that its own login needs reconnecting. Failed checks keep the last reading and its age, except for a limit that has reset since, which shows no data. Accounts of a provider switched off in Settings count nowhere until it is switched on again, and stay listed under Accounts, where the card says that the service is off. A refused login leaves Cook Order and quota totals at once, a temporary failure after 3 hours, and a local login whose app has not run for a while when its limit resets. Automatic delegation prefers an account with a current reading. Automatic delegation passes over a login that needs reconnecting only when it would run on it. Automatic handoff uses only the account chosen in Account limits, if there is one. Neither it nor “Continue on another account” picks the account the session just stopped on. One that hit its limit earlier in the chain can be used again once a newer check measures quota. Scripts can name either in `account` after such a check, even while the limit of a single model is used up. The new session keeps the model, effort and speed chosen for the old one, except a model whose own limit is used up on that account. The button and the setting say that it starts in plan mode when no permission mode was chosen. A continuation the limit banner had scheduled for the old session is then not sent and cannot be switched on again; the banner and Scheduled say why. “Run now” or a message in the old session still goes on there. Sessions run on the account chosen in Account limits even while it is not tracked.
 - Claude profiles now show when Credential store access prevents SeeAgents from checking a Keychain login.
@@ -41,6 +53,10 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Settings no longer shows the usage statistics switch, which could not be turned on. SeeAgents sends no usage statistics.
 
 ### Fixed
+- When Git cannot write the earlier version of a file during a rewind, the changed files stay in place.
+- New session starts with an agent that is installed, and says when the chosen one is not.
+- On a phone, a permission request names its session, so two folders with the same name can be told apart.
+- When a phone cannot be paired because no relay is set and Wi-Fi access is off, the phone page links to the setting.
 - Launch at login works again after the app was moved: at its next start it writes the new path (on macOS from an Applications folder). An item turned off in Task Manager stays off.
 - In Settings, Escape that cancels a conversion while typing Japanese or Chinese no longer closes the screen.
 - A search result opens its conversation at the message that matched, also in a part from before a switch to another agent, and search says when more sessions match than the 40 it lists. If you scroll, type, send, use another pane or open Review or the changes while earlier parts are still loading, it stays where you are. When indexing finishes, search updates snippets and counts, removes stale results and adds new matches below the remaining results in their original order.

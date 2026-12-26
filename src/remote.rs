@@ -810,6 +810,28 @@ fn approval_shared(scope: &HashSet<String>, id: &str) -> bool {
         .any(|a| a.id == id && shared(scope, &a.provider, &a.session_id))
 }
 
+/// Whether a phone asks for a permission mode that stops the agent from asking: only the
+/// computer switches a session to one, so that a lost phone cannot.
+fn picks_dangerous(route: &str, body: &Value) -> bool {
+    let (provider, picks) = match route.split('/').collect::<Vec<_>>().as_slice() {
+        ["", "api", "sessions", provider, _, "permission-mode"] => (*provider, &body["picks"]),
+        ["", "api", "sessions", "new"] => {
+            (body["provider"].as_str().unwrap_or(""), &body["permission"])
+        }
+        _ => return false,
+    };
+    let Ok(provider) = serde_json::from_value(json!(provider)) else {
+        return false; // An unknown provider starts and changes nothing.
+    };
+    picks.as_object().is_some_and(|picks| {
+        picks.iter().any(|(axis, option)| {
+            option
+                .as_str()
+                .is_some_and(|o| crate::sessions::perm::is_dangerous(provider, axis, o))
+        })
+    })
+}
+
 /// Local session mode: refuse what touches a session not shared with `/phone`, and
 /// what reaches beyond sessions (history search, worktrees, new sessions).
 fn scope_refusal(
@@ -1965,6 +1987,9 @@ impl Remote {
         let (route, query) = split_query(path);
         if method != "GET" && query.is_some() {
             return (403, json!({ "error": "not_allowed" }));
+        }
+        if method == "POST" && picks_dangerous(route, &body) {
+            return (403, json!({ "error": "permission_computer_only" }));
         }
         let mut path = path.to_owned();
         if method == "POST"
@@ -4213,6 +4238,42 @@ mod tests {
                 .unwrap();
             let out: Value = pc::open_json(&key, &reply).unwrap();
             assert_eq!(out["status"], 403, "{rid}");
+        }
+        // Only the computer lets an agent run without asking.
+        for (rid, path, body, want) in [
+            (
+                "p1",
+                "/api/sessions/claude/abc/permission-mode",
+                json!({ "picks": { "mode": "bypassPermissions" } }),
+                Some("permission_computer_only"),
+            ),
+            (
+                "p2",
+                "/api/sessions/codex/abc/permission-mode",
+                json!({ "picks": { "approval": "on-request", "sandbox": "danger-full-access" } }),
+                Some("permission_computer_only"),
+            ),
+            (
+                "p3",
+                "/api/sessions/new",
+                json!({ "provider": "antigravity", "cwd": "/w/app", "prompt": "hi", "permission": { "mode": "bypass" } }),
+                Some("permission_computer_only"),
+            ),
+            // Any other mode passes this check (the test router has no such route).
+            (
+                "p4",
+                "/api/sessions/claude/abc/permission-mode",
+                json!({ "picks": { "mode": "plan" } }),
+                None,
+            ),
+        ] {
+            let reply = remote
+                .handle_rpc(&id, &send_to(rid, path, body), Via::Relay)
+                .await
+                .unwrap();
+            let out: Value = pc::open_json(&key, &reply).unwrap();
+            assert_eq!(out["body"]["error"].as_str(), want, "{rid}");
+            assert_eq!(out["status"] == 403, want.is_some(), "{rid}");
         }
         // Stopping: a board session only (the router has no stop route, so a
         // dispatched stop would answer 404 without the board error).

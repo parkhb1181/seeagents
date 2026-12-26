@@ -4,6 +4,12 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+- Phone access is marked as experimental, and the Mobile page says what it needs: a relay you run yourself, or same-Wi-Fi access. The ready-made Android app only works with the author's own relay.
+
+### Security
+- A phone can no longer switch a session, or start one, in a mode that runs without asking (Claude Bypass, Codex Never and Full access, Antigravity Skip permissions). Only the computer can.
+
 ## [1.1.0] - 2026-12-26
 
 ### Highlights

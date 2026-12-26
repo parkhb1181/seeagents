@@ -476,7 +476,7 @@ export function Settings() {
     phone: {
       id: 'phone',
       label: t('phone.title'),
-      desc: t('phone.desc'),
+      desc: `${t('mobile.experimental')} · ${t('phone.desc')}`,
       note: t('phone.note'),
       rows: s.privacy.localSessionsOnly
         ? [{ kind: 'info', label: t('set.localSessionsOnly'), value: `${t('set.localPhonePaused')} · ${t('set.localPhoneShared', { n: s.phoneSessions?.length ?? 0 })}` }, ...phoneRows]

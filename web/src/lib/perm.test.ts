@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { translate, type TKey } from '../i18n';
 import { PermissionMenu, PermissionPicker } from '../components/PermissionModes';
 import { api } from '../api';
-import { currentOption, isDangerous, newSessionPicks, rememberedPicks, optionLabel, optionTitle, readPermissionPreference, rememberPermissionPick, withPick, type PermAxis } from './perm';
+import * as phoneLib from './phone';
+import { currentOption, isDangerous, newSessionPicks, offeredOptions, rememberedPicks, optionLabel, optionTitle, readPermissionPreference, rememberPermissionPick, withPick, type PermAxis } from './perm';
 
 const opt = (id: string, level: 'safe' | 'caution' | 'danger') => ({ id, label: `L-${id}`, description: `D-${id}`, level });
 const claude: PermAxis[] = [
@@ -139,4 +140,14 @@ describe('new session permission draft', () => {
     expect(html).toContain('Untrusted · Read only');
     expect(html).not.toContain('from config');
   });
+});
+
+it('offers a phone no option that stops the agent from asking, but shows the one in effect', () => {
+  const ids = (current: string | null) => offeredOptions(claude[0], current).map(o => o.id);
+  expect(ids('manual')).toContain('bypassPermissions');
+  const phone = vi.spyOn(phoneLib, 'phoneMode').mockReturnValue(true);
+  expect(ids('manual')).not.toContain('bypassPermissions');
+  expect(ids('manual')).toContain('plan');
+  expect(ids('bypassPermissions')).toContain('bypassPermissions');
+  phone.mockRestore();
 });

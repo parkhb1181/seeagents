@@ -163,6 +163,10 @@ Older desktops fall back to the two individual reads. Session transcript, subage
 `/api/sessions/new` (only an existing board folder, no shell prompts or worktrees),
 and `/api/attachments` (message images only, server-chosen names). A paired phone can read a thumbnail at `GET /api/attachments/{name}/preview`.
 
+A permission mode of level `danger` in `GET /api/permission-modes` (Claude `bypassPermissions`, Codex `never` and
+`danger-full-access`, Antigravity `bypass`) is refused with `403 permission_computer_only`, for a new session too. A session
+the computer already runs in one keeps it.
+
 Never: shell commands, Trash, settings changes, account changes, OAuth, updates, quit,
 windows, phone management, allowing a dev server.
 

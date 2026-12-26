@@ -1,7 +1,7 @@
 {
   "name": "seeagents",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "SeeAgents desktop app (Tauri shell around the Rust backend and the web UI in web/)",
   "license": "MIT",
   "scripts": {

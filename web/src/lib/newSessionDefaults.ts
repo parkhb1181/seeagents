@@ -2,9 +2,11 @@ import type { BoardProvider, Settings } from '../types';
 
 export const emptyModelChoice = { model: '', effort: '', fast: '' };
 
-export function newSessionDefaults(settings: Pick<Settings, 'newSessionDefault'>, explicit?: BoardProvider) {
+export function newSessionDefaults(settings: Pick<Settings, 'newSessionDefault'>, explicit?: BoardProvider, installed?: readonly BoardProvider[] | null) {
   const saved = settings.newSessionDefault;
-  const provider = explicit ?? saved?.provider ?? 'claude';
+  // Claude Code unless only another agent is installed.
+  const usual = installed?.length && !installed.includes('claude') ? installed[0] : 'claude';
+  const provider = explicit ?? saved?.provider ?? usual;
   const choice = saved?.provider === provider
     ? { model: saved.model || '', effort: saved.effort || '', fast: saved.fast || '' }
     : emptyModelChoice;

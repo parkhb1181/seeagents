@@ -89,8 +89,9 @@ export function Mobile() {
         </a>
         <header className="page-head">
           <div>
-            <h1>{t('mobile.title')}</h1>
+            <div className="mobile-title"><h1>{t('mobile.title')}</h1><span className="tag">{t('mobile.experimental')}</span></div>
             <p className="muted">{t('mobile.subtitle')}</p>
+            <p className="muted small">{t('mobile.experimentalNote')}</p>
             {settings.privacy.localSessionsOnly && <p className="muted small">{t('set.localPhonePaused')} · {t('set.localPhoneShared', { n: settings.phoneSessions?.length ?? 0 })}</p>}
           </div>
         </header>

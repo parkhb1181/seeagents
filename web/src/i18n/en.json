@@ -901,6 +901,7 @@
     "replaceOk": "Connect",
     "installApp": "The Android app is handier. Once installed it opens with this connection.",
     "installAction": "Install app (APK)",
+    "permissionOnComputer": "Only the computer can let an agent run without asking. Change this on the computer.",
     "noCreation": "Local session mode is on. You can’t start or fork a conversation from your phone.",
     "notShared": "This session is not shared with this phone. On the computer, type /phone in it to share it.",
     "localOnly": "Local session mode: only sessions shared with /phone appear here."
@@ -1223,7 +1224,9 @@
   },
   "mobile": {
     "title": "Mobile",
-    "subtitle": "Scan one QR with your phone to get the app and connect it to this computer.",
+    "experimental": "Experimental",
+    "experimentalNote": "Phone access is still being tested. It needs a relay you run yourself, or same-Wi-Fi access turned on in Settings, which works without app notifications.",
+    "subtitle": "Scan one QR with your phone to connect it to this computer.",
     "qrLabel": "Pairing QR",
     "inactive": "This QR is no longer active.",
     "used": "A phone connected with this QR. Show a new one to connect another phone.",
@@ -1236,7 +1239,7 @@
     "step1": "1. Scan the QR with your phone camera",
     "step1Body": "The page it opens connects to this computer right away. The QR works once.",
     "step2": "2. Use it as an app",
-    "step2Android": "Android: if \"Install app\" is shown at the top of the page (when connected through the default relay), tap it to get the APK. The app opens already connected.",
+    "step2Android": "Android: Chrome menu → \"Add to Home screen\". The ready-made APK only works with the author's own relay; when you are connected through it, \"Install app\" is shown at the top of the page.",
     "step2Iphone": "iPhone: Safari Share button → \"Add to Home Screen\".",
     "apkLink": "Download the Android APK",
     "step3": "3. Turn on notifications",

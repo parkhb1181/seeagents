@@ -4,6 +4,7 @@ import { Menu } from './Menu';
 import { Check, Shield, ShieldAlert } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
+import { phoneMode } from '../lib/phone';
 import type { BoardProvider } from '../types';
 import {
   axisLabel,
@@ -12,6 +13,7 @@ import {
   optionTitle,
   isDangerous,
   newSessionPicks,
+  offeredOptions,
   readPermissionPreference,
   rememberedPicks,
   rememberPermissionPick,
@@ -58,7 +60,7 @@ export function useDraftPermissions(provider: BoardProvider, enabled = true, ini
     ? { remembered: from.inherited ?? {}, picked: from.picked ?? {} } : { remembered: readPermissionPreference(p), picked: {} as PermPicks };
   const [{ remembered, picked }, setPicked] = useState(() => start(provider, initial));
   const axes = catalog?.[provider];
-  const picks = useMemo(() => axes ? { ...rememberedPicks(axes, remembered), ...newSessionPicks(axes, picked) } : {},
+  const picks = useMemo(() => axes ? { ...rememberedPicks(axes, remembered), ...(phoneMode() ? rememberedPicks : newSessionPicks)(axes, picked) } : {},
     [axes, remembered, picked]);
   return {
     axes, picks, ready: axes !== undefined, failed, retry,
@@ -110,7 +112,7 @@ export function PermissionPicker({
             {axes.length > 1 && <span className="perm-axis-name">{name}</span>}
             <SegmentedControl group="radiogroup" label={name} value={current} disabled={disabled}
               onChange={id => onPick(axis.id, id)}
-              options={axis.options.map(o => ({
+              options={offeredOptions(axis, current).map(o => ({
                 value: o.id, label: optionLabel(t, provider, o),
                 title: optionTitle(t, provider, o), className: provider === 'codex' && o.level === 'danger' ? 'perm-opt perm-neutral' : `perm-opt perm-${o.level}`,
               }))} />
@@ -257,7 +259,7 @@ export function PermissionMenu({ provider, axes, picks, onPick, disabled, ready 
         <span className="perm-summary">{ready ? summary : t('perm.title')}</span>
       </button>
       {open && !disabled && <Menu label={t('perm.title')} up align="right" onClose={() => setOpen(false)}
-        items={axes.flatMap((axis, i) => axis.options.map((o, j) => {
+        items={axes.flatMap((axis, i) => offeredOptions(axis, currentOption(axis, picks)).map((o, j) => {
           const current = currentOption(axis, picks) === o.id;
           return { key: `${axis.id}:${o.id}`, separator: i > 0 && j === 0, heading: axes.length > 1 && j === 0 ? axisLabel(t, provider, axis) : undefined, current, danger: provider !== 'codex' && o.level === 'danger',
             label: <><span className="perm-menu-text">

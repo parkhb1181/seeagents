@@ -901,6 +901,7 @@
     "replaceOk": "连接",
     "installApp": "使用 Android 应用更方便。安装后会以当前连接打开。",
     "installAction": "安装应用 (APK)",
+    "permissionOnComputer": "只有在电脑上才能允许智能体不经询问直接运行。请在电脑上更改。",
     "noCreation": "本地会话模式下，无法在手机上新建会话或创建分支。",
     "notShared": "此会话未与这部手机共享。请在电脑上于该会话中输入 /phone 进行共享。",
     "localOnly": "本地会话模式：此处仅显示通过 /phone 共享的会话。"
@@ -1223,7 +1224,9 @@
   },
   "mobile": {
     "title": "移动端连接",
-    "subtitle": "用手机扫一个二维码，即可获取应用并连接到这台电脑。",
+    "experimental": "实验功能",
+    "experimentalNote": "手机连接仍在测试中。需要自行运行中继服务器，或在设置中开启同一 Wi-Fi 连接；Wi-Fi 连接不支持应用通知。",
+    "subtitle": "用手机扫一个二维码，即可连接到这台电脑。",
     "qrLabel": "配对二维码",
     "inactive": "此二维码已失效。",
     "used": "已有手机通过此二维码连接。要连接其他手机，请显示新的二维码。",
@@ -1236,7 +1239,7 @@
     "step1": "1. 用手机相机扫描二维码",
     "step1Body": "打开的页面会立即连接到这台电脑。二维码只能使用一次。",
     "step2": "2. 作为应用使用",
-    "step2Android": "Android：如果页面顶部显示“安装应用”（通过默认中继连接时），点按它下载 APK 并安装。打开应用时已处于连接状态。",
+    "step2Android": "Android：Chrome 菜单 →“添加到主屏幕”。提供的 APK 仅适用于作者的中继服务器，只有通过该服务器连接时，页面顶部才会显示“安装应用”。",
     "step2Iphone": "iPhone：Safari 分享按钮 →“添加到主屏幕”。",
     "apkLink": "直接下载 Android APK",
     "step3": "3. 开启通知",

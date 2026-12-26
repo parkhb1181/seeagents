@@ -239,6 +239,15 @@ pub fn clean(provider: ProviderKind, raw: &Picks) -> Result<Picks, String> {
     Ok(out)
 }
 
+/// Whether a pick lets the agent do anything without asking.
+pub fn is_dangerous(provider: ProviderKind, axis: &str, option: &str) -> bool {
+    axes(provider)
+        .iter()
+        .filter(|a| a.id == axis)
+        .flat_map(|a| &a.options)
+        .any(|o| o.id == option && o.level == Level::Danger)
+}
+
 fn key(provider: ProviderKind, id: &str) -> String {
     format!("{provider:?}:{id}")
 }

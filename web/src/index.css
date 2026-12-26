@@ -5084,6 +5084,11 @@ body.is-tray {
   gap: var(--space-5);
   padding: var(--space-7);
 }
+.mobile-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
 .mobile-qr img,
 .mobile-qr-empty {
   width: min(260px, 100%);

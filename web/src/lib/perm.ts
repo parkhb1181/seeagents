@@ -1,6 +1,6 @@
 import type { TFn, TKey } from '../i18n';
 import type { BoardProvider } from '../types';
-import { phoneStorageKey } from './phone';
+import { phoneMode, phoneStorageKey } from './phone';
 
 /** How much an option lets the agent do without asking. */
 export type PermLevel = 'safe' | 'caution' | 'danger';
@@ -66,6 +66,12 @@ export function newSessionPicks(axes: PermAxis[], remembered: PermPicks): PermPi
  * picked in; a later session in another project never starts with it by itself. */
 export function isDangerous(axes: PermAxis[], axis: string, option: string | undefined): boolean {
   return axes.find(a => a.id === axis)?.options.find(o => o.id === option)?.level === 'danger';
+}
+
+/** The options offered here. A phone never switches a session to a dangerous one (the
+ * computer refuses it too), but still shows the one in effect. */
+export function offeredOptions(axis: PermAxis, current: string | null): PermOption[] {
+  return phoneMode() ? axis.options.filter(o => o.level !== 'danger' || o.id === current) : axis.options;
 }
 
 /** The remembered picks a new session starts with. */

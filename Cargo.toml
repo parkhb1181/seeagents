@@ -13,6 +13,8 @@ name = "seeagents"
 path = "src/main.rs"
 
 [dependencies]
+# The phone relay, run inside the app for this computer alone (src/direct.rs)
+seeagents-relay = { path = "relay", default-features = false }
 axum = { version = "0.8", features = ["ws"] }
 # Dev servers on a paired phone (src/previews.rs); axum and reqwest already bring both
 hyper = { version = "1", features = ["client", "http1", "server"] }

@@ -839,13 +839,16 @@
     "externalOff": "Off",
     "externalUrl": "Address",
     "errors": {
-      "lanOff": "Set a relay server, or allow same-Wi-Fi access on a network you trust.",
+      "lanOff": "Turn on direct access on the Mobile page, set a relay server, or allow same-Wi-Fi access on a network you trust.",
       "noLan": "This computer’s local network address is not available. Check the Wi-Fi connection or set a relay server.",
       "tooMany": "Too many phones are paired. Remove one you no longer use, then try again.",
       "badRelay": "The relay address is not valid. Enter an https address.",
       "expired": "The QR code expired. Make a new one.",
-      "localOnly": "Local session mode is on, which blocks phone connections. Turn off Local session mode in Settings › Privacy to show the QR code."
-    }
+      "localOnly": "Local session mode is on, which blocks phone connections. Turn off Local session mode in Settings › Privacy to show the QR code.",
+      "directNotReady": "Direct access is not ready yet. Finish the Tailscale steps on the Mobile page."
+    },
+    "directOn": "Direct access on",
+    "directWaiting": "Direct access getting ready"
   },
   "preview": {
     "title": "Open a dev server on the phone",
@@ -1225,7 +1228,7 @@
   "mobile": {
     "title": "Mobile",
     "experimental": "Experimental",
-    "experimentalNote": "Phone access is still being tested. It needs a relay you run yourself, or same-Wi-Fi access turned on in Settings, which works without app notifications.",
+    "experimentalNote": "Phone access is still being tested. Connect directly to this computer, or use a relay you run yourself or the same Wi-Fi, which works without app notifications.",
     "subtitle": "Scan one QR with your phone to connect it to this computer.",
     "qrLabel": "Pairing QR",
     "inactive": "This QR is no longer active.",
@@ -1234,7 +1237,7 @@
     "off": "Phone access is off. Turning it on also lets phones that are already paired connect again.",
     "turnOn": "Turn on and show QR",
     "newQr": "New QR",
-    "lanOnly": "No relay is set, so this works on the same Wi-Fi only. Add a relay address in Settings to connect from anywhere.",
+    "lanOnly": "This works on the same Wi-Fi only. To connect from anywhere, turn on direct access above or add a relay address in Settings.",
     "stepsLabel": "How to connect",
     "step1": "1. Scan the QR with your phone camera",
     "step1Body": "The page it opens connects to this computer right away. The QR works once.",
@@ -1247,6 +1250,26 @@
     "phones": "Paired phones",
     "noPhones": "No phone paired yet.",
     "more": "Notifications, relay and more in Settings →"
+  },
+  "direct": {
+    "title": "Connect directly to this computer",
+    "intro": "Reach this computer from your phone anywhere. Install the free Tailscale app on this computer only; the phone just scans the QR.",
+    "introNote": "This gives the computer an internet address. Anyone who knows it can open the start page, but only phones paired with the QR can see your sessions. The address contains the computer's name and appears in public certificate logs.",
+    "turnOn": "Turn on direct access",
+    "turnOff": "Turn off",
+    "install": "Install Tailscale on this computer and sign in. The next step follows by itself.",
+    "installAction": "Download Tailscale",
+    "signIn": "Sign in to Tailscale and switch it on. The next step follows by itself.",
+    "signInAction": "Open Tailscale",
+    "approve": "Your Tailscale account has to allow public access (Funnel) once. Allow it on the approval page and this continues by itself.",
+    "approveAction": "Open approval page",
+    "portBusy": "Another Tailscale serve setting on this computer uses the port needed here. Turn it off and this continues by itself.",
+    "failed": "Tailscale could not open the address. Trying again shortly.",
+    "starting": "Preparing the address.",
+    "ready": "Your phone can connect from anywhere. Scan the QR below.",
+    "readyNote": "The first time, the address can take up to 10 minutes to spread. The computer must be on and awake, and quitting SeeAgents closes the address.",
+    "qrWaits": "The QR appears once the steps above are done.",
+    "settingsDesc": "Gives this computer a public address through Tailscale, so phones connect from anywhere. The Mobile page shows what is left to do. While on, the relay below is not used."
   },
   "act": {
     "copy": "Copy",

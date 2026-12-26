@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-use seeagents_relay::push::{PushFuture, PushOutcome, PushSender};
+use seeagents_relay::push::{PushFuture, PushOutcome, PushSender, SubscriptionInfo};
 use seeagents_relay::store::Store;
 use seeagents_relay::{Relay, Settings, allowed_push_endpoint, serve};
 
@@ -35,11 +35,7 @@ struct MockPush {
 }
 
 impl PushSender for MockPush {
-    fn send(
-        &self,
-        subscription: web_push::SubscriptionInfo,
-        payload: Option<Vec<u8>>,
-    ) -> PushFuture {
+    fn send(&self, subscription: SubscriptionInfo, payload: Option<Vec<u8>>) -> PushFuture {
         self.calls.lock().unwrap().push(subscription.endpoint);
         self.payloads.lock().unwrap().push(payload);
         let outcome = self.outcome.clone();
@@ -1307,4 +1303,15 @@ async fn push_frames_carry_the_sealed_envelope_as_is() {
     assert_eq!(first, env);
     assert!(got[1].is_none(), "too big: sent without a payload");
     assert!(got[2].is_none());
+}
+
+#[tokio::test]
+async fn a_relay_for_one_desktop_refuses_every_other() {
+    let settings = Settings {
+        only_desktop: Some(DESKTOP.to_string()),
+        ..Settings::default()
+    };
+    let t = start_with(settings, PushOutcome::Sent).await;
+    assert_eq!(http_status(connect(&t, DESKTOP2, Some(SECRET)).await), 403);
+    assert!(connect(&t, DESKTOP, Some(SECRET)).await.is_ok());
 }

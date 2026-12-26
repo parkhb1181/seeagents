@@ -224,10 +224,18 @@ export function Settings() {
       label: t('phone.status'),
       desc: t('phone.firewall'),
       value: !remote ? (remoteError ? t('common.failed', { msg: remoteError }) : t('common.loading')) : remote.enabled
-        ? [remote.address && t('phone.statusOn', { address: remote.address }), remote.relay_url && (remote.relay_connected ? t('phone.relayOn') : t('phone.relayConnecting'))]
+        ? [remote.address && t('phone.statusOn', { address: remote.address }), remote.direct.on ? t(remote.direct.state === 'ready' ? 'phone.directOn' : 'phone.directWaiting') : remote.relay_url && (remote.relay_connected ? t('phone.relayOn') : t('phone.relayConnecting'))]
             .filter(Boolean)
             .join(' · ') || t('phone.statusOnRelay')
         : t('phone.statusOff'),
+    },
+    {
+      kind: 'toggle',
+      label: t('direct.title'),
+      desc: t('direct.settingsDesc'),
+      value: Boolean(remote?.enabled && remote.direct.on),
+      disabled: phoneBusy || !remote,
+      set: (v) => void phoneAction(async () => { updateRemote(await api.setDirect(v)); setOffer(null); }),
     },
     {
       kind: 'text',

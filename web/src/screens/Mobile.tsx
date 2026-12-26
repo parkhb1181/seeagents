@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, Smartphone } from 'lucide-react';
 import { api } from '../api';
+import { DirectAccess } from '../components/DirectAccess';
 import { useT } from '../i18n';
 import { fmtTime } from '../lib/format';
 import { pairingError } from '../lib/pairing';
@@ -57,6 +58,8 @@ export function Mobile() {
         r => {
           if (!live || seq !== sequence.current) return;
           setRemote(r); setError(r.error ?? null);
+          // Direct access makes its QR once the Tailscale steps are done.
+          if (r.enabled && r.direct.on && r.direct.state !== 'ready') return;
           if (!opened.current && r.enabled) newQr();
           opened.current = true;
         },
@@ -78,6 +81,7 @@ export function Mobile() {
   const inactive = offer && remote && (!remote.enabled || remote.offer_expires_at !== offer.expires_at);
   const fresh = offer && !expired && !inactive;
   const off = remote?.enabled === false && !busy;
+  const waiting = remote?.enabled && remote.direct.on && remote.direct.state !== 'ready';
   const qrError = offerError ?? error;
   const clock = (iso: string) => fmtTime(iso, lang, settings.clock);
 
@@ -96,13 +100,23 @@ export function Mobile() {
           </div>
         </header>
 
+        {remote && !remote.error && <DirectAccess remote={remote} onChange={(r) => {
+          // An answer still on its way is older than this one.
+          sequence.current++;
+          setRemote(r);
+          setOffer(null);
+          setOfferError(null);
+          // The next look makes a QR for the new address.
+          opened.current = !r.enabled;
+        }} />}
+
         <div className="mobile-grid">
           <section className="card mobile-qr" aria-label={t('mobile.qrLabel')}>
             {fresh ? (
               <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}`} alt={t('phone.qrAlt')} width={260} height={260} />
             ) : (
               <div className="mobile-qr-empty">
-                <p>{off && !qrError ? t('mobile.off') : expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : t('common.loading')}</p>
+                <p>{waiting && !fresh && (!qrError || qrError === 'direct_not_ready') ? t('direct.qrWaits') : off && !qrError ? t('mobile.off') : expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : t('common.loading')}</p>
                 {!offer && qrError?.startsWith('lan_http_off') && <a className="link-btn" href="#/settings?tab=phone">{t('phone.openSettings')}</a>}
               </div>
             )}

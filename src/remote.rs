@@ -16,6 +16,7 @@
 //! (mode 0600) next to the rest of SeeAgents' data.
 
 use crate::{
+    direct,
     phone_crypto::{self as pc, Envelope, Key},
     previews::{self, Previews},
 };
@@ -126,6 +127,13 @@ struct Saved {
     enabled: bool,
     #[serde(default)]
     relay_url: Option<String>,
+    /// Phones reach this computer directly through Tailscale Funnel (src/direct.rs);
+    /// `relay_url` is kept, but not used while this is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    direct: bool,
+    /// The public port of the direct address: phones keep their key under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_port: Option<u16>,
     /// Pairing and serving phones on the local network over plain HTTP. Off for new
     /// installs (an on-path attacker on the Wi-Fi can alter the page that handles the
     /// pairing secret); a `remote.json` from before this switch that already has
@@ -207,6 +215,8 @@ impl Saved {
             desktop_secret: pc::b64(&pc::random_bytes::<32>()),
             enabled: false,
             relay_url: None,
+            direct: false,
+            direct_port: None,
             lan_http: Some(false),
             devices: Vec::new(),
             limited: Some(false),
@@ -430,6 +440,8 @@ pub struct Remote {
     lan_streams: Arc<Mutex<LanStreams>>,
     /// Dev servers opened to paired phones. In memory only.
     pub(crate) previews: Previews,
+    #[cfg(test)]
+    tailscale: OnceLock<fn() -> Option<PathBuf>>,
 }
 
 /// One open LAN event stream of a phone: its id, the signal that ends it and the
@@ -509,7 +521,32 @@ struct Inner {
     offer: Option<Offer>,
     relay: Option<JoinHandle<()>>,
     relay_connected: bool,
+    direct: Direct,
     watcher: Option<JoinHandle<()>>,
+}
+
+/// Direct phone access while it runs.
+#[derive(Default)]
+struct Direct {
+    state: direct::State,
+    task: Option<JoinHandle<()>>,
+    tunnel: Option<direct::Tunnel>,
+    /// The public address, and where the relay in this app listens, once known.
+    address: Option<(String, SocketAddr)>,
+}
+
+impl Direct {
+    fn stop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        // Ends the public address before this returns.
+        *self = Self::default();
+    }
+
+    fn ready(&self) -> bool {
+        self.state == direct::State::Ready
+    }
 }
 
 impl Inner {
@@ -518,6 +555,7 @@ impl Inner {
         self.lan = None;
         self.offer = None;
         self.relay_connected = false;
+        self.direct.stop();
         for task in [self.relay.take(), self.watcher.take()]
             .into_iter()
             .flatten()
@@ -534,12 +572,36 @@ impl Inner {
         }
     }
 
+    /// The address phones use away from home: the direct one, or that of a relay.
+    fn outside_url(&self) -> Option<&String> {
+        if self.saved.direct {
+            self.direct.address.as_ref().map(|(url, _)| url)
+        } else {
+            self.saved.relay_url.as_ref()
+        }
+    }
+
+    /// That address works now.
+    fn outside_up(&self) -> bool {
+        self.relay_connected && (!self.saved.direct || self.direct.ready())
+    }
+
+    fn close_outside(&mut self) {
+        if self.offer.as_ref().is_some_and(|o| o.via == Via::Relay) {
+            self.offer = None;
+        }
+        self.relay_connected = false;
+        if let Some(task) = self.relay.take() {
+            task.abort();
+        }
+    }
+
     fn active(&self, via: Via) -> bool {
         !self.closed
             && self.saved.enabled
             && match via {
                 Via::Lan => self.saved.lan_http() && self.lan.is_some(),
-                Via::Relay => self.saved.relay_url.is_some(),
+                Via::Relay => self.outside_url().is_some(),
             }
     }
 }
@@ -580,11 +642,21 @@ pub struct RemoteStatus {
     pub address: Option<String>,
     pub relay_url: Option<String>,
     pub relay_connected: bool,
+    pub direct: DirectView,
     /// Phones may pair and connect on the local network (plain HTTP).
     pub lan_http: bool,
     pub offer_expires_at: Option<DateTime<Utc>>,
     pub devices: Vec<DeviceView>,
     pub max_devices: usize,
+}
+
+/// Direct access through Tailscale: whether it is chosen, and how far it is.
+#[derive(Debug, Serialize)]
+pub struct DirectView {
+    pub on: bool,
+    pub url: Option<String>,
+    #[serde(flatten)]
+    pub state: direct::State,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -623,6 +695,8 @@ pub enum RemoteError {
     BadRelay,
     /// Local-network (plain HTTP) phone access is off and there is no relay.
     LanOff,
+    /// Direct access is chosen, and still waits for Tailscale.
+    DirectNotReady,
     Storage,
     Closed,
 }
@@ -639,6 +713,7 @@ impl RemoteError {
             RemoteError::TooManyDevices => "too_many_devices",
             RemoteError::BadRelay => "bad_relay_url",
             RemoteError::LanOff => "lan_http_off",
+            RemoteError::DirectNotReady => "direct_not_ready",
         }
     }
 
@@ -649,7 +724,7 @@ impl RemoteError {
             RemoteError::BadCode | RemoteError::Expired => StatusCode::UNAUTHORIZED,
             RemoteError::TooManyDevices => StatusCode::CONFLICT,
             RemoteError::BadRelay => StatusCode::BAD_REQUEST,
-            RemoteError::LanOff => StatusCode::CONFLICT,
+            RemoteError::LanOff | RemoteError::DirectNotReady => StatusCode::CONFLICT,
         }
     }
 
@@ -665,6 +740,9 @@ impl RemoteError {
             RemoteError::Expired => "The pairing QR expired. Make a new one on the computer.",
             RemoteError::TooManyDevices => "Too many phones are paired. Remove one first.",
             RemoteError::BadRelay => "The relay address must start with https://",
+            RemoteError::DirectNotReady => {
+                "Direct phone access is not ready yet. Finish the Tailscale steps under Mobile."
+            }
             RemoteError::LanOff => {
                 "Phone access on the local network (plain HTTP) is off. Set a relay, or turn \
                  on local-network access in Settings → Phone."
@@ -1078,6 +1156,7 @@ impl Remote {
                 offer: None,
                 relay: None,
                 relay_connected: false,
+                direct: Direct::default(),
                 watcher: None,
             }),
             file,
@@ -1088,6 +1167,8 @@ impl Remote {
             board_fixture: Arc::default(),
             lan_streams: Arc::default(),
             previews: Previews::new(),
+            #[cfg(test)]
+            tailscale: OnceLock::new(),
         })
     }
 
@@ -1202,7 +1283,17 @@ impl Remote {
             error: self.storage_failed.then_some(RemoteError::Storage.code()),
             address: inner.lan.as_ref().map(|lan| lan.addr.to_string()),
             relay_url: inner.saved.relay_url.clone(),
-            relay_connected: inner.relay_connected,
+            relay_connected: inner.relay_connected && !inner.saved.direct,
+            direct: DirectView {
+                on: inner.saved.direct,
+                url: inner.direct.address.as_ref().map(|(url, _)| url.clone()),
+                // Public, but this app's own relay has not answered yet.
+                state: if inner.direct.ready() && !inner.relay_connected {
+                    direct::State::Starting
+                } else {
+                    inner.direct.state.clone()
+                },
+            },
             lan_http: inner.saved.lan_http(),
             offer_expires_at: inner
                 .offer
@@ -1257,7 +1348,11 @@ impl Remote {
             if inner.closed || revision != inner.lan_revision {
                 return Err(RemoteError::Closed);
             }
-            if inner.lan.is_none() && lan.is_none() && inner.saved.relay_url.is_none() {
+            if inner.lan.is_none()
+                && lan.is_none()
+                && inner.saved.relay_url.is_none()
+                && !inner.saved.direct
+            {
                 return Err(if inner.saved.lan_http() {
                     RemoteError::NoLanAddress
                 } else {
@@ -1282,7 +1377,120 @@ impl Remote {
         if !relay_running {
             self.restart_relay();
         }
+        self.start_direct();
         Ok(())
+    }
+
+    /// Reach this computer directly through Tailscale, or stop that. On also turns phone
+    /// access on; `status` says what is left to do.
+    pub async fn set_direct(self: &Arc<Self>, on: bool) -> Result<(), RemoteError> {
+        let enabled = {
+            let mut inner = self.lock();
+            if inner.saved.direct == on && (!on || inner.saved.enabled) {
+                return Ok(());
+            }
+            self.update_saved(&mut inner, |s| {
+                s.direct = on;
+                // Without it nothing may be left to connect to.
+                s.enabled = on || (s.enabled && (s.relay_url.is_some() || s.lan_http()));
+            })?;
+            inner.close_outside();
+            inner.direct.stop();
+            if !inner.saved.enabled {
+                inner.stop_transports();
+                self.previews.close_all();
+            }
+            inner.saved.enabled
+        };
+        if enabled {
+            self.enable().await?;
+        }
+        Ok(())
+    }
+
+    fn start_direct(self: &Arc<Self>) {
+        let mut inner = self.lock();
+        if inner.closed || !inner.saved.enabled || !inner.saved.direct {
+            return;
+        }
+        if inner.direct.task.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        inner.direct.state = direct::State::Starting;
+        let host = direct::Host {
+            desktop_id: inner.saved.desktop_id.clone(),
+            desktop_secret: inner.saved.desktop_secret.clone(),
+            data_dir: self
+                .file
+                .as_ref()
+                .and_then(|f| f.parent())
+                .map(PathBuf::from),
+            web_dist: self.web_dist.get().cloned().flatten(),
+        };
+        inner.direct.task = Some(tokio::spawn(direct::run(
+            Arc::downgrade(self),
+            host,
+            self.find_tailscale(),
+        )));
+    }
+
+    #[cfg(not(test))]
+    fn find_tailscale(&self) -> fn() -> Option<PathBuf> {
+        direct::find_tailscale
+    }
+
+    /// Tests never touch the Tailscale of the computer they run on.
+    #[cfg(test)]
+    fn find_tailscale(&self) -> fn() -> Option<PathBuf> {
+        self.tailscale.get().copied().unwrap_or(|| None)
+    }
+
+    pub(crate) fn set_direct_state(&self, state: direct::State) {
+        let mut inner = self.lock();
+        if inner.direct.task.is_some() {
+            inner.direct.state = state;
+        }
+    }
+
+    pub(crate) fn direct_port(&self) -> Option<u16> {
+        self.lock().saved.direct_port
+    }
+
+    /// `None` (and the tunnel ends): direct access was turned off meanwhile.
+    pub(crate) fn hold_tunnel(&self, tunnel: direct::Tunnel) -> Option<()> {
+        let mut inner = self.lock();
+        inner.direct.task.as_ref()?;
+        inner.direct.tunnel = Some(tunnel);
+        Some(())
+    }
+
+    pub(crate) fn take_tunnel(&self) -> Option<direct::Tunnel> {
+        self.lock().direct.tunnel.take()
+    }
+
+    /// `url` is public now and leads to the relay at `local`.
+    pub(crate) fn direct_ready(self: &Arc<Self>, url: String, port: u16, local: SocketAddr) {
+        let same = {
+            let mut inner = self.lock();
+            if inner.direct.task.is_none() {
+                return;
+            }
+            if inner.saved.direct_port != Some(port)
+                && self
+                    .update_saved(&mut inner, |s| s.direct_port = Some(port))
+                    .is_err()
+            {
+                tracing::warn!("could not save the phone address");
+            }
+            let address = Some((url, local));
+            let same = inner.direct.address == address && inner.relay.is_some();
+            inner.direct.address = address;
+            inner.direct.state = direct::State::Ready;
+            same
+        };
+        if !same {
+            self.restart_relay();
+        }
     }
 
     /// Start (if needed) and make a new pairing QR. Any earlier, unused QR stops working.
@@ -1318,8 +1526,7 @@ impl Remote {
         }
         let fragment = format!("p={}&d={}", pc::b64(&secret), inner.saved.desktop_id);
         // Prefer the relay when it is up: the phone then works away from home too.
-        let (url, address, via) = match (&inner.saved.relay_url, inner.relay_connected, &inner.lan)
-        {
+        let (url, address, via) = match (inner.outside_url(), inner.outside_up(), &inner.lan) {
             (Some(relay), true, _) => (
                 format!("{relay}/#{fragment}&r={}", urlencode(relay)),
                 relay.clone(),
@@ -1330,6 +1537,7 @@ impl Remote {
                 lan.addr.to_string(),
                 Via::Lan,
             ),
+            (_, false, None) if inner.saved.direct => return Err(RemoteError::DirectNotReady),
             (Some(relay), false, None) => (
                 format!("{relay}/#{fragment}&r={}", urlencode(relay)),
                 relay.clone(),
@@ -1337,7 +1545,7 @@ impl Remote {
             ),
             (None, _, None) => return Err(RemoteError::NoLanAddress),
         };
-        let relay_url = inner.saved.relay_url.clone().filter(|_| via == Via::Relay);
+        let relay_url = inner.outside_url().cloned().filter(|_| via == Via::Relay);
         inner.offer = Some(Offer {
             proof: pc::pair_proof(&secret),
             wrap: pc::pair_wrap(&secret),
@@ -1369,13 +1577,22 @@ impl Remote {
         let enabled = {
             let mut inner = self.lock();
             let changed = inner.saved.relay_url != url;
-            self.update_saved(&mut inner, |s| s.relay_url = url)?;
-            if changed && inner.offer.as_ref().is_some_and(|o| o.via == Via::Relay) {
-                inner.offer = None;
+            // Setting a relay chooses it over direct access.
+            let direct = inner.saved.direct && url.is_none();
+            let switched = inner.saved.direct != direct;
+            self.update_saved(&mut inner, |s| {
+                s.relay_url = url;
+                s.direct = direct;
+            })?;
+            if direct {
+                return Ok(());
             }
-            inner.relay_connected = false;
-            if let Some(task) = inner.relay.take() {
-                task.abort();
+            let same = !changed && !switched;
+            let offer = inner.offer.take().filter(|o| o.via == Via::Lan || same);
+            inner.close_outside();
+            inner.offer = offer;
+            if switched {
+                inner.direct.stop();
             }
             inner.saved.enabled
         };
@@ -2421,14 +2638,19 @@ impl Remote {
         if let Some(task) = inner.relay.take() {
             task.abort();
         }
-        let Some(url) = inner.saved.relay_url.clone() else {
+        let Some(url) = inner.outside_url().cloned() else {
             return;
+        };
+        let dial = match &inner.direct.address {
+            Some((_, local)) if inner.saved.direct => format!("http://{local}"),
+            _ => url.clone(),
         };
         let id = inner.saved.desktop_id.clone();
         let secret = inner.saved.desktop_secret.clone();
         inner.relay = Some(tokio::spawn(relay_loop(
             Arc::downgrade(self),
             url,
+            dial,
             id,
             secret,
         )));
@@ -2535,6 +2757,7 @@ impl Drop for Remote {
     fn drop(&mut self) {
         if let Ok(inner) = self.inner.get_mut() {
             inner.lan.take();
+            inner.direct.stop();
             for task in [inner.relay.take(), inner.watcher.take()]
                 .into_iter()
                 .flatten()
@@ -2631,11 +2854,18 @@ pub(crate) async fn board_cwd(provider: &str, id: &str) -> Option<String> {
 
 // ── relay client ──
 
-async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secret: String) {
+/// `url` is the relay as phones know it; `dial` is where this computer connects to it.
+async fn relay_loop(
+    remote: Weak<Remote>,
+    url: String,
+    dial: String,
+    desktop_id: String,
+    secret: String,
+) {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let ws_url = format!(
         "{}/v1/desktop/{desktop_id}",
-        url.replacen("https://", "wss://", 1)
+        dial.replacen("https://", "wss://", 1)
             .replacen("http://", "ws://", 1)
     );
     relay_loop_with(remote, url, crate::notices::user_away, || async {
@@ -4800,6 +5030,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(relay_loop(
             Arc::downgrade(&remote),
+            url.clone(),
             url,
             "d_test".into(),
             "secret".into(),
@@ -5130,6 +5361,151 @@ mod tests {
             Ok(offer) => assert_ne!(offer.address, gone.to_string()),
             Err(e) => assert_eq!(e, RemoteError::NoLanAddress),
         }
+        remote.shutdown();
+    }
+
+    /// The whole way with a stand-in for the `tailscale` command: signed out, waiting for
+    /// approval, public, a phone paired through the relay in this app, and off again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_phone_pairs_directly_and_turning_it_off_ends_the_public_address() {
+        use std::os::unix::fs::PermissionsExt;
+        static TOOL: OnceLock<PathBuf> = OnceLock::new();
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        // Like the macOS command, a shell script with the real program as its child.
+        std::fs::write(
+            at("tailscale"),
+            r#"#!/bin/sh
+d=$(dirname "$0")
+case "$1" in
+  status)
+    if [ -f "$d/up" ]; then state=Running; else state=NeedsLogin; fi
+    echo "{\"BackendState\":\"$state\",\"Self\":{\"DNSName\":\"mac.tail12.ts.net.\"}}" ;;
+  serve) cat "$d/serve.json" 2>/dev/null || echo '{}' ;;
+  funnel)
+    sh -c '
+      trap "rm -f \"$1/serve.json\"; exit 0" TERM
+      if [ ! -f "$1/approved" ]; then
+        echo "To enable, visit: https://login.tailscale.com/f/funnel?node=n1"
+        while [ ! -f "$1/approved" ]; do sleep 0.1; done
+      fi
+      echo "{\"Foreground\":{\"a\":{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"mac.tail12.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"$2\"}}}},\"AllowFunnel\":{\"mac.tail12.ts.net:443\":true}}}}" > "$1/serve.tmp"
+      mv "$1/serve.tmp" "$1/serve.json"
+      while :; do sleep 0.1; done
+    ' sh "$d" "$3"
+    true ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(at("tailscale"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        TOOL.set(at("tailscale")).unwrap();
+
+        let remote = Remote::new(&at("data"));
+        remote.tailscale.set(|| TOOL.get().cloned()).unwrap();
+        let reach = async |want: &str| {
+            for _ in 0..200 {
+                let seen = serde_json::to_value(remote.status().direct).unwrap();
+                if seen["state"] == want {
+                    return seen;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("never {want}: {:?}", remote.status().direct);
+        };
+
+        remote.set_direct(true).await.unwrap();
+        assert!(remote.status().enabled);
+        reach("not_running").await;
+        assert_eq!(
+            remote.make_offer().unwrap_err(),
+            RemoteError::DirectNotReady
+        );
+
+        std::fs::write(at("up"), "").unwrap();
+        let seen = reach("needs_approval").await;
+        assert_eq!(
+            seen["approve_url"],
+            "https://login.tailscale.com/f/funnel?node=n1"
+        );
+
+        std::fs::write(at("approved"), "").unwrap();
+        let seen = reach("ready").await;
+        assert_eq!(seen["url"], "https://mac.tail12.ts.net");
+        for _ in 0..100 {
+            if remote.lock().outside_up() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let offer = remote.make_offer().unwrap();
+        assert!(offer.url.starts_with("https://mac.tail12.ts.net/#p="));
+        let p = offer.url.split("p=").nth(1).unwrap();
+        let secret = pc::unb64(p.split('&').next().unwrap()).unwrap();
+        let (desktop, local) = {
+            let inner = remote.lock();
+            let (_, local) = inner.direct.address.clone().unwrap();
+            (inner.saved.desktop_id.clone(), local)
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let pair = |id: &str| {
+            http.post(format!("http://{local}/v1/pair/{id}"))
+                .json(&json!({"proof": pc::pair_proof(&secret), "name": "Phone"}))
+                .send()
+        };
+        // Somebody else's computer is not served here.
+        let other = format!("d_{}", "0".repeat(32));
+        assert_eq!(pair(&other).await.unwrap().status(), 503);
+        let paired = pair(&desktop).await.unwrap();
+        assert_eq!(paired.status(), 200);
+        let body: Value = paired.json().await.unwrap();
+        assert_eq!(remote.status().devices[0].id, body["device_id"]);
+
+        remote.disable().unwrap();
+        for _ in 0..100 {
+            if !at("serve.json").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!at("serve.json").exists(), "the public address ended");
+        assert!(pair(&desktop).await.is_err(), "nothing listens any more");
+        // Chosen still, at the same port, for the next time phone access is turned on.
+        assert!(remote.status().direct.on);
+        assert_eq!(remote.direct_port(), Some(443));
+    }
+
+    #[tokio::test]
+    async fn direct_access_and_a_relay_replace_each_other() {
+        let remote = Remote::in_memory();
+        remote
+            .set_relay(Some("https://relay.example".into()))
+            .unwrap();
+        remote.set_direct(true).await.unwrap();
+        assert!(remote.status().direct.on);
+        assert_eq!(
+            remote.make_offer().unwrap_err(),
+            RemoteError::DirectNotReady
+        );
+        // Off again: back to the relay that was set.
+        remote.set_direct(false).await.unwrap();
+        assert!(remote.status().enabled);
+        assert_eq!(
+            remote.make_offer().unwrap().address,
+            "https://relay.example"
+        );
+        remote.set_direct(true).await.unwrap();
+        remote
+            .set_relay(Some("https://other.example".into()))
+            .unwrap();
+        assert!(!remote.status().direct.on);
+        // With nothing else to connect to, off is off.
+        remote.set_relay(None).unwrap();
+        remote.set_direct(true).await.unwrap();
+        remote.set_direct(false).await.unwrap();
+        assert!(!remote.status().enabled);
         remote.shutdown();
     }
 

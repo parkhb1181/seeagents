@@ -850,7 +850,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     if (cwd) { draftFolders.current.set(draft.id, cwd); setDraftFolder(draft.id, cwd); }
     if (layout.panes.length < paneLimit) addTab(draft);
     else open(draft);
-  }, [settings, layout.panes.length, paneLimit, addTab, open, focusedRef, focusedSession]);
+  }, [settings, computer?.installed, layout.panes.length, paneLimit, addTab, open, focusedRef, focusedSession]);
   const tabMove = useCallback((from: number, to: number) => rearrange({ type: 'move', from, to }), [rearrange]);
   const tabFocus = (index: number) => { setLibraryView(null); focusPane(index); };
   const showLibrary = useCallback((v: LibraryView) => {

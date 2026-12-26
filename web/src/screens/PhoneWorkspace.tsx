@@ -3,7 +3,8 @@ import { refreshErrorStatus, usePoll } from '../lib/poll';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import { Sidebar } from '../components/Sidebar';
-import { ApprovalsBar } from '../components/Approvals';
+import { ApprovalsBar, type ApprovalOrigin } from '../components/Approvals';
+import { maskEmails } from '../lib/format';
 import { NoticesBar } from '../components/NoticesBar';
 import { Button } from '../components/common';
 import { Skeleton, StateCard } from '../components/ui';
@@ -13,7 +14,7 @@ import { openHash, parseOpenKey } from '../lib/route';
 import { phoneMode } from '../lib/phone';
 import { api, ApiError } from '../api';
 import { useData, usePhoneApprovals, useSessionMeta, useSettings } from '../state/app';
-import type { PaneRef } from '../types';
+import type { Approval, PaneRef } from '../types';
 
 import { clearNewSessionDraft, isDraftPane, phoneDraftPane } from '../lib/draftPane';
 import { newSessionDefaults } from '../lib/newSessionDefaults';
@@ -79,6 +80,13 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
     history.pushState({ phoneList: true }, '', openHash(ref.provider, ref.id));
     window.dispatchEvent(new Event('hashchange'));
   }, []);
+  /** Two folders can have the same name: a request also names its session. */
+  const approvalOrigin = (a: Approval): ApprovalOrigin | undefined => {
+    const s = sessions.find(s => s.provider === a.provider && s.id === a.session_id);
+    if (!s) return undefined;
+    const mask = settings.privacy.mask || settings.privacy.redactSecrets;
+    return { title: maskEmails(s.title || t('sidebar.untitled'), mask), open: () => openFromList({ provider: s.provider, id: s.id }) };
+  };
   /** Whether the conversation `key` is still on screen (the list keeps the last one selected). */
   const showing = (key: string | null) => {
     const now = new URLSearchParams(location.hash.split('?')[1]);
@@ -108,7 +116,7 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
     {board.error && board.data && !revoked && <p className="banner" role="status">{t(refreshErrorStatus(board.error))}</p>}
     {phoneMode() && board.data && !verified && !board.error && <p className="banner" role="status">{t('phoneApp.updating')}</p>}
     {saveError && <p className="banner inline-error" role="alert">{t('common.failed', { msg: saveError })}</p>}
-    {!revoked && (phoneMode() ? <ApprovalsBar remoteList={approvals} /> : <ApprovalsBar />)}
+    {!revoked && (phoneMode() ? <ApprovalsBar remoteList={approvals} origin={approvalOrigin} /> : <ApprovalsBar origin={approvalOrigin} />)}
     {phoneMode() && !revoked && <NoticesBar onOpen={openFromList} />}
     {phoneMode() && !revoked && !conversation && settings.privacy.localSessionsOnly && <p className="banner muted small" role="note">{t('phoneApp.localOnly')}</p>}
     <div className="workspace phone-stack-body">

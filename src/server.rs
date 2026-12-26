@@ -1528,7 +1528,21 @@ async fn get_meta(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let locale = sys_locale::get_locale()
         .filter(|l| !l.trim().is_empty())
         .unwrap_or_else(|| "en".to_owned());
+    let installed = tokio::task::spawn_blocking(|| {
+        [
+            ("claude", "claude"),
+            ("codex", "codex"),
+            ("antigravity", "agy"),
+        ]
+        .into_iter()
+        .filter(|(_, cli)| sessions::find_cli_binary(cli).is_some())
+        .map(|(provider, _)| provider)
+        .collect::<Vec<_>>()
+    })
+    .await
+    .ok();
     Json(serde_json::json!({
+        "installed": installed,
         "version": updater::CURRENT_VERSION,
         "commit": updater::CURRENT_COMMIT,
         "platform": platform_code(),

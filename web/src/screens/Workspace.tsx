@@ -114,7 +114,7 @@ let workspacePainted = false;
 export function Workspace({ openParam, solo = null, accountsOpen = false }: { openParam: string | null; solo?: string | null; accountsOpen?: boolean }) {
   const { t } = useT();
   const { board, dashboard } = useData();
-  const { settings, loaded, patch, saveError } = useSettings();
+  const { settings, meta: computer, loaded, patch, saveError } = useSettings();
   const narrow = useNarrowScreen();
   const phone = phoneMode();
   const handoffs = usePoll(api.conversationLinks, 15_000, { enabled: !phone, pauseWhenHidden: true });
@@ -845,12 +845,12 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const showNewSession = useCallback((provider?: BoardProvider | unknown) => {
     // Buttons may pass their click event: only a provider name picks the agent.
     const explicit = typeof provider === 'string' ? provider as BoardProvider : undefined;
-    const draft = newDraftPane(newSessionDefaults(settings, explicit).provider);
+    const draft = newDraftPane(newSessionDefaults(settings, explicit, computer?.installed).provider);
     const cwd = focusedFolder(focusedRef, focusedSession);
     if (cwd) { draftFolders.current.set(draft.id, cwd); setDraftFolder(draft.id, cwd); }
     if (layout.panes.length < paneLimit) addTab(draft);
     else open(draft);
-  }, [settings, layout.panes.length, paneLimit, addTab, open, focusedRef, focusedSession]);
+  }, [settings, computer?.installed, layout.panes.length, paneLimit, addTab, open, focusedRef, focusedSession]);
   const tabMove = useCallback((from: number, to: number) => rearrange({ type: 'move', from, to }), [rearrange]);
   const tabFocus = (index: number) => { setLibraryView(null); focusPane(index); };
   const showLibrary = useCallback((v: LibraryView) => {

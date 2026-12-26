@@ -67,7 +67,7 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
   const { t } = useT();
   const models = useModelCatalog('mount');
   const { update: updateMeta } = useSessionMeta();
-  const { settings } = useSettings();
+  const { settings, meta: computer } = useSettings();
   const [saved, setSaved] = useState(() => savedValue<DraftOptions>('options:' + draftId));
   const edited = useRef<{ provider?: BoardProvider; choice?: Partial<ModelPick>; account?: string; picked?: PermPicks }>({});
   const providers = (['claude', 'codex', 'antigravity'] as const).filter(p => settings.providers[p]);
@@ -321,6 +321,8 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
             edited.current = { provider: p };
             setProvider(p); setAccount(''); setChoice(newSessionDefaults(settings, p).choice); permission.reset(p);
           }} />
+          {!phoneMode() && computer?.installed && !computer.installed.includes(provider)
+            && <p className="muted small" role="status">{errorText(t, new Error(`cli_missing; cli: ${provider === 'antigravity' ? 'agy' : provider}`))}</p>}
           {readyList === undefined && <p className="muted small">{t('common.loading')}</p>}
           {!phoneMode() && provider === 'claude' && readyList?.length === 0 && <p className="muted small">{t('profile.newSessionHint')}</p>}
           {!phoneMode() && <AccountField ready={readyAccounts} value={account} onChange={id => {

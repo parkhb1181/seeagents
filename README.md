@@ -12,7 +12,7 @@ SeeAgents is a desktop app for Claude Code, Codex and Antigravity (Gemini). Open
 
 ## Install
 
-Download the Windows x64 installer (`.exe` or `.msi`) or the Apple Silicon disk image (`.dmg`, macOS 13+) from [GitHub Releases](https://github.com/parkhb1181/seeagents/releases/latest). The recording above is from `main`. To try changes made since the last release, [build from source](#build-from-source).
+Download the Windows x64 installer (`.exe` or `.msi`) or the Apple Silicon disk image (`.dmg`, macOS 13+) from [GitHub Releases](https://github.com/parkhb1181/seeagents/releases/latest). To try changes made since the last release, [build from source](#build-from-source).
 
 The installers are not signed with a paid certificate yet, so the first start shows a warning:
 
@@ -20,6 +20,12 @@ The installers are not signed with a paid certificate yet, so the first start sh
 - **macOS:** open the app once, then go to **System Settings → Privacy & Security** and choose **Open Anyway**.
 
 Open SeeAgents on the computer where you run your agents. It reads their local session logs. If you keep logs in another directory, add it in Settings. To see account limits, open **Accounts · limits**. You can add a Claude account through Claude Code’s login, sign in to Codex in the browser, or discover an existing Antigravity login from the `agy` CLI.
+
+## Before you connect an account
+
+SeeAgents is an independent project. It is not affiliated with or endorsed by Anthropic, OpenAI or Google.
+
+To show limits, it uses the login already on your computer, or one you add, to ask each provider for that account’s usage. These are the endpoints the providers’ own apps use, not documented public APIs, and the requests identify themselves the way those apps do. A provider can change or restrict them at any time, so check its terms if that matters to you. You can follow sessions without connecting any account, and switch each provider off in Settings. Logins stay on your computer. [What is stored and sent](PRIVACY.md)
 
 ## Working with sessions
 
@@ -90,3 +96,5 @@ GitHub Actions builds release installers from a tagged commit. The maintainer, [
 ## License
 
 SeeAgents is licensed under the MIT License. Its account advisor comes from nocap, and its session status and transcript readers draw on agent-board. [License](LICENSE) · [Credits and notices](NOTICE)
+
+Claude, Codex, Gemini, Antigravity and their logos are trademarks of their owners and are used here only to identify those products.

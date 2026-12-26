@@ -1,11 +1,20 @@
 use crate::models::{CodexResetForecast, NewsFeedItem, NewsSnapshot, ProviderKind};
+use crate::settings::PrivacySettings;
 use chrono::Utc;
 use reqwest::Client;
 use serde_json::Value;
 
 const USER_AGENT: &str = "seeagents/1.0 (local-personal-dashboard; attribution: codex-reset.com)";
 
+/// Whether the user lets SeeAgents ask codex-reset.com and Reddit for reset news.
+fn allowed(privacy: &PrivacySettings) -> bool {
+    privacy.reset_news && !privacy.local_sessions_only
+}
+
 pub async fn fetch_news(client: &Client) -> NewsSnapshot {
+    if !allowed(&crate::settings::current().privacy) {
+        return NewsSnapshot::default();
+    }
     let now = Utc::now();
     let mut snapshot = NewsSnapshot {
         fetched_at: Some(now),
@@ -345,6 +354,17 @@ fn reset_signal(kind: &str, lane: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reset_news_follow_their_switch_and_local_session_mode() {
+        let mut privacy = PrivacySettings::default();
+        assert!(allowed(&privacy));
+        privacy.local_sessions_only = true;
+        assert!(!allowed(&privacy));
+        privacy.local_sessions_only = false;
+        privacy.reset_news = false;
+        assert!(!allowed(&privacy));
+    }
+
     #[test]
     fn general_limit_news_is_not_a_reset_signal() {
         for text in ["Upload limit increased", "2x bonus", "Reset your password"] {

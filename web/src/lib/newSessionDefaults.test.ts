@@ -36,3 +36,10 @@ it('reads the focused pane folder from its session or terminal', () => {
   expect(focusedFolder({ provider: 'claude' }, { cwd: null })).toBeNull();
   expect(focusedFolder(undefined, { cwd: '/p/x' })).toBeNull();
 });
+
+it('starts with an agent that is installed when Claude Code is not', () => {
+  expect(newSessionDefaults({}, undefined, ['codex']).provider).toBe('codex');
+  expect(newSessionDefaults({}, undefined, ['claude', 'codex']).provider).toBe('claude');
+  expect(newSessionDefaults({}, undefined, []).provider).toBe('claude');
+  expect(newSessionDefaults(saved, undefined, ['claude']).provider).toBe('codex');
+});

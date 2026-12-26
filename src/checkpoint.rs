@@ -1101,6 +1101,8 @@ async fn restore_entries(
     };
     builder.create(&recovery).map_err(|e| e.to_string())?;
     let mut write = Vec::new();
+    // Changed files moved aside until their earlier version is written.
+    let mut kept: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (n, e) in entries.iter().enumerate() {
         let change = user_change(e);
         if !matches!(change, Some(Change::Remove | Change::Modify)) {
@@ -1123,8 +1125,10 @@ async fn restore_entries(
                 }
                 return Err(format!("restore_conflict; backup: {}", backup.display()));
             }
-            std::fs::remove_file(&backup)
-                .map_err(|err| format!("{err}; backup: {}", backup.display()))?;
+            if change == Some(Change::Remove) {
+                std::fs::remove_file(&backup)
+                    .map_err(|err| format!("{err}; backup: {}", backup.display()))?;
+            }
             Ok(())
         }
         .await;
@@ -1134,10 +1138,12 @@ async fn restore_entries(
                 removed += 1;
                 prune_empty_parents(&file, &repo.top.join(&repo.prefix), &repo.top);
             }
-            Ok(()) => write.push(e.path.as_str()),
+            Ok(()) => {
+                write.push(e.path.as_str());
+                kept.push((backup, file));
+            }
         }
     }
-    let _ = std::fs::remove_dir(&recovery); // A conflict may have left a recovery file.
     for e in entries
         .iter()
         .filter(|e| user_change(e) == Some(Change::Restore))
@@ -1148,6 +1154,7 @@ async fn restore_entries(
         }
     }
     if write.is_empty() {
+        let _ = std::fs::remove_dir(&recovery); // A conflict may have left a recovery file.
         return Ok((0, removed, failed));
     }
     let mut input = Vec::new();
@@ -1155,7 +1162,7 @@ async fn restore_entries(
         input.extend_from_slice(p.as_bytes());
         input.push(0);
     }
-    let (ok, _, err) = match git_status(
+    let (ok, err) = match git_status(
         &repo.top,
         &["checkout-index", "-z", "--stdin"],
         Some(&index.0),
@@ -1164,12 +1171,21 @@ async fn restore_entries(
     )
     .await
     {
-        Ok(result) => result,
-        Err(e) => {
-            failed.push(e);
-            return Ok((0, removed, failed));
-        }
+        Ok((ok, _, err)) => (ok, err),
+        Err(e) => (false, e),
     };
+    for (backup, file) in &kept {
+        // Not written: the changed file goes back to its place, also over a partial one.
+        let done = if ok {
+            std::fs::remove_file(backup)
+        } else {
+            std::fs::rename(backup, file)
+        };
+        if let Err(e) = done {
+            failed.push(format!("{e}; backup: {}", backup.display()));
+        }
+    }
+    let _ = std::fs::remove_dir(&recovery); // Stays while it holds a file.
     if !ok {
         failed.extend(
             err.lines()

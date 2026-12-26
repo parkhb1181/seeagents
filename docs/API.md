@@ -116,8 +116,9 @@ translated advisor sentences.
 ```json
 { "version": "0.1.0", "commit": "abc1234", "platform": "windows",
   "locale": "ko-KR", "dataDir": "C:\\Users\\me\\AppData\\Roaming\\seeagents",
-  "port": 4747, "recoveryRenewed": null, "languages": ["ko", "en", "ja", "zh-CN"] }
+  "port": 4747, "installed": ["claude", "codex"], "recoveryRenewed": null, "languages": ["ko", "en", "ja", "zh-CN"] }
 ```
+`installed` lists the agents whose command was found on this computer.
 `recoveryRenewed` is when a damaged `chat-recovery.sqlite3` was last replaced (Unix milliseconds), or `null`.
 `platform` is `windows` | `macos` | `linux`; `locale` is the OS UI locale (BCP 47, `en` if unknown).
 
@@ -153,7 +154,7 @@ The full `Settings` object with defaults filled in. Defaults:
     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
   },
   "refresh": { "quota": "adaptive" },
-  "privacy": { "localSessionsOnly": false, "mask": false, "redactSecrets": true, "telemetry": false },
+  "privacy": { "localSessionsOnly": false, "mask": false, "redactSecrets": true, "resetNews": true, "telemetry": false },
   "updates": { "auto": true, "channel": "stable" },
   "prices": []
 }
@@ -183,6 +184,7 @@ settings that did not take effect; sending them again tries again.
 | `providers.*` | bool | filters board providers. Discovery does not look for logins of a provider that is off. Bulk refresh skips disabled providers and accounts. Refresh by account ID answers `409 provider_disabled` for a provider that is off. |
 | `credentialVault` | bool | When off, discovery and Claude profile checks skip the OS credential store. File-based logins still work. On macOS, a Claude profile with a matching saved email and no credentials file reports `credential_vault_disabled`. A session already bound to that email can resume in its original CLI home. New sessions and handoffs that require an unchecked profile return `400 credential_vault_disabled`. |
 | `autoDelegate`, `phoneApprovals` | bool | manages the cross-agent delegation skill and the Claude Code phone approval hook, respectively |
+| `privacy.resetNews` | bool | When off, SeeAgents does not ask codex-reset.com and Reddit for reset news. Local session mode turns these requests off as well. |
 | `privacy.localSessionsOnly` | bool | When enabled, paired phones can access only sessions in `phoneSessions`. Turning it off keeps the list but allows the whole board. The phone reads this flag on its normal 15-second settings poll while visible. Only the desktop can change it. |
 | `phoneSessions` | Up to 50 keys of the form `claude:id`, `codex:id` or `antigravity:id`. IDs use 1–128 ASCII letters, digits, underscores or hyphens. | Send `{"phoneSessions":{"codex:abc":true}}` to share one session or `false` to stop sharing it. The server applies exactly one key under the settings lock. Repeating the same change has no effect. An array replaces the entire list. Desktop responses contain the array. Phone RPC omits it. Desktop windows follow changes on their settings poll. |
 | `phoneNotify.*` | booleans, plus `mutedProjects` (folder names) | Selects push kinds, whether to push while active and whether to observe desktop quiet hours. The desktop rechecks sharing, kinds, muted projects, quiet hours and user activity (unless `whenActive` is on) before relay delivery. It sends immediately when a phone is free and spaces all subsequent pushes to that phone beyond the relay’s 10-second window, including across reconnects. Pending approvals go first, grouped into sealed envelopes of up to 3,000 bytes. Only approvals in a successfully written frame leave that phone’s retry queue. The three newest ordinary notices wait for a free slot and go out newest first. They keep their original time and expire after 15 minutes. The phone shows the first notice and a count of the others. Only a single eligible approval offers lock-screen actions. Open phone pages receive all notices for sessions they can see without waiting for a push slot. |

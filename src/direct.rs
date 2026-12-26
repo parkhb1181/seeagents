@@ -418,6 +418,7 @@ async fn tunnel(
     drop(tx);
     let mut last = String::new();
     let mut ready = false;
+    let mut missed = false;
     let mut look = tokio::time::interval(Duration::from_secs(1));
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let end = loop {
@@ -450,8 +451,14 @@ async fn tunnel(
                     remote.upgrade()?.direct_ready(origin(name, port), port, local);
                     tracing::info!("phones can reach this computer directly");
                 } else if ready && (!up || tailnet_name(tailscale).await.as_deref() != Some(name)) {
-                    // Signed out, switched off or renamed: start over.
-                    break State::Starting;
+                    // Signed out, switched off or renamed: start over. One late answer (the
+                    // computer just woke up) does not cut off the phones.
+                    if missed {
+                        break State::Starting;
+                    }
+                    missed = true;
+                } else {
+                    missed = false;
                 }
             }
         }

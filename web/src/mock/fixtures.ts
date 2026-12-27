@@ -747,4 +747,5 @@ export const META: Meta = {
   platform: 'windows',
   locale: typeof navigator === 'undefined' ? 'en' : navigator.language,
   dataDir: '/demo/data/SeeAgents',
+  installed: typeof location !== 'undefined' && location.search.includes('nocli') ? [] : ['claude', 'codex', 'antigravity'],
 };

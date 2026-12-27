@@ -19,11 +19,13 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ### Fixed
 - Handing a conversation to another agent no longer scrolls the pane under or over it to the top.
+- The first screen says when no agent's command is installed and links to how to install one.
 - The first screen says that no account is needed, puts opening a session first, and no longer calls the providers' undocumented quota API official.
 
 ### Security
 - A phone can no longer switch a session, or start one, in a mode that runs without asking (Claude Bypass, Codex Never and Full access, Antigravity Skip permissions). Only the computer can.
-- A session started from a phone names every permission setting. Codex no longer falls back to the sandbox in its own configuration there, which could be full access.
+- A session started from a phone names every permission setting. Codex no longer falls back to the sandbox in its own configuration there, which could be full access. The same goes for a session you continue or branch from a phone, unless you picked its mode in SeeAgents on the computer.
+- Turning phone access off closes the connection even when that cannot be saved, and a start with the lab off does not reopen it.
 - The QR says what a paired phone can do, including approving commands and starting sessions.
 - The relay no longer links OpenSSL; it encrypts and signs push notices with the RustCrypto libraries.
 

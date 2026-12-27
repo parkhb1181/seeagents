@@ -33,7 +33,7 @@ Open **Review Git changes** in a pane. Notes survive a restart or a change of ag
 
 ## Adding accounts
 
-Add them under **Accounts · limits**. Claude uses Claude Code's login and Codex a browser login. For Antigravity, sign in with `agy` in a terminal, then choose **Find logins on this computer**.
+Add them under **Accounts**. Claude uses Claude Code's login and Codex a browser login. For Antigravity, sign in with `agy` in a terminal, then choose **Find logins on this computer**.
 
 **Usage** counts tokens from the session logs on this computer. The cost is an estimate at API prices, not what you are billed.
 
@@ -53,7 +53,7 @@ Still being tested, so it is off. Turn on **Phone** in **Settings → Labs** and
 
 The APK on the releases page only opens the author's relay. With your own, add the page to your home screen from the browser.
 
-A paired phone can read conversations, send messages, approve commands and start new sessions, so pair only your own. Letting an agent run without asking can only be turned on at the computer. A session you already set that way there keeps running without asking when you continue it from the phone. The protocol is described in [REMOTE-PROTOCOL.md](REMOTE-PROTOCOL.md).
+A paired phone can read conversations, send messages, approve commands and start new sessions, so pair only your own. Letting an agent run without asking can only be turned on at the computer. A session you set that way in SeeAgents on the computer keeps running without asking when you continue it from the phone; one started in a terminal asks. The protocol is described in [REMOTE-PROTOCOL.md](REMOTE-PROTOCOL.md).
 
 Turning it off in Labs ends the connection at once. Paired phones stay in the list and work again when you turn it back on.
 

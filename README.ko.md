@@ -8,6 +8,8 @@ Claude Code와 Codex, Antigravity를 여러 개 돌리면 어느 창이 내 답�
 
 ## 설치
 
+SeeAgents는 각 에이전트의 명령줄 도구를 실행합니다. [Claude Code](https://code.claude.com/docs/en/setup)(`claude`), [Codex](https://developers.openai.com/codex/cli)(`codex`), [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli)(`agy`) 중 하나를 먼저 설치하고 로그인해 두세요. 없어도 이미 있는 세션은 읽을 수 있습니다.
+
 [릴리스 페이지](https://github.com/parkhb1181/seeagents/releases/latest)에서 받습니다. Windows는 x64용 `.exe`나 `.msi`, macOS는 13 이상 Apple Silicon용 `.dmg`입니다.
 
 아직 코드 서명이 없어서 처음 한 번은 운영체제가 막습니다. 이렇게 엽니다.

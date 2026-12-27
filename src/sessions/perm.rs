@@ -248,7 +248,7 @@ pub fn is_dangerous(provider: ProviderKind, axis: &str, option: &str) -> bool {
         .any(|o| o.id == option && o.level == Level::Danger)
 }
 
-/// What a session started from a phone runs with: its own picks, and on every other axis
+/// What a session started or continued from a phone runs with: its own picks, and on every other axis
 /// the default named here. The CLI's own configuration never decides there, since it may
 /// be one that runs without asking, which only the computer may choose.
 pub fn phone_picks(provider: ProviderKind, picked: &Picks) -> Picks {

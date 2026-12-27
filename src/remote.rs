@@ -528,6 +528,8 @@ struct Inner {
 /// Direct phone access while it runs.
 #[derive(Default)]
 struct Direct {
+    /// Counts turnings-on: a task that was stopped may still be running for a moment.
+    run: u64,
     state: direct::State,
     task: Option<JoinHandle<()>>,
     tunnel: Option<direct::Tunnel>,
@@ -540,12 +542,15 @@ impl Direct {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        // Ends the public address before this returns.
-        *self = Self::default();
+        // The tunnel ends, and what the old task still says is ignored.
+        *self = Self {
+            run: self.run + 1,
+            ..Self::default()
+        };
     }
 
     fn ready(&self) -> bool {
-        self.state == direct::State::Ready
+        matches!(self.state, direct::State::Ready { .. })
     }
 }
 
@@ -1426,6 +1431,7 @@ impl Remote {
                 .and_then(|f| f.parent())
                 .map(PathBuf::from),
             web_dist: self.web_dist.get().cloned().flatten(),
+            run: inner.direct.run,
         };
         inner.direct.task = Some(tokio::spawn(direct::run(
             Arc::downgrade(self),
@@ -1445,9 +1451,9 @@ impl Remote {
         self.tailscale.get().copied().unwrap_or(|| None)
     }
 
-    pub(crate) fn set_direct_state(&self, state: direct::State) {
+    pub(crate) fn set_direct_state(&self, run: u64, state: direct::State) {
         let mut inner = self.lock();
-        if inner.direct.task.is_some() {
+        if inner.direct.run == run {
             inner.direct.state = state;
         }
     }
@@ -1457,22 +1463,34 @@ impl Remote {
     }
 
     /// `None` (and the tunnel ends): direct access was turned off meanwhile.
-    pub(crate) fn hold_tunnel(&self, tunnel: direct::Tunnel) -> Option<()> {
+    pub(crate) fn hold_tunnel(&self, run: u64, tunnel: direct::Tunnel) -> Option<()> {
         let mut inner = self.lock();
-        inner.direct.task.as_ref()?;
+        if inner.direct.run != run {
+            return None;
+        }
         inner.direct.tunnel = Some(tunnel);
         Some(())
     }
 
-    pub(crate) fn take_tunnel(&self) -> Option<direct::Tunnel> {
-        self.lock().direct.tunnel.take()
+    pub(crate) fn take_tunnel(&self, run: u64) -> Option<direct::Tunnel> {
+        let mut inner = self.lock();
+        if inner.direct.run != run {
+            return None;
+        }
+        inner.direct.tunnel.take()
     }
 
-    /// `url` is public now and leads to the relay at `local`.
-    pub(crate) fn direct_ready(self: &Arc<Self>, url: String, port: u16, local: SocketAddr) {
+    /// `url` is published now and leads to the relay at `local`.
+    pub(crate) fn direct_published(
+        self: &Arc<Self>,
+        run: u64,
+        url: String,
+        port: u16,
+        local: SocketAddr,
+    ) {
         let same = {
             let mut inner = self.lock();
-            if inner.direct.task.is_none() {
+            if inner.direct.run != run {
                 return;
             }
             if inner.saved.direct_port != Some(port)
@@ -1484,8 +1502,13 @@ impl Remote {
             }
             let address = Some((url, local));
             let same = inner.direct.address == address && inner.relay.is_some();
+            if inner.direct.address != address
+                && inner.offer.as_ref().is_some_and(|o| o.via == Via::Relay)
+            {
+                inner.offer = None; // its QR names the old address
+            }
             inner.direct.address = address;
-            inner.direct.state = direct::State::Ready;
+            inner.direct.state = direct::State::Opening;
             same
         };
         if !same {
@@ -1532,12 +1555,13 @@ impl Remote {
                 relay.clone(),
                 Via::Relay,
             ),
+            // Never a QR for the Wi-Fi only while the user waits for one that works anywhere.
+            (_, false, _) if inner.saved.direct => return Err(RemoteError::DirectNotReady),
             (_, _, Some(lan)) => (
                 format!("http://{}/#{fragment}", lan.addr),
                 lan.addr.to_string(),
                 Via::Lan,
             ),
-            (_, false, None) if inner.saved.direct => return Err(RemoteError::DirectNotReady),
             (Some(relay), false, None) => (
                 format!("{relay}/#{fragment}&r={}", urlencode(relay)),
                 relay.clone(),
@@ -1634,7 +1658,11 @@ impl Remote {
 
     pub fn disable(&self) -> Result<(), RemoteError> {
         let mut inner = self.lock();
-        self.update_saved(&mut inner, |s| s.enabled = false)?;
+        self.update_saved(&mut inner, |s| {
+            s.enabled = false;
+            // A public address opens again only when the user asks for that itself.
+            s.direct = false;
+        })?;
         inner.stop_transports();
         self.previews.close_all();
         Ok(())
@@ -5431,8 +5459,19 @@ esac
         );
 
         std::fs::write(at("approved"), "").unwrap();
-        let seen = reach("ready").await;
+        // Published, but a phone could not open it yet: no QR.
+        let seen = reach("opening").await;
         assert_eq!(seen["url"], "https://mac.tail12.ts.net");
+        assert_eq!(
+            remote.make_offer().unwrap_err(),
+            RemoteError::DirectNotReady
+        );
+        std::fs::write(at("reachable"), "").unwrap();
+        assert_eq!(reach("ready").await["confirmed"], true);
+        // What a task of an earlier turning-on still says changes nothing.
+        remote.set_direct_state(u64::MAX, direct::State::PortBusy);
+        assert!(remote.take_tunnel(u64::MAX).is_none());
+        reach("ready").await;
         for _ in 0..100 {
             if remote.lock().outside_up() {
                 break;
@@ -5472,8 +5511,8 @@ esac
         }
         assert!(!at("serve.json").exists(), "the public address ended");
         assert!(pair(&desktop).await.is_err(), "nothing listens any more");
-        // Chosen still, at the same port, for the next time phone access is turned on.
-        assert!(remote.status().direct.on);
+        // Off means off: a new QR alone does not publish anything again. The port is kept.
+        assert!(!remote.status().direct.on);
         assert_eq!(remote.direct_port(), Some(443));
     }
 

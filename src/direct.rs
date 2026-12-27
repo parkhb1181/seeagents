@@ -31,6 +31,13 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_secs(3);
 /// How often a published address is checked.
 const RECHECK: Duration = Duration::from_secs(30);
+/// How long a published address may stay unseen from the internet before phones are let
+/// try anyway: this network may not allow the check at all.
+const UNSEEN: Duration = Duration::from_secs(180);
+/// How long Tailscale may take to publish once nothing is left to approve.
+const PUBLISH: Duration = Duration::from_secs(90);
+/// How long a tunnel has to end by itself.
+const END: Duration = Duration::from_secs(5);
 /// Contact for the push services (RFC 8292 `sub`); Apple refuses a made-up one.
 const PUSH_CONTACT: &str = "https://github.com/parkhb1181/seeagents";
 
@@ -54,25 +61,55 @@ pub enum State {
     Failed {
         detail: String,
     },
-    Ready,
+    /// Published, but not yet open from the internet (a new name takes a while to spread).
+    Opening,
+    /// `confirmed`: seen from the internet. Otherwise this network did not let us look.
+    Ready {
+        confirmed: bool,
+    },
 }
 
 /// A running `tailscale funnel`. It is ended with everything it started: on macOS the
 /// command is a shell script, and ending only that would leave the address published.
-pub(crate) struct Tunnel(Option<u32>);
-
-impl Tunnel {
-    /// The process is gone; its id may belong to another one soon.
-    fn ended(mut self) {
-        self.0 = None;
-    }
-}
+pub(crate) struct Tunnel(u32);
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        if let Some(pid) = self.0.take() {
-            registry::signal(pid, cfg!(unix), "TERM");
+        let pid = self.0;
+        registry::signal(pid, cfg!(unix), "TERM");
+        // The note of it stays until the next start has seen it gone.
+        std::thread::spawn(move || {
+            if !end(pid) {
+                tracing::warn!("a phone tunnel did not end");
+            }
+        });
+    }
+}
+
+fn running(pid: u32) -> bool {
+    if cfg!(unix) {
+        // The whole group: the program itself can outlive the script that started it.
+        registry::signal(pid, true, "0")
+    } else {
+        registry::alive(pid)
+    }
+}
+
+/// Wait for a tunnel that was told to end, and end it by force if it does not.
+fn end(pid: u32) -> bool {
+    let gone = |limit: Duration| {
+        let until = std::time::Instant::now() + limit;
+        while running(pid) {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
+        true
+    };
+    gone(END) || {
+        registry::signal(pid, cfg!(unix), "KILL");
+        gone(Duration::from_secs(2))
     }
 }
 
@@ -83,6 +120,8 @@ pub(crate) struct Host {
     /// SeeAgents' data folder; `None` keeps everything in memory (tests).
     pub data_dir: Option<PathBuf>,
     pub web_dist: Option<PathBuf>,
+    /// Which turning-on this is; an earlier one may no longer change anything.
+    pub run: u64,
 }
 
 impl Host {
@@ -265,6 +304,68 @@ fn origin(host: &str, port: u16) -> String {
     }
 }
 
+/// Whether the address opens from the internet, as a phone will see it. This computer's
+/// own resolver answers with its address inside the tailnet, so a public one is asked.
+#[cfg(not(test))]
+async fn reachable(_tailscale: &Path, name: &str, port: u16) -> bool {
+    async fn look(name: &str, port: u16) -> Option<bool> {
+        let limit = Duration::from_secs(8);
+        let dns: Value = reqwest::Client::builder()
+            .timeout(limit)
+            .build()
+            .ok()?
+            .get(format!(
+                "https://cloudflare-dns.com/dns-query?name={name}&type=A"
+            ))
+            .header("Accept", "application/dns-json")
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        let at = public_addresses(&dns, port);
+        if at.is_empty() {
+            return None;
+        }
+        let answer = reqwest::Client::builder()
+            .timeout(limit)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(name, &at)
+            .build()
+            .ok()?
+            .get(format!("{}/healthz", origin(name, port)))
+            .send()
+            .await
+            .ok()?;
+        Some(answer.status().is_success())
+    }
+    look(name, port).await == Some(true)
+}
+
+/// Tests say so with a file beside their stand-in for the command.
+#[cfg(test)]
+async fn reachable(tailscale: &Path, _name: &str, _port: u16) -> bool {
+    tailscale.with_file_name("reachable").exists()
+}
+
+/// The addresses in a DNS answer (JSON), without this tailnet's own.
+fn public_addresses(dns: &Value, port: u16) -> Vec<SocketAddr> {
+    dns["Answer"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|answer| answer["type"] == 1)
+        .filter_map(|answer| answer["data"].as_str()?.parse::<std::net::Ipv4Addr>().ok())
+        .filter(|ip| {
+            let [a, b, ..] = ip.octets();
+            !(ip.is_private() || ip.is_loopback() || (a == 100 && (64..128).contains(&b)))
+        })
+        .map(|ip| SocketAddr::from((ip, port)))
+        .collect()
+}
+
 /// Tailscale's own page in a line the command printed. Nothing else is ever offered to open.
 fn approval_link(line: &str) -> Option<String> {
     line.split_whitespace().find_map(|word| {
@@ -294,6 +395,10 @@ fn end_left_over(dir: &Path) {
     {
         tracing::info!("ending a phone tunnel left by an earlier run");
         registry::signal(left.pid, cfg!(unix), "TERM");
+        if !end(left.pid) {
+            tracing::warn!("it did not end");
+            return;
+        }
     }
     let _ = std::fs::remove_file(file);
 }
@@ -333,7 +438,7 @@ pub(crate) async fn run(remote: Weak<Remote>, host: Host, find: fn() -> Option<P
             Err(detail) => {
                 tracing::warn!("the phone relay in this app could not start");
                 let Some(me) = remote.upgrade() else { return };
-                me.set_direct_state(State::Failed { detail });
+                me.set_direct_state(host.run, State::Failed { detail });
                 drop(me);
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -344,22 +449,25 @@ pub(crate) async fn run(remote: Weak<Remote>, host: Host, find: fn() -> Option<P
     loop {
         let Some(me) = remote.upgrade() else { return };
         let Some(tailscale) = find() else {
-            me.set_direct_state(State::NotInstalled);
+            me.set_direct_state(host.run, State::NotInstalled);
             drop(me);
             tokio::time::sleep(POLL).await;
             continue;
         };
         let Some(name) = tailnet_name(&tailscale).await else {
-            me.set_direct_state(State::NotRunning);
+            me.set_direct_state(host.run, State::NotRunning);
             drop(me);
             tokio::time::sleep(POLL).await;
             continue;
         };
-        let serve = json(&tailscale, &["serve", "status", "--json"])
-            .await
-            .unwrap_or_default();
+        let Some(serve) = json(&tailscale, &["serve", "status", "--json"]).await else {
+            // Which ports are free is not known: ask again.
+            drop(me);
+            tokio::time::sleep(POLL).await;
+            continue;
+        };
         let Some(port) = pick_port(&serve, me.direct_port()) else {
-            me.set_direct_state(State::PortBusy);
+            me.set_direct_state(host.run, State::PortBusy);
             drop(me);
             tokio::time::sleep(POLL).await;
             continue;
@@ -373,7 +481,7 @@ pub(crate) async fn run(remote: Weak<Remote>, host: Host, find: fn() -> Option<P
             backoff = Duration::from_secs(2);
         }
         let Some(me) = remote.upgrade() else { return };
-        me.set_direct_state(end);
+        me.set_direct_state(host.run, end);
         drop(me);
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -402,8 +510,8 @@ async fn tunnel(
     let pid = child.id()?;
     // Held by `remote`, which ends it at once when phone access is turned off.
     let me = remote.upgrade()?;
-    me.hold_tunnel(Tunnel(Some(pid)))?;
-    me.set_direct_state(State::Starting);
+    me.hold_tunnel(host.run, Tunnel(pid))?;
+    me.set_direct_state(host.run, State::Starting);
     drop(me);
     if let Some(dir) = host.dir() {
         let _ = tokio::task::spawn_blocking(move || note_tunnel(&dir, pid)).await;
@@ -417,40 +525,55 @@ async fn tunnel(
     }
     drop(tx);
     let mut last = String::new();
-    let mut ready = false;
+    let mut asked = false;
+    let mut published_at = None;
+    let mut confirmed = false;
     let mut missed = false;
+    let started = tokio::time::Instant::now();
     let mut look = tokio::time::interval(Duration::from_secs(1));
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let end = loop {
         tokio::select! {
             Some(line) = lines.recv() => {
                 if let Some(approve_url) = approval_link(&line) {
-                    remote.upgrade()?.set_direct_state(State::NeedsApproval { approve_url });
+                    asked = true;
+                    remote.upgrade()?.set_direct_state(host.run, State::NeedsApproval { approve_url });
                 } else if !line.trim().is_empty() {
                     last = line.trim().chars().take(300).collect();
                 }
             }
             _ = child.wait() => {
+                drop(remote.upgrade()?.take_tunnel(host.run));
                 // What it said last is why it ended.
                 while let Ok(Some(line)) = tokio::time::timeout(Duration::from_millis(200), lines.recv()).await {
                     if !line.trim().is_empty() {
                         last = line.trim().chars().take(300).collect();
                     }
                 }
-                if let Some(tunnel) = remote.upgrade()?.take_tunnel() {
-                    tunnel.ended();
-                }
-                return Some(if ready { State::Starting } else { State::Failed { detail: last } });
+                return Some(if published_at.is_some() { State::Starting } else { State::Failed { detail: last } });
             }
             _ = look.tick() => {
                 let serve = json(tailscale, &["serve", "status", "--json"]).await.unwrap_or_default();
                 let up = published(&serve, name, port, local.port());
-                if up && !ready {
-                    ready = true;
-                    look = tokio::time::interval_at(tokio::time::Instant::now() + RECHECK, RECHECK);
-                    remote.upgrade()?.direct_ready(origin(name, port), port, local);
-                    tracing::info!("phones can reach this computer directly");
-                } else if ready && (!up || tailnet_name(tailscale).await.as_deref() != Some(name)) {
+                if up && published_at.is_none() {
+                    published_at = Some(tokio::time::Instant::now());
+                    // Phones that know the address may come back at once; a QR waits.
+                    remote.upgrade()?.direct_published(host.run, origin(name, port), port, local);
+                }
+                if let Some(at) = published_at && up && !confirmed {
+                    confirmed = reachable(tailscale, name, port).await;
+                    if confirmed || at.elapsed() > UNSEEN {
+                        remote.upgrade()?.set_direct_state(host.run, State::Ready { confirmed });
+                    }
+                    if confirmed {
+                        look = tokio::time::interval_at(tokio::time::Instant::now() + RECHECK, RECHECK);
+                        tracing::info!("phones can reach this computer directly");
+                    }
+                } else if published_at.is_none() {
+                    if !asked && started.elapsed() > PUBLISH {
+                        break State::Failed { detail: last };
+                    }
+                } else if !up || tailnet_name(tailscale).await.as_deref() != Some(name) {
                     // Signed out, switched off or renamed: start over. One late answer (the
                     // computer just woke up) does not cut off the phones.
                     if missed {
@@ -463,7 +586,7 @@ async fn tunnel(
             }
         }
     };
-    drop(remote.upgrade()?.take_tunnel());
+    drop(remote.upgrade()?.take_tunnel(host.run));
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     Some(end)
 }
@@ -536,5 +659,39 @@ mod tests {
     fn origins_match_what_a_browser_calls_them() {
         assert_eq!(origin("m.t.ts.net", 443), "https://m.t.ts.net");
         assert_eq!(origin("m.t.ts.net", 8443), "https://m.t.ts.net:8443");
+    }
+
+    #[test]
+    fn only_public_addresses_count_as_seen_from_the_internet() {
+        let dns = serde_json::json!({"Status": 0, "Answer": [
+            {"type": 5, "data": "ingress.example."},
+            {"type": 1, "data": "100.78.1.2"},
+            {"type": 1, "data": "192.168.0.4"},
+            {"type": 1, "data": "203.0.113.7"},
+        ]});
+        assert_eq!(
+            public_addresses(&dns, 8443),
+            ["203.0.113.7:8443".parse().unwrap()]
+        );
+        assert!(public_addresses(&serde_json::json!({"Status": 3}), 443).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tunnel_that_ignores_the_request_is_ended_by_force() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 0.1; done"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        // As the app does: the leader is reaped while the group is watched.
+        let reaper = std::thread::spawn(move || child.wait());
+        std::thread::sleep(Duration::from_millis(500)); // the trap is set
+        registry::signal(pid, true, "TERM");
+        assert!(running(pid));
+        assert!(end(pid));
+        reaper.join().unwrap().unwrap();
     }
 }

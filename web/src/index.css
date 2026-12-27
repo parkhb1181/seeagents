@@ -5089,6 +5089,20 @@ body.is-tray {
   margin: 0 0 4px;
 }
 
+.direct-note {
+  max-width: 72ch;
+  font-size: var(--font-size-control);
+}
+
+.direct-actions .btn-primary {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.direct-actions .btn-primary:hover:not(:disabled) {
+  background: var(--accent);
+  filter: brightness(1.06);
+}
+
 .direct-detail {
   overflow-wrap: anywhere;
 }

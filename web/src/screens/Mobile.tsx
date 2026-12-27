@@ -25,6 +25,8 @@ export function Mobile() {
   /** Whether the first QR was made, by itself or by hand, or phone access was off. */
   const opened = useRef(false);
   const sequence = useRef(0);
+  /** The phones there were when the QR was made: another one means it was used. */
+  const before = useRef<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
@@ -36,14 +38,19 @@ export function Mobile() {
     setBusy(true);
     setError(null);
     setOfferError(null);
-    api.pairPhone().then(o => {
+    api.getRemote().then(r => { before.current = new Set(r.devices.map(d => d.id)); return api.pairPhone(); }).then(o => {
       setOffer(o);
       setRemote(null);
       return api.getRemote().then(status => {
         setRemote(status);
         setError(status.error ?? null);
       }, e => setError(e instanceof Error ? e.message : String(e)));
-    }, e => setOfferError(e instanceof Error ? e.message : String(e)))
+    }, e => {
+      const code = e instanceof Error ? e.message : String(e);
+      // Not yet: the QR still comes by itself once the address is open.
+      if (code === 'direct_not_ready') opened.current = false;
+      setOfferError(code);
+    })
       .finally(() => { lock.current = false; setBusy(false); });
   }, []);
 
@@ -81,6 +88,9 @@ export function Mobile() {
   const inactive = offer && remote && (!remote.enabled || remote.offer_expires_at !== offer.expires_at);
   const fresh = offer && !expired && !inactive;
   const off = remote?.enabled === false && !busy;
+  const used = Boolean(offer && inactive && remote?.enabled && remote.devices.some(d => !before.current.has(d.id)));
+  // Nothing to connect through yet: direct access above is the one thing to turn on.
+  const nothing = off && !remote.relay_url && !remote.lan_http;
   const waiting = remote?.enabled && remote.direct.on && remote.direct.state !== 'ready';
   const qrError = offerError ?? error;
   const clock = (iso: string) => fmtTime(iso, lang, settings.clock);
@@ -116,17 +126,18 @@ export function Mobile() {
               <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}`} alt={t('phone.qrAlt')} width={260} height={260} />
             ) : (
               <div className="mobile-qr-empty">
-                <p>{waiting && !fresh && (!qrError || qrError === 'direct_not_ready') ? t('direct.qrWaits') : off && !qrError ? t('mobile.off') : expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : t('common.loading')}</p>
+                <p>{waiting && !fresh && (!qrError || qrError === 'direct_not_ready') ? t('direct.qrWaits') : nothing && !qrError ? t('mobile.start') : off && !qrError ? t('mobile.off') : used ? <span role="status">{t('mobile.used')}</span> : expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : t('common.loading')}</p>
                 {!offer && qrError?.startsWith('lan_http_off') && <a className="link-btn" href="#/settings?tab=phone">{t('phone.openSettings')}</a>}
               </div>
             )}
             <div className="mobile-qr-foot">
               <span className="muted small">{fresh ? t('phone.expires', { time: clock(offer.expires_at) }) : ''}</span>
-              <button type="button" className={off ? 'btn btn-primary' : 'btn'} disabled={busy || (!remote && !offer)} onClick={newQr}>
-                <RefreshCw size={14} aria-hidden="true" /> {t(off ? 'mobile.turnOn' : 'mobile.newQr')}
-              </button>
+              {!nothing && !waiting && <button type="button" className={off || used ? 'btn btn-primary' : 'btn'} disabled={busy || (!remote && !offer)} onClick={newQr}>
+                <RefreshCw size={14} aria-hidden="true" /> {t(off ? 'mobile.turnOn' : used ? 'mobile.another' : 'mobile.newQr')}
+              </button>}
             </div>
             {qrError && offer && <p className="inline-error" role="alert">{pairingError(t, qrError)}</p>}
+            {fresh && <p className="muted">{t('mobile.qrWarning')}</p>}
             {offer?.via === 'lan' && <p className="muted small">{t('mobile.lanOnly')}</p>}
           </section>
 
@@ -138,7 +149,7 @@ export function Mobile() {
               </li>
               <li>
                 <h2>{t('mobile.step2')}</h2>
-                <p className="muted">{t('mobile.step2Android')}</p>
+                <p className="muted">{t('mobile.step2Android')}{opensInApk(offer) && <> {t('mobile.step2Apk')}</>}</p>
                 <p className="muted">{t('mobile.step2Iphone')}</p>
                 {opensInApk(offer) && <a className="link-btn small" href={APK_URL} target="_blank" rel="noreferrer noopener" onClick={(e) => {
                   e.preventDefault();

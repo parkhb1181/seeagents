@@ -51,4 +51,5 @@ export const DEFAULT_SETTINGS: Settings = {
   refresh: { quota: 'adaptive' },
   privacy: { localSessionsOnly: false, mask: false, redactSecrets: true, resetNews: true, telemetry: false },
   updates: { auto: true, channel: 'stable' },
+  labs: { phone: null },
 };

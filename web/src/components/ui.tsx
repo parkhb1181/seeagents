@@ -84,9 +84,10 @@ export function ProviderMark({ provider, size = 13, title }: { provider: string;
 }
 
 /**
- * One circle per state, told apart by colour and by shape:
- * needs (amber, filled, slow blink) · failed (red, filled) · running (lime, filled, pulse)
- * · done and not yet seen (blue, filled) · done and seen (grey ring) · stopped (grey ring + centre dot).
+ * One mark per state, told apart by shape first:
+ * waiting for the person (lime disc) · failed (red square) · working (ring with a turning
+ * quarter) · done and not yet seen (small ink disc) · done, seen or stopped (nothing: the
+ * row's quieter text says it) · unknown (dashed ring).
  */
 export function StatusDot({
   status,
@@ -120,35 +121,21 @@ export function StatusDot({
     className: `dot dot-${variant}`,
   } as const;
   if (status === 'running') {
-    // A solid dot with a thin ripple spreading out of it: alive and working, not "loading".
-    return (
-      <svg {...common} style={{ overflow: 'visible' }}>
-        <circle cx="6" cy="6" r="2.8" fill="currentColor" />
-        <circle className="ripple" cx="6" cy="6" r="2.8" fill="none" stroke="currentColor" strokeWidth="1" />
-      </svg>
-    );
-  }
-  if (status === 'done' && !unseen) {
     return (
       <svg {...common}>
-        <circle cx="6" cy="6" r="3.9" fill="none" stroke="currentColor" strokeWidth="1.5" />
+        <circle cx="6" cy="6" r="4.2" fill="none" stroke="currentColor" strokeWidth="1.8" opacity="0.5" />
+        <path className="turn" d="M6 1.8a4.2 4.2 0 0 1 4.2 4.2" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
       </svg>
     );
   }
+  if (status === 'stopped' || (status === 'done' && !unseen)) return <svg {...common} />;
   if (status === 'unknown') {
     return <svg {...common}><circle cx="6" cy="6" r="3.9" fill="none" stroke="currentColor" strokeDasharray="2 2" /></svg>;
   }
-  if (status === 'stopped') {
-    return (
-      <svg {...common}>
-        <circle cx="6" cy="6" r="3.9" fill="none" stroke="currentColor" strokeWidth="1.5" />
-        <circle cx="6" cy="6" r="1.4" fill="currentColor" />
-      </svg>
-    );
-  }
+  if (status === 'failed') return <svg {...common}><rect x="1.6" y="1.6" width="8.8" height="8.8" fill="currentColor" /></svg>;
   return (
     <svg {...common}>
-      <circle cx="6" cy="6" r="4.4" fill="currentColor" />
+      <circle cx="6" cy="6" r={status === 'done' ? 3 : 4.6} fill="currentColor" strokeWidth={status === 'needs' ? 1.2 : undefined} />
     </svg>
   );
 }

@@ -140,6 +140,7 @@ The full `Settings` object with defaults filled in. Defaults:
   "credentialVault": true, "autoDelegate": false, "phoneApprovals": false, "phoneSessions": [],
   "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false, "quietHours": true, "mutedProjects": [] },
   "externalNotify": { "kind": "off", "url": "" },
+  "labs": { "phone": null },
   "sessions": {
     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
     "staleMinutes": 30, "doneHideMinutes": 0, "boardHours": 720,
@@ -188,6 +189,7 @@ settings that did not take effect; sending them again tries again.
 | `privacy.localSessionsOnly` | bool | When enabled, paired phones can access only sessions in `phoneSessions`. Turning it off keeps the list but allows the whole board. The phone reads this flag on its normal 15-second settings poll while visible. Only the desktop can change it. |
 | `phoneSessions` | Up to 50 keys of the form `claude:id`, `codex:id` or `antigravity:id`. IDs use 1–128 ASCII letters, digits, underscores or hyphens. | Send `{"phoneSessions":{"codex:abc":true}}` to share one session or `false` to stop sharing it. The server applies exactly one key under the settings lock. Repeating the same change has no effect. An array replaces the entire list. Desktop responses contain the array. Phone RPC omits it. Desktop windows follow changes on their settings poll. |
 | `phoneNotify.*` | booleans, plus `mutedProjects` (folder names) | Selects push kinds, whether to push while active and whether to observe desktop quiet hours. The desktop rechecks sharing, kinds, muted projects, quiet hours and user activity (unless `whenActive` is on) before relay delivery. It sends immediately when a phone is free and spaces all subsequent pushes to that phone beyond the relay’s 10-second window, including across reconnects. Pending approvals go first, grouped into sealed envelopes of up to 3,000 bytes. Only approvals in a successfully written frame leave that phone’s retry queue. The three newest ordinary notices wait for a free slot and go out newest first. They keep their original time and expire after 15 minutes. The phone shows the first notice and a count of the others. Only a single eligible approval offers lock-screen actions. Open phone pages receive all notices for sessions they can see without waiting for a push slot. |
+| `labs.phone` | bool or null | the phone connection, still being tested. `null`: never chosen, so off; an installation that already used it is set to `true` once at start. Turning it off ends phone access and keeps the paired phones |
 | `externalNotify.kind`, `externalNotify.url` | `off`, `ntfy` or `webhook`, and a destination URL | forwards selected notices when configured. Not checked on save: a URL that is not `https` (or `http` to `localhost` / `127.0.0.1`) is stored but never sent to |
 | `sessions.extraClaudeRoots` / `extraCodexRoots` | ≤ 16 absolute paths (or `~/…`) | scanned in addition to `~/.claude/projects` / `~/.codex/sessions`; the folder itself or its parent is accepted |
 | `sessions.promptSuggestions` | Boolean (default true) | Ask Claude for a likely next message after each turn (`suggestion` in the live view). |
@@ -234,7 +236,7 @@ settings that did not take effect; sending them again tries again.
   to manage its worktrees. Clearing a missing folder’s registration updates Git’s
   records. Deleting a selected worktree removes its checkout.
 - **Choose a Claude account.** On the desktop, open a Claude account’s details in
-  **Accounts · limits**. Set up its CLI profile, sign in with the displayed command,
+  **Accounts**. Set up its CLI profile, sign in with the displayed command,
   then select **Check sign-in**. A ready, enabled account appears in the new session form.
 
 ### `GET /api/board[?all=1]`
@@ -846,10 +848,10 @@ remove a device. A new installation needs direct access, a relay URL or explicit
 | --- | --- |
 | `GET /api/remote` | Status object with `enabled, lan_http, address, relay_url, relay_connected, direct: {on,url,state}, offer_expires_at, devices: [{id,name,paired_at,last_seen}], max_devices`. Address, relay URL, offer expiry and last seen can be null. |
 | `PUT /api/remote/lan` | `{"allow":true}` opts into plain HTTP on the LAN. False closes the LAN listener. Returns status. |
-| `PUT /api/remote/direct` | `{"on":true}` turns phone access on and publishes the relay inside the app through Tailscale Funnel; false closes that address (and phone access, if neither a relay nor LAN access is set). Returns status. `direct.state` is `off`, `starting`, `not_installed`, `not_running`, `needs_approval` (with `approve_url`), `port_busy`, `failed` (with `detail`), `opening` (published, but not yet seen from the internet) or `ready` (with `confirmed`; false when the check did not succeed within three minutes). No QR is made before `ready`. The configured relay is not used while this is on. |
+| `PUT /api/remote/direct` | `{"on":true}` (`409 phone_lab_off` while `labs.phone` is not true) turns phone access on and publishes the relay inside the app through Tailscale Funnel; false closes that address (and phone access, if neither a relay nor LAN access is set). Returns status. `direct.state` is `off`, `starting`, `not_installed`, `not_running`, `needs_approval` (with `approve_url`), `port_busy`, `failed` (with `detail`), `opening` (published, but not yet seen from the internet) or `ready` (with `confirmed`; false when the check did not succeed within three minutes). No QR is made before `ready`. The configured relay is not used while this is on. |
 | `POST /api/remote/direct/open-tailscale` | Opens the Tailscale app (macOS, Windows). `404 tailscale_not_opened` otherwise. |
 | `PUT /api/remote/relay` | `{url}` sets the HTTPS relay URL (`http` also accepted for `localhost` or `127.0.0.1`). Use `null` to clear it. A URL turns direct access off. Returns status or `400 bad_relay_url`. |
-| `POST /api/remote/pair` | Enables access and replaces the previous offer. Returns `{url, qr_svg, address, expires_at, via}`, with `via` equal to `lan` or `relay`. Possible failures include `409 lan_http_off`, `409 direct_not_ready`, `503 no_lan_address`, and `503 lan_bind_failed`. |
+| `POST /api/remote/pair` | Enables access and replaces the previous offer. Returns `{url, qr_svg, address, expires_at, via}`, with `via` equal to `lan` or `relay`. Possible failures include `409 phone_lab_off` (see `labs.phone`), `409 lan_http_off`, `409 direct_not_ready`, `503 no_lan_address`, and `503 lan_bind_failed`. |
 | `POST /api/remote/disable` | Stops LAN and relay access and cancels the current offer, and turns direct access off. Returns status. Paired devices and their keys are kept and can reconnect when access is enabled again. |
 | `DELETE /api/remote/devices/{id}` | Revokes that device's pairing. It must pair again for access. Returns status or `404 device_not_found`. |
 

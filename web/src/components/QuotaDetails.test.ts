@@ -1,7 +1,8 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { QuotaDetails, pacePoints } from './QuotaDetails';
+import { QuotaPaces, pacePoints } from './QuotaDetails';
+import { QuotaCells } from './QuotaTable';
 import { parseLevels, ThresholdEditor, PriceEditor } from './QuotaSettings';
 import type { PublicAccount, WindowPace } from '../types';
 import { headlineWindow, overallQuota } from '../lib/format';
@@ -17,21 +18,19 @@ const spark = { ...week, id: 'codex-add-0-p', label: 'Codex Spark Session', rema
 const acct = { provider: 'codex', windows: [week, spark], window_paces: [pace], extra_credits_balance: 17 } as PublicAccount;
 
 describe('quota details', () => {
-  it('renders scoped limits, credits and measured pace and keeps weekly headline', () => {
-    const html = renderToStaticMarkup(createElement(QuotaDetails, { account: acct, clock: '24h' }));
-    expect(html).toContain('5 hours · Codex Spark');
-    expect(html).toContain('Credits remaining');
-    expect(html).toContain('17');
+  it('draws the measured pace of each limit that has one and keeps weekly headline', () => {
+    const html = renderToStaticMarkup(createElement(QuotaPaces, { account: acct, clock: '24h' }));
     expect(html).toContain('2% / hour');
-    expect(html).toContain('Estimated depletion');
+    expect(html).toContain('Runs out around');
     expect(html).toContain('<polyline');
+    expect(html).toContain('Actual readings');
+    expect(html).toContain('Uniform use');
+    expect(html).toContain('Quota used (%)');
+    expect(html).not.toContain('Codex Spark');
     expect(headlineWindow(acct.windows)).toEqual({ win: week, weekly: true });
   });
-  it('supports timed-only filtering and plots observed coordinates', () => {
+  it('plots observed coordinates', () => {
     expect(pacePoints(pace)).toEqual([[0, 0], [50, 40]]);
-    const html = renderToStaticMarkup(createElement(QuotaDetails, { account: acct, clock: '24h', pacesOnly: true }));
-    expect(html).not.toContain('Codex Spark');
-    expect(html).not.toContain('Credits remaining');
   });
   it('validates editable threshold lists and renders both controls', () => {
     expect(parseLevels('20, 10, 20')).toEqual([20, 10]);
@@ -44,24 +43,6 @@ describe('quota details', () => {
   });
 });
 
-describe('account ring headline', () => {
-  it('rings the plan-wide limit as % left, not a tighter model limit, and marks its bar', () => {
-    const claude = {
-      provider: 'claude', label: 'Max', windows: [
-        { ...week, id: 'five_hour', label: 'Session (5h)', remaining_percent: 58, window_seconds: 18000 },
-        { ...week, id: 'seven_day', label: 'Weekly (7d)', remaining_percent: 42 },
-        { ...week, id: 'claude-limit-0', label: 'Fable Weekly', remaining_percent: 33 },
-      ], window_paces: [], extra_credits_balance: null,
-    } as unknown as PublicAccount;
-    const html = renderToStaticMarkup(createElement(QuotaDetails, { account: claude, clock: '24h', compact: true }));
-    expect(html).toContain('prov-tone-claude');
-    expect(html).toContain('aria-label="Max: overall limit Weekly, 42% left"');
-    expect(html).toMatch(/class="quota-ring-pct"[^>]*>42%</);
-    expect(html).toMatch(/quota-detail lv-ok quota-binding"><div class="quota-window-summary"><span class="quota-window-label"[^>]*>Weekly</);
-    expect(html).not.toContain('Fable Weekly');
-  });
-});
-
 it('shows the weekly limit instead of the 5-hour one only once it is used up', () => {
   const five = { ...week, id: 'five_hour', label: 'Session (5h)', remaining_percent: 95, window_seconds: 18_000 };
   const left = (remaining_percent: number | null) => ({ ...week, id: 'seven_day', label: 'Weekly (7d)', remaining_percent });
@@ -71,37 +52,25 @@ it('shows the weekly limit instead of the 5-hour one only once it is used up', (
   expect(overallQuota([account])).toBe(0);
 });
 
-describe('current quota summary', () => {
-  it('shows every window with explicit remaining quota and folds the pace details', () => {
-    const html = renderToStaticMarkup(createElement(QuotaDetails, { account: acct, clock: '24h', compact: true }));
-    expect(html).toContain('5 hours · Codex Spark');
-    expect(html).toContain('12% left');
+describe('limits of an account row', () => {
+  const cells = (account: PublicAccount) => renderToStaticMarkup(createElement(QuotaCells, { account, clock: '24h' }));
+
+  it('shows every limit with what is left and warns when one runs out before its reset', () => {
+    const html = cells(acct);
+    expect(html).toContain('Codex Spark');
     expect(html).toContain('aria-valuetext="12% left"');
     expect(html).toContain('Expected to run out before reset');
-    expect(html).toContain('<details class="quota-pace-disclosure">');
-    expect(html).toContain('Actual readings');
-    expect(html).toContain('Uniform use');
-    expect(html).toContain('Quota used (%)');
   });
 
-  it('shows quota even without pace data and never describes missing data as zero', () => {
-    const html = renderToStaticMarkup(createElement(QuotaDetails, {
-      account: { ...acct, window_paces: undefined, windows: [week, { ...spark, remaining_percent: null, resets_at: null }] },
-      clock: '24h', compact: true,
-    }));
-    expect(html).toContain('12% left');
-    expect(html).toContain('No data');
-    expect(html).toContain('Reset time unknown');
-    expect(html).not.toContain('0% left');
-    expect(html).not.toContain('quota-pace-disclosure');
-    expect(html).not.toContain('quota-pace-warning');
+  it('shows limits without pace data and never describes missing data as zero', () => {
+    const html = cells({ ...acct, window_paces: undefined, windows: [week, { ...spark, remaining_percent: null, resets_at: null }] });
+    expect(html).toContain('aria-valuetext="12% left"');
+    expect(html).toContain('aria-valuetext="No data"');
+    expect(html).not.toContain('>0%<');
+    expect(html).not.toContain('quota-cell-warning');
   });
 
   it.each([null, pace.resets_at, '2026-12-03T00:00:00Z', 'invalid'])('keeps non-early forecasts quiet (%s)', empty_at => {
-    const html = renderToStaticMarkup(createElement(QuotaDetails, {
-      account: { ...acct, window_paces: [{ ...pace, empty_at }] },
-      clock: '24h', compact: true,
-    }));
-    expect(html).not.toContain('quota-pace-warning');
+    expect(cells({ ...acct, window_paces: [{ ...pace, empty_at }] })).not.toContain('quota-cell-warning');
   });
 });

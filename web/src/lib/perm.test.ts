@@ -5,7 +5,7 @@ import { translate, type TKey } from '../i18n';
 import { PermissionMenu, PermissionPicker } from '../components/PermissionModes';
 import { api } from '../api';
 import * as phoneLib from './phone';
-import { currentOption, isDangerous, newSessionPicks, offeredOptions, rememberedPicks, optionLabel, optionTitle, readPermissionPreference, rememberPermissionPick, withPick, type PermAxis } from './perm';
+import { currentOption, isDangerous, newSessionPicks, offeredOptions, phoneAxes, rememberedPicks, optionLabel, optionTitle, readPermissionPreference, rememberPermissionPick, withPick, type PermAxis } from './perm';
 
 const opt = (id: string, level: 'safe' | 'caution' | 'danger') => ({ id, label: `L-${id}`, description: `D-${id}`, level });
 const claude: PermAxis[] = [
@@ -150,4 +150,11 @@ it('offers a phone no option that stops the agent from asking, but shows the one
   expect(ids('manual')).toContain('plan');
   expect(ids('bypassPermissions')).toContain('bypassPermissions');
   phone.mockRestore();
+});
+
+it('shows on a phone what a new session runs with when the CLI would decide', () => {
+  const axis = (id: string, options: string[], fallback: string | null) =>
+    ({ id, label: id, default: fallback, options: options.map(o => ({ id: o, label: o, description: '', level: 'safe' as const })) });
+  expect(phoneAxes([axis('approval', ['untrusted', 'on-request'], 'on-request'), axis('sandbox', ['read-only', 'workspace-write'], null)])
+    .map(a => a.default)).toEqual(['on-request', 'workspace-write']);
 });

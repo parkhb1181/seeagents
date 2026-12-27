@@ -106,6 +106,7 @@ export const SessionRow = memo(function SessionRow({
   canSplit,
   splitBelow,
   stack = false,
+  place,
   pinZone,
   canMoveUp,
   canMoveDown,
@@ -134,6 +135,8 @@ export const SessionRow = memo(function SessionRow({
   stack?: boolean;
   /** Drawn in the pinned section: a drop here puts the dragged session before this one. */
   pinZone: boolean;
+  /** Its folder, where the row is not under it: a second line with the status in words. */
+  place?: string;
   canMoveUp: boolean;
   canMoveDown: boolean;
   directionalSplit: boolean;
@@ -215,10 +218,10 @@ export const SessionRow = memo(function SessionRow({
             }
           }}
         >
-          <span className="status-slot">
+          <span className="status-slot" title={t(`status.${s.status}`)}>
             <StatusDot status={s.status} size={7} unseen={unseen} researching={s.researching} />
           </span>
-          <SessionLabel title={name} titleClassName="row-text" />
+          <SessionLabel title={name} titleClassName="row-text" project={place && `${place} · ${t(`status.${s.status}`)}`} />
           <span className="sr-only">{t(`status.${s.status}`)}</span>
           {unseen && <span className="sr-only">{t('sidebar.unread')}</span>}
           <span className="row-end">

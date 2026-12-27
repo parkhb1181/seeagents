@@ -1,15 +1,16 @@
 import { refreshErrorStatus } from '../lib/poll';
 import { errorText } from '../lib/apiError';
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import { BarChart3, Check, ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
+import { BarChart3, Check, ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw } from 'lucide-react';
 import { api, type AccountSelection } from '../api';
 import { phoneMode } from '../lib/phone';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
-import { QuotaDetails, syncErrorText, syncTimeText } from '../components/QuotaDetails';
+import { QuotaPaces, syncErrorText, syncTimeText } from '../components/QuotaDetails';
+import { QuotaCells } from '../components/QuotaTable';
 import { ProfileSection } from '../components/AccountProfile';
 import { ProviderMark, Skeleton, StateCard } from '../components/ui';
 import { useT, type TFn, type TKey } from '../i18n';
-import { accountInUse, accountName, fmtDate, fmtPercent, fmtRelative, maskEmail, maskEmails, displayAccounts, allQuotaFailed, quotaEligible } from '../lib/format';
+import { accountInUse, accountName, fmtDate, fmtPercent, fmtRelative, maskEmail, maskEmails, numberFormat, displayAccounts, allQuotaFailed, quotaEligible } from '../lib/format';
 import { useDashboard, useSettings } from '../state/app';
 import type { BurnRecommendation, ProviderKind, PublicAccount, TimelineEvent } from '../types';
 
@@ -20,8 +21,8 @@ const TIMELINE_KEYS: Record<string, TKey> = {
   promo_expiry: 'acct.tlPromo',
 };
 
-/** One account as a card: who it is and its actions, then the plan-wide limit as a ring and
- *  every limit as a bar (QuotaDetails), then the extras (banked resets, ranking). */
+/** One account as a table row: its place in the order, who it is, its limits by column, its
+ *  actions. Everything else (sync time, spending pace, CLI profile) is in the opened details. */
 function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
   account: PublicAccount; rec?: BurnRecommendation; onEdit: () => void;
   selection?: AccountSelection; switching: string | null; choose: (id: string) => void;
@@ -53,6 +54,8 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
   const detailsLabel = t(!phoneMode() && account.provider === 'claude' ? 'acct.profileDetails' : 'acct.details');
   const detailsId = `acct-more-${account.id}`;
   const synced = syncTimeText(account, t, lang);
+  const credits = account.extra_credits_balance == null ? null
+    : numberFormat(lang, account.provider === 'claude' ? { style: 'currency', currency: 'USD' } : {}).format(account.extra_credits_balance);
 
   const refresh = () => {
     setBusy(true);
@@ -71,16 +74,16 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
 
   return (
     <li className={`acct-row prov-tone-${account.provider}${accountInUse(account) ? '' : ' disabled'}${open ? ' open' : ''}${rank ? ' ranked' : ''}`}>
-      {rank && (
+      <div className="acct-rank">{rank && (
         <span
-          className={`acct-sticker rank-${Math.min(rank, 4)}`}
+          className={`acct-place${rank === 1 ? ' first' : ''}`}
           role="img"
           aria-label={rec?.headline ? `${rankText} · ${rec.headline}` : rankText}
           title={top ? (rec?.headline ? `${t('acct.topPick')} · ${rec.headline}` : t('acct.topPick')) : rec?.headline || rankText}
         >
-          <b aria-hidden="true"><i>#</i>{rank}</b>
+          <b aria-hidden="true">{rank}</b>
         </span>
-      )}
+      )}</div>
       <div className="acct-line" onClick={onRowClick}>
         <div className="acct-id">
           <span className="acct-mark"><ProviderMark provider={account.provider} size={16} title={account.provider_name} /></span>
@@ -95,6 +98,36 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
             </span>
           )}
         </div>
+      {serviceOff && <p className="acct-paused"><Power size={13} aria-hidden="true" />{t('acct.serviceOff')}</p>}
+      {rec?.headline && <p className="acct-why">{rec.headline}</p>}
+      {credits != null && <p>{t('quota.credits')} {credits}</p>}
+      {banked > 0 && (
+        <p className="quota-chips">
+          {banked > 0 && (
+            <span className="quota-chip acct-banked" title={bankedText}>
+              <RotateCcw size={12} aria-hidden="true" />
+              {bankedText}
+            </span>
+          )}
+        </p>
+      )}
+      {syncError && (
+        <p className="acct-error" role="alert">
+          {t('acct.syncError', { msg: syncErrorText(syncError, t, settings.privacy.mask) })} · {synced}
+        </p>
+      )}
+      {account.needs_reconnect && <p className="acct-error">{t('gpt.reconnect')}</p>}
+      </div>
+      <QuotaCells account={account} clock={settings.clock} />
+      <div className="acct-side">
+      {!phoneMode() && account.source !== 'manual' && (
+        <button type="button" className="acct-token-action" aria-pressed={activeToken}
+          title={t(serviceOff ? 'acct.serviceOff' : eligible ? 'gpt.scope' : 'gpt.unavailable')}
+          disabled={!!switching || activeToken || !eligible || serviceOff} onClick={() => choose(account.id)}>
+          {activeToken && <Check size={13} aria-hidden="true" />}
+          {t(switching === account.id ? 'gpt.switching' : activeToken ? 'gpt.active' : 'gpt.use')}
+        </button>
+      )}
         <div className="acct-actions">
           {!phoneMode() && <><button type="button" className="icon-btn" aria-label={t('acct.refresh')} title={`${t('acct.refresh')} · ${synced}`} disabled={busy} onClick={refresh}>
             <RefreshCw size={14} aria-hidden="true" className={busy ? 'spin' : undefined} />
@@ -115,44 +148,13 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
           </button>
         </div>
       </div>
-      {serviceOff && <p className="acct-paused"><Power size={13} aria-hidden="true" />{t('acct.serviceOff')}</p>}
-      <QuotaDetails account={account} clock={settings.clock} compact />
-      {banked > 0 && (
-        <p className="quota-chips">
-          {banked > 0 && (
-            <span className="quota-chip acct-banked" title={bankedText}>
-              <RotateCcw size={12} aria-hidden="true" />
-              {bankedText}
-            </span>
-          )}
-        </p>
-      )}
-      {syncError && (
-        <p className="acct-error" role="alert">
-          {t('acct.syncError', { msg: syncErrorText(syncError, t, settings.privacy.mask) })} · {synced}
-        </p>
-      )}
-      {account.needs_reconnect && <p className="acct-error">{t('gpt.reconnect')}</p>}
       {open && (
         <div className="acct-more" id={detailsId}>
           <p>{[account.plan, email, synced].filter(Boolean).join(' · ')}</p>
           {activeToken && selection?.verified_email && <p>{t('gpt.verified', { email: maskEmail(selection.verified_email, settings.privacy.mask) })}</p>}
-          {rec?.headline && (
-            <p>
-              {top && <Zap size={12} aria-hidden="true" className="acct-more-zap" />}
-              {t('acct.rank', { n: rec.rank })} · {rec.headline}
-            </p>
-          )}
+          {(account.window_paces?.length ?? 0) > 0 && <QuotaPaces account={account} clock={settings.clock} />}
           {!phoneMode() && <ProfileSection account={account} />}
         </div>
-      )}
-      {!phoneMode() && account.source !== 'manual' && (
-        <button type="button" className="acct-token-action" aria-pressed={activeToken}
-          title={t(serviceOff ? 'acct.serviceOff' : eligible ? 'gpt.scope' : 'gpt.unavailable')}
-          disabled={!!switching || activeToken || !eligible || serviceOff} onClick={() => choose(account.id)}>
-          {activeToken && <Check size={13} aria-hidden="true" />}
-          {t(switching === account.id ? 'gpt.switching' : activeToken ? 'gpt.active' : 'gpt.use')}
-        </button>
       )}
     </li>
   );
@@ -315,19 +317,18 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
         {allQuotaFailed(accounts) && <p className="muted" role="status">{t('acct.allFailed')}</p>}
         {accounts.length > 0 && (
           <>
-          {/* Rough edge for the rank stickers' torn paper. */}
-          <svg width="0" height="0" className="sr-only" aria-hidden="true" focusable="false">
-            <filter id="acct-torn" x="-10%" y="-20%" width="120%" height="140%">
-              <feTurbulence type="fractalNoise" baseFrequency="0.09" numOctaves="3" seed="7" result="n" />
-              <feDisplacementMap in="SourceGraphic" in2="n" scale="5" xChannelSelector="R" yChannelSelector="G" />
-            </filter>
-          </svg>
+          <p className="muted">{t('acct.order')}</p>
+          <div className="acct-table">
+          <div className="acct-cols" aria-hidden="true">
+            <span /><span>{t('acct.colAccount')}</span><span>{t('acct.five')}</span><span>{t('acct.week')}</span><span>{t('acct.colModels')}</span><span />
+          </div>
           <ul className="acct-list" aria-label={t('acct.title')}>
             {accounts.map((a) => (
               <AccountRow key={a.id} account={a} rec={quotaEligible(a) ? recs.get(a.id) : undefined} onEdit={() => setEditing(a.id)}
                 selection={selection?.[a.provider]} switching={switching} choose={id => void choose(a.provider, id)} />
             ))}
           </ul>
+          </div>
           </>
         )}
 

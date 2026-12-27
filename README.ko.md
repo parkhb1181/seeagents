@@ -8,11 +8,16 @@ Claude Code와 Codex, Antigravity를 여러 개 돌리면 어느 창이 내 답�
 
 ## 설치
 
+SeeAgents는 각 에이전트의 명령줄 도구를 실행합니다. [Claude Code](https://code.claude.com/docs/en/setup)(`claude`), [Codex](https://developers.openai.com/codex/cli)(`codex`), [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli)(`agy`) 중 하나를 먼저 설치하고 로그인해 두세요. 없어도 이미 있는 세션은 읽을 수 있습니다.
+
 [릴리스 페이지](https://github.com/parkhb1181/seeagents/releases/latest)에서 받습니다. Windows는 x64용 `.exe`나 `.msi`, macOS는 13 이상 Apple Silicon용 `.dmg`입니다.
 
-아직 코드 서명이 없어서 처음 열 때 운영체제가 막습니다. Windows에서는 **추가 정보 → 실행**을, macOS에서는 **시스템 설정 → 개인정보 보호 및 보안 → 그래도 열기**를 누르세요.
+아직 코드 서명이 없어서 처음 한 번은 운영체제가 막습니다. 이렇게 엽니다.
 
-앱을 열면 컴퓨터에 남아 있는 세션 기록이 목록에 나타납니다. 계정을 연결하지 않아도 됩니다.
+- **macOS**: `.dmg`를 열어 SeeAgents를 응용 프로그램 폴더로 옮기고 실행합니다. 경고가 뜨면 닫고, **시스템 설정 → 개인정보 보호 및 보안** 아래쪽에서 **그래도 열기**를 누릅니다.
+- **Windows**: 설치 파일을 실행하고, 파란 경고 창에서 **추가 정보 → 실행**을 누릅니다.
+
+앱을 열면 컴퓨터에 남아 있는 Claude Code, Codex, Antigravity 세션이 왼쪽 목록에 나타납니다. 하나를 누르면 대화가 열리고, 아래 입력창에서 이어 쓸 수 있습니다. 새로 시작하려면 **새 세션**을 누르세요. 계정은 남은 한도를 보고 싶을 때만 연결하면 됩니다.
 
 ## 할 수 있는 일
 
@@ -36,9 +41,9 @@ Claude Code와 Codex, Antigravity를 여러 개 돌리면 어느 창이 내 답�
 
 SeeAgents는 개인 프로젝트이고 Anthropic, OpenAI, Google과 관계가 없습니다.
 
-## 휴대폰에서 보기 (실험 중)
+## 폰에서 보기 (실험실)
 
-휴대폰으로 세션을 보고 답할 수 있습니다. 컴퓨터에 무료 앱 Tailscale을 설치하면 밖에서도 접속되고, 휴대폰은 QR만 찍으면 됩니다. 방법은 [사용법](docs/GUIDE.ko.md#휴대폰-연결)에 있습니다.
+폰으로 세션을 보고 답하는 기능은 아직 시험 중이라 꺼져 있습니다. **설정 → 실험실**에서 켜면 **폰 연결** 메뉴가 생깁니다. 컴퓨터에 무료 앱 Tailscale을 설치하면 밖에서도 접속되고, 폰은 QR만 찍으면 됩니다. 방법은 [사용법](docs/GUIDE.ko.md#폰-연결)에 있습니다.
 
 ## 직접 빌드하기
 
@@ -52,7 +57,7 @@ npm run tauri dev     # 설치 파일은 npm run tauri build
 
 화면만 고칠 때는 `npm --prefix web run dev:mock`이 빠릅니다. 가짜 세션으로 화면만 띄웁니다.
 
-`src/`가 Rust 백엔드와 CLI, `src-tauri/`가 데스크톱 창, `web/`이 React 화면입니다. 휴대폰 쪽 코드는 `relay/`, `ios/`, `android/`에 있습니다. 테스트 방법은 [사용법](docs/GUIDE.ko.md#테스트)에 적었습니다.
+`src/`가 Rust 백엔드와 CLI, `src-tauri/`가 데스크톱 창, `web/`이 React 화면입니다. 폰 쪽 코드는 `relay/`, `ios/`, `android/`에 있습니다. 테스트 방법은 [사용법](docs/GUIDE.ko.md#테스트)에 적었습니다.
 
 ## 코드 서명 정책
 

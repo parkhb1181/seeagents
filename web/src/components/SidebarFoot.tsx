@@ -1,10 +1,10 @@
 import type { ReactNode } from 'react';
 import { AlertTriangle, Gauge, Settings as Gear, Zap } from 'lucide-react';
 import { useT } from '../i18n';
-import { dateFormat, fmtPercent, fmtTime, maskEmails, quotaLevel, displayAccounts, quotaEligible, topRecommendation, secondsUntil, type Lang } from '../lib/format';
+import { dateFormat, fmtTime, maskEmails, quotaLevel, displayAccounts, quotaEligible, topRecommendation, secondsUntil, type Lang } from '../lib/format';
 import { percentLeft, accountHeadline, currentWindows, headlineWindow, windowLabel } from '../lib/quota';
 import { syncErrorText, syncTimeText } from './QuotaDetails';
-import { QuotaRing, useWindowNames } from './QuotaRing';
+import { useWindowNames } from './useWindowNames';
 import { useDashboard, useSettings } from '../state/app';
 import type { PublicAccount } from '../types';
 import { ProviderMark } from './ui';
@@ -25,8 +25,10 @@ function footName(a: PublicAccount, all: PublicAccount[]): string {
   return twins.length > 1 && a.label?.trim() ? a.label.trim() : base;
 }
 
-/** Bottom of the sidebar: a small ring per account for its plan-wide limit (% left), then the default agent, account and settings controls. */
-export function SidebarFoot({ compact, accountsOpen, agents }: { compact: boolean; accountsOpen: boolean; agents?: ReactNode }) {
+/** Bottom of the sidebar: per account its plan-wide limit (% left, and when it resets), then the default agent, account and settings controls. */
+export function SidebarFoot({ compact, accountsOpen, agents, action }: { compact: boolean; accountsOpen: boolean; agents?: ReactNode;
+  /** The phone's main button: with it, the limits stay one tap away instead of taking the space. */
+  action?: ReactNode }) {
   const { t, lang } = useT();
   const dashboard = useDashboard();
   const { settings } = useSettings();
@@ -58,7 +60,7 @@ export function SidebarFoot({ compact, accountsOpen, agents }: { compact: boolea
   }
   return (
     <footer className="sidebar-foot">
-      {accounts.length > 0 && (
+      {!action && accounts.length > 0 && (
         <ul className="foot-quota" aria-label={t('nav.accounts')}>
           {accounts.map((a) => {
             const { win, pooled, exhausted } = accountHeadline(currentWindows(a));
@@ -78,7 +80,6 @@ export function SidebarFoot({ compact, accountsOpen, agents }: { compact: boolea
               .join(' · ');
             return (
               <li key={a.id} className={`lv-${level} prov-tone-${a.provider}${a.id === top ? ' foot-top' : ''}`} title={tip}>
-                <QuotaRing pct={pct} size={26} stroke={4.2} />
                 <span className="foot-who" aria-hidden="true">
                   <span className="foot-name">
                     <ProviderMark provider={a.provider} size={11} />
@@ -90,7 +91,7 @@ export function SidebarFoot({ compact, accountsOpen, agents }: { compact: boolea
                     {[windowName, reset].filter(Boolean).join(' · ')}
                   </span>
                 </span>
-                <b aria-hidden="true">{fmtPercent(pct)}</b>
+                <b aria-hidden="true">{pct == null ? '—' : t('acct.left', { pct: Math.round(pct) })}</b>
                 <span className="sr-only">{tip}</span>
               </li>
             );
@@ -102,11 +103,12 @@ export function SidebarFoot({ compact, accountsOpen, agents }: { compact: boolea
         <a href="#/accounts" aria-current={accountsOpen ? 'page' : undefined} className="foot-link" title={t('nav.accounts')}>
           <Gauge size={15} aria-hidden="true" />
           <span>{t('nav.accounts')}</span>
-          {more > 0 && <span className="foot-more">+{more}</span>}
+          {!action && more > 0 && <span className="foot-more">{t('sidebar.moreAccounts', { n: more })}</span>}
         </a>
         <a href="#/settings" className="icon-btn" aria-label={t('nav.settings')} title={t('nav.settings')}>
           <Gear size={16} aria-hidden="true" />
         </a>
+        {action}
       </div>
     </footer>
   );

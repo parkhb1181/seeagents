@@ -36,7 +36,7 @@ it('leaves a finished pane unread until visible in a focused window, including a
   vi.stubGlobal('matchMedia', () => Object.assign(new EventTarget(), { matches: false }));
   vi.stubGlobal('document', Object.assign(new EventTarget(), {
     hidden: true, visibilityState: 'hidden', hasFocus: () => focused, documentElement: new EventTarget(),
-    createElement: () => ({ style: {}, remove: vi.fn() }), getElementById: () => ({ appendChild() {} }),
+    createElement: () => ({ style: {}, remove: vi.fn(), addEventListener() {} }), getElementById: () => ({ appendChild() {} }),
   }));
   const data = buildBoard();
   const done = allSessions(data).find(s => s.status === 'done')!;

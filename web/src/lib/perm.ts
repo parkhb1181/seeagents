@@ -74,6 +74,12 @@ export function offeredOptions(axis: PermAxis, current: string | null): PermOpti
   return phoneMode() ? axis.options.filter(o => o.level !== 'danger' || o.id === current) : axis.options;
 }
 
+/** The axes of a session started from this phone. The computer never leaves one of them to
+ * the CLI's own configuration there, so the choice shown is what it runs with. */
+export function phoneAxes(axes: PermAxis[]): PermAxis[] {
+  return axes.map(axis => axis.default === null && axis.options.some(o => o.id === 'workspace-write') ? { ...axis, default: 'workspace-write' } : axis);
+}
+
 /** The remembered picks a new session starts with. */
 export function rememberedPicks(axes: PermAxis[], remembered: PermPicks): PermPicks {
   return Object.fromEntries(Object.entries(newSessionPicks(axes, remembered))

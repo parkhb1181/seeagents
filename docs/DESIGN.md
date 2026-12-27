@@ -22,42 +22,42 @@ data for structure, copy and behaviour. Brand SVGs: `web/public/brand/*.svg`.
 
 ## 2. Design tokens
 
-**60 : 30 : 10.** 60% base = warm neutrals for the reading area (panes, cards). 30% chrome = soft sage
-(light) or warm neutral gray (dark) for the frame (sidebar, settings menu, tray "use next" card, quota tracks).
-10% accent = lime, only on small things.
+Everything is neutral: white or near-black for reading, one gray for the frame, ink for the main button. Colour
+is left for what needs an eye: lime for a session that waits for you, red for one that failed, amber for a limit
+that runs low. Provider marks keep their own colours. The source is the top of `web/src/index.css`.
 
 | token | light | dark | use |
 |---|---|---|---|
-| `--bg` (60%) | `#F3F4F1` | `#262624` | app background (including dark reading panes) |
-| `--surface` (60%) | `#FBFBF9` | `#30302E` | cards, raised controls, light panes |
-| `--surface-2` | `#F6F7F3` | `#3A3936` | code/feed blocks, subagent details |
-| `--chrome` (30%) | `#E8EDE4` | `#1F1E1D` | sidebar, settings menu, tray pick card |
-| `--chrome-ink` | `#1D3A32` | `#C2C0B6` | drop-target pill, quota bars on chrome |
-| `--border` | `#E2E5DE` | `#3E3E38` | 1px dividers |
-| `--text` | `#16201C` | `#F5F4EF` | |
-| `--text-2` | `#56605B` | `#C2C0B6` | secondary (≥4.5:1 on its surface) |
-| `--accent` (≤10%) | `#9BD33A` | `#A6E23A` | primary button, focused-pane top line |
-| `--accent-neon` | `#B6FF00` | `#B6FF00` | the logo, and the #1 digit on the account rank sticker (lime on its black torn-paper scrap; ranks 2+ stay grey) |
-| `--on-accent` | `#111111` | `#1F1E1D` | text/icons on accent — always ink |
-| `--running` | `#2563EB` | `#60A5FA` | status running |
-| `--needs` | `#B45309` | `#F59E0B` | status needs-input (◆) |
-| `--failed` | `#B91C1C` | `#F87171` | status failed (▲) |
-| `--stopped` | `#B45309` | `#F59E0B` | status stopped (○ hollow) |
-| `--done` | `#71717A` | `#A1A1AA` | status done (✓) |
+| `--bg` | `#FFFFFF` | `#111111` | reading area, pages |
+| `--surface` | `#FFFFFF` | `#181818` | raised controls, dialogs |
+| `--surface-2` | `#F3F3F3` | `#202020` | code blocks, own messages, the QR panel |
+| `--chrome` | `#F6F6F6` | `#0B0B0B` | sidebar, settings menu |
+| `--chrome-3` | `#E5E5E5` | `#262626` | selected and hovered rows |
+| `--border` | `#E6E6E6` | `#2A2A2A` | 1px dividers |
+| `--text` | `#141414` | `#EDEDED` | |
+| `--text-2` | `#5C5C5C` | `#A6A6A6` | secondary (≥4.5:1 on its surface) |
+| `--accent` | `#141414` | `#EDEDED` | primary button (one per place), current step |
+| `--brand-lime` | `#B6FF00` | `#B6FF00` | the logo, the waiting mark, the #1 account, a phone just connected |
+| `--needs` | `#8F4A00` | `#E6A95A` | text of warnings and low limits |
+| `--failed` | `#B3261E` | `#F0827B` | failed, destructive actions |
 
-Rules: the accent is never a large field (no lime cards, tabs or panels); selected sidebar rows use a quiet
-neutral fill without a lime side rule. Neon is never text or a thin line on a light surface (1.2:1). Status is shown by **shape + label**, never
+Session marks: waiting = lime disc, failed = red square, working = a full ring with a turning quarter, done and not
+yet read = small ink disc, done or stopped = no mark, unknown = dashed ring. The name of the status is in the row's
+tooltip and for screen readers.
+
+Rules: lime is never text or a thin line on white (1.2:1) and never a large field. No card around what a rule or
+space can separate. Selected rows use a quiet neutral fill without a side rule. Status is shown by **shape + label**, never
 colour alone. Fonts: Noto Sans KR/system UI for text, JetBrains Mono (or system mono) for code, Space Grotesk 700 for
-the wordmark. Radius 8 (controls) / 12 (cards). Touch targets ≥ 32px desktop, ≥ 44px for primary actions.
+the wordmark. Radius 6 (controls) / 8 (cards). Touch targets ≥ 32px desktop, ≥ 44px for primary actions.
 
 ## 3. Screens & routes (hash router is fine)
 
 1. **Workspace `#/`** — default. **No top bar**: everything lives in the sidebar, as in the Claude desktop app.
    There is no Single/Split switch; one pane is simply a split of one.
-   - **Sidebar (256px, collapsible to a 48px icon rail)**: head = logo + collapse button; search; groups *Needs input
-     / Running / Needs attention (failed+stopped) / Done (collapsed, toggle)*; each row = status shape +
-     "folder · first request" + "pane N" badge if open; selected row = quiet neutral fill, no lime marker.
-     **Foot** (pinned at the bottom): 5-hour quota for the top 3 accounts (thin bars, #1 in lime), then the
+   - **Sidebar (256px, collapsible to a 48px icon rail)**: head = logo + collapse button; New session, Phone (with the experiment on), More
+     (commands, artifacts, scheduled, plugins); search; sessions under their folder's name. A folder's count, fold
+     and menu appear when it is pointed at. Row = status mark, title, provider mark at the right.
+     **Foot**: the first three accounts with their plan-wide limit ("71% left") and its reset, then the
      "Accounts & limits" link and the settings gear.
      Click = open in focused pane. **Drag a row onto a pane** (Claude-desktop style): a name chip follows the
      pointer; nothing is drawn on a pane until the pointer is over it, then only the area the session would take is
@@ -80,20 +80,28 @@ the wordmark. Radius 8 (controls) / 12 (cards). Touch targets ≥ 32px desktop, 
      Sending uses the existing resume endpoint. **If the session is being written by an external process (terminal
      / desktop app), do not send** — show "Running in <terminal/app> — sending here would fork the conversation"
      + "Go to window" button.
-   - **Needs-input**: show a card above the composer "◆ Waiting for your input" + the pending command text +
-     **"Go to window"** (focus the owning terminal/app). Do NOT render Allow/Deny — we cannot answer another
-     process's permission prompt. Sessions SeeAgents runs itself are the exception: their asks come through
-     its own channel, so the card shows the command / file with Deny · Allow (or the question's choices).
-2. **Accounts `#/accounts`** — nocap's dashboard re-skinned, "← Workspace" link instead of a top bar: "Use next"
-   #1–#3 cards (#1 = lime top rule + lime rank badge), account cards with
-   5h/weekly bars (grey; <20% amber, <5% red), reset times in local TZ, banked resets, 14-day timeline, reset news.
+   - **Needs-input**: requests of other sessions are a bar over the panes, headed "Request from another session"
+     while a conversation is open. The open session's own request is above its composer. If the session was started
+     in another app we cannot answer it: the card says so and offers "Open that window" instead of Allow/Deny.
+2. **Accounts `#/accounts`** — beside the sidebar. A table in the order to use the accounts: place (the first
+   on a lime square), account with the reason, 5-hour, weekly and by-model limits, actions. Numbers are what is
+   left; each limit has its reset and, when it will run out first, when. Sync time, pace and CLI profile are in the
+   row's details. Narrow: the limits go under the name.
+   **Phone `#/mobile`** — beside the sidebar, once Settings › Labs turned it on; until then the page only links there. Three steps: install Tailscale and sign in, open the address, scan the
+   QR. Only the current one has text and a button; done ones get a check. The panel at the right holds an example of
+   the phone until the QR is there, then the QR, then the confirmation. A phone reaching the computer through a relay
+   or the Wi-Fi sees the QR first and the Tailscale steps folded.
+   **On the phone**: requests on top with full-width buttons, then sessions that wait, failed or run with folder and
+   status in words, then the folders. New session is the button at the bottom.
 3. **Settings `#/settings`** — sections exactly as `Settings.dc.html`: General, Accounts & providers,
-   Sessions & agents, Notifications, Privacy, Shortcuts, Updates, About. Persisted via `/api/settings`.
+   Sessions & agents, Notifications, Privacy, Shortcuts, Updates, Labs (off by default: the phone connection), About. Phone appears as a section while its
+   experiment is on. Persisted via `/api/settings`.
 4. **Tray popover `#/tray`** (380×600, frameless window in the desktop shell): logo + overall quota %, "Use next"
    card, needs-attention agents (max 5, click opens main window on that session), per-account 5h/weekly bars,
    footer Settings · Quit.
-5. **First run / onboarding**: if no accounts and no sessions → welcome card: "Detect local logins" (POST /api/discover),
-   "Add account", and an explainer of what is read (read-only, local).
+5. **First run / onboarding**: no account and nothing open → two steps: open a session (New session, or the list when there
+   are some) and, marked optional, the quota (find logins on this computer, POST /api/discover, or add an account).
+   What is read and sent is folded under them.
 
 Empty states: no sessions ("No agents running — start Claude Code or Codex in any terminal"), backend unreachable
 (retry), loading skeletons. Errors are inline, never blank screens.

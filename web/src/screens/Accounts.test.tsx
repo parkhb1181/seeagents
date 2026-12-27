@@ -6,7 +6,7 @@ import * as app from '../state/app';
 import type { PublicAccount } from '../types';
 import { Accounts } from './Accounts';
 
-vi.mock('../components/QuotaDetails', () => ({ QuotaDetails: () => null, syncErrorText: () => '', syncTimeText: () => '' }));
+vi.mock('../components/QuotaDetails', () => ({ QuotaPaces: () => null, syncErrorText: () => '', syncTimeText: () => '' }));
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 

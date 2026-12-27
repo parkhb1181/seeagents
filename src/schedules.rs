@@ -871,6 +871,7 @@ pub(crate) async fn launch(s: &Schedule, keep: &Keep) -> Result<Option<codex::La
             // No queue holds a schedule's message until the turn ends.
             join: true,
             end_tasks: false,
+            from_phone: false,
         };
         let (sent, later) = codex::tracked(crate::sessions::try_send_prompt(req)).await?;
         if !sent.auto_sent {

@@ -1,8 +1,8 @@
 import { DraftAttachments } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
-import { IconButton, EmptyState } from './common';
+import { Button, IconButton, EmptyState } from './common';
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
-import { CornerDownLeft, Plus, Sparkles, Square, SquareArrowOutUpRight, X } from 'lucide-react';
+import { CornerDownLeft, Plus, Sparkles, Square, X } from 'lucide-react';
 import { bindQueuedFork, canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, waitsForTasks, watchQueue, type Dispatched, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
@@ -391,7 +391,8 @@ export const SessionComposer = memo(function SessionComposer({
   const appNames = ['model', 'effort', ...(canNew ? ['new'] : []), 'stop', 'pwd', 'rename', 'context', 'recap'];
   if (handoff) appNames.push('handoff');
   if (canFork) appNames.push('fork');
-  if (!onPhone) appNames.push('phone');
+  const phoneLab = !onPhone && appSettings.labs?.phone === true;
+  if (phoneLab) appNames.push('phone');
   // A phone may read the diff, summarise and set a Codex goal (the desktop's phone
   // allow-list); it has no terminal.
   const canCompact = managed && session.provider !== 'antigravity';
@@ -951,7 +952,7 @@ export const SessionComposer = memo(function SessionComposer({
     ...(canCompact
       ? [{ key: 'compact', label: t('ctx.compactNow'), shortcut: 'c', disabled: compacting || requestCompact || running || needs, onSelect: () => compactNow() }]
       : []),
-    ...(!onPhone
+    ...(phoneLab
       ? [{ key: 'phone', label: t(phoneShared ? 'composer.phoneUnshare' : 'composer.phoneShare'), onSelect: togglePhone }]
       : []),
     ...(canNew ? [{ key: 'new', separator: true, label: t('composer.new'), shortcut: 'n', disabled: !phoneReady || busy || shellBusy || attaching > 0, onSelect: () => beginNew() }] : []),
@@ -1131,9 +1132,7 @@ export const SessionComposer = memo(function SessionComposer({
             <div className="needs-foot">
               <span>{session.managed ? t('composer.needsOwnedHelp') : t('composer.needsHelp')}</span>
               {!onPhone && !session.managed && (
-                <IconButton className="icon-act" label={t('composer.goWindow')} onClick={goWindow}>
-                  <SquareArrowOutUpRight size={18} aria-hidden="true" />
-                </IconButton>
+                <Button type="button" variant="primary" onClick={goWindow}>{t('composer.openWindow')}</Button>
               )}
             </div>
           </div>

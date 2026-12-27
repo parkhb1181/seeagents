@@ -229,6 +229,15 @@ export function AppProviders({ children }: { children: ReactNode }) {
     api.getMeta().then(m => { if (active) setMeta(m); }, () => {});
     return () => { active = false; };
   }, [canRead, phone, route, meta]);
+  // No agent is installed yet: one installed meanwhile is noticed without a restart.
+  const noAgent = !phone && meta?.installed?.length === 0;
+  useEffect(() => {
+    if (!noAgent) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) api.getMeta().then(m => { if (m.installed?.length) setMeta(m); }, () => {});
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [noAgent]);
 
   // Every window follows the saved settings, whichever window changed them.
   const { data: observed, set: confirm, refresh: observe } = usePoll<Settings>(

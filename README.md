@@ -8,11 +8,16 @@ Run a few Claude Code, Codex and Antigravity sessions at once and you lose track
 
 ## Install
 
+SeeAgents runs the agents' own command-line tools, so have at least one installed and signed in: [Claude Code](https://code.claude.com/docs/en/setup) (`claude`), [Codex](https://developers.openai.com/codex/cli) (`codex`) or the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) (`agy`). Without one you can still read existing sessions.
+
 Get it from the [releases page](https://github.com/parkhb1181/seeagents/releases/latest): `.exe` or `.msi` for Windows x64, `.dmg` for Apple Silicon Macs on macOS 13 or later.
 
-The builds aren't signed yet, so you'll see a security warning the first time. On Windows, choose **More info → Run anyway**. On macOS, go to **System Settings → Privacy & Security → Open Anyway**.
+The builds aren't signed yet, so your system blocks them once. To open the app:
 
-Sessions already on your computer show up when you open the app. You don't need to connect an account.
+- **macOS**: open the `.dmg`, drag SeeAgents to Applications and start it. Close the warning, then go to **System Settings → Privacy & Security**, scroll down and choose **Open Anyway**.
+- **Windows**: run the installer and choose **More info → Run anyway** in the blue warning.
+
+The Claude Code, Codex and Antigravity sessions already on your computer show up in the list on the left. Click one to read it and carry on from the box at the bottom, or click **New session** to start fresh. Connect an account only if you want to see how much quota is left.
 
 ## What it does
 
@@ -36,9 +41,9 @@ Your login stays on your computer and is only ever sent to the company that issu
 
 This is a personal project with no ties to Anthropic, OpenAI or Google.
 
-## On your phone (experimental)
+## On your phone (Labs)
 
-You can read and answer sessions from a phone. Install Tailscale (free) on the computer and it works from anywhere; the phone only scans a QR. The [guide](docs/GUIDE.md#phone-access) explains how.
+Reading and answering sessions from a phone is still being tested, so it's off. Turn it on in **Settings → Labs** and a **Phone** entry appears. Install Tailscale (free) on the computer and it works from anywhere; the phone only scans a QR. The [guide](docs/GUIDE.md#phone-access) explains how.
 
 ## Building it
 

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Bell, CircleHelp, Download, Keyboard, MessagesSquare, Settings as Gear, Shield, SlidersHorizontal, Smartphone, Users, X } from 'lucide-react';
+import { Bell, CircleHelp, Download, FlaskConical, Keyboard, MessagesSquare, Settings as Gear, Shield, SlidersHorizontal, Smartphone, Users, X } from 'lucide-react';
 import { DelegateModelPicker, NewSessionModelPicker } from '../components/DelegateModelPicker';
 import { api } from '../api';
 import { downloadBlob } from '../lib/actions';
@@ -37,10 +37,10 @@ interface Section {
   extra?: { searchText: string; content: ReactNode };
 }
 
-const SECTION_IDS = ['general', 'accounts', 'sessions', 'notify', 'phone', 'privacy', 'shortcuts', 'updates', 'about'] as const;
+const SECTION_IDS = ['general', 'accounts', 'sessions', 'notify', 'phone', 'privacy', 'shortcuts', 'updates', 'labs', 'about'] as const;
 type SectionId = (typeof SECTION_IDS)[number];
 const SECTION_ICONS = { general: SlidersHorizontal, accounts: Users, sessions: MessagesSquare, notify: Bell,
-  phone: Smartphone, privacy: Shield, shortcuts: Keyboard, updates: Download, about: CircleHelp } satisfies Record<SectionId, typeof Bell>;
+  phone: Smartphone, privacy: Shield, shortcuts: Keyboard, labs: FlaskConical, updates: Download, about: CircleHelp } satisfies Record<SectionId, typeof Bell>;
 
 const splitList = (v: string) => v.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
 
@@ -113,8 +113,12 @@ export function Settings() {
   const { t, lang } = useT();
   const phone = phoneMode();
   const { settings: s, meta, patch, saveError } = useSettings();
+  const phoneLab = s.labs?.phone === true;
   const dashboard = useDashboard();
-  const [tab, setTab] = useState<SectionId>(() => (new URLSearchParams(location.hash.split('?')[1] ?? '').get('tab') === 'phone' ? 'phone' : 'general'));
+  const [tab, setTab] = useState<SectionId>(() => {
+    const asked = new URLSearchParams(location.hash.split('?')[1] ?? '').get('tab');
+    return asked === 'phone' || asked === 'labs' ? asked : 'general';
+  });
   const [query, setQuery] = useState('');
   const [adding, setAdding] = useState(false);
   const [update, setUpdate] = useState<string | null>(null);
@@ -129,7 +133,7 @@ export function Settings() {
 
   // Phone access status, polled only while its tab is open (a paired phone shows up here).
   useEffect(() => {
-    if (phone || (tab !== 'phone' && !query)) return;
+    if (phone || !phoneLab || (tab !== 'phone' && !query)) return;
     let live = true;
     const load = () => {
       if (phoneLock.current) return;
@@ -145,7 +149,7 @@ export function Settings() {
       live = false;
       clearInterval(timer);
     };
-  }, [tab, query, phone]);
+  }, [tab, query, phone, phoneLab]);
   useEffect(() => {
     // Drop the QR once it was used (a new phone appeared) or expired.
     if (offer && remote && (!remote.enabled || !remote.offer_expires_at)) setOffer(null);
@@ -218,6 +222,40 @@ export function Settings() {
   });
   const removePhone = (id: string) => void phoneAction(async () => updateRemote(await api.removePhone(id)));
   const clock = (iso: string) => fmtTime(iso, lang, s.clock);
+  /** Notices that leave this computer: to a paired phone, ntfy or a webhook. */
+  const outsideRows: Row[] = [
+    {
+      kind: 'select',
+      label: t('phone.external'),
+      desc: t('phone.externalDesc'),
+      value: s.externalNotify.kind,
+      options: [
+        { value: 'off', label: t('phone.externalOff') },
+        { value: 'ntfy', label: 'ntfy' },
+        { value: 'webhook', label: 'Webhook (JSON)' },
+      ],
+      set: (v) => patch({ externalNotify: { kind: v as 'off' | 'ntfy' | 'webhook' } }),
+    },
+    ...(s.externalNotify.kind !== 'off'
+      ? [
+          {
+            kind: 'text',
+            label: t('phone.externalUrl'),
+            value: s.externalNotify.url,
+            placeholder: s.externalNotify.kind === 'ntfy' ? 'https://ntfy.sh/your-secret-topic' : 'https://example.com/hook',
+            set: (v: string) => patch({ externalNotify: { url: v.trim() } }),
+          } as Row,
+        ]
+      : []),
+    ...(phoneLab || s.externalNotify.kind !== 'off' ? [
+      { kind: 'toggle', label: t('phone.pushNeeds'), value: s.phoneNotify.needs, set: (v) => patch({ phoneNotify: { needs: v } }) },
+      { kind: 'toggle', label: t('phone.pushApprovals'), value: s.phoneNotify.approvals, set: (v) => patch({ phoneNotify: { approvals: v } }) },
+      { kind: 'toggle', label: t('phone.pushFailed'), value: s.phoneNotify.failed, set: (v) => patch({ phoneNotify: { failed: v } }) },
+      { kind: 'toggle', label: t('phone.pushDone'), value: s.phoneNotify.done, set: (v) => patch({ phoneNotify: { done: v } }) },
+      { kind: 'toggle', label: t('phone.pushQuietHours'), value: s.phoneNotify.quietHours ?? true, set: (v) => patch({ phoneNotify: { quietHours: v } }) },
+      { kind: 'text', label: t('phone.mutedProjects'), desc: t('phone.mutedProjectsDesc'), value: (s.phoneNotify.mutedProjects ?? []).join(', '), set: (v) => patch({ phoneNotify: { mutedProjects: splitList(v) } }) },
+    ] as Row[] : []),
+  ];
   const phoneRows: Row[] = [
     {
       kind: 'info',
@@ -254,36 +292,7 @@ export function Settings() {
       set: (v) => void phoneAction(async () => updateRemote(await api.setLanHttp(v))),
     },
     { kind: 'toggle', label: t('phone.approvals'), desc: t('phone.approvalsDesc'), value: s.phoneApprovals, set: (v) => patch({ phoneApprovals: v }) },
-    { kind: 'toggle', label: t('phone.pushNeeds'), value: s.phoneNotify.needs, set: (v) => patch({ phoneNotify: { needs: v } }) },
-    { kind: 'toggle', label: t('phone.pushApprovals'), value: s.phoneNotify.approvals, set: (v) => patch({ phoneNotify: { approvals: v } }) },
-    { kind: 'toggle', label: t('phone.pushFailed'), value: s.phoneNotify.failed, set: (v) => patch({ phoneNotify: { failed: v } }) },
-    { kind: 'toggle', label: t('phone.pushDone'), value: s.phoneNotify.done, set: (v) => patch({ phoneNotify: { done: v } }) },
-    {
-      kind: 'select',
-      label: t('phone.external'),
-      desc: t('phone.externalDesc'),
-      value: s.externalNotify.kind,
-      options: [
-        { value: 'off', label: t('phone.externalOff') },
-        { value: 'ntfy', label: 'ntfy' },
-        { value: 'webhook', label: 'Webhook (JSON)' },
-      ],
-      set: (v) => patch({ externalNotify: { kind: v as 'off' | 'ntfy' | 'webhook' } }),
-    },
-    ...(s.externalNotify.kind !== 'off'
-      ? [
-          {
-            kind: 'text',
-            label: t('phone.externalUrl'),
-            value: s.externalNotify.url,
-            placeholder: s.externalNotify.kind === 'ntfy' ? 'https://ntfy.sh/your-secret-topic' : 'https://example.com/hook',
-            set: (v: string) => patch({ externalNotify: { url: v.trim() } }),
-          } as Row,
-        ]
-      : []),
     { kind: 'toggle', label: t('phone.pushWhenActive'), desc: t('phone.pushWhenActiveDesc'), value: s.phoneNotify.whenActive, set: (v) => patch({ phoneNotify: { whenActive: v } }) },
-    { kind: 'toggle', label: t('phone.pushQuietHours'), value: s.phoneNotify.quietHours ?? true, set: (v) => patch({ phoneNotify: { quietHours: v } }) },
-    { kind: 'text', label: t('phone.mutedProjects'), desc: t('phone.mutedProjectsDesc'), value: (s.phoneNotify.mutedProjects ?? []).join(', '), set: (v) => patch({ phoneNotify: { mutedProjects: splitList(v) } }) },
     { kind: 'button', label: t('phone.pair'), desc: t('phone.pairDesc'), disabled: phoneBusy, action: t('phone.pairAction'), primary: true, onClick: pairPhone },
     ...(remote?.devices ?? []).map(
       (d): Row => ({
@@ -479,6 +488,7 @@ export function Settings() {
           disabled: !s.notifications.quietHours.enabled,
           set: (start, end) => patch({ notifications: { quietHours: { start, end } } }),
         },
+        ...outsideRows,
       ],
     },
     phone: {
@@ -537,6 +547,15 @@ export function Settings() {
         { kind: 'button', label: t('set.checkNow'), desc: update ?? t('set.currentVersion', { v: version }), action: t('set.checkAction'), onClick: checkUpdates },
       ],
     },
+    labs: {
+      id: 'labs',
+      label: t('set.labs'),
+      desc: t('set.labsDesc'),
+      rows: [
+        { kind: 'toggle', label: t('mobile.title'), desc: t('set.labPhoneDesc'), value: phoneLab, set: (v) => patch({ labs: { phone: v } }) },
+        ...(phoneLab ? [{ kind: 'button', label: t('set.labPhoneOpen'), desc: t('set.labPhoneOpenDesc'), action: t('set.open'), primary: true, onClick: () => { location.hash = '#/mobile'; } } as Row] : []),
+      ],
+    },
     about: {
       id: 'about',
       label: t('set.about'),
@@ -552,14 +571,15 @@ export function Settings() {
   // Paired phones store display/workspace preferences locally. Desktop-only
   // runtime settings and management requests would otherwise appear to succeed
   // in the phone UI while never reaching the desktop.
-  const sectionIds: readonly SectionId[] = phone ? ['general', 'privacy', 'shortcuts', 'about'] : SECTION_IDS;
+  const sectionIds: readonly SectionId[] = phone ? ['general', 'privacy', 'shortcuts', 'about'] : SECTION_IDS.filter(id => id !== 'phone' || phoneLab);
   if (phone) {
     const localGeneral = new Set([t('set.language'), t('set.theme'), t('set.sendKey'), t('set.clock')]);
     sections.general.rows = sections.general.rows.filter(row => localGeneral.has(row.label));
     sections.privacy.rows = sections.privacy.rows.filter(row => row.label === t('set.mask'));
     sections.privacy.note = undefined;
   }
-  const selectedTab = sectionIds.includes(tab) ? tab : 'general';
+  // Phone settings appear with the switch under Labs.
+  const selectedTab = sectionIds.includes(tab) ? tab : tab === 'phone' && !phone ? 'labs' : 'general';
   const CategoryIcon = SECTION_ICONS[selectedTab];
   const q = query.trim().toLowerCase();
   const selectSection = (id: SectionId) => { setTab(id); setQuery(''); };
@@ -609,7 +629,7 @@ export function Settings() {
         </div>
       </nav>
       <main id="main" className="settings-main">
-        {(phoneError || (tab === 'phone' && remoteError)) && <p className="inline-error" role="alert">{phoneError ?? t('common.failed', { msg: remoteError ?? '' })}</p>}
+        {(phoneError || (phoneLab && tab === 'phone' && remoteError)) && <p className="inline-error" role="alert">{phoneError ?? t('common.failed', { msg: remoteError ?? '' })}</p>}
         {saveError && (
           <p className="inline-error" role="alert">
             {saveError === NOT_APPLIED ? t('set.notApplied') : t('set.saveError', { msg: saveError })}

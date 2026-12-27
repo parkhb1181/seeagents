@@ -43,7 +43,7 @@ impl Text {
     pub fn remaining(self, tier: &str, tokens: &str, value: f64, daily: f64) -> String {
         self.t(
             [
-                "{0} · 예상 잔여 ~{1} tok (주간 가치 ≈ ${2}, 일 ${3} 소진 권장)",
+                "{0} · 약 {1}토큰 남음 (주간 약 ${2}어치, 하루 ${3}씩 쓰면 알맞음)",
                 "{0} · ~{1} tok left (≈ ${2}/wk, burn ${3}/d)",
                 "{0} · 残り約 {1} tok(週あたり ≈ ${2}、1日 ${3} の消化を推奨)",
                 "{0} · 预计剩余约 {1} tok(每周价值 ≈ ${2},建议每日消耗 ${3})",
@@ -61,7 +61,7 @@ impl Text {
     ) -> String {
         self.t(
             [
-                "리셋권(Banked Reset) {0}개 · 가장 빠른 만료까지 약 {1}시간 (약 {2}토큰 · ≈ ${3})",
+                "리셋권 {0}개 · 가장 빠른 만료까지 약 {1}시간 (약 {2}토큰, ${3}어치)",
                 if count == 1 {
                     "{0} Banked Reset expires in about {1}h (~{2} tok · ≈ ${3} at risk)"
                 } else {
@@ -79,7 +79,7 @@ impl Text {
         (
             self.t(
                 [
-                    "{0} — 만료 임박 리셋권({1}시간 뒤) 먼저 소진하세요",
+                    "{0} — {1}시간 뒤 사라지는 리셋권부터 쓰세요",
                     "{0} — Banked Reset expires in {1}h, burn now",
                     "{0} — Banked Reset があと{1}時間で失効、今すぐ消化を",
                     "{0} — Banked Reset 将在 {1} 小时后到期,请立即使用",
@@ -102,7 +102,7 @@ impl Text {
         let word = if count == 1 { "reset" } else { "resets" };
         self.t(
             [
-                "7일 내 만료 리셋권 {0}개 (최단 D-{1} · 증발 위험 ~{2} tok / ≈ ${3})",
+                "7일 안에 사라지는 리셋권 {0}개 (가장 빠른 것 {1}일 뒤 · 약 {2}토큰, ${3}어치)",
                 "{0} {4} expiring <7d (soonest D-{1} · ~{2} tok / ≈ ${3} at risk)",
                 "7日以内に失効する Banked Reset {0}個(最短 D-{1} · 失効リスク 約 {2} tok / ≈ ${3})",
                 "7 天内到期的 Banked Reset {0} 个(最早 D-{1} · 可能损失约 {2} tok / ≈ ${3})",
@@ -124,7 +124,7 @@ impl Text {
         (
             self.t(
                 [
-                    "{0} — 리셋권 {1}개 만료 D-{2} (~{3} tok)",
+                    "{0} — 리셋권 {1}개가 {2}일 뒤 사라집니다 (약 {3}토큰)",
                     "{0} — {1} {4} expiring D-{2} (~{3} tok)",
                     "{0} — Banked Reset {1}個が D-{2} で失効(約 {3} tok)",
                     "{0} — {1} 个 Banked Reset 将于 D-{2} 到期(约 {3} tok)",
@@ -146,7 +146,7 @@ impl Text {
     pub fn banked_with_days(self, count: usize, tokens: &str, days: f64) -> String {
         self.t(
             [
-                "리셋권 {0}개 (+~{1} tok · 최단 만료 {2}일)",
+                "리셋권 {0}개 (약 {1}토큰 추가 · 가장 빠른 만료 {2}일 뒤)",
                 "{0} {3} (+~{1} tok · soonest {2}d)",
                 "Banked Reset {0}個(+約 {1} tok · 最短で{2}日後に失効)",
                 "{0} 个 Banked Reset(+约 {1} tok · 最早 {2} 天后到期)",
@@ -158,7 +158,7 @@ impl Text {
     pub fn banked(self, count: usize, tokens: &str) -> String {
         self.t(
             [
-                "리셋권 {0}개 (+~{1} tok)",
+                "리셋권 {0}개 (약 {1}토큰 추가)",
                 "{0} {2} (+~{1} tok)",
                 "Banked Reset {0}個(+約 {1} tok)",
                 "{0} 个 Banked Reset(+约 {1} tok)",
@@ -170,7 +170,7 @@ impl Text {
     pub fn weekly_reset_hours(self, hours: f64, remaining: &str) -> String {
         self.t(
             [
-                "주간 리셋 {0}시간 남음 · {1} 증발 예정",
+                "주간 리셋까지 {0}시간 · 안 쓰면 {1} 사라짐",
                 "Weekly reset in {0}h · {1} expiring",
                 "週次リセットまで{0}時間 · {1} が失効予定",
                 "距每周重置还有 {0} 小时 · {1} 即将作废",
@@ -188,7 +188,7 @@ impl Text {
         (
             self.t(
                 [
-                    "{0} — 잔여 {1}가 {2}시간 뒤 초기화됩니다",
+                    "{0} — {1} 남았고 {2}시간 뒤 리셋됩니다",
                     "{0} — {1} resets in {2}h",
                     "{0} — 残り {1} が{2}時間後にリセットされます",
                     "{0} — 剩余 {1} 将在 {2} 小时后重置",
@@ -197,7 +197,7 @@ impl Text {
             ),
             self.t(
                 [
-                    "초기화 전 남은 주간 용량을 최우선으로 소진하세요.",
+                    "리셋되기 전에 남은 주간 한도부터 쓰세요.",
                     "Use your remaining weekly quota before it resets.",
                     "リセット前に、残りの週次枠を最優先で消化してください。",
                     "请在重置前优先用完剩余的每周额度。",
@@ -222,7 +222,7 @@ impl Text {
     pub fn weekly_reset_soon(self, days: f64, remaining: &str) -> String {
         self.t(
             [
-                "주간 리셋 {0}일 남음 · {1} 증발 임박",
+                "주간 리셋까지 {0}일 · 안 쓰면 {1} 사라짐",
                 "Weekly reset in {0}d · {1} expiring soon",
                 "週次リセットまで{0}日 · {1} がまもなく失効",
                 "距每周重置还有 {0} 天 · {1} 即将作废",
@@ -240,7 +240,7 @@ impl Text {
         (
             self.t(
                 [
-                    "{0} — 잔여 {1}가 {2}일 뒤 초기화됩니다",
+                    "{0} — {1} 남았고 {2}일 뒤 리셋됩니다",
                     "{0} — {1} resets in {2}d",
                     "{0} — 残り {1} が{2}日後にリセットされます",
                     "{0} — 剩余 {1} 将在 {2} 天后重置",
@@ -249,7 +249,7 @@ impl Text {
             ),
             self.t(
                 [
-                    "곧 주간 한도가 리셋되므로 다른 여유 계정보다 먼저 소진하세요.",
+                    "주간 한도가 곧 리셋되니 다른 계정보다 먼저 쓰세요.",
                     "Your weekly quota resets soon — burn this before fresher accounts.",
                     "まもなく週次枠がリセットされます。余裕のある他のアカウントより先に使い切ってください。",
                     "每周额度即将重置，请先于其他宽裕账户用完。",
@@ -309,7 +309,7 @@ impl Text {
     pub fn renewal_burn(self, days: i64) -> String {
         self.t(
             [
-                "재결제 D-{0} · 결제 전 잔여 회수 구간",
+                "{0}일 뒤 재결제 · 그 전에 남은 한도를 쓰는 편이 이득",
                 "Renewal D-{0} · pre-billing burn window",
                 "更新 D-{0} · 課金前に残りを使い切る期間",
                 "续费 D-{0} · 扣费前的消耗窗口",
@@ -322,7 +322,7 @@ impl Text {
         (
             self.t(
                 [
-                    "재결제 D-{0} — 결제 전 잔여 토큰 소진 추천",
+                    "{0}일 뒤 재결제 — 그 전에 남은 한도를 쓰세요",
                     "Renewal D-{0} — burn remaining quota before billing",
                     "更新 D-{0} — 課金前に残りの枠を消化しましょう",
                     "续费 D-{0} — 建议在扣费前用完剩余额度",
@@ -331,7 +331,7 @@ impl Text {
             ),
             self.t(
                 [
-                    "곧 다음 달 결제가 진행됩니다. 남은 한도를 소진하거나 해지를 검토하세요.",
+                    "곧 다음 달 요금이 결제됩니다. 남은 한도를 쓰거나 해지를 검토하세요.",
                     "Next billing cycle is around the corner. Use remaining tokens or review whether to renew.",
                     "まもなく次回の課金が行われます。残りの枠を使い切るか、更新を見直してください。",
                     "下一个计费周期即将开始。请用完剩余额度,或考虑是否续费。",
@@ -344,7 +344,7 @@ impl Text {
     pub fn renewal_soon(self, days: i64) -> String {
         self.t(
             [
-                "재결제 D-{0} 다가옴",
+                "{0}일 뒤 재결제",
                 "Renewal D-{0} approaching",
                 "更新 D-{0} が近づいています",
                 "续费 D-{0} 临近",
@@ -357,7 +357,7 @@ impl Text {
     pub fn codex_odds(self, window_hours: u32, percent: impl std::fmt::Display) -> String {
         self.t(
             [
-                "codex-reset.com {0}h 리셋 확률 {1}%",
+                "codex-reset.com 예측: {0}시간 안에 리셋될 확률 {1}%",
                 "codex-reset.com {0}h reset odds {1}%",
                 "codex-reset.com {0}時間以内のリセット確率 {1}%",
                 "codex-reset.com {0} 小时内重置概率 {1}%",
@@ -370,7 +370,7 @@ impl Text {
         (
             self.t(
                 [
-                    "글로벌 리셋 확률 {0}% — Codex 선소진 유리",
+                    "전체 리셋 확률 {0}% — Codex부터 쓰는 편이 유리합니다",
                     "Global reset odds {0}% — cook Codex first",
                     "グローバルリセット確率 {0}% — Codex を先に消化",
                     "全局重置概率 {0}% — 建议先用 Codex",
@@ -379,7 +379,7 @@ impl Text {
             ),
             self.t(
                 [
-                    "무료 리셋 가능성이 높으므로 현재 남은 Codex 용량을 먼저 소진하세요.",
+                    "무료로 리셋될 가능성이 높으니 남은 Codex 한도부터 쓰세요.",
                     "High probability of a free global reset soon — burn your current Codex quota aggressively.",
                     "まもなく無料のグローバルリセットが行われる可能性が高いため、残りの Codex 枠を先に消化してください。",
                     "很可能即将免费全局重置,请先用完当前的 Codex 额度。",
@@ -411,7 +411,7 @@ impl Text {
     pub fn quota_unknown(self) -> String {
         self.t(
             [
-                "모델 한도 잔량 미확인",
+                "모델별 남은 한도를 확인하지 못함",
                 "Model quota remaining is unknown",
                 "モデルの残り枠は不明です",
                 "模型剩余额度未知",
@@ -423,7 +423,7 @@ impl Text {
     pub fn exhausted(self) -> String {
         self.t(
             [
-                "현재 한도 소진됨 (리셋 대기)",
+                "한도를 다 씀 (리셋 대기 중)",
                 "Quota exhausted (waiting for reset)",
                 "現在の枠を使い切りました(リセット待ち)",
                 "当前额度已用完(等待重置)",
@@ -435,7 +435,7 @@ impl Text {
     pub fn exhausted_banked_ready(self, count: usize) -> String {
         self.t(
             [
-                "한도 소진 → 리셋권 {0}개 즉시 발동 가능",
+                "한도를 다 썼지만 리셋권 {0}개를 바로 쓸 수 있음",
                 "Quota empty — {0} {1} ready to use",
                 "枠を使い切りました → Banked Reset {0}個をすぐに発動できます",
                 "额度已用完 → 可立即触发 {0} 个 Banked Reset",
@@ -448,7 +448,7 @@ impl Text {
         (
             self.t(
                 [
-                    "{0} — 리셋권 {1}개 즉시 발동 가능",
+                    "{0} — 리셋권 {1}개를 바로 쓸 수 있습니다",
                     "{0} — {1} {2} ready to use",
                     "{0} — Banked Reset {1}個をすぐに発動できます",
                     "{0} — 可立即触发 {1} 个 Banked Reset",
@@ -500,7 +500,7 @@ impl Text {
         (
             self.t(
                 [
-                    "{0} — 예상 잔여 ~{1} tok (주간 가치 ≈ ${2})",
+                    "{0} — 약 {1}토큰 남음 (주간 약 ${2}어치)",
                     "{0} — ~{1} tok remaining (≈ ${2}/wk)",
                     "{0} — 残り約 {1} tok(週あたり ≈ ${2})",
                     "{0} — 预计剩余约 {1} tok(每周价值 ≈ ${2})",
@@ -509,7 +509,7 @@ impl Text {
             ),
             self.t(
                 [
-                    "{0}에서 우선 사용하면 유료 쿼터 가치 손실을 가장 줄일 수 있습니다.",
+                    "{0}부터 쓰면 못 쓰고 사라지는 유료 한도가 가장 적습니다.",
                     "Cook this first in {0} to maximize paid quota value.",
                     "{0} で先に使うと、有料枠の価値を最も無駄なく使えます。",
                     "优先在 {0} 中使用,可最大限度利用付费额度。",
@@ -523,7 +523,7 @@ impl Text {
         (
             self.t(
                 [
-                    "{0} — 여유 한도 사용 가능",
+                    "{0} — 한도가 넉넉합니다",
                     "{0} — fresh quota available",
                     "{0} — 枠に余裕があります",
                     "{0} — 额度充足",
@@ -552,7 +552,7 @@ impl Text {
     pub fn tokens_left(self, tokens: &str) -> String {
         self.t(
             [
-                "~{0} tok 남음",
+                "약 {0}토큰 남음",
                 "~{0} tok left",
                 "残り約 {0} tok",
                 "剩余约 {0} tok",

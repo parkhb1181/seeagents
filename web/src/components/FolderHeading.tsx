@@ -32,7 +32,8 @@ export function FolderHeading({ folderKey, title, count, top, open, onToggle, on
       onClick={() => { if (!context.wasHeld(folderKey)) onToggle(); }}>
       {mode === 'archived' ? <Archive size={13} /> : <Folder size={13} />}
       <span className="group-title">{name}</span>
-      {(top === 'needs' || top === 'failed' || top === 'running') && <StatusDot status={top} size={6} />}
+      {/* Open, its rows show their own marks. */}
+      {!open && (top === 'needs' || top === 'failed' || top === 'running') && <StatusDot status={top} size={6} />}
       {count !== undefined && <span className="count">{count}</span>}
       <ChevronRight size={12} className="group-chev" aria-hidden="true" />
     </button>

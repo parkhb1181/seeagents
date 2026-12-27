@@ -14,7 +14,7 @@ SeeAgents is local-first. This page lists exactly what it reads, what it sends, 
   credential vault when enabled) — sent only to that provider: to read usage, the account profile and reset
   credits, and, for an account you choose to run sessions with, to sign in its official CLI. For that SeeAgents
   keeps a private login file for the CLI in its own data folder.
-- On a new installation SeeAgents reads no login until you choose **Detect local logins** or add an account. Where
+- On a new installation SeeAgents reads no login until you choose **Find logins on this computer** or add an account. Where
   nocap or token-radar, which SeeAgents grew out of, was used before, their saved account list is copied once on
   the first start and those accounts count as connected. Once
   an account is connected, it looks for these logins by itself when it starts and every 10 minutes after that, for
@@ -46,8 +46,8 @@ setting on:
 
 ## What it sends
 
-- Usage/quota requests to each connected provider's official endpoint (Anthropic, OpenAI, Google), authenticated
-  with your own login. Nothing else is attached.
+- Usage/quota requests to each connected provider (Anthropic, OpenAI, Google), authenticated with your own login.
+  They go to undocumented APIs, the ones the provider's own app uses, under the same client name. Nothing else is attached.
 - Public reset-news requests to codex-reset.com and Reddit (r/ClaudeAI, r/google_antigravity), without any personal
   data: when the app starts and at most every 10 minutes while it runs. Turn them off under *Settings → Privacy →
   Reset news*; local session mode turns them off too.
@@ -107,6 +107,8 @@ SeeAgents copies attached files to `attachments/` in the app data folder (up to 
 
 ## Local API
 
-The background service listens on `127.0.0.1` only, unless you allow phones on the same Wi-Fi. It rejects requests
+The background service listens on `127.0.0.1` only. If you turn the phone connection on, phones reach it in one of
+three ways: on the same Wi-Fi, through a relay you run, or through the relay inside SeeAgents that Tailscale publishes
+on the internet. Only paired phones get past that relay, and only to the requests a phone may make. The service rejects requests
 with a foreign `Host` header, and requires a custom header on every state-changing request, so web pages you visit
 cannot drive it.

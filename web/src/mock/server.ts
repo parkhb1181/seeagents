@@ -25,7 +25,8 @@ const params = typeof location === 'undefined' ? new URLSearchParams() : new URL
 const EMPTY = params.get('empty') === '1';
 const DOWN = params.get('down') === '1';
 
-let settings: Settings = DEFAULT_SETTINGS;
+// `?labs=1`: the phone experiment is on from the start.
+let settings: Settings = params.has('labs') ? { ...DEFAULT_SETTINGS, labs: { phone: true } } : DEFAULT_SETTINGS;
 let accounts: PublicAccount[] = EMPTY ? [] : buildAccounts();
 const selectedAccounts: Partial<Record<ProviderKind, string>> = {};
 const profileStates = new Map<string, AccountProfile['state']>();
@@ -55,6 +56,10 @@ function mockRemote(method: string, seg: string[], body?: unknown): unknown {
       devices: remote.devices.length ? remote.devices : [{ id: 'p1', name: 'iPhone', paired_at: new Date().toISOString(), last_seen: null }],
     };
     const qr = '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240"><rect width="240" height="240" fill="#fff"/><rect x="20" y="20" width="60" height="60"/><rect x="160" y="20" width="60" height="60"/><rect x="20" y="160" width="60" height="60"/></svg>';
+    // `?paired=1`: a phone uses the QR a moment later.
+    if (new URLSearchParams(location.search).has('paired')) setTimeout(() => {
+      remote = { ...remote, offer_expires_at: null, devices: [...remote.devices, { id: 'p2', name: 'Galaxy', paired_at: new Date().toISOString(), last_seen: null }] };
+    }, 2500);
     const offer: PairingOffer = { url: 'http://192.168.0.10:4748/#p=demo&d=d_00000000000000000000000000000000', qr_svg: qr, address: remote.address ?? '', expires_at: expires, via: remote.direct.on ? 'relay' : 'lan' };
     return offer;
   }
@@ -238,14 +243,18 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     const page = (rows: unknown[]) => ({ rows, skipped: { oversized: 0, unparsable: 0, unreadable_files: 0 } });
     if (EMPTY) return page([]);
     const days = Math.min(120, Math.max(1, Number(q.get('days') ?? 30)));
-    return page(Array.from({ length: days }, (_, i) => ({
-      day: new Date(Date.now() - i * 86400000).toISOString().slice(0, 10),
-      provider: ['claude', 'codex', 'antigravity'][i % 3],
-      model: ['claude-opus-5-5', 'gpt-5.3-codex', 'gemini-demo'][i % 3],
-      project: 'Demo', input: 20000 * (i + 1), output: 5000 * (i + 1), cache_write: 0,
-      cache_read: 120000 * (i + 1), cost: .12 * (i + 1),
-      price_source: i % 3 === 2 ? 'estimate' : 'list',
-    })));
+    // Busy weekdays, quiet weekends; the same picture on every load.
+    const models = [['claude', 'claude-opus-5-5', 1.6], ['codex', 'gpt-5.3-codex', 1.1], ['antigravity', 'gemini-demo', .5]] as const;
+    return page(Array.from({ length: days }, (_, i) => {
+      const day = new Date(Date.now() - i * 86400000);
+      const busy = [.2, 1, .8, 1.3, .9, .7, .15][day.getDay()] * (1 + ((i * 7) % 5) / 6);
+      return models.map(([provider, model, share], n) => {
+        const load = Math.round(busy * share * 100) / 100;
+        return { day: day.toISOString().slice(0, 10), provider, model, project: ['api-server', 'docs-site', 'quota-core'][(i + n) % 3],
+          input: Math.round(180000 * load), output: Math.round(46000 * load), cache_write: 0,
+          cache_read: Math.round(1300000 * load), cost: 1.4 * load, price_source: n === 2 ? 'estimate' : 'list' };
+      });
+    }).flat());
   }
   if (seg[0] === 'worktrees') return mockWorktrees(method, seg, q, data);
   if (seg[0] === 'profiles') {

@@ -33,7 +33,7 @@
   "gpt": {
     "nativeOpen": "Close the Codex terminal opened in SeeAgents before switching accounts.",
     "verified": "Account confirmed by Codex · {email}",
-    "use": "Use this token",
+    "use": "Use this account",
     "active": "In use",
     "switching": "Switching…",
     "reconnect": "This login has expired. Reconnect the account.",
@@ -101,7 +101,7 @@
   },
   "nav": {
     "workspace": "Workspace",
-    "accounts": "Accounts · limits",
+    "accounts": "Accounts",
     "settings": "Settings",
     "toggleSidebar": "Toggle session list",
     "back": "← Workspace"
@@ -171,7 +171,9 @@
     "searchAll": "Search conversations for “{q}”",
     "subToggle": "Subagents of {title}",
     "trashAntigravityBody": "Move the local transcript for “{title}” to Trash, including both app and CLI copies if present. Antigravity keeps its native conversation and artifacts. Its file checkpoints are deleted for good if SeeAgents finds their repository.",
-    "trashClaudeBody": "Move the original transcript for “{title}” and any subagent records to Trash. You can restore them from Trash. Its file checkpoints are deleted for good if SeeAgents finds their repository."
+    "trashClaudeBody": "Move the original transcript for “{title}” and any subagent records to Trash. You can restore them from Trash. Its file checkpoints are deleted for good if SeeAgents finds their repository.",
+    "now": "Needs attention or working",
+    "moreAccounts": "{n} more"
   },
   "pane": {
     "label": "Pane {n}",
@@ -351,8 +353,8 @@
     "stopped": "Stopped",
     "notRunning": "Nothing running",
     "stopFailed": "Could not stop the run.",
-    "needsTitle": "Awaiting input",
-    "needsHelp": "This request can’t be answered from SeeAgents. Answer it in the original app window.",
+    "needsTitle": "This session is waiting for you",
+    "needsHelp": "It was started in another app, so it can only be answered in that window.",
     "needsOwnedHelp": "Waiting for an answer you can give here in SeeAgents",
     "goWindow": "Go to original app window",
     "liveQueued": "Queued into the running Codex conversation",
@@ -489,10 +491,11 @@
     "phoneUnsharedOpen": "Removed this session from the phone list. Local session mode is off, so the phone still sees every session.",
     "phoneShare": "Share this session with phone",
     "phoneUnshare": "Stop sharing with phone",
-    "phoneLimit": "This session can't be shared with the phone. Up to 50 sessions can be shared; stop sharing another one and try again."
+    "phoneLimit": "This session can't be shared with the phone. Up to 50 sessions can be shared; stop sharing another one and try again.",
+    "openWindow": "Open that window"
   },
   "acct": {
-    "title": "Accounts · limits",
+    "title": "Accounts",
     "syncNow": "Sync now",
     "add": "Add account",
     "useNext": "Use next",
@@ -512,7 +515,7 @@
     "banked_one": "1 banked reset · expires {when}",
     "disabled": "Paused",
     "serviceOff": "This service is off in Settings",
-    "dashboardUpdated": "Dashboard updated {when}",
+    "dashboardUpdated": "Last checked: {when}",
     "synced": "Synced {when}",
     "syncTimeUnknown": "Last successful sync time unknown",
     "allFailed": "All quota checks failed. No account can be recommended.",
@@ -534,7 +537,12 @@
     "topPick": "Best account to use now",
     "details": "Details",
     "profileDetails": "Account details and CLI profile",
-    "emptyPhone": "Open Add account on your computer to connect an account and see its remaining quota here."
+    "emptyPhone": "Open Add account on your computer to connect an account and see its remaining quota here.",
+    "order": "Listed in the order to use them. Numbers show what is left.",
+    "colAccount": "Account",
+    "colModels": "By model",
+    "none": "None",
+    "signInAgain": "The sign-in has expired. Sign in again."
   },
   "add": {
     "title": "Add account",
@@ -582,12 +590,21 @@
   },
   "onboard": {
     "title": "Every agent, one window",
-    "body": "Follow your Claude Code, Codex and Antigravity sessions and see which account to use next.",
-    "detect": "Detect local logins",
-    "readsTitle": "How SeeAgents uses your data",
+    "body": "Read your Claude Code, Codex and Antigravity sessions side by side and carry on from here. No account needs to be connected.",
+    "detect": "Find logins on this computer",
+    "readsTitle": "What SeeAgents reads and sends",
     "reads1": "SeeAgents reads local history to show sessions and conversations. Moving a session to Trash moves its original transcript.",
-    "reads2": "SeeAgents looks for Claude Code, Codex and Antigravity logins on this computer when you choose Detect local logins. Once an account is connected, it also finds new logins by itself. Login details are stored on this computer. SeeAgents checks quotas through each provider’s official API.",
-    "reads3": "External notifications, when enabled, send the project name and a session title or a summary of a permission request or question. Webhooks also include the session ID and time."
+    "reads2": "Find logins on this computer looks for Claude Code, Codex and Antigravity accounts. Once one is connected, new logins are found by themselves. Login details stay on this computer and go only to the company that issued them. Quotas are read from the undocumented API each company’s own app uses.",
+    "reads3": "External notifications, when enabled, send the project name and a session title or a summary of a permission request or question. Webhooks also include the session ID and time.",
+    "openTitle": "Open a session",
+    "openBody": "The sessions already on this computer are in the list on the left. Click one to open it here.",
+    "openNone": "No session was found on this computer yet. Choose a folder to work in and start the first one.",
+    "quotaTitle": "See what quota is left (optional)",
+    "quotaBody": "Finds the accounts signed in on this computer and shows what is left and when it resets.",
+    "cliTitle": "Install an agent first",
+    "cliBody": "No claude, codex or agy command was found on this computer. Install one and sign in to it in a terminal. This step goes away once it is installed.",
+    "cliGuide": "How to install {name}",
+    "cliFound": "Agents found on this computer: {names}"
   },
   "state": {
     "emptyTitle": "No agents running",
@@ -704,7 +721,7 @@
     "localSessionsDesc": "Runs Claude, Codex and Gemini sessions in SeeAgents. Blocks external notifications and sending to provider apps; a paired phone sees only sessions shared with /phone. Newly started or resumed Claude processes also turn off artifact publishing. Model requests still go to the provider and your company account's retention and audit policies apply.",
     "localPhonePaused": "Local session mode: the phone stays connected and sees only sessions you share by typing /phone in them. External notifications are paused.",
     "privacyDesc": "Data stays on this computer · external notifications are sent only when turned on",
-    "privacyNote": "The session list reads local transcripts. Moving a session to Trash moves the original file. Quota checks use each provider’s official API. External notifications send project names and session titles or request summaries, including questions. Webhooks also include session IDs and times.",
+    "privacyNote": "The session list reads local transcripts. Moving a session to Trash moves the original file. Quota checks use the undocumented API of each provider’s own app. External notifications send project names and session titles or request summaries, including questions. Webhooks also include session IDs and times.",
     "mask": "Screen-safe mode",
     "maskDesc": "Hides e-mails · blurs conversations (for screenshots)",
     "redact": "Hide secrets automatically",
@@ -749,7 +766,13 @@
     "nEvaporate": "Unused quota reset reminder",
     "nEvaporateDesc": "A weekly limit with 30% or more left resets in 24 or 3 hours; a 5h limit with half or more left resets in 30 minutes",
     "nLimitEmpty": "Add a remaining-quota threshold to receive alerts.",
-    "localPhoneShared": "{n} shared sessions"
+    "localPhoneShared": "{n} shared sessions",
+    "labs": "Labs",
+    "labsDesc": "Features still being tested. Everything else works without them.",
+    "labPhoneDesc": "Read and continue your sessions on a phone. Connecting from outside needs the free app Tailscale on this computer; the phone does not need it. Turning this off ends phone connections at once and keeps the list of paired phones.",
+    "labPhoneOpen": "Connect a phone",
+    "labPhoneOpenDesc": "Follow the steps and a QR appears.",
+    "open": "Open"
   },
   "quota": {
     "resetInShort": "Reset in {time}",
@@ -764,11 +787,10 @@
     "rate": "{rate}% / hour",
     "recent": "recent readings",
     "average": "Quota period average",
-    "eta": "Estimated depletion: {when}",
+    "eta": "Runs out around {when}",
     "noEta": "Not expected to run out before reset",
     "chart": "Usage over window; dashed line: uniform use",
     "reset": "Resets {when}",
-    "paces": "Quota burn pace",
     "estimated": "Includes estimated model prices",
     "custom": "Includes custom prices",
     "threshold": "Low quota thresholds (%)",
@@ -783,15 +805,9 @@
     "cacheWrite": "Cache write",
     "cacheRead": "Cache read",
     "resetsAt": "Resets {when}",
-    "weekShort": "wk",
-    "weeklyOnly": "No 5-hour limit on this plan · weekly left",
-    "leftWord": "left",
     "tightest": "Overall limit (all models)",
-    "ringAria": "{name}: overall limit {label}, {pct}% left",
     "extraUsage": "Extra usage",
-    "byWindow": "Remaining per limit",
     "bestPool": "Model limit with the most left (counted per model)",
-    "poolRingAria": "{name}: model limit {label}, {pct}% left",
     "poolExhausted": "{label} used up"
   },
   "phone": {
@@ -839,13 +855,14 @@
     "externalOff": "Off",
     "externalUrl": "Address",
     "errors": {
-      "lanOff": "Turn on direct access on the Mobile page, set a relay server, or allow same-Wi-Fi access on a network you trust.",
+      "lanOff": "Turn on direct access on the Phone page, set a relay server, or allow same-Wi-Fi access on a network you trust.",
       "noLan": "This computer’s local network address is not available. Check the Wi-Fi connection or set a relay server.",
       "tooMany": "Too many phones are paired. Remove one you no longer use, then try again.",
       "badRelay": "The relay address is not valid. Enter an https address.",
       "expired": "The QR code expired. Make a new one.",
       "localOnly": "Local session mode is on, which blocks phone connections. Turn off Local session mode in Settings › Privacy to show the QR code.",
-      "directNotReady": "Direct access is not ready yet. Finish the Tailscale steps on the Mobile page."
+      "directNotReady": "Direct access is not ready yet. Finish the Tailscale steps on the Phone page.",
+      "labOff": "Phone access is off. Turn it on in Settings › Labs."
     },
     "directOn": "Direct access on",
     "directWaiting": "Direct access getting ready"
@@ -893,7 +910,7 @@
     "pairFailed": "Could not connect",
     "pairFailedBody": "{msg} · Show a new QR on the computer and scan it again.",
     "unpaired": "This phone is not connected yet",
-    "unpairedBody": "On your computer, open SeeAgents → Settings → Phone → Show QR, and scan it with this phone’s camera.",
+    "unpairedBody": "Open Phone in SeeAgents on your computer and scan the QR with this phone.",
     "noticeBody": "An agent is waiting for you or finished.",
     "revoked": "This phone was disconnected on the computer.",
     "forget": "Connect again",
@@ -909,7 +926,9 @@
     "notShared": "This session is not shared with this phone. On the computer, type /phone in it to share it.",
     "localOnly": "Local session mode: only sessions shared with /phone appear here.",
     "pushFailed": "Notifications could not be turned on. Check that this site may send them in the browser settings.",
-    "pushRetry": "Try again"
+    "pushRetry": "Try again",
+    "hostMenu": "Computer menu",
+    "goalOnComputer": "A goal can only be started or resumed on the computer. Here you can see, pause and clear it."
   },
   "approvals": {
     "truncated": "Too long to show in full. A request you cannot read completely cannot be allowed. Deny it and ask for smaller steps.",
@@ -924,7 +943,8 @@
     "send": "Send",
     "skip": "Don't answer",
     "several": "You can pick several.",
-    "other": "Or type an answer"
+    "other": "Or type an answer",
+    "elsewhere": "Request from another session"
   },
   "library": {
     "new": "New session",
@@ -1045,7 +1065,8 @@
     "artifactsError": "Couldn’t load recent file changes. {msg}",
     "artifactsNoMatch": "No files match “{q}”. Clear the filter or enter another filename.",
     "artifactsCut": "Showing the {n} most recent of {total} files. Type a file or session name to find the others.",
-    "artifactsPartial": "Too many sessions to read them all: files changed only in the oldest ones may be missing."
+    "artifactsPartial": "Too many sessions to read them all: files changed only in the oldest ones may be missing.",
+    "moreViews": "More"
   },
   "notices": {
     "title": "While you were away",
@@ -1207,10 +1228,7 @@
     }
   },
   "usage": {
-    "currentQuota": "Current quota",
-    "currentQuotaNote": "Remaining quota and time until reset for each account.",
-    "noActiveAccounts": "No active accounts.",
-    "statistics": "Token & cost statistics",
+    "statistics": "Used on this computer",
     "partial": "Totals may be incomplete ({n} skipped)",
     "syncFailed": "Sync failed",
     "title": "Usage",
@@ -1219,64 +1237,65 @@
     "tokens": "Tokens",
     "cost": "API-equivalent cost",
     "unpriced": "Models without a known price are left out of the cost estimate",
-    "costNote": "From local logs. API-equivalent cost is an estimate, not your subscription bill.",
+    "costNote": "An estimate from the records on this computer at API prices, not your subscription bill.",
     "perDay": "Tokens per day",
     "byModel": "Model",
     "byProject": "Project",
     "others": "Other ({n})",
     "empty": "No usage yet",
-    "emptyBody": "Sessions in this range will show up here."
+    "emptyBody": "Sessions in this range will show up here.",
+    "lead": "What is left of each limit is on the accounts page.",
+    "toAccounts": "Open accounts",
+    "byModelTitle": "By model",
+    "byProjectTitle": "By project"
   },
   "mobile": {
-    "title": "Mobile",
+    "title": "Phone",
     "experimental": "Experimental",
     "experimentalNote": "Phone access is still being tested. Connect directly to this computer, or use a relay you run yourself or the same Wi-Fi, which works without app notifications.",
-    "subtitle": "Scan one QR with your phone to connect it to this computer.",
     "qrLabel": "Pairing QR",
     "inactive": "This QR is no longer active.",
-    "used": "Your phone is connected. You can see your sessions on it now.",
     "expired": "This QR has expired.",
     "off": "Phone access is off. Turning it on also lets phones that are already paired connect again.",
     "turnOn": "Turn on and show QR",
     "newQr": "New QR",
-    "lanOnly": "This works on the same Wi-Fi only. To connect from anywhere, turn on direct access above or add a relay address in Settings.",
+    "lanOnly": "Works on this Wi-Fi only. To connect from anywhere, connect directly to this computer or add a relay address in Settings.",
     "stepsLabel": "How to connect",
-    "step1": "1. Scan the QR with your phone camera",
     "step1Body": "The page it opens connects to this computer right away. The QR works once.",
-    "step2": "2. Use it as an app",
     "step2Android": "Android: Chrome menu → \"Add to Home screen\".",
     "step2Iphone": "iPhone: Safari Share button → \"Add to Home Screen\".",
     "apkLink": "Download the Android APK",
-    "step3": "3. Turn on notifications",
     "step3Body": "Tap \"Turn on\" in the app to be told when an agent waits for you or fails. The phone stays quiet while you use this computer. Notices for finished work can be turned on in Settings.",
     "phones": "Paired phones",
     "noPhones": "No phone paired yet.",
     "more": "Notifications, relay and more in Settings →",
-    "start": "Turn on direct access above and the QR appears here.",
+    "start": "Start step 1; the QR appears here when it is ready.",
     "another": "Connect another phone",
-    "qrWarning": "A phone paired with this QR can read conversations and send messages to agents. Scan it only with your own phone, and do not share it.",
+    "qrWarning": "A phone paired with this QR can read conversations, send messages, approve commands and start new sessions on this computer. Scan it only with your own phone, and do not share it.",
     "step2Apk": "Or install the APK with \"Install app\" at the top of the page.",
-    "pairedReturn": "Phones already paired can then connect again too."
+    "pairedReturn": "Phones already paired can then connect again too.",
+    "labOff": "Phone access is still being tested, so it is off.",
+    "labOpen": "Turn it on in Settings › Labs"
   },
   "direct": {
     "title": "Connect directly to this computer",
-    "intro": "Reach this computer from your phone anywhere. Install the free Tailscale app on this computer only; the phone just scans the QR.",
+    "intro": "A free app, only for this computer. Starting first checks whether you already have it.",
     "introNote": "This gives the computer an internet address. Anyone who knows it can open the start page, but only phones paired with the QR can see your sessions. The address contains the computer's name and appears in public certificate logs.",
-    "turnOn": "Turn on direct access",
+    "turnOn": "Start",
     "turnOff": "Turn off direct access",
-    "install": "Install Tailscale on this computer and sign in. The next step follows by itself.",
+    "install": "It is not installed yet. Install it and sign in, and this moves on.",
     "installAction": "Download Tailscale",
-    "signIn": "Sign in to Tailscale and switch it on. The next step follows by itself.",
+    "signIn": "It is installed. Sign in to Tailscale and turn it on.",
     "signInAction": "Open Tailscale",
-    "approve": "Your Tailscale account has to allow public access (Funnel) once. Allow it on the approval page and this continues by itself.",
+    "approve": "Your Tailscale account has to allow internet access (Funnel) once.",
     "approveAction": "Open approval page",
     "portBusy": "Another Tailscale serve setting on this computer uses the port needed here. Turn it off and this continues by itself.",
     "failed": "Tailscale could not open the address. Trying again shortly.",
     "starting": "Preparing the address.",
-    "ready": "Checked: the address opens from anywhere. Scan the QR below with your phone.",
+    "ready": "It opens from the internet. Scan the QR with your phone.",
     "readyNote": "The computer must be on and awake. Quitting SeeAgents closes the address; after a crash, the next start closes it.",
-    "qrWaits": "The QR appears once the steps above are done.",
-    "settingsDesc": "Gives this computer a public address through Tailscale, so phones connect from anywhere. The address contains the computer's name and appears in public certificate logs. Phones already paired can connect again. The Mobile page shows what is left to do. While on, the relay below is not used.",
+    "qrWaits": "The QR appears here once the steps are done.",
+    "settingsDesc": "Gives this computer a public address through Tailscale, so phones connect from anywhere. The address contains the computer's name and appears in public certificate logs. Phones already paired can connect again. The Phone page shows what is left to do. While on, the relay below is not used.",
     "approveNote": "Open it with the account this computer is signed in to Tailscale with. If it shows an error, check whether the browser is signed in to another account. On a company or team Tailscale, an administrator may have to allow it.",
     "opening": "The address is made; checking that it opens from the internet. The first time this can take a few minutes. The QR appears once it does.",
     "unconfirmed": "The address is made, but this network did not allow checking it from outside. Try the QR; if it does not open, try again in a few minutes."
@@ -1534,7 +1553,7 @@
     "emailRequired": "An account email is required to verify the CLI login.",
     "continue": "Continue on another account",
     "continueHint": "If no permission mode was chosen for this session, the new one starts in plan mode.",
-    "noReady": "You need another recommended account with quota. Open a Claude account’s details in Accounts · limits and check its CLI profile login.",
+    "noReady": "You need another recommended account with quota. Open a Claude account’s details in Accounts and check its CLI profile login.",
     "auto": "Automatically continue on another account",
     "autoDesc": "When a managed Claude session hits a usage limit, start a new session on the next ready Claude account with a redacted conversation summary. If no permission mode was chosen for the old session, the new one starts in plan mode. Not while you have chosen another account to run on in Account limits.",
     "state": {
@@ -1543,7 +1562,7 @@
       "ready": "Ready",
       "mismatch": "Wrong account"
     },
-    "newSessionHint": "To use another account, open a Claude account’s details in Accounts · limits and set up its CLI profile."
+    "newSessionHint": "To use another account, open a Claude account’s details in Accounts and set up its CLI profile."
   },
   "agents": {
     "running": "Running",
@@ -1569,5 +1588,18 @@
     "automatic": "Automatic",
     "inheritModel": "Use settings · {model}",
     "sessionTitle": "Running in this session"
-  }
+  },
+  "connect.lead": "See and answer this computer’s sessions from your phone. Nothing to install on the phone.",
+  "connect.step1": "Install Tailscale and sign in",
+  "connect.step2": "Open this computer’s internet address",
+  "connect.step3": "Scan the QR with your phone’s camera",
+  "connect.waitTailscale": "Waiting for Tailscale",
+  "connect.waitApprove": "Waiting for your approval. Come back to this window afterwards.",
+  "connect.checking": "Checking",
+  "connect.example": "Example",
+  "connect.done": "Your phone is connected",
+  "connect.doneBody": "You can see your sessions on it now.",
+  "connect.after": "Once connected",
+  "connect.home": "Keep it on the home screen",
+  "connect.push": "Get notifications"
 }

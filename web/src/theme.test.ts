@@ -86,18 +86,13 @@ describe('warm dark theme', () => {
   });
 });
 
-describe('usage quota cards in both themes', () => {
-  it.each([['dark', tokens], ['light', lightTokens]] as const)('keeps text, warning badges and remaining bars legible in %s mode', (_theme, palette) => {
+describe('quota rows in both themes', () => {
+  it.each([['dark', tokens], ['light', lightTokens]] as const)('keeps text, warnings and remaining bars legible in %s mode', (_theme, palette) => {
     for (const fg of ['text', 'text-2', 'failed', 'needs']) {
       expect(contrast(fg, 'surface', palette), fg).toBeGreaterThanOrEqual(4.5);
     }
     expect(contrast('bar', 'border', palette)).toBeGreaterThanOrEqual(3);
-    const usageWarning = /\.quota-pace-warning\s*\{([^}]+)\}/.exec(readFileSync(new URL('./components/quota.css', import.meta.url), 'utf8'))?.[1] ?? '';
-    const tint = usageWarning.match(/background:\s*([^;]+);/)?.[1];
-    if (!tint) throw new Error('Missing quota warning background');
-    const tintedPalette = new Map(palette);
-    tintedPalette.set('--usage-warning-test', tint);
-    expect(contrast('needs', 'usage-warning-test', tintedPalette)).toBeGreaterThanOrEqual(4.5);
+    for (const bg of ['bg', 'surface']) expect(contrast('needs', bg, palette), `needs on ${bg}`).toBeGreaterThanOrEqual(4.5);
   });
 });
 
@@ -110,7 +105,7 @@ it.each([['dark', tokens], ['light', lightTokens]] as const)('keeps the running-
 
 describe('provider tones', () => {
   const providers = ['claude', 'codex', 'antigravity'];
-  it.each([['dark', tokens], ['light', lightTokens]] as const)('keeps provider text AA and rings/bars visible in %s mode', (_theme, palette) => {
+  it.each([['dark', tokens], ['light', lightTokens]] as const)('keeps provider text AA and bars visible in %s mode', (_theme, palette) => {
     for (const p of providers) {
       for (const bg of ['bg', 'surface', 'surface-2', 'chrome']) {
         expect(contrast(`provider-${p}`, bg, palette), `provider-${p} on ${bg}`).toBeGreaterThanOrEqual(4.5);
@@ -121,7 +116,6 @@ describe('provider tones', () => {
 
   it('keeps meters neutral and lets only warning and critical colours tint them', () => {
     const quota = readFileSync(new URL('./components/quota.css', import.meta.url), 'utf8');
-    expect(quota).toMatch(/\.quota-ring-arc\s*\{[^}]*stroke:\s*var\(--quota-warning, var\(--quota-fill\)\)/);
     expect(quota).toMatch(/\.quota-detail-track > span\s*\{[^}]*background:\s*var\(--quota-warning, var\(--quota-fill\)\)/);
     expect(quota).not.toMatch(/(stroke|background):\s*var\(--quota-warning, var\(--prov-fill/);
     for (const p of providers) expect(quota).toContain(`.prov-tone-${p} { --prov-fill: var(--provider-${p}-fill); --prov-fg: var(--provider-${p});`);

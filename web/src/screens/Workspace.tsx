@@ -77,7 +77,7 @@ function MountedPane({ slotId, children }: { slotId: string; children: ReactNode
   return ready && createPortal(children, host);
 }
 
-function Onboarding() {
+function Onboarding({ hasSessions, onNew }: { hasSessions: boolean; onNew: () => void }) {
   const { t } = useT();
   const discover = useDiscover();
   const [adding, setAdding] = useState(false);
@@ -86,25 +86,38 @@ function Onboarding() {
       <Mark size={56} />
       <h1>{t('onboard.title')}</h1>
       <p>{t('onboard.body')}</p>
-      <div className="btn-row">
-        <button type="button" className="btn btn-primary btn-lg" disabled={discover.busy} onClick={discover.run}>
-          {discover.busy ? t('common.loading') : t('onboard.detect')}
-        </button>
-        <button type="button" className="btn btn-lg" onClick={() => setAdding(true)}>
-          {t('acct.add')}
-        </button>
+      <div className="onboard-steps">
+        <section>
+          <h2>{t('onboard.openTitle')}</h2>
+          <p>{t(hasSessions ? 'onboard.openBody' : 'onboard.openNone')}</p>
+          <div className="btn-row">
+            <button type="button" className="btn btn-primary" onClick={onNew}>{t('library.newSession')}</button>
+          </div>
+        </section>
+        <section>
+          <h2>{t('onboard.quotaTitle')}</h2>
+          <p>{t('onboard.quotaBody')}</p>
+          <div className="btn-row">
+            <button type="button" className="btn onboard-find" disabled={discover.busy} onClick={discover.run}>
+              {discover.busy ? t('common.loading') : t('onboard.detect')}
+            </button>
+            <button type="button" className="btn" onClick={() => setAdding(true)}>
+              {t('acct.add')}
+            </button>
+          </div>
+          <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted'} style={{ whiteSpace: 'pre-line' }} role="status">
+            {discover.result?.text}
+          </p>
+        </section>
       </div>
-      <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted'} style={{ whiteSpace: 'pre-line' }} role="status">
-        {discover.result?.text}
-      </p>
-      <section className="onboard-explain" aria-label={t('onboard.readsTitle')}>
-        <h2>{t('onboard.readsTitle')}</h2>
+      <details className="onboard-explain">
+        <summary>{t('onboard.readsTitle')}</summary>
         <ul>
           <li>{t('onboard.reads1')}</li>
           <li>{t('onboard.reads2')}</li>
           <li>{t('onboard.reads3')}</li>
         </ul>
-      </section>
+      </details>
       {adding && <AddAccountDialog onClose={() => setAdding(false)} />}
     </div>
   );
@@ -944,7 +957,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
       </div>
     );
   } else if (count === 0 && !phoneMode() && dashboard.data && dashboard.data.accounts.length === 0) {
-    main = <Onboarding />;
+    main = <Onboarding hasSessions={sessions.length > 0} onNew={showNewSession} />;
   } else if (sessions.length === 0 && count === 0) {
     main = (
       <div className="center-state">

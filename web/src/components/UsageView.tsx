@@ -7,10 +7,9 @@ import { usePoll } from '../lib/poll';
 import { shareSnapshot } from '../lib/share';
 import { useT } from '../i18n';
 import type { UsageRow } from '../types';
-import { QuotaDetails, syncErrorText, syncTimeText } from './QuotaDetails';
-import { useDashboard, useSettings } from '../state/app';
-import { accountInUse, allQuotaFailed, maskEmail, maskEmails, accountName, fmtCompact as compact, numberFormat } from '../lib/format';
-import { ProviderMark, Skeleton, SlowSkeleton, StateCard } from './ui';
+import { useSettings } from '../state/app';
+import { maskEmails, fmtCompact as compact, numberFormat } from '../lib/format';
+import { SlowSkeleton, StateCard } from './ui';
 
 const tokensOf = (r: UsageRow) => r.input + r.output + r.cache_write + r.cache_read;
 
@@ -56,53 +55,6 @@ export function projectFolderName(project: string): string {
   return project.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || project;
 }
 
-function CurrentQuotaSection() {
-  const { t, lang } = useT();
-  const dashboard = useDashboard();
-  const { settings } = useSettings();
-  const accounts = (dashboard.data?.accounts ?? []).filter(accountInUse);
-  const mask = settings.privacy.mask;
-  return (
-    <section className="usage-section quota-usage" aria-labelledby="usage-quota-title">
-      <header className="usage-section-head">
-        <div>
-          <h2 id="usage-quota-title">{t('usage.currentQuota')}</h2>
-          <p className="muted small">{t('usage.currentQuotaNote')}</p>
-        </div>
-      </header>
-      {dashboard.error && <InlineError>{t('common.failed', { msg: dashboard.error.message })} <button type="button" className="link-btn" onClick={dashboard.refresh}>{t('common.retry')}</button></InlineError>}
-      {allQuotaFailed(accounts) && <p className="muted small" role="status">{t('acct.allFailed')}</p>}
-      {!dashboard.data ? !dashboard.error && <Skeleton lines={3} /> : accounts.length === 0 ? (
-        <p className="muted small">{t('usage.noActiveAccounts')}</p>
-      ) : (
-        <div className="quota-account-grid">
-          {accounts.map(a => {
-            const name = maskEmails(accountName(a), mask);
-            const plan = a.plan && !name.toLowerCase().includes(a.plan.toLowerCase()) ? a.plan : '';
-            const email = maskEmail(a.email, mask);
-            return <article key={a.id} className="quota-account">
-              <header className="quota-account-head">
-                <div className="acct-id">
-                  <ProviderMark provider={a.provider} size={16} title={a.provider_name} />
-                  <div className="quota-account-identity">
-                    <h3 className="acct-name" title={email && email !== name ? `${name} · ${email}` : name}>{name}</h3>
-                    {plan && <span className="acct-plan">{plan}</span>}
-                  </div>
-                </div>
-                <span className="muted small">
-                  {a.last_error && <span className="quota-sync-warning" title={syncErrorText(a.last_error, t, mask)}>{t('usage.syncFailed')} · </span>}
-                  {syncTimeText(a, t, lang)}{a.last_error && ` · ${syncErrorText(a.last_error, t, mask)}`}
-                </span>
-              </header>
-              <QuotaDetails account={a} clock={settings.clock} compact />
-            </article>;
-          })}
-        </div>
-      )}
-    </section>
-  );
-}
-
 const TABLE_ROWS = 12;
 
 /** The largest groups, and all the others as one sum so that a table adds up to the total. */
@@ -124,15 +76,15 @@ export function UsageTables({ rows, money, mask }: { rows: UsageRow[]; money: In
   return (
     <div className="usage-tables">
       {[
-        { title: t('usage.byModel'), ...models, project: false },
-        { title: t('usage.byProject'), ...projects, project: true },
-      ].map(({ title, list, hidden, others, project }) => (
+        { title: t('usage.byModelTitle'), head: t('usage.byModel'), ...models, project: false },
+        { title: t('usage.byProjectTitle'), head: t('usage.byProject'), ...projects, project: true },
+      ].map(({ title, head, list, hidden, others, project }) => (
         <div key={title} className="usage-table-card">
           <table className="usage-table">
             <caption>{title}</caption>
             <thead>
               <tr>
-                <th scope="col">{title}</th>
+                <th scope="col">{head}</th>
                 <th scope="col">{t('usage.tokens')}</th>
                 <th scope="col">{t('usage.cost')}</th>
               </tr>
@@ -276,9 +228,10 @@ function UsageStatistics() {
 }
 
 export function UsageView() {
+  const { t } = useT();
   return (
     <div className="usage-page">
-      <CurrentQuotaSection />
+      <p className="muted">{t('usage.lead')} <a href="#/accounts">{t('usage.toAccounts')}</a></p>
       <UsageStatistics />
     </div>
   );

@@ -16,6 +16,7 @@ import {
   offeredOptions,
   readPermissionPreference,
   rememberedPicks,
+  phoneAxes,
   rememberPermissionPick,
   withPick,
   type PermAxis,
@@ -59,7 +60,8 @@ export function useDraftPermissions(provider: BoardProvider, enabled = true, ini
   const start = (p: BoardProvider, from?: DraftPicks) => from
     ? { remembered: from.inherited ?? {}, picked: from.picked ?? {} } : { remembered: readPermissionPreference(p), picked: {} as PermPicks };
   const [{ remembered, picked }, setPicked] = useState(() => start(provider, initial));
-  const axes = catalog?.[provider];
+  const own = catalog?.[provider];
+  const axes = useMemo(() => own && phoneMode() ? phoneAxes(own) : own, [own]);
   const picks = useMemo(() => axes ? { ...rememberedPicks(axes, remembered), ...(phoneMode() ? rememberedPicks : newSessionPicks)(axes, picked) } : {},
     [axes, remembered, picked]);
   return {

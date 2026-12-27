@@ -33,7 +33,7 @@
   "gpt": {
     "nativeOpen": "Close the Codex terminal opened in SeeAgents before switching accounts.",
     "verified": "Account confirmed by Codex · {email}",
-    "use": "Use this token",
+    "use": "Use this account",
     "active": "In use",
     "switching": "Switching…",
     "reconnect": "This login has expired. Reconnect the account.",
@@ -515,7 +515,7 @@
     "banked_one": "1 banked reset · expires {when}",
     "disabled": "Paused",
     "serviceOff": "This service is off in Settings",
-    "dashboardUpdated": "Dashboard updated {when}",
+    "dashboardUpdated": "Last checked: {when}",
     "synced": "Synced {when}",
     "syncTimeUnknown": "Last successful sync time unknown",
     "allFailed": "All quota checks failed. No account can be recommended.",
@@ -541,7 +541,8 @@
     "order": "Listed in the order to use them. Numbers show what is left.",
     "colAccount": "Account",
     "colModels": "By model",
-    "none": "None"
+    "none": "None",
+    "signInAgain": "The sign-in has expired. Sign in again."
   },
   "add": {
     "title": "Add account",
@@ -589,12 +590,17 @@
   },
   "onboard": {
     "title": "Every agent, one window",
-    "body": "Follow your Claude Code, Codex and Antigravity sessions and see which account to use next.",
-    "detect": "Detect local logins",
-    "readsTitle": "How SeeAgents uses your data",
+    "body": "Read your Claude Code, Codex and Antigravity sessions side by side and carry on from here. No account needs to be connected.",
+    "detect": "Find logins on this computer",
+    "readsTitle": "What SeeAgents reads and sends",
     "reads1": "SeeAgents reads local history to show sessions and conversations. Moving a session to Trash moves its original transcript.",
-    "reads2": "SeeAgents looks for Claude Code, Codex and Antigravity logins on this computer when you choose Detect local logins. Once an account is connected, it also finds new logins by itself. Login details are stored on this computer. SeeAgents checks quotas through each provider’s official API.",
-    "reads3": "External notifications, when enabled, send the project name and a session title or a summary of a permission request or question. Webhooks also include the session ID and time."
+    "reads2": "Find logins on this computer looks for Claude Code, Codex and Antigravity accounts. Once one is connected, new logins are found by themselves. Login details stay on this computer and go only to the company that issued them. Quotas are read from the undocumented API each company’s own app uses.",
+    "reads3": "External notifications, when enabled, send the project name and a session title or a summary of a permission request or question. Webhooks also include the session ID and time.",
+    "openTitle": "Open a session",
+    "openBody": "The sessions already on this computer are in the list on the left. Click one to open it here.",
+    "openNone": "No session was found on this computer yet. Choose a folder to work in and start the first one.",
+    "quotaTitle": "See what quota is left (optional)",
+    "quotaBody": "Finds the accounts signed in on this computer and shows what is left and when it resets."
   },
   "state": {
     "emptyTitle": "No agents running",
@@ -711,7 +717,7 @@
     "localSessionsDesc": "Runs Claude, Codex and Gemini sessions in SeeAgents. Blocks external notifications and sending to provider apps; a paired phone sees only sessions shared with /phone. Newly started or resumed Claude processes also turn off artifact publishing. Model requests still go to the provider and your company account's retention and audit policies apply.",
     "localPhonePaused": "Local session mode: the phone stays connected and sees only sessions you share by typing /phone in them. External notifications are paused.",
     "privacyDesc": "Data stays on this computer · external notifications are sent only when turned on",
-    "privacyNote": "The session list reads local transcripts. Moving a session to Trash moves the original file. Quota checks use each provider’s official API. External notifications send project names and session titles or request summaries, including questions. Webhooks also include session IDs and times.",
+    "privacyNote": "The session list reads local transcripts. Moving a session to Trash moves the original file. Quota checks use the undocumented API of each provider’s own app. External notifications send project names and session titles or request summaries, including questions. Webhooks also include session IDs and times.",
     "mask": "Screen-safe mode",
     "maskDesc": "Hides e-mails · blurs conversations (for screenshots)",
     "redact": "Hide secrets automatically",
@@ -756,7 +762,13 @@
     "nEvaporate": "Unused quota reset reminder",
     "nEvaporateDesc": "A weekly limit with 30% or more left resets in 24 or 3 hours; a 5h limit with half or more left resets in 30 minutes",
     "nLimitEmpty": "Add a remaining-quota threshold to receive alerts.",
-    "localPhoneShared": "{n} shared sessions"
+    "localPhoneShared": "{n} shared sessions",
+    "labs": "Labs",
+    "labsDesc": "Features still being tested. Everything else works without them.",
+    "labPhoneDesc": "Read and continue your sessions on a phone. Connecting from outside needs the free app Tailscale on this computer; the phone does not need it. Turning this off ends phone connections at once and keeps the list of paired phones.",
+    "labPhoneOpen": "Connect a phone",
+    "labPhoneOpenDesc": "Follow the steps and a QR appears.",
+    "open": "Open"
   },
   "quota": {
     "resetInShort": "Reset in {time}",
@@ -771,11 +783,10 @@
     "rate": "{rate}% / hour",
     "recent": "recent readings",
     "average": "Quota period average",
-    "eta": "Estimated depletion: {when}",
+    "eta": "Runs out around {when}",
     "noEta": "Not expected to run out before reset",
     "chart": "Usage over window; dashed line: uniform use",
     "reset": "Resets {when}",
-    "paces": "Quota burn pace",
     "estimated": "Includes estimated model prices",
     "custom": "Includes custom prices",
     "threshold": "Low quota thresholds (%)",
@@ -790,15 +801,9 @@
     "cacheWrite": "Cache write",
     "cacheRead": "Cache read",
     "resetsAt": "Resets {when}",
-    "weekShort": "wk",
-    "weeklyOnly": "No 5-hour limit on this plan · weekly left",
-    "leftWord": "left",
     "tightest": "Overall limit (all models)",
-    "ringAria": "{name}: overall limit {label}, {pct}% left",
     "extraUsage": "Extra usage",
-    "byWindow": "Remaining per limit",
     "bestPool": "Model limit with the most left (counted per model)",
-    "poolRingAria": "{name}: model limit {label}, {pct}% left",
     "poolExhausted": "{label} used up"
   },
   "phone": {
@@ -846,13 +851,14 @@
     "externalOff": "Off",
     "externalUrl": "Address",
     "errors": {
-      "lanOff": "Turn on direct access on the Mobile page, set a relay server, or allow same-Wi-Fi access on a network you trust.",
+      "lanOff": "Turn on direct access on the Phone page, set a relay server, or allow same-Wi-Fi access on a network you trust.",
       "noLan": "This computer’s local network address is not available. Check the Wi-Fi connection or set a relay server.",
       "tooMany": "Too many phones are paired. Remove one you no longer use, then try again.",
       "badRelay": "The relay address is not valid. Enter an https address.",
       "expired": "The QR code expired. Make a new one.",
       "localOnly": "Local session mode is on, which blocks phone connections. Turn off Local session mode in Settings › Privacy to show the QR code.",
-      "directNotReady": "Direct access is not ready yet. Finish the Tailscale steps on the Mobile page."
+      "directNotReady": "Direct access is not ready yet. Finish the Tailscale steps on the Phone page.",
+      "labOff": "Phone access is off. Turn it on in Settings › Labs."
     },
     "directOn": "Direct access on",
     "directWaiting": "Direct access getting ready"
@@ -900,7 +906,7 @@
     "pairFailed": "Could not connect",
     "pairFailedBody": "{msg} · Show a new QR on the computer and scan it again.",
     "unpaired": "This phone is not connected yet",
-    "unpairedBody": "Open Mobile connect in SeeAgents on your computer and scan the QR with this phone.",
+    "unpairedBody": "Open Phone in SeeAgents on your computer and scan the QR with this phone.",
     "noticeBody": "An agent is waiting for you or finished.",
     "revoked": "This phone was disconnected on the computer.",
     "forget": "Connect again",
@@ -1217,10 +1223,7 @@
     }
   },
   "usage": {
-    "currentQuota": "Current quota",
-    "currentQuotaNote": "Remaining quota and time until reset for each account.",
-    "noActiveAccounts": "No active accounts.",
-    "statistics": "Token & cost statistics",
+    "statistics": "Used on this computer",
     "partial": "Totals may be incomplete ({n} skipped)",
     "syncFailed": "Sync failed",
     "title": "Usage",
@@ -1229,16 +1232,20 @@
     "tokens": "Tokens",
     "cost": "API-equivalent cost",
     "unpriced": "Models without a known price are left out of the cost estimate",
-    "costNote": "From local logs. API-equivalent cost is an estimate, not your subscription bill.",
+    "costNote": "An estimate from the records on this computer at API prices, not your subscription bill.",
     "perDay": "Tokens per day",
     "byModel": "Model",
     "byProject": "Project",
     "others": "Other ({n})",
     "empty": "No usage yet",
-    "emptyBody": "Sessions in this range will show up here."
+    "emptyBody": "Sessions in this range will show up here.",
+    "lead": "What is left of each limit is on the accounts page.",
+    "toAccounts": "Open accounts",
+    "byModelTitle": "By model",
+    "byProjectTitle": "By project"
   },
   "mobile": {
-    "title": "Mobile",
+    "title": "Phone",
     "experimental": "Experimental",
     "experimentalNote": "Phone access is still being tested. Connect directly to this computer, or use a relay you run yourself or the same Wi-Fi, which works without app notifications.",
     "qrLabel": "Pairing QR",
@@ -1259,9 +1266,11 @@
     "more": "Notifications, relay and more in Settings →",
     "start": "Start step 1; the QR appears here when it is ready.",
     "another": "Connect another phone",
-    "qrWarning": "A phone paired with this QR can read conversations and send messages to agents. Scan it only with your own phone, and do not share it.",
+    "qrWarning": "A phone paired with this QR can read conversations, send messages, approve commands and start new sessions on this computer. Scan it only with your own phone, and do not share it.",
     "step2Apk": "Or install the APK with \"Install app\" at the top of the page.",
-    "pairedReturn": "Phones already paired can then connect again too."
+    "pairedReturn": "Phones already paired can then connect again too.",
+    "labOff": "Phone access is still being tested, so it is off.",
+    "labOpen": "Turn it on in Settings › Labs"
   },
   "direct": {
     "title": "Connect directly to this computer",
@@ -1281,7 +1290,7 @@
     "ready": "It opens from the internet. Scan the QR with your phone.",
     "readyNote": "The computer must be on and awake. Quitting SeeAgents closes the address; after a crash, the next start closes it.",
     "qrWaits": "The QR appears here once the steps are done.",
-    "settingsDesc": "Gives this computer a public address through Tailscale, so phones connect from anywhere. The address contains the computer's name and appears in public certificate logs. Phones already paired can connect again. The Mobile page shows what is left to do. While on, the relay below is not used.",
+    "settingsDesc": "Gives this computer a public address through Tailscale, so phones connect from anywhere. The address contains the computer's name and appears in public certificate logs. Phones already paired can connect again. The Phone page shows what is left to do. While on, the relay below is not used.",
     "approveNote": "Open it with the account this computer is signed in to Tailscale with. If it shows an error, check whether the browser is signed in to another account. On a company or team Tailscale, an administrator may have to allow it.",
     "opening": "The address is made; checking that it opens from the internet. The first time this can take a few minutes. The QR appears once it does.",
     "unconfirmed": "The address is made, but this network did not allow checking it from outside. Try the QR; if it does not open, try again in a few minutes."

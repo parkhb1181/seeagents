@@ -525,6 +525,15 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
             store.assume_settings(&current).await;
         }
     }
+    // Phone access moved behind a switch of its own: whoever uses it keeps it.
+    if current.labs.phone.is_none() && remote.in_use() {
+        current.labs.phone = Some(true);
+        let on = serde_json::json!({ "labs": { "phone": true } });
+        if store.update_settings_then(&on, |_, _| {}).await.is_err() {
+            tracing::warn!("could not save that phone access stays on");
+            store.assume_settings(&current).await;
+        }
+    }
     settings::set_current(current.clone());
 
     let port = addr.port();
@@ -1400,6 +1409,15 @@ async fn apply_settings_change(
             }
         }
     }
+    // Turned off, nothing of it may stay open. The phones stay paired.
+    if !new.labs.phone_on()
+        && (old.labs.phone_on() || asked.pointer("/labs/phone").is_some())
+        && state.remote.status().enabled
+        && state.remote.disable().is_err()
+    {
+        tracing::warn!("phone access could not be turned off");
+        failed.push("labs.phone");
+    }
     if old.auto_delegate != new.auto_delegate || asked.get("autoDelegate").is_some() {
         let enabled = new.auto_delegate;
         match tokio::task::spawn_blocking(move || setup::sync_delegate_skill(enabled)).await {
@@ -1803,6 +1821,9 @@ async fn put_remote_direct(
     State(state): State<Arc<AppState>>,
     Json(req): Json<DirectReq>,
 ) -> axum::response::Response {
+    if req.on && !state.store.settings().await.labs.phone_on() {
+        return phone_lab_off();
+    }
     match state.remote.set_direct(req.on).await {
         Ok(()) => Json(state.remote.status()).into_response(),
         Err(e) => e.into_response(),
@@ -1876,7 +1897,19 @@ async fn get_remote_status(State(state): State<Arc<AppState>>) -> impl IntoRespo
     Json(state.remote.status())
 }
 
+/// Phone access is a lab feature: nothing turns it on before that switch is on.
+fn phone_lab_off() -> axum::response::Response {
+    error_json(
+        StatusCode::CONFLICT,
+        "phone_lab_off",
+        "Phone access is an experiment. Turn it on in Settings → Labs first.",
+    )
+}
+
 async fn post_remote_pair(State(state): State<Arc<AppState>>) -> axum::response::Response {
+    if !state.store.settings().await.labs.phone_on() {
+        return phone_lab_off();
+    }
     match state.remote.start_pairing().await {
         Ok(offer) => Json(offer).into_response(),
         Err(e) => e.into_response(),
@@ -6314,6 +6347,10 @@ mod tests {
             let url = format!("{}/api/settings", server.url());
             let now = json_of(authed(&server).get(&url).send().await.unwrap()).await;
             assert_eq!(now["privacy"]["localSessionsOnly"], lost);
+            assert_eq!(
+                now["labs"]["phone"], true,
+                "paired phones keep their access"
+            );
         }
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
@@ -7448,6 +7485,29 @@ mod tests {
         assert_eq!(status["enabled"], false);
         assert_eq!(status["lan_http"], false, "plain-http LAN access is opt-in");
         assert_eq!(status["devices"].as_array().map(Vec::len), Some(0));
+        // An experiment: nothing turns it on before the switch under Labs.
+        for (method, path) in [("POST", "pair"), ("PUT", "direct")] {
+            let refused = http
+                .request(method.parse().unwrap(), format!("{url}/api/remote/{path}"))
+                .header("x-seeagents", "1")
+                .json(&json!({ "on": true }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), 409);
+            assert_eq!(json_of(refused).await["error"], "phone_lab_off");
+        }
+        let lab = async |on: bool| {
+            let saved = http
+                .patch(format!("{url}/api/settings"))
+                .header("x-seeagents", "1")
+                .json(&json!({ "labs": { "phone": on } }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(json_of(saved).await["labs"]["phone"], on);
+        };
+        lab(true).await;
         // Without a relay and without opting in, nothing listens on the network.
         let refused = http
             .post(format!("{url}/api/remote/pair"))
@@ -7473,6 +7533,25 @@ mod tests {
             .header("x-seeagents", "1")
             .send()
             .await;
+
+        // Switching the experiment off also ends phone access.
+        for (path, body) in [
+            ("relay", json!({ "url": "https://relay.invalid" })),
+            ("pair", Value::Null),
+        ] {
+            let method = if path == "pair" { "POST" } else { "PUT" };
+            let done = http
+                .request(method.parse().unwrap(), format!("{url}/api/remote/{path}"))
+                .header("x-seeagents", "1")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(done.status(), 200, "{path}");
+        }
+        let status = json_of(http.get(format!("{url}/api/remote")).send().await.unwrap()).await;
+        assert_eq!(status["enabled"], true);
+        lab(false).await;
 
         let unmarked = http
             .post(format!("{url}/api/remote/pair"))

@@ -54,7 +54,7 @@ the wordmark. Radius 6 (controls) / 8 (cards). Touch targets ≥ 32px desktop, �
 
 1. **Workspace `#/`** — default. **No top bar**: everything lives in the sidebar, as in the Claude desktop app.
    There is no Single/Split switch; one pane is simply a split of one.
-   - **Sidebar (256px, collapsible to a 48px icon rail)**: head = logo + collapse button; New session, Mobile, More
+   - **Sidebar (256px, collapsible to a 48px icon rail)**: head = logo + collapse button; New session, Phone (with the experiment on), More
      (commands, artifacts, scheduled, plugins); search; sessions under their folder's name. A folder's count, fold
      and menu appear when it is pointed at. Row = status mark, title, provider mark at the right.
      **Foot**: the first three accounts with their plan-wide limit ("71% left") and its reset, then the
@@ -83,23 +83,25 @@ the wordmark. Radius 6 (controls) / 8 (cards). Touch targets ≥ 32px desktop, �
    - **Needs-input**: requests of other sessions are a bar over the panes, headed "Request from another session"
      while a conversation is open. The open session's own request is above its composer. If the session was started
      in another app we cannot answer it: the card says so and offers "Open that window" instead of Allow/Deny.
-2. **Accounts `#/accounts`** — beside the sidebar. A table in the order to use the accounts: place (only #1 has the
-   torn-paper sticker), account with the reason, 5-hour, weekly and by-model limits, actions. Numbers are what is
+2. **Accounts `#/accounts`** — beside the sidebar. A table in the order to use the accounts: place (the first
+   on a lime square), account with the reason, 5-hour, weekly and by-model limits, actions. Numbers are what is
    left; each limit has its reset and, when it will run out first, when. Sync time, pace and CLI profile are in the
    row's details. Narrow: the limits go under the name.
-   **Mobile `#/mobile`** — beside the sidebar. Three steps: install Tailscale and sign in, open the address, scan the
+   **Phone `#/mobile`** — beside the sidebar, once Settings › Labs turned it on; until then the page only links there. Three steps: install Tailscale and sign in, open the address, scan the
    QR. Only the current one has text and a button; done ones get a check. The panel at the right holds an example of
    the phone until the QR is there, then the QR, then the confirmation. A phone reaching the computer through a relay
    or the Wi-Fi sees the QR first and the Tailscale steps folded.
    **On the phone**: requests on top with full-width buttons, then sessions that wait, failed or run with folder and
    status in words, then the folders. New session is the button at the bottom.
 3. **Settings `#/settings`** — sections exactly as `Settings.dc.html`: General, Accounts & providers,
-   Sessions & agents, Notifications, Privacy, Shortcuts, Updates, About. Persisted via `/api/settings`.
+   Sessions & agents, Notifications, Privacy, Shortcuts, Updates, Labs (off by default: the phone connection), About. Phone appears as a section while its
+   experiment is on. Persisted via `/api/settings`.
 4. **Tray popover `#/tray`** (380×600, frameless window in the desktop shell): logo + overall quota %, "Use next"
    card, needs-attention agents (max 5, click opens main window on that session), per-account 5h/weekly bars,
    footer Settings · Quit.
-5. **First run / onboarding**: if no accounts and no sessions → welcome card: "Detect local logins" (POST /api/discover),
-   "Add account", and an explainer of what is read (read-only, local).
+5. **First run / onboarding**: no account and nothing open → two steps: open a session (New session, or the list when there
+   are some) and, marked optional, the quota (find logins on this computer, POST /api/discover, or add an account).
+   What is read and sent is folded under them.
 
 Empty states: no sessions ("No agents running — start Claude Code or Codex in any terminal"), backend unreachable
 (retry), loading skeletons. Errors are inline, never blank screens.

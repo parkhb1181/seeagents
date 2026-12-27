@@ -5,7 +5,7 @@ import { BarChart3, Check, ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus,
 import { api, type AccountSelection } from '../api';
 import { phoneMode } from '../lib/phone';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
-import { QuotaDetails, syncErrorText, syncTimeText } from '../components/QuotaDetails';
+import { QuotaPaces, syncErrorText, syncTimeText } from '../components/QuotaDetails';
 import { QuotaCells } from '../components/QuotaTable';
 import { ProfileSection } from '../components/AccountProfile';
 import { ProviderMark, Skeleton, StateCard } from '../components/ui';
@@ -76,12 +76,12 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
     <li className={`acct-row prov-tone-${account.provider}${accountInUse(account) ? '' : ' disabled'}${open ? ' open' : ''}${rank ? ' ranked' : ''}`}>
       <div className="acct-rank">{rank && (
         <span
-          className={rank === 1 ? 'acct-sticker rank-1' : 'acct-place'}
+          className={`acct-place${rank === 1 ? ' first' : ''}`}
           role="img"
           aria-label={rec?.headline ? `${rankText} · ${rec.headline}` : rankText}
           title={top ? (rec?.headline ? `${t('acct.topPick')} · ${rec.headline}` : t('acct.topPick')) : rec?.headline || rankText}
         >
-          <b aria-hidden="true">{rank === 1 && <i>#</i>}{rank}</b>
+          <b aria-hidden="true">{rank}</b>
         </span>
       )}</div>
       <div className="acct-line" onClick={onRowClick}>
@@ -152,7 +152,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
         <div className="acct-more" id={detailsId}>
           <p>{[account.plan, email, synced].filter(Boolean).join(' · ')}</p>
           {activeToken && selection?.verified_email && <p>{t('gpt.verified', { email: maskEmail(selection.verified_email, settings.privacy.mask) })}</p>}
-          {(account.window_paces?.length ?? 0) > 0 && <QuotaDetails account={account} clock={settings.clock} pacesOnly />}
+          {(account.window_paces?.length ?? 0) > 0 && <QuotaPaces account={account} clock={settings.clock} />}
           {!phoneMode() && <ProfileSection account={account} />}
         </div>
       )}
@@ -317,13 +317,6 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
         {allQuotaFailed(accounts) && <p className="muted" role="status">{t('acct.allFailed')}</p>}
         {accounts.length > 0 && (
           <>
-          {/* Rough edge for the rank stickers' torn paper. */}
-          <svg width="0" height="0" className="sr-only" aria-hidden="true" focusable="false">
-            <filter id="acct-torn" x="-10%" y="-20%" width="120%" height="140%">
-              <feTurbulence type="fractalNoise" baseFrequency="0.09" numOctaves="3" seed="7" result="n" />
-              <feDisplacementMap in="SourceGraphic" in2="n" scale="5" xChannelSelector="R" yChannelSelector="G" />
-            </filter>
-          </svg>
           <p className="muted">{t('acct.order')}</p>
           <div className="acct-table">
           <div className="acct-cols" aria-hidden="true">

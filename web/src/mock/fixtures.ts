@@ -562,13 +562,13 @@ function account(
 
 const REC_TEXT: Record<string, [string, string, string]> = {
   en: [
-    'Largest remaining value, and 2 banked resets expire in 6 days.',
-    'Plenty of quota, but the plan is worth little.',
+    '2 banked resets expire in 6 days. Use this one first.',
+    'Plenty of quota left.',
     'The weekly limit may run out first.',
   ],
   ko: [
-    '남은 가치가 가장 크고, 뱅크 리셋 2개가 6일 뒤 사라집니다.',
-    '한도는 넉넉하지만 플랜 가치가 작습니다.',
+    '리셋권 2개가 6일 뒤 사라집니다. 먼저 쓰세요.',
+    '한도가 넉넉합니다.',
     '주간 한도가 먼저 바닥날 수 있습니다.',
   ],
   ja: [

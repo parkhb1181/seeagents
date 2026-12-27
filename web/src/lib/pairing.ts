@@ -3,6 +3,7 @@ import { errorText } from './apiError';
 
 /** Pairing failures the desktop reports by code, each with what to do about it. */
 const PAIRING_ERRORS: Record<string, TKey> = {
+  phone_lab_off: 'phone.errors.labOff',
   lan_http_off: 'phone.errors.lanOff',
   direct_not_ready: 'phone.errors.directNotReady',
   no_lan_address: 'phone.errors.noLan',

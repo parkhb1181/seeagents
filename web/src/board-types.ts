@@ -260,6 +260,8 @@ export interface Settings {
   refresh: { quota: QuotaRefresh };
   privacy: { localSessionsOnly: boolean; mask: boolean; redactSecrets: boolean; resetNews: boolean; telemetry: boolean };
   updates: { auto: boolean; channel: 'stable' | 'preview' };
+  /** Features still being tried out. `phone: null` = never chosen, so off. */
+  labs: { phone: boolean | null };
 }
 
 export type DeepPartial<T> = T extends unknown[]

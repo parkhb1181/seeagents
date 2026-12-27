@@ -57,6 +57,8 @@ pub struct Settings {
     pub refresh: RefreshSettings,
     pub privacy: PrivacySettings,
     pub updates: UpdateSettings,
+    /// Features still being tried out, all off until asked for.
+    pub labs: LabSettings,
     /// The user's API prices for the usage report (`$` per million tokens), by model
     /// prefix. They win over the built-in table.
     pub prices: Vec<PriceOverride>,
@@ -91,6 +93,7 @@ impl Default for Settings {
             refresh: RefreshSettings::default(),
             privacy: PrivacySettings::default(),
             updates: UpdateSettings::default(),
+            labs: LabSettings::default(),
             prices: Vec::new(),
             phone_sessions: Vec::new(),
             extra: Map::new(),
@@ -397,6 +400,20 @@ impl Default for PrivacySettings {
             reset_news: true,
             telemetry: false,
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LabSettings {
+    /// Phone access: its page, its settings, and whether a phone may connect at all.
+    /// `None`: never chosen, so off; a start that finds phone access in use turns it on.
+    pub phone: Option<bool>,
+}
+
+impl LabSettings {
+    pub fn phone_on(&self) -> bool {
+        self.phone == Some(true)
     }
 }
 
@@ -980,6 +997,8 @@ fn merge(base: &mut Value, patch: &Value, defaults: &Value, path: &str) -> Resul
                 let ok = match default {
                     // `refresh.quota` is a string mode or a number of seconds.
                     _ if field == "refresh.quota" => value.is_string() || value.is_u64(),
+                    // On, off, or (null) never chosen.
+                    _ if field == "labs.phone" => value.is_boolean(),
                     Value::Bool(_) => value.is_boolean(),
                     Value::Number(_) => value.is_u64(),
                     Value::String(_) => value.is_string(),
@@ -991,6 +1010,7 @@ fn merge(base: &mut Value, patch: &Value, defaults: &Value, path: &str) -> Resul
                 if !ok {
                     let expected = match default {
                         _ if field == "refresh.quota" => "string or whole number",
+                        _ if field == "labs.phone" => "boolean or null",
                         Value::Null => "string or null",
                         Value::Number(_) => "whole number (0 or greater)",
                         other => type_name(other),
@@ -1349,6 +1369,7 @@ mod tests {
                 "refresh": { "quota": "adaptive" },
                 "privacy": { "localSessionsOnly": false, "mask": false, "redactSecrets": true, "resetNews": true, "telemetry": false },
                 "updates": { "auto": true, "channel": "stable" },
+                "labs": { "phone": null },
                 "prices": []
             })
         );

@@ -431,7 +431,7 @@ export const Sidebar = memo(function Sidebar({
         {temporary}
         {!stack && toggle}
       </div>
-      {!onPhone && !stack && <SidebarNav active={libraryView} mobileOpen={mobileOpen} onNew={onNewSession} onView={onLibrary} onPalette={onPalette} />}
+      {!onPhone && !stack && <SidebarNav active={libraryView} phone={settings.labs?.phone === true} mobileOpen={mobileOpen} onNew={onNewSession} onView={onLibrary} onPalette={onPalette} />}
       <div className="search">
         <Search size={14} aria-hidden="true" />
         <input

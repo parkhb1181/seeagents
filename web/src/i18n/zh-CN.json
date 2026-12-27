@@ -173,7 +173,9 @@
     "trashAntigravityBody": "将“{title}”的本地对话记录移到回收站。如果应用和 CLI 都有此会话的记录，将一起移动。Antigravity 会保留原始对话和产物。如果能找到所在仓库，文件检查点会被永久删除。",
     "trashClaudeBody": "将“{title}”的原始对话记录及其子智能体记录（如有）移到回收站。之后可以从回收站还原。如果能找到所在仓库，文件检查点会被永久删除。",
     "now": "待处理或进行中",
-    "moreAccounts": "另 {n} 个"
+    "moreAccounts": "另 {n} 个",
+    "prs": "此会话打开的 {n} 个 PR",
+    "prUnknown": "无法获取状态"
   },
   "pane": {
     "label": "窗格 {n}",
@@ -589,22 +591,20 @@
     "removeYes": "删除"
   },
   "onboard": {
-    "title": "一个窗口，查看所有代理",
-    "body": "并排查看并继续 Claude Code、Codex 和 Antigravity 会话。无需连接账户即可使用。",
-    "detect": "查找这台电脑上的登录",
-    "readsTitle": "会读取和发送什么",
-    "reads1": "会话列表和对话内容来自本机记录。将会话移到回收站时，原始记录文件也会移入回收站。",
-    "reads2": "点击“查找这台电脑上的登录”后，会查找 Claude Code、Codex 和 Antigravity 账户。连接后也会自动发现新的登录。登录信息只保存在这台电脑上，只发送给签发它的公司。额度通过各公司应用使用的未公开文档的 API 查询。",
-    "reads3": "开启外部通知后，会发送项目名称，以及会话标题、权限请求摘要或问题摘要。Webhook 还会包含会话 ID 和通知时间。",
-    "openTitle": "打开会话",
-    "openBody": "这台电脑上已有的会话在左侧列表中，点击即可在此打开。",
-    "openNone": "这台电脑上还没有找到会话。选择工作文件夹，开始第一个会话。",
-    "quotaTitle": "查看剩余额度（可选）",
-    "quotaBody": "查找这台电脑上已登录的账户，显示剩余额度和重置时间。",
-    "cliTitle": "先安装一个代理",
-    "cliBody": "在这台电脑上没有找到 claude、codex 或 agy 命令。请安装其中一个并在终端登录。安装后此提示会自动消失。",
-    "cliGuide": "{name} 安装方法",
-    "cliFound": "这台电脑上可用的代理：{names}"
+    "title": "开始",
+    "detect": "查找登录",
+    "readsTitle": "数据处理",
+    "reads1": "会话：读取本机记录。移到回收站时，原始文件也会移动。",
+    "reads2": "登录：仅在点击“查找登录”时查找；连接任意一个后，会自动发现新的登录。只保存在本机，只发送给签发它的公司。额度通过各公司未公开的 API 查询。",
+    "reads3": "外部通知：仅在开启时发送项目名称，以及会话标题或权限请求、问题的摘要。Webhook 还包含会话 ID 和时间。",
+    "cliGuide": "安装 {name}",
+    "sessions": "会话",
+    "sessionsSome": "左侧列表中有 {n} 个",
+    "sessionsNone": "没有最近的会话",
+    "agents": "代理",
+    "agentsNone": "未安装。安装后在终端登录",
+    "quota": "额度",
+    "quotaNone": "未连接账户（可选）"
   },
   "state": {
     "emptyTitle": "无运行中的代理",
@@ -1224,7 +1224,8 @@
     "prState": {
       "open": "进行中",
       "merged": "已合并",
-      "closed": "已关闭"
+      "closed": "已关闭",
+      "draft": "草稿"
     }
   },
   "usage": {
@@ -1601,5 +1602,11 @@
   "connect.doneBody": "现在可以在手机上查看会话。",
   "connect.after": "连接之后",
   "connect.home": "添加到主屏幕",
-  "connect.push": "接收通知"
+  "connect.push": "接收通知",
+  "findSession.open": "查找会话",
+  "findSession.placeholder": "标题或文件夹",
+  "findSession.none": "没有 Claude Code、Codex 或 Antigravity 记录",
+  "findSession.noMatch": "没有找到“{q}”",
+  "findSession.failed": "无法读取记录。",
+  "findSession.count": "{total} 个中的 {n} 个"
 }

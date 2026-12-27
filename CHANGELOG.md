@@ -4,6 +4,13 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ## [Unreleased]
 
+### Added
+- A session row shows how many pull requests the session opened. Point at the number to see each one's title, state and size, and open it. The details come from your own GitHub CLI (`gh`) and are asked for only when the card opens.
+- **Find a session** on the first screen and wherever no session is open: look through every Claude Code, Codex and Antigravity session on this computer, whichever app it was started in, and go on with it.
+
+### Changed
+- The first screen is a short table: agents, sessions, quota.
+
 ## [1.2.0] - 2026-12-28
 
 ### Highlights

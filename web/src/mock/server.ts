@@ -9,6 +9,7 @@ import type { LiveSnapshot } from '../lib/live';
 import type { ConversationLink } from '../lib/conversations';
 import type { AccountProfile, ChatEvent, DeepPartial, OAuthSessionView, PairingOffer, Preview, PreviewOverview, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
 import {
+  mockPullRequests,
   DEFAULT_SETTINGS,
   META,
   SESSIONS,
@@ -239,6 +240,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     throw notFound();
   }
   if (path === '/api/diagnostics/responsiveness') return [];
+  if (path === '/api/pull-requests') return { pull_requests: mockPullRequests(data.urls as string[]) };
   if (seg[0] === 'usage') {
     const page = (rows: unknown[]) => ({ rows, skipped: { oversized: 0, unparsable: 0, unreadable_files: 0 } });
     if (EMPTY) return page([]);

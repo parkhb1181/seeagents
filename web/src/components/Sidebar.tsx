@@ -2,7 +2,7 @@ import { IconButton, InlineError, EmptyState, Button } from './common';
 import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
 import { MessageCircleDashed, Archive, ChevronRight, CornerDownLeft, EyeOff, FolderPlus, Folder, Pencil, Bot, BotOff, MoreHorizontal, PanelLeft, Pin, Search } from 'lucide-react';
 import { useT } from '../i18n';
-import { expressionFor, folderOf, groupByProject, isBackgroundAgentSession, isUnseen, projectKey, sessionKey } from '../lib/status';
+import { allSessions, expressionFor, folderOf, groupByProject, isBackgroundAgentSession, isUnseen, projectKey, sessionKey } from '../lib/status';
 import { useBoard, useSessionMeta, useSettings } from '../state/app';
 import { maskEmails } from '../lib/format';
 import { api } from '../api';
@@ -21,6 +21,7 @@ import { FolderHeading, type ChangeFolder } from './FolderHeading';
 import { SidebarFoot } from './SidebarFoot';
 import type { SplitSide } from '../lib/layout';
 import { SessionRow, type RowActions } from './SessionRow';
+import { sessionPrs } from './PrBadge';
 import { groupPins } from '../lib/pinGroups';
 import { usePinnedDrag } from './usePinnedDrag';
 
@@ -352,6 +353,16 @@ export const Sidebar = memo(function Sidebar({
     [update, updateRow, onOpen, onAgent, onOpenNew, onOpenWindow, onDragStart, start, movePin, setMenuFor, select, archiveSelected, openTrash, onPhone, stack],
   );
 
+  const everySession = useMemo(() => new Map(conversations?.size ? allSessions(board.data).map(s => [sessionKey(s), s]) : []), [board.data, conversations]);
+  /** With those opened before the conversation was handed to another agent. */
+  const conversationPrs = (s: BoardSession) => {
+    const earlier = conversations?.get(sessionKey(s))?.links.map(link => sessionKey(link.from)) ?? [];
+    const own = sessionPrs(s, meta[sessionKey(s)]);
+    if (!earlier.length) return own.join('\n');
+    const before = earlier.flatMap(key => sessionPrs(everySession.get(key) ?? {}, meta[key]));
+    return [...new Set([...before, ...own])].join('\n');
+  };
+
   const renderRow = (s: BoardSession, pinZone = false, place?: string) => {
     const key = sessionKey(s);
     const m = meta[key] ?? NO_META;
@@ -382,6 +393,7 @@ export const Sidebar = memo(function Sidebar({
         dragging={dragKey === key}
         hideSubagents={hideAgentRuns}
         subsOpen={subsOpen.has(key)}
+        prs={conversationPrs(s)}
         actions={actions}
       />
     );

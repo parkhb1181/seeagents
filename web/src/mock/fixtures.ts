@@ -11,6 +11,7 @@ import type {
   Meta,
   ProviderKind,
   PublicAccount,
+  PullRequestSummary,
   QuotaWindow,
   Settings,
   SubagentSummary,
@@ -170,6 +171,16 @@ for (let i = 1; i <= 460; i += 1) {
   longHistory.push(['result', i % 97 === 0 ? 'test result: FAILED. 1 failed' : 'test result: ok. 1 passed', '', i % 97 === 0]);
 }
 
+const demoPr = (n: number) => `https://github.com/demo/app/pull/${n}`;
+const PR_TITLES = ['Show each session state by shape', 'Keep the list still while sessions update', 'Name the folder a session runs in', 'Release 2.4.0',
+  'Read long transcripts in parts so that a session with many turns opens at once', 'Remember which folders are folded', 'Try a denser list', 'Move pinned sessions by keyboard'];
+
+/** What GitHub would say about them. */
+export function mockPullRequests(urls: string[]): PullRequestSummary[] {
+  return urls.map((url, i) => url === demoPr(40) ? { url, title: 'Fix the flaky login test', state: 'draft', additions: 42, deletions: 7 }
+    : { url, title: PR_TITLES[i % 8], state: i === 6 ? 'closed' : i === 7 ? 'open' : 'merged', additions: [2971, 19, 306, 225, 3293, 135, 88, 204][i % 8], deletions: [333, 4, 40, 57, 1059, 17, 61, 38][i % 8] });
+}
+
 export const SESSIONS: MockSession[] = [
   {
     session: session(1, 'claude', 'docs-site', 'Tidy up the deploy script', 'needs', {
@@ -315,6 +326,7 @@ export const SESSIONS: MockSession[] = [
   },
   {
     session: session(5, 'codex', 'api-server', 'Fix the broken tests', 'failed', {
+      prs: [demoPr(40)],
       doing: '3 tests failed · exited 101',
       elapsed_seconds: 310,
       tool_calls: 2,
@@ -398,6 +410,7 @@ export const SESSIONS: MockSession[] = [
   },
   {
     session: session(9, 'claude', 'seeagents', 'Review how the session list shows each state', 'done', {
+      prs: [18, 21, 22, 25, 27, 29, 31, 34].map(demoPr),
       doing: 'Summary written',
       elapsed_seconds: 1300,
       tool_calls: 40,

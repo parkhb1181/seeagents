@@ -5,6 +5,8 @@ import { api, ApiError } from '../api';
 import { Dialog } from './ui';
 import { phoneMode } from '../lib/phone';
 import { openWebLink } from '../lib/recentPrs';
+import { sessionKey } from '../lib/status';
+import { useSettings } from '../state/app';
 import { useT, type TFn, type TKey } from '../i18n';
 import { fencedBlock, splitDraft } from '../lib/diff';
 import { describeError, errorText } from '../lib/apiError';
@@ -48,6 +50,7 @@ export function GitBar({
   draft?: ReviewDraftStore;
 }) {
   const { t } = useT();
+  const { patch } = useSettings();
   const errText = (e: unknown) => errorText(t, e);
   const failure = (e: unknown): ReviewDraft['msg'] => {
     const { text, said } = describeError(t, e);
@@ -259,6 +262,7 @@ export function GitBar({
               // Sent: the next pull request does not start with this text.
               const now = written.get();
               const same = now.prTitle === prTitle && now.prBody === prBody;
+              if (/^https:\/\//.test(v.url)) patch({ sessionMeta: { [sessionKey(pane)]: { prs: { [v.url]: true } } } });
               written.set({ prForm: false, ...(same && { prTitle: '', prBody: '' }) });
               return t('git.prOpened', { url: v.url });
             });

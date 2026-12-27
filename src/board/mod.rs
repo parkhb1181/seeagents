@@ -333,6 +333,9 @@ pub struct BoardSession {
     /// The session stopped on a usage limit (`reset_at`: RFC 3339 when known).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<LimitInfo>,
+    /// Addresses of the pull requests this session opened, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1377,6 +1380,7 @@ fn registered_card(
         non_interactive: false,
         managed,
         limit: None,
+        prs: Vec::new(),
     }
 }
 
@@ -1656,6 +1660,7 @@ fn build_board_recording(
                     })
                 })
                 .flatten(),
+            prs: stats.prs.clone(),
         };
         counts.add(status);
         groups.push(session);

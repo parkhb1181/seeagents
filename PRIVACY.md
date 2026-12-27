@@ -56,6 +56,8 @@ setting on:
   background; it is installed only when you choose to. Nothing about you or your sessions is attached.
 - GitHub, for the pull request and checks shown in Review: opening Review in a folder runs your GitHub CLI
   (`gh pr view`, `gh pr checks`) when it is installed. It asks GitHub about the current branch with your own login.
+  The pull request card on a session row does the same (`gh pr view`) for the pull requests that session opened, when
+  you open the card.
   Committing, pushing and opening a pull request happen only when you choose them.
 - No analytics or telemetry.
 

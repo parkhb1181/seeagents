@@ -18,6 +18,7 @@ import { Menu } from './Menu';
 import { SessionNameInput, sessionMenuItems } from './SessionMenu';
 import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
 import { archiveChange, restoreArchive } from '../lib/archive';
+import { PrBadge, sessionPrs } from './PrBadge';
 import { AgentMark, ProviderMark, StatusDot } from './ui';
 
 /** Subagents listed under their session, minus the ones that only repeat its title
@@ -115,6 +116,7 @@ export const SessionRow = memo(function SessionRow({
   dragging,
   hideSubagents = false,
   subsOpen,
+  prs,
   actions,
 }: {
   s: BoardSession;
@@ -146,6 +148,8 @@ export const SessionRow = memo(function SessionRow({
   dragging: boolean;
   hideSubagents?: boolean;
   subsOpen: boolean;
+  /** Its pull requests, one address per line; default: the ones of this session alone. */
+  prs?: string;
   actions: RowActions;
 }) {
   const { t } = useT();
@@ -180,6 +184,8 @@ export const SessionRow = memo(function SessionRow({
     );
   }
   const subs = hidden || hideSubagents ? [] : listedSubagents(s.subagents, s.title, name);
+  // A phone opens no pages on the computer.
+  const prList = onPhone ? '' : prs ?? sessionPrs(s, m).join('\n');
   const classes = [
     'row',
     current && 'current',
@@ -241,6 +247,7 @@ export const SessionRow = memo(function SessionRow({
             </span>
           </span>
         </button>
+        {prList && <PrBadge urls={prList} />}
         {/* Phone: one tap puts this session below the one on screen (top/bottom split). */}
         {splitBelow && (
           <IconButton

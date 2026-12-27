@@ -24,7 +24,7 @@ export function SubagentTally({ subs }: { subs: Pick<SubagentSummary, 'status'>[
               ·
             </span>
           )}
-          <StatusDot status={k} size={6} />
+          {k !== 'done' && <StatusDot status={k} size={6} />}
           {t(key, { n: tally[k] })}
         </span>
       ))}

@@ -55,6 +55,10 @@ function mockRemote(method: string, seg: string[], body?: unknown): unknown {
       devices: remote.devices.length ? remote.devices : [{ id: 'p1', name: 'iPhone', paired_at: new Date().toISOString(), last_seen: null }],
     };
     const qr = '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240"><rect width="240" height="240" fill="#fff"/><rect x="20" y="20" width="60" height="60"/><rect x="160" y="20" width="60" height="60"/><rect x="20" y="160" width="60" height="60"/></svg>';
+    // `?paired=1`: a phone uses the QR a moment later.
+    if (new URLSearchParams(location.search).has('paired')) setTimeout(() => {
+      remote = { ...remote, offer_expires_at: null, devices: [...remote.devices, { id: 'p2', name: 'Galaxy', paired_at: new Date().toISOString(), last_seen: null }] };
+    }, 2500);
     const offer: PairingOffer = { url: 'http://192.168.0.10:4748/#p=demo&d=d_00000000000000000000000000000000', qr_svg: qr, address: remote.address ?? '', expires_at: expires, via: remote.direct.on ? 'relay' : 'lan' };
     return offer;
   }

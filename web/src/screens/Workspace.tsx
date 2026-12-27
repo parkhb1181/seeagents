@@ -39,6 +39,7 @@ import { useData, useSessionMeta, useSettings } from '../state/app';
 import { NOT_APPLIED } from '../state/settings';
 import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef, MessageTarget } from '../types';
 
+const Mobile = lazy(() => import('./Mobile').then(m => ({ default: m.Mobile })));
 const Accounts = lazy(() => import('./Accounts').then(m => ({ default: m.Accounts })));
 const LibraryPanel = lazy(() => import('../components/Library').then((m) => ({ default: m.LibraryPanel })));
 const NewSessionPane = lazy(() => import('../components/NewSessionDialog').then(m => ({ default: m.NewSessionPane })));
@@ -111,7 +112,7 @@ function Onboarding() {
 
 let workspacePainted = false;
 
-export function Workspace({ openParam, solo = null, accountsOpen = false }: { openParam: string | null; solo?: string | null; accountsOpen?: boolean }) {
+export function Workspace({ openParam, solo = null, accountsOpen = false, mobileOpen = false }: { openParam: string | null; solo?: string | null; accountsOpen?: boolean; mobileOpen?: boolean }) {
   const { t } = useT();
   const { board, dashboard } = useData();
   const { settings, meta: computer, loaded, patch, saveError } = useSettings();
@@ -165,14 +166,14 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     agentTrigger.current?.focus({ preventScroll: true });
   }, []);
   const [selectedLibrary, selectLibrary] = useState<LibraryView | null>(null);
-  const libraryView = accountsOpen ? 'accounts' : selectedLibrary;
+  const libraryView = accountsOpen ? 'accounts' : mobileOpen ? 'mobile' : selectedLibrary;
   const setLibraryView = useCallback((next: LibraryView | null) => {
-    if (parseHash(location.hash).name === 'accounts') location.hash = '#/';
+    if (['accounts', 'mobile'].includes(parseHash(location.hash).name)) location.hash = '#/';
     selectLibrary(next);
   }, []);
   useEffect(() => {
-    if (restored && accountsOpen && narrow) dispatch({ type: 'sidebar', open: false });
-  }, [accountsOpen, narrow, restored]);
+    if (restored && (accountsOpen || mobileOpen) && narrow) dispatch({ type: 'sidebar', open: false });
+  }, [accountsOpen, mobileOpen, narrow, restored]);
   const [palette, setPalette] = useState(false);
   const [announce, setAnnounce] = useState('');
   const [keysHelp, setKeysHelp] = useState(false);
@@ -1048,8 +1049,9 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
             onOpenNew={openNew}
             onOpenWindow={openInWindow}
             onDragStart={onDragStart}
-            libraryView={accountsOpen ? null : selectedLibrary}
+            libraryView={accountsOpen || mobileOpen ? null : selectedLibrary}
             accountsOpen={accountsOpen}
+            mobileOpen={mobileOpen}
             onNewSession={showNewSession}
             onPalette={showPalette}
             onAgent={openAgent}
@@ -1062,7 +1064,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         <main id="main" className="panes-wrap" inert={covered}>
           {blockedLink && <a className="banner" href={soloHash(blockedLink.provider, blockedLink.id)} target="_blank" rel="noopener"
             onClick={() => setBlockedLink(null)}>{t('sidebar.openWindow')} · {byKey.get(paneKey(blockedLink))?.title ?? blockedLink.id}</a>}
-          {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} origin={approvalOrigin} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : visibleKeys)} />}
+          {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} origin={approvalOrigin} elsewhere={!libraryView && Boolean(focusedKey)} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : visibleKeys)} />}
           {!solo && <TabStrip panelPrefix={slotPrefix} panes={layout.panes} focus={focus} max={paneLimit}
             byKey={byKey} terminalStates={terminalStates} sessions={sessions} folders={folders} onFocus={tabFocus}
             onArrange={phone || narrow || libraryView ? undefined : () => {
@@ -1080,7 +1082,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
                 </div>
               }
             >
-              {libraryView === 'accounts' ? <Accounts onUsage={() => showLibrary('usage')} /> : <LibraryPanel
+              {libraryView === 'accounts' ? <Accounts onUsage={() => showLibrary('usage')} /> : libraryView === 'mobile' ? <Mobile embedded /> : <LibraryPanel
                 view={libraryView}
                 folders={folders}
                 onClose={() => setLibraryView(null)}

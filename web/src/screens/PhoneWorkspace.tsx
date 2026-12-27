@@ -116,7 +116,7 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
     {board.error && board.data && !revoked && <p className="banner" role="status">{t(refreshErrorStatus(board.error))}</p>}
     {phoneMode() && board.data && !verified && !board.error && <p className="banner" role="status">{t('phoneApp.updating')}</p>}
     {saveError && <p className="banner inline-error" role="alert">{t('common.failed', { msg: saveError })}</p>}
-    {!revoked && (phoneMode() ? <ApprovalsBar remoteList={approvals} origin={approvalOrigin} /> : <ApprovalsBar origin={approvalOrigin} />)}
+    {!revoked && (phoneMode() ? <ApprovalsBar remoteList={approvals} origin={approvalOrigin} elsewhere={conversation} /> : <ApprovalsBar origin={approvalOrigin} elsewhere={conversation} />)}
     {phoneMode() && !revoked && <NoticesBar onOpen={openFromList} />}
     {phoneMode() && !revoked && !conversation && settings.privacy.localSessionsOnly && <p className="banner muted small" role="note">{t('phoneApp.localOnly')}</p>}
     <div className="workspace phone-stack-body">

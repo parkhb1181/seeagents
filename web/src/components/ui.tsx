@@ -123,7 +123,7 @@ export function StatusDot({
   if (status === 'running') {
     return (
       <svg {...common}>
-        <circle cx="6" cy="6" r="4.2" fill="none" stroke="currentColor" strokeWidth="1.8" opacity="0.35" />
+        <circle cx="6" cy="6" r="4.2" fill="none" stroke="currentColor" strokeWidth="1.8" opacity="0.5" />
         <path className="turn" d="M6 1.8a4.2 4.2 0 0 1 4.2 4.2" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
       </svg>
     );

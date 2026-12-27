@@ -137,6 +137,8 @@ struct Served {
 }
 
 async fn serve_relay(host: &Host) -> Result<Served, String> {
+    #[cfg(unix)]
+    crate::terminal::allow_open_files();
     use seeagents_relay::push::{VapidKeys, WebPushSender};
     use seeagents_relay::store::{Check, Store};
     use sha2::{Digest, Sha256};
@@ -167,6 +169,8 @@ async fn serve_relay(host: &Host) -> Result<Served, String> {
         // Only Tailscale (or a program on this computer) connects to the loopback port.
         trust_proxy: true,
         only_desktop: Some(host.desktop_id.clone()),
+        // Strangers share the app's file descriptors with everything else it does.
+        max_connections: 64,
         ..Default::default()
     };
     let pusher = Arc::new(WebPushSender::new(keys, PUSH_CONTACT.into()));
@@ -384,9 +388,10 @@ struct Left {
     started: u64,
 }
 
-/// End the tunnel of a SeeAgents that was killed: it would keep the port taken.
-fn end_left_over(dir: &Path) {
-    let file = dir.join(PID_FILE);
+/// End the tunnel of a SeeAgents that was killed: it would keep the port taken, and the
+/// address public.
+pub(crate) fn end_left_over(data_dir: &Path) {
+    let file = data_dir.join(DIR).join(PID_FILE);
     let left = std::fs::read(&file)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Left>(&bytes).ok());
@@ -428,7 +433,7 @@ fn forward_lines(from: impl AsyncRead + Unpin + Send + 'static, to: mpsc::Sender
 
 /// Keep this computer reachable until the task is stopped.
 pub(crate) async fn run(remote: Weak<Remote>, host: Host, find: fn() -> Option<PathBuf>) {
-    if let Some(dir) = host.dir() {
+    if let Some(dir) = host.data_dir.clone() {
         let _ = tokio::task::spawn_blocking(move || end_left_over(&dir)).await;
     }
     let mut backoff = Duration::from_secs(2);

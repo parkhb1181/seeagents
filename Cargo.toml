@@ -1,6 +1,6 @@
 [package]
 name = "seeagents"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "SeeAgents: local-first board for running AI coding agents, subagents, and multi-account quotas"
 

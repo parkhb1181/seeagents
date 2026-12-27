@@ -4,7 +4,7 @@ import { fmtDate, fmtTime, quotaLevel } from '../lib/format';
 import { accountHeadline, currentWindows, isExhausted, percentLeft, poolKey, windowLabel } from '../lib/quota';
 import type { PublicAccount, QuotaWindow } from '../types';
 import { depletesBeforeReset, resetTexts } from './QuotaDetails';
-import { useWindowNames } from './QuotaRing';
+import { useWindowNames } from './useWindowNames';
 
 const FIVE = /(?:^|\s)(?:session|5h|five[ _-]?hour)(?:\s*\(5h\))?$/i;
 const WEEK = /(?:^|\s)(?:weekly|week|7d|seven[ _-]?day)(?:\s*\(7d\))?$/i;

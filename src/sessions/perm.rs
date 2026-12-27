@@ -248,6 +248,22 @@ pub fn is_dangerous(provider: ProviderKind, axis: &str, option: &str) -> bool {
         .any(|o| o.id == option && o.level == Level::Danger)
 }
 
+/// What a session started from a phone runs with: its own picks, and on every other axis
+/// the default named here. The CLI's own configuration never decides there, since it may
+/// be one that runs without asking, which only the computer may choose.
+pub fn phone_picks(provider: ProviderKind, picked: &Picks) -> Picks {
+    let mut picks = picked.clone();
+    for axis in axes(provider) {
+        picks
+            .entry(axis.id.to_owned())
+            .or_insert_with(|| axis.default.unwrap_or(PHONE_SANDBOX).to_owned());
+    }
+    picks
+}
+
+/// Codex's sandbox is the one axis without a default of its own.
+const PHONE_SANDBOX: &str = "workspace-write";
+
 fn key(provider: ProviderKind, id: &str) -> String {
     format!("{provider:?}:{id}")
 }
@@ -632,5 +648,24 @@ mod tests {
         assert!(with_auto_allow(ProviderKind::Codex, &id, |_| ()).is_none());
         // Another provider's session with the same id is another session.
         assert!(get(ProviderKind::Claude, &id).is_empty());
+    }
+
+    #[test]
+    fn a_phone_never_leaves_an_axis_to_the_cli() {
+        for provider in [
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ] {
+            let picks = phone_picks(provider, &Picks::new());
+            assert_eq!(picks.len(), axes(provider).len());
+            assert_eq!(clean(provider, &picks).as_ref(), Ok(&picks));
+            assert!(picks.iter().all(|(a, o)| !is_dangerous(provider, a, o)));
+        }
+        let own = p(&[("sandbox", "read-only")]);
+        assert_eq!(
+            phone_picks(ProviderKind::Codex, &own),
+            p(&[("approval", "on-request"), ("sandbox", "read-only")])
+        );
     }
 }

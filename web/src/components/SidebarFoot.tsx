@@ -4,7 +4,7 @@ import { useT } from '../i18n';
 import { dateFormat, fmtTime, maskEmails, quotaLevel, displayAccounts, quotaEligible, topRecommendation, secondsUntil, type Lang } from '../lib/format';
 import { percentLeft, accountHeadline, currentWindows, headlineWindow, windowLabel } from '../lib/quota';
 import { syncErrorText, syncTimeText } from './QuotaDetails';
-import { useWindowNames } from './QuotaRing';
+import { useWindowNames } from './useWindowNames';
 import { useDashboard, useSettings } from '../state/app';
 import type { PublicAccount } from '../types';
 import { ProviderMark } from './ui';

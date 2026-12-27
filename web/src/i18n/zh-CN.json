@@ -33,7 +33,7 @@
   "gpt": {
     "nativeOpen": "请先关闭 SeeAgents 中打开的 Codex 终端，再切换账户。",
     "verified": "Codex 已确认运行账户 · {email}",
-    "use": "使用此令牌",
+    "use": "使用此账户",
     "active": "使用中",
     "switching": "切换中…",
     "reconnect": "登录已过期，请重新连接账户。",
@@ -515,7 +515,7 @@
     "banked_one": "1 个储备重置 · {when} 失效",
     "disabled": "已暂停",
     "serviceOff": "此服务已在设置中关闭",
-    "dashboardUpdated": "面板更新于 {when}",
+    "dashboardUpdated": "上次检查：{when}",
     "synced": "同步于 {when}",
     "syncTimeUnknown": "上次成功同步的时间未知",
     "allFailed": "所有账号的额度检查均失败，暂无推荐账号。",
@@ -541,7 +541,8 @@
     "order": "从上到下是建议使用顺序，数字表示剩余量。",
     "colAccount": "账号",
     "colModels": "按模型",
-    "none": "无"
+    "none": "无",
+    "signInAgain": "登录已过期，请重新登录。"
   },
   "add": {
     "title": "添加账号",
@@ -589,12 +590,17 @@
   },
   "onboard": {
     "title": "一个窗口，查看所有代理",
-    "body": "查看 Claude Code、Codex 和 Antigravity 的会话进度，以及接下来适合使用的账号。",
-    "detect": "检测本地登录",
-    "readsTitle": "数据使用说明",
+    "body": "并排查看并继续 Claude Code、Codex 和 Antigravity 会话。无需连接账户即可使用。",
+    "detect": "查找这台电脑上的登录",
+    "readsTitle": "会读取和发送什么",
     "reads1": "会话列表和对话内容来自本机记录。将会话移到回收站时，原始记录文件也会移入回收站。",
-    "reads2": "选择“检测本地登录”后，SeeAgents 会查找此电脑上的 Claude Code、Codex 和 Antigravity 登录。连接账户后，也会自动发现新的登录。登录信息保存在此电脑上，用量通过各服务的官方 API 查询。",
-    "reads3": "开启外部通知后，会发送项目名称，以及会话标题、权限请求摘要或问题摘要。Webhook 还会包含会话 ID 和通知时间。"
+    "reads2": "点击“查找这台电脑上的登录”后，会查找 Claude Code、Codex 和 Antigravity 账户。连接后也会自动发现新的登录。登录信息只保存在这台电脑上，只发送给签发它的公司。额度通过各公司应用使用的未公开文档的 API 查询。",
+    "reads3": "开启外部通知后，会发送项目名称，以及会话标题、权限请求摘要或问题摘要。Webhook 还会包含会话 ID 和通知时间。",
+    "openTitle": "打开会话",
+    "openBody": "这台电脑上已有的会话在左侧列表中，点击即可在此打开。",
+    "openNone": "这台电脑上还没有找到会话。选择工作文件夹，开始第一个会话。",
+    "quotaTitle": "查看剩余额度（可选）",
+    "quotaBody": "查找这台电脑上已登录的账户，显示剩余额度和重置时间。"
   },
   "state": {
     "emptyTitle": "无运行中的代理",
@@ -711,7 +717,7 @@
     "localSessionsDesc": "在 SeeAgents 中运行 Claude、Codex 和 Gemini 会话。阻止外部通知和发送到提供方应用；已连接的手机只能看到用 /phone 共享的会话。新启动或恢复的 Claude 进程也会关闭工件发布。模型请求仍会发送给提供方，并适用公司账号的保留和审计政策。",
     "localPhonePaused": "本地会话模式：手机保持连接，只能看到你在会话中输入 /phone 共享的会话。外部通知已暂停。",
     "privacyDesc": "数据保存在本机 · 仅在开启外部通知时发送",
-    "privacyNote": "会话列表读取本机的对话记录。将会话移到回收站时，原始记录文件也会移入回收站。额度通过各服务的官方 API 查询。外部通知包含项目名称，以及会话标题、权限请求摘要或问题摘要。Webhook 还会包含会话 ID 和通知时间。",
+    "privacyNote": "会话列表读取本机的对话记录。将会话移到回收站时，原始记录文件也会移入回收站。额度通过各公司应用使用的未公开文档的 API 查询。外部通知包含项目名称，以及会话标题、权限请求摘要或问题摘要。Webhook 还会包含会话 ID 和通知时间。",
     "mask": "屏幕遮挡模式",
     "maskDesc": "隐藏邮箱 · 模糊对话（用于截图）",
     "redact": "自动隐藏敏感值",
@@ -756,11 +762,17 @@
     "nEvaporate": "剩余额度重置提醒",
     "nEvaporateDesc": "每周额度剩余 30% 以上且将在 24 或 3 小时后重置时；5 小时额度剩余一半以上且将在 30 分钟后重置时",
     "nLimitEmpty": "请先设置剩余额度的提醒阈值。",
-    "localPhoneShared": "已共享 {n} 个会话"
+    "localPhoneShared": "已共享 {n} 个会话",
+    "labs": "实验室",
+    "labsDesc": "仍在测试的功能。不开启也不影响其他功能。",
+    "labPhoneDesc": "在手机上查看并继续会话。从外面连接需要在这台电脑上安装免费应用 Tailscale，手机无需安装。关闭后手机连接会立即断开，已配对的手机列表会保留。",
+    "labPhoneOpen": "连接手机",
+    "labPhoneOpenDesc": "按步骤操作后会显示二维码。",
+    "open": "打开"
   },
   "quota": {
     "resetInShort": "距重置 {time}",
-    "depletesBeforeReset": "预计重置前耗尽 · {when}",
+    "depletesBeforeReset": "预计重置前用完 · {when}",
     "chartUsed": "已用额度 (%)",
     "windowStart": "周期开始",
     "windowReset": "重置",
@@ -771,11 +783,10 @@
     "rate": "每小时 {rate}%",
     "recent": "近期读数",
     "average": "额度周期内平均值",
-    "eta": "预计耗尽：{when}",
-    "noEta": "预计重置前不会耗尽",
+    "eta": "预计 {when} 左右用完",
+    "noEta": "预计重置前不会用完",
     "chart": "窗口用量，虚线表示均匀使用基准",
     "reset": "重置 {when}",
-    "paces": "额度消耗速度",
     "estimated": "包含估算模型单价",
     "custom": "包含自定义单价",
     "threshold": "低额度提醒阈值 (%)",
@@ -790,15 +801,9 @@
     "cacheWrite": "缓存写入",
     "cacheRead": "缓存读取",
     "resetsAt": "{when} 重置",
-    "weekShort": "周",
-    "weeklyOnly": "此套餐无 5 小时限额 · 显示每周剩余",
-    "leftWord": "剩余",
     "tightest": "总体限额（所有模型）",
-    "ringAria": "{name}：总体限额 {label}，剩余 {pct}%",
     "extraUsage": "额外用量",
-    "byWindow": "各限额剩余",
     "bestPool": "剩余最多的模型限额（按模型分别计算）",
-    "poolRingAria": "{name}：模型限额 {label}，剩余 {pct}%",
     "poolExhausted": "{label} 已用完"
   },
   "phone": {
@@ -846,13 +851,14 @@
     "externalOff": "关闭",
     "externalUrl": "地址",
     "errors": {
-      "lanOff": "请在移动设备页面开启直接连接，或设置中继服务器，或在可信的 Wi-Fi 下允许同一 Wi-Fi 连接。",
+      "lanOff": "请在手机连接页面开启直接连接，或设置中继服务器，或在可信的 Wi-Fi 下允许同一 Wi-Fi 连接。",
       "noLan": "无法使用本机的局域网地址。请检查 Wi-Fi 连接，或设置中继服务器。",
       "tooMany": "已配对的手机数量已达上限。请先移除不再使用的手机，然后重试。",
       "badRelay": "中继服务器地址无效。请输入 https 地址。",
       "expired": "二维码已过期。请生成新的二维码。",
       "localOnly": "本地会话模式已开启，手机连接被阻止。在“设置 › 隐私”中关闭本地会话模式后即可显示二维码。",
-      "directNotReady": "直接连接尚未就绪。请在移动设备页面完成 Tailscale 步骤。"
+      "directNotReady": "直接连接尚未就绪。请在手机连接页面完成 Tailscale 步骤。",
+      "labOff": "手机连接已关闭。请在“设置 › 实验室”中开启。"
     },
     "directOn": "直接连接已开启",
     "directWaiting": "正在准备直接连接"
@@ -1217,10 +1223,7 @@
     }
   },
   "usage": {
-    "currentQuota": "当前额度",
-    "currentQuotaNote": "各账号的剩余额度及距离重置的时间。",
-    "noActiveAccounts": "没有已启用的账号。",
-    "statistics": "词元与费用统计",
+    "statistics": "这台电脑上的用量",
     "partial": "部分记录无法读取，合计可能不完整（{n} 项）",
     "syncFailed": "同步失败",
     "title": "用量",
@@ -1229,16 +1232,20 @@
     "tokens": "词元",
     "cost": "API 折算费用",
     "unpriced": "未收录单价的模型不计入费用估算",
-    "costNote": "基于本地日志估算 API 等效费用，并非实际订阅账单。",
+    "costNote": "根据这台电脑上的记录按 API 价格估算，并非实际订阅账单。",
     "perDay": "每日词元用量",
     "byModel": "模型",
     "byProject": "项目",
     "others": "其他 {n} 项",
     "empty": "还没有用量",
-    "emptyBody": "这个时间范围内的会话会显示在这里。"
+    "emptyBody": "这个时间范围内的会话会显示在这里。",
+    "lead": "剩余额度在账户页面。",
+    "toAccounts": "打开账户",
+    "byModelTitle": "按模型",
+    "byProjectTitle": "按项目"
   },
   "mobile": {
-    "title": "移动端连接",
+    "title": "手机连接",
     "experimental": "实验功能",
     "experimentalNote": "手机连接仍在测试中。可以直接连接这台电脑，也可以使用自行运行的中继服务器或同一 Wi-Fi；Wi-Fi 连接不支持应用通知。",
     "qrLabel": "配对二维码",
@@ -1259,9 +1266,11 @@
     "more": "通知、中继服务器等详细设置 →",
     "start": "开始第 1 步后，准备就绪时这里会显示二维码。",
     "another": "连接其他手机",
-    "qrWarning": "通过此二维码连接的手机可以查看对话并向智能体发送消息。请只用自己的手机扫描，不要分享二维码。",
+    "qrWarning": "通过此二维码连接的手机可以查看对话、发送消息、批准命令执行，并在这台电脑上启动新会话。请只用自己的手机扫描，不要分享二维码。",
     "step2Apk": "也可以通过页面顶部的“安装应用”安装 APK。",
-    "pairedReturn": "已配对的手机也可以重新连接。"
+    "pairedReturn": "已配对的手机也可以重新连接。",
+    "labOff": "手机连接仍在测试中，目前已关闭。",
+    "labOpen": "在“设置 › 实验室”中开启"
   },
   "direct": {
     "title": "直接连接这台电脑",
@@ -1281,7 +1290,7 @@
     "ready": "已确认可从外网访问。请用手机扫描二维码。",
     "readyNote": "电脑需要开机且不能休眠。退出 SeeAgents 后地址也会关闭；如果异常退出，会在下次启动时关闭。",
     "qrWaits": "完成步骤后这里会显示二维码。",
-    "settingsDesc": "通过 Tailscale 为这台电脑创建公开地址，在外面也能用手机连接。包含电脑名称的地址会记录在公开的证书日志中。已配对的手机也可以重新连接。剩余步骤显示在“移动设备”页面。开启期间不使用下方的中继服务器。",
+    "settingsDesc": "通过 Tailscale 为这台电脑创建公开地址，在外面也能用手机连接。包含电脑名称的地址会记录在公开的证书日志中。已配对的手机也可以重新连接。剩余步骤显示在“手机连接”页面。开启期间不使用下方的中继服务器。",
     "approveNote": "请使用这台电脑登录 Tailscale 的账户打开。如果出现错误，请检查浏览器是否登录了其他账户。公司或团队的 Tailscale 可能需要管理员允许。",
     "opening": "地址已创建，正在确认能否从互联网打开。首次可能需要几分钟，打开后会显示二维码。",
     "unconfirmed": "地址已创建，但当前网络无法确认能否从外部打开。请先扫码试试；如果打不开，请几分钟后再试。"

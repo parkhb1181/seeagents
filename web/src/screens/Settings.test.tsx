@@ -5,8 +5,9 @@ import { DEFAULT_SETTINGS } from '../state/defaults';
 import { Settings, TextRow } from './Settings';
 
 const patch = vi.fn();
+const state = vi.hoisted(() => ({ labs: { phone: null as boolean | null } }));
 vi.mock('../state/app', () => ({
-  useSettings: () => ({ settings: DEFAULT_SETTINGS, meta: null, patch, saveError: null }),
+  useSettings: () => ({ settings: { ...DEFAULT_SETTINGS, labs: state.labs }, meta: null, patch, saveError: null }),
   useDashboard: () => ({ data: undefined }),
 }));
 
@@ -16,7 +17,7 @@ beforeEach(() => {
   vi.stubGlobal('window', new EventTarget());
   vi.stubGlobal('location', new URL('http://127.0.0.1:4747/#/settings'));
 });
-afterEach(async () => { await act(async () => view.unmount()); patch.mockReset(); vi.unstubAllGlobals(); });
+afterEach(async () => { await act(async () => view.unmount()); patch.mockReset(); state.labs = { phone: null }; vi.unstubAllGlobals(); });
 
 const field = () => view.root.findByType('input').props;
 const type = (value: string) => act(async () => field().onChange({ target: { value } }));
@@ -98,4 +99,26 @@ it('offers a switch for renewal and forecast notices, and none that cannot be tu
   await open('Privacy');
   expect(toggle('Screen-safe mode')).toHaveLength(1);
   expect(toggle('Send anonymous usage statistics')).toHaveLength(0);
+});
+
+it('keeps the phone connection under Labs, off until it is turned on', async () => {
+  const tabs = () => view.root.findAllByType('button').map(b => b.children.filter(c => typeof c === 'string').join(''));
+  const open = (label: string) => act(async () => view.root.findAllByType('button').find(b => b.children.includes(label))!.props.onClick());
+  const toggle = (label: string) => view.root.findAll(n => n.type === 'button' && n.props.role === 'switch' && n.props['aria-label'] === label);
+  // An old link to the phone settings leads to the switch.
+  vi.stubGlobal('location', new URL('http://127.0.0.1:4747/#/settings?tab=phone'));
+  await act(async () => { view = create(<Settings />); });
+  expect(tabs()).toContain('Labs');
+  expect(tabs()).not.toContain('Phone');
+  expect(toggle('Phone')[0].props['aria-checked']).toBe(false);
+  await act(async () => toggle('Phone')[0].props.onClick());
+  expect(patch).toHaveBeenLastCalledWith({ labs: { phone: true } });
+  // ntfy and webhooks work without a phone; their settings are with the notifications.
+  await open('Notifications');
+  expect(view.root.findAllByProps({ 'aria-label': 'Also notify through' }).length).toBeGreaterThan(0);
+  expect(toggle('Phone notification: a session failed')).toHaveLength(0);
+  state.labs = { phone: true };
+  await act(async () => view.update(<Settings />));
+  expect(tabs()).toContain('Phone');
+  expect(toggle('Phone notification: a session failed')).toHaveLength(1);
 });

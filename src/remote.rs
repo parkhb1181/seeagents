@@ -1327,6 +1327,12 @@ impl Remote {
         inner.saved.enabled && !inner.saved.devices.is_empty()
     }
 
+    /// Phone access is on, or phones were paired: someone uses it.
+    pub fn in_use(&self) -> bool {
+        let inner = self.lock();
+        inner.saved.enabled || !inner.saved.devices.is_empty()
+    }
+
     /// Turn phone access on: LAN listener (when there is a private address), relay
     /// connection (when configured) and the change watcher.
     pub async fn enable(self: &Arc<Self>) -> Result<(), RemoteError> {
@@ -2326,6 +2332,25 @@ impl Remote {
             }
             if cwd.is_empty() || !self.board_has_folder(&cwd) {
                 return (403, json!({ "error": "folder_not_on_board" }));
+            }
+            // What the phone did not pick is set here: the CLI's own default may be a
+            // mode that runs without asking.
+            use crate::sessions::perm;
+            if let Some(provider) = obj
+                .get("provider")
+                .and_then(|p| serde_json::from_value(p.clone()).ok())
+            {
+                let picked: perm::Picks = match obj.get("permission") {
+                    None | Some(Value::Null) => perm::Picks::new(),
+                    Some(picks) => match serde_json::from_value(picks.clone()) {
+                        Ok(picks) => picks,
+                        Err(_) => return (400, json!({ "error": "bad_request" })),
+                    },
+                };
+                obj.insert(
+                    "permission".into(),
+                    json!(perm::phone_picks(provider, &picked)),
+                );
             }
             // The board may still list a project that was moved or deleted since.
             let folder = tokio::task::spawn_blocking(move || std::path::Path::new(&cwd).is_dir());
@@ -4381,6 +4406,55 @@ mod tests {
                 .await
                 .unwrap_err(),
             StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// The computer's own default may be a mode that runs without asking.
+    #[tokio::test]
+    async fn a_session_started_from_a_phone_names_every_permission() {
+        let folder = std::env::temp_dir();
+        let cwd = folder.to_string_lossy().into_owned();
+        let mut remote = Remote::in_memory();
+        Arc::get_mut(&mut remote).unwrap().board_fixture = Arc::new(crate::server::BoardAccess {
+            sessions: HashMap::new(),
+            folders: [cwd.clone()].into_iter().collect(),
+        });
+        let router = Router::new().route(
+            "/api/sessions/new",
+            post(|Json(body): Json<Value>| async move { Json(body["permission"].clone()) }),
+        );
+        remote.lock().dispatch = Some((router, "127.0.0.1:4747".parse().unwrap()));
+        for (provider, picked, want) in [
+            ("claude", json!(null), json!({ "mode": "manual" })),
+            (
+                "claude",
+                json!({ "mode": "plan" }),
+                json!({ "mode": "plan" }),
+            ),
+            (
+                "codex",
+                json!({}),
+                json!({ "approval": "on-request", "sandbox": "workspace-write" }),
+            ),
+            (
+                "codex",
+                json!({ "sandbox": "read-only" }),
+                json!({ "approval": "on-request", "sandbox": "read-only" }),
+            ),
+            ("antigravity", json!(null), json!({ "mode": "default" })),
+        ] {
+            let body =
+                json!({ "provider": provider, "cwd": cwd, "prompt": "hi", "permission": picked });
+            assert_eq!(
+                remote.dispatch("POST", "/api/sessions/new", body).await,
+                (200, want),
+                "{provider}"
+            );
+        }
+        let body = json!({ "provider": "claude", "cwd": cwd, "prompt": "hi", "permission": "x" });
+        assert_eq!(
+            remote.dispatch("POST", "/api/sessions/new", body).await.0,
+            400
         );
     }
 

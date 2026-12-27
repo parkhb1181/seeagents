@@ -1579,7 +1579,7 @@ mod tests {
         let first = &dash.recommendations[0];
         assert_eq!(first.account_id, "resets-in-30h");
         assert!(
-            first.reasons.iter().any(|r| r.contains("증발 임박")),
+            first.reasons.iter().any(|r| r.contains("안 쓰면")),
             "{:?}",
             first.reasons
         );

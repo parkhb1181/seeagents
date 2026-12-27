@@ -29,6 +29,25 @@ function PhonePreview() {
  * the app (APK); the app shares the browser's storage, so it opens already paired.
  */
 export function Mobile({ embedded = false }: { embedded?: boolean }) {
+  const { settings } = useSettings();
+  return settings.labs?.phone === true ? <Connect embedded={embedded} /> : <LabOff embedded={embedded} />;
+}
+
+/** Opened by address while the experiment is off. */
+function LabOff({ embedded }: { embedded: boolean }) {
+  const { t } = useT();
+  const Page = embedded ? 'section' : 'main';
+  return <div className="app"><Page id={embedded ? undefined : 'main'} className="page connect-page" aria-label={t('mobile.title')}>
+    <header className="acct-head">
+      <a href="#/" className="icon-btn" aria-label={t('nav.workspace')} title={t('nav.workspace')}><ChevronLeft size={18} aria-hidden="true" /></a>
+      <h1>{t('mobile.title')}</h1>
+      <span className="connect-tag">{t('mobile.experimental')}</span>
+    </header>
+    <p>{t('mobile.labOff')} <a href="#/settings?tab=labs">{t('mobile.labOpen')}</a></p>
+  </Page></div>;
+}
+
+function Connect({ embedded }: { embedded: boolean }) {
   const { t, lang } = useT();
   const { settings } = useSettings();
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
@@ -142,7 +161,7 @@ export function Mobile({ embedded = false }: { embedded?: boolean }) {
           {settings.privacy.localSessionsOnly && <p>{t('set.localPhonePaused')} · {t('set.localPhoneShared', { n: settings.phoneSessions?.length ?? 0 })}</p>}
         </div>
 
-        <div className="connect-grid">
+        <div className={`connect-grid${fresh ? ' has-qr' : ''}`}>
           {otherWay ? <section className="connect-steps" aria-label={t('mobile.stepsLabel')}>
             <h2>{t('connect.step3')}</h2>
             <p>{t('mobile.step1Body')}</p>

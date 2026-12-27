@@ -4,6 +4,8 @@ import type { ReactElement } from 'react';
 import { api, ApiError } from '../api';
 import { translate } from '../i18n';
 import * as phone from '../lib/phone';
+import * as app from '../state/app';
+import { DEFAULT_SETTINGS } from '../state/defaults';
 import { previewLink, previewTarget, typedPort } from '../lib/previews';
 import type { PreviewOverview, PreviewTicket } from '../types';
 import { Markdown } from './Markdown';
@@ -177,9 +179,16 @@ it('says what to turn on, and what was refused', async () => {
   expect(text()).toContain(t('preview.errPort'));
 });
 
-it('offers the ports of a session in its header', async () => {
+it('offers the ports of a session to a phone only with the phone experiment on', async () => {
+  const lab = vi.spyOn(app, 'useSettings');
+  const settings = (phone: boolean | null) => ({ settings: { ...DEFAULT_SETTINGS, labs: { phone } } }) as unknown as ReturnType<typeof app.useSettings>;
+  lab.mockReturnValue(settings(null));
   vi.spyOn(api, 'getPorts').mockResolvedValue([{ port: 4801, pid: 1, command: 'node', cwd: '/w/app', local_only: true }]);
   vi.spyOn(api, 'getPreviews').mockResolvedValue(overview());
+  await show(<PortLinks cwd="/w/app" />);
+  expect(view!.root.findAllByProps({ 'aria-label': t('preview.menu') })).toHaveLength(0);
+  await act(async () => view!.unmount());
+  lab.mockReturnValue(settings(true));
   await show(<PortLinks cwd="/w/app" />);
   await act(async () => view!.root.findByProps({ 'aria-label': t('preview.menu') }).props.onClick());
   expect(text()).toContain(t('preview.title'));

@@ -14,7 +14,7 @@ SeeAgents is local-first. This page lists exactly what it reads, what it sends, 
   credential vault when enabled) — sent only to that provider: to read usage, the account profile and reset
   credits, and, for an account you choose to run sessions with, to sign in its official CLI. For that SeeAgents
   keeps a private login file for the CLI in its own data folder.
-- On a new installation SeeAgents reads no login until you choose **Detect local logins** or add an account. Where
+- On a new installation SeeAgents reads no login until you choose **Find logins on this computer** or add an account. Where
   nocap or token-radar, which SeeAgents grew out of, was used before, their saved account list is copied once on
   the first start and those accounts count as connected. Once
   an account is connected, it looks for these logins by itself when it starts and every 10 minutes after that, for

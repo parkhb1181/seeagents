@@ -26,16 +26,18 @@ export function takeSearchSeed(): string {
 
 const MORE_KEY = 'seeagents.sidebar.more';
 
-/** The sidebar's top menu: new session and the phone, the rest under "More" (open or folded
+/** The sidebar's top menu: new session, the phone once it is on under Labs, the rest under "More" (open or folded
  *  as last left). Search is the filter box below it; usage sits with the limits. */
 export function SidebarNav({
   active,
+  phone,
   mobileOpen = false,
   onNew,
   onView,
   onPalette,
 }: {
   active: LibraryView | null;
+  phone: boolean;
   mobileOpen?: boolean;
   onNew: () => void;
   onView: (view: LibraryView) => void;
@@ -69,11 +71,11 @@ export function SidebarNav({
           <span>{t('library.new')}</span>
         </button>
       </li>
-      <li>
+      {phone && <li>
         <a href="#/mobile" className={`nav-item${mobileOpen ? ' on' : ''}`} aria-current={mobileOpen ? 'page' : undefined}>
           <span>{t('mobile.title')}</span>
         </a>
-      </li>
+      </li>}
       <li>
         <button type="button" className="nav-item" aria-expanded={more} onClick={toggleMore}>
           <span>{t('library.moreViews')}</span>

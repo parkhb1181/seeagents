@@ -56,7 +56,7 @@ Pick another agent in the model menu. Before it starts, you see which folder and
 
 Turn on **Local session mode** in Settings to block external notifications and opening sessions in provider apps; a paired phone then sees only the sessions you share by typing `/phone` in them. When you send a prompt, the agent still contacts its model provider. The provider’s account and retention policies still apply. [Privacy](PRIVACY.md)
 
-**Phone access is experimental.** Pair your phone from **Mobile**, either directly from anywhere through Tailscale (installed on the computer only; the phone just scans a QR), over an HTTPS relay you run yourself, or on trusted Wi-Fi (off by default, no app notifications). There is no public relay, and the APK on the release page only opens the author’s own relay. A phone can answer permission requests, but only the computer can let an agent run without asking. The connection stays on in local session mode. [Pairing protocol](docs/REMOTE-PROTOCOL.md) · [Relay setup](relay/README.md)
+**Phone access is experimental.** Pair your phone from **Mobile**, either directly from anywhere through Tailscale (installed on the computer only; the phone just scans a QR: turn on **Connect directly to this computer**, install Tailscale and sign in, allow Funnel once, scan), over an HTTPS relay you run yourself, or on trusted Wi-Fi (off by default, no app notifications). There is no public relay, and the APK on the release page only opens the author’s own relay. A phone can answer permission requests, but only the computer can let an agent run without asking. The connection stays on in local session mode. [Pairing protocol](docs/REMOTE-PROTOCOL.md) · [Relay setup](relay/README.md)
 
 ## Build from source
 

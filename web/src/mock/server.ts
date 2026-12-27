@@ -69,7 +69,7 @@ function mockRemote(method: string, seg: string[], body?: unknown): unknown {
       enabled: on || remote.enabled,
       offer_expires_at: null,
       direct: on
-        ? { on, state, url: state === 'ready' ? 'https://my-mac.example.ts.net' : null, approve_url: 'https://login.tailscale.com/f/funnel', detail: 'listener already exists' }
+        ? { on, state, confirmed: true, url: state === 'ready' ? 'https://my-mac.example.ts.net' : null, approve_url: 'https://login.tailscale.com/f/funnel', detail: 'listener already exists' }
         : { on, state: 'off', url: null },
     };
   }

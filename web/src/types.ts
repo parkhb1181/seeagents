@@ -332,7 +332,9 @@ export interface PhoneDevice {
 export interface DirectAccessStatus {
   on: boolean;
   url: string | null;
-  state: 'off' | 'starting' | 'not_installed' | 'not_running' | 'needs_approval' | 'port_busy' | 'failed' | 'ready';
+  state: 'off' | 'starting' | 'not_installed' | 'not_running' | 'needs_approval' | 'port_busy' | 'failed' | 'opening' | 'ready';
+  /** `ready`: false when this network did not let SeeAgents see it from the internet. */
+  confirmed?: boolean;
   /** `needs_approval`: Tailscale's page to allow it. */
   approve_url?: string;
   /** `failed`: what the Tailscale command said last. */

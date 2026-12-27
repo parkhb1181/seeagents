@@ -30,7 +30,9 @@ export function DirectAccess({ remote, onChange }: { remote: RemoteStatus; onCha
     : state === 'needs_approval' ? 'approve'
     : state === 'port_busy' ? 'portBusy'
     : state === 'failed' ? 'failed'
-    : state === 'ready' ? 'ready' : 'starting';
+    : state === 'opening' ? 'opening'
+    : state === 'ready' ? (remote.direct.confirmed === false ? 'unconfirmed' : 'ready') : 'starting';
+  const open = step === 'ready' || step === 'unconfirmed';
 
   return (
     <section className="card direct-access" aria-label={t('direct.title')}>
@@ -39,9 +41,9 @@ export function DirectAccess({ remote, onChange }: { remote: RemoteStatus; onCha
         <div aria-live="polite">
           <p className="muted">{t(`direct.${step}`)}</p>
           {step === 'failed' && detail && <p className="muted small direct-detail">{detail}</p>}
-          {step === 'ready' && url && <p className="small direct-detail">{url}</p>}
+          {open && url && <p className="small direct-detail">{url}</p>}
         </div>
-        {(step === 'intro' || step === 'ready') && <p className="muted small">{t(step === 'intro' ? 'direct.introNote' : 'direct.readyNote')}</p>}
+        {(step === 'intro' || step === 'approve' || open) && <p className="muted direct-note">{t(step === 'intro' ? 'direct.introNote' : step === 'approve' ? 'direct.approveNote' : 'direct.readyNote')}</p>}
         {error && <p className="inline-error" role="alert">{error}</p>}
       </div>
       <div className="direct-actions">

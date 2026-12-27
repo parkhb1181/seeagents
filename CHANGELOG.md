@@ -8,6 +8,10 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Connect a phone directly to this computer from anywhere, without running a relay. Turn on **Connect directly to this computer** on the Mobile page: Tailscale (free, on the computer only) gives it a public HTTPS address, and the phone just scans the QR. The page leads through installing Tailscale, signing in and allowing Funnel once, and shows the QR once the address really opens from the internet. Messages stay end-to-end encrypted, app notifications work, and the address closes when you turn it or phone access off, or quit SeeAgents.
 
 ### Changed
+- New look: neutral colours, fewer boxes, and a mark for each session state you can tell apart by shape. Lime now means "waiting for you".
+- Accounts are a table in the order to use them, with what is left of the 5-hour, weekly and per-model limits side by side.
+- **Mobile** is in the sidebar and leads through three steps. On the phone, sessions that wait, failed or run come first, with their folder and status in words.
+- A permission request from another session says so, and a session started in another app says why it can only be answered there.
 - Phone access is marked as experimental, and the Mobile page says what it needs: direct access, a relay you run yourself, or same-Wi-Fi access. The ready-made Android app only works with the author's own relay.
 
 ### Security

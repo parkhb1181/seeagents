@@ -1,4 +1,4 @@
-import { Trash2 } from 'lucide-react';
+import { MoreHorizontal } from 'lucide-react';
 import { Button, IconButton, InlineError } from './common';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
@@ -124,6 +124,7 @@ export function HostSwitcher() {
   const creds = loadCreds();
   const selected = creds?.desktop ?? active;
   const [asking, setAsking] = useState(false);
+  const [more, setMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const restart = () => {
@@ -141,15 +142,16 @@ export function HostSwitcher() {
   };
   return (
     <div className="phone-banner phone-hosts">
-      <label htmlFor="phone-host">{t('phoneApp.host')}</label>
+      <label htmlFor="phone-host" className="sr-only">{t('phoneApp.host')}</label>
       <select id="phone-host" className="input" value={selected ?? ''} onChange={(e) => {
         void switchHost(e.target.value).then(restart);
       }}>
         {hosts.map((h) => <option key={h.desktop} value={h.desktop}>{hostLabel(h)}</option>)}
       </select>
-      {creds && <IconButton label={t('phoneApp.removeHost')} onClick={() => { setError(null); setAsking(true); }}>
-        <Trash2 size={16} aria-hidden="true" />
+      {creds && <IconButton label={t('phoneApp.hostMenu')} aria-expanded={more} onClick={() => setMore(v => !v)}>
+        <MoreHorizontal size={18} aria-hidden="true" />
       </IconButton>}
+      {creds && more && <Button type="button" variant="danger-quiet" onClick={() => { setMore(false); setError(null); setAsking(true); }}>{t('phoneApp.removeHost')}</Button>}
       {creds && asking && <ConfirmDialog title={t('phoneApp.removeHostTitle', { name: hostLabel(creds) })} busy={busy}
         confirmLabel={t('worktrees.remove')} onConfirm={forget} onClose={() => setAsking(false)}>
         <p>{t('phoneApp.removeHostBody')}</p>

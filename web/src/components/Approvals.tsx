@@ -83,8 +83,8 @@ function useApprovalAnswer(source: AnswerSource) {
 /** Where a bar card came from: its session's title, and a way to open it. */
 export interface ApprovalOrigin { title: string; open: () => void }
 
-function ApprovalCard({ approval, pane = false, busy, failed, answer, origin }: {
-  approval: Approval; pane?: boolean; busy: boolean; failed: boolean; answer: Answer; origin?: ApprovalOrigin;
+function ApprovalCard({ approval, pane = false, busy, failed, answer, origin, elsewhere = false }: {
+  approval: Approval; pane?: boolean; busy: boolean; failed: boolean; answer: Answer; origin?: ApprovalOrigin; elsewhere?: boolean;
 }) {
   const { t } = useT();
   const { id, detail, project, tool } = approval;
@@ -127,7 +127,9 @@ function ApprovalCard({ approval, pane = false, busy, failed, answer, origin }: 
   return (
     <div className="approval">
       <div className="approval-text">
+        {elsewhere && <span className="approval-from">{t('approvals.elsewhere')}</span>}
         <span className="approval-title">
+          <StatusDot status="needs" size={8} />
           {project ? `${project} · ` : ''}{origin ? <>{origin.title} · </> : null}{title}
           {origin && <button type="button" className="link-btn approval-open" onClick={origin.open}>{t('approvals.openSession')}</button>}
         </span>
@@ -149,10 +151,12 @@ export function PaneAsks({ asks, onFailure }: { asks: Approval[]; onFailure: () 
  * Permission requests waiting for an answer, with Allow / Deny (desktop and phone).
  * `skip`: asks a pane already shows (owned sessions open on the desktop).
  */
-export function ApprovalsBar({ skip, initial, remoteList, origin }: {
+export function ApprovalsBar({ skip, initial, remoteList, origin, elsewhere = false }: {
   skip?: (a: Approval) => boolean; initial?: Approval[]; remoteList?: Approval[];
   /** The session a request belongs to, when it is on the board (desktop). */
   origin?: (a: Approval) => ApprovalOrigin | undefined;
+  /** A conversation is on screen that these requests do not come from: say so. */
+  elsewhere?: boolean;
 } = {}) {
   const { t } = useT();
   const [list, setList] = useState<Approval[]>(initial ?? []);
@@ -188,7 +192,7 @@ export function ApprovalsBar({ skip, initial, remoteList, origin }: {
     <section className="approvals" aria-label={t('approvals.title')}>
       {missingFailure && <div className="approval-error" role="alert">{t('approvals.failed')} <button type="button" className="link-btn" onClick={() => setFailed(prev => new Set([...prev].filter(id => shown.some(a => a.id === id))))}>{t('common.close')}</button></div>}
       {shown.map((a) => (
-        <ApprovalCard key={a.id} approval={a} busy={blocked.has(a.id)} failed={failed.has(a.id)} answer={answer} origin={origin?.(a)} />
+        <ApprovalCard key={a.id} approval={a} busy={blocked.has(a.id)} failed={failed.has(a.id)} answer={answer} origin={origin?.(a)} elsewhere={elsewhere} />
       ))}
     </section>
   );

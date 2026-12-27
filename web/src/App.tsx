@@ -117,10 +117,10 @@ function Shell() {
             : loaded ? <TemporaryChat /> : <Skeleton lines={3} />)}
           {route.name === 'settings' && <Settings />}
           {route.name === 'tray' && <Tray />}
-          {route.name === 'mobile' && <Mobile />}
+          {stack && route.name === 'mobile' && <Mobile />}
           {stack && route.name === 'workspace' && <PhoneWorkspace openParam={route.open} solo={route.solo} />}
-          {!stack && (route.name === 'workspace' || route.name === 'accounts') &&
-            <Workspace key={route.solo ?? 'main'} openParam={route.open} solo={route.solo} accountsOpen={route.name === 'accounts'} />}
+          {!stack && (route.name === 'workspace' || route.name === 'accounts' || route.name === 'mobile') &&
+            <Workspace key={route.solo ?? 'main'} openParam={route.open} solo={route.solo} accountsOpen={route.name === 'accounts'} mobileOpen={route.name === 'mobile'} />}
         </Suspense>
       </PhoneGate>
     </ErrorBoundary>

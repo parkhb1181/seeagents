@@ -171,7 +171,9 @@
     "searchAll": "在对话内容中搜索“{q}”",
     "subToggle": "{title} 的子智能体",
     "trashAntigravityBody": "将“{title}”的本地对话记录移到回收站。如果应用和 CLI 都有此会话的记录，将一起移动。Antigravity 会保留原始对话和产物。如果能找到所在仓库，文件检查点会被永久删除。",
-    "trashClaudeBody": "将“{title}”的原始对话记录及其子智能体记录（如有）移到回收站。之后可以从回收站还原。如果能找到所在仓库，文件检查点会被永久删除。"
+    "trashClaudeBody": "将“{title}”的原始对话记录及其子智能体记录（如有）移到回收站。之后可以从回收站还原。如果能找到所在仓库，文件检查点会被永久删除。",
+    "now": "待处理或进行中",
+    "moreAccounts": "另 {n} 个"
   },
   "pane": {
     "label": "窗格 {n}",
@@ -351,8 +353,8 @@
     "stopped": "已停止",
     "notRunning": "无运行中任务",
     "stopFailed": "无法停止运行。",
-    "needsTitle": "等待输入",
-    "needsHelp": "无法在 SeeAgents 中回应此请求。请回到原应用窗口回应。",
+    "needsTitle": "此会话正在等待你的答复",
+    "needsHelp": "此会话在其他应用中启动，只能在那个窗口中答复。",
     "needsOwnedHelp": "正在等待你在 SeeAgents 中直接回答",
     "goWindow": "切换到原应用窗口",
     "liveQueued": "已加入正在运行的 Codex 对话",
@@ -489,7 +491,8 @@
     "phoneUnsharedOpen": "已将此会话移出手机共享列表。但本地会话模式当前关闭，手机仍能看到所有会话。",
     "phoneShare": "将此会话共享到手机",
     "phoneUnshare": "停止共享到手机",
-    "phoneLimit": "无法将此会话共享到手机。最多可共享 50 个会话，请先停止共享其他会话后再试。"
+    "phoneLimit": "无法将此会话共享到手机。最多可共享 50 个会话，请先停止共享其他会话后再试。",
+    "openWindow": "打开那个窗口"
   },
   "acct": {
     "title": "账号 · 额度",
@@ -534,7 +537,11 @@
     "topPick": "当前首选账号",
     "details": "详情",
     "profileDetails": "账号详情和 CLI 账号配置",
-    "emptyPhone": "请在电脑上选择“添加账号”并连接账号，之后即可在这里查看剩余额度。"
+    "emptyPhone": "请在电脑上选择“添加账号”并连接账号，之后即可在这里查看剩余额度。",
+    "order": "从上到下是建议使用顺序，数字表示剩余量。",
+    "colAccount": "账号",
+    "colModels": "按模型",
+    "none": "无"
   },
   "add": {
     "title": "添加账号",
@@ -893,7 +900,7 @@
     "pairFailed": "无法连接",
     "pairFailedBody": "{msg} · 请在电脑上显示新的二维码后重新扫描。",
     "unpaired": "这部手机还未连接",
-    "unpairedBody": "在电脑上打开 SeeAgents → 设置 → 手机 → 显示二维码，然后用这部手机的相机扫描。",
+    "unpairedBody": "在电脑的 SeeAgents 中打开“手机连接”，然后用这部手机扫描二维码。",
     "noticeBody": "有智能体在等你或已完成工作。",
     "revoked": "这部手机已在电脑上断开连接。",
     "forget": "重新连接",
@@ -909,7 +916,8 @@
     "notShared": "此会话未与这部手机共享。请在电脑上于该会话中输入 /phone 进行共享。",
     "localOnly": "本地会话模式：此处仅显示通过 /phone 共享的会话。",
     "pushFailed": "未能开启通知。请在浏览器设置中检查是否允许此网站发送通知。",
-    "pushRetry": "重试"
+    "pushRetry": "重试",
+    "hostMenu": "电脑菜单"
   },
   "approvals": {
     "truncated": "内容过长，只显示了一部分。无法完整查看的请求不能允许。请拒绝，并要求分步执行。",
@@ -924,7 +932,8 @@
     "send": "发送",
     "skip": "不回答",
     "several": "可以选择多个。",
-    "other": "或输入回答"
+    "other": "或输入回答",
+    "elsewhere": "其他会话的请求"
   },
   "library": {
     "new": "新建",
@@ -1045,7 +1054,8 @@
     "artifactsError": "未能加载最近更改的文件。{msg}",
     "artifactsNoMatch": "没有与“{q}”匹配的文件。请清空筛选条件或输入其他文件名。",
     "artifactsCut": "共 {total} 个文件，仅显示最近的 {n} 个。输入文件名或会话名可查找其余文件。",
-    "artifactsPartial": "记录过多，未能全部读取。仅在较早会话中更改的文件可能未列出。"
+    "artifactsPartial": "记录过多，未能全部读取。仅在较早会话中更改的文件可能未列出。",
+    "moreViews": "更多"
   },
   "notices": {
     "title": "离开期间",
@@ -1231,28 +1241,23 @@
     "title": "移动端连接",
     "experimental": "实验功能",
     "experimentalNote": "手机连接仍在测试中。可以直接连接这台电脑，也可以使用自行运行的中继服务器或同一 Wi-Fi；Wi-Fi 连接不支持应用通知。",
-    "subtitle": "用手机扫一个二维码，即可连接到这台电脑。",
     "qrLabel": "配对二维码",
     "inactive": "此二维码已失效。",
-    "used": "手机已连接。现在可以在手机上查看会话。",
     "expired": "二维码已过期。",
     "off": "手机连接已关闭。开启后，已配对的手机也可以重新连接。",
     "turnOn": "开启并显示二维码",
     "newQr": "新二维码",
-    "lanOnly": "只能在同一 Wi-Fi 下连接。要随处连接，请开启上方的直接连接，或在设置中填写中继地址。",
+    "lanOnly": "仅限同一 Wi-Fi。要随处连接，请开启直接连接这台电脑，或在设置中添加中继地址。",
     "stepsLabel": "连接方法",
-    "step1": "1. 用手机相机扫描二维码",
     "step1Body": "打开的页面会立即连接到这台电脑。二维码只能使用一次。",
-    "step2": "2. 作为应用使用",
     "step2Android": "Android：Chrome 菜单 →“添加到主屏幕”。",
     "step2Iphone": "iPhone：Safari 分享按钮 →“添加到主屏幕”。",
     "apkLink": "直接下载 Android APK",
-    "step3": "3. 开启通知",
     "step3Body": "在应用中点按“开启通知”，智能体等待你回复或失败时会通知手机。使用这台电脑期间不会响铃。完成通知可在设置中开启。",
     "phones": "已配对的手机",
     "noPhones": "还没有已配对的手机。",
     "more": "通知、中继服务器等详细设置 →",
-    "start": "在上方开启直接连接后，二维码会显示在这里。",
+    "start": "开始第 1 步后，准备就绪时这里会显示二维码。",
     "another": "连接其他手机",
     "qrWarning": "通过此二维码连接的手机可以查看对话并向智能体发送消息。请只用自己的手机扫描，不要分享二维码。",
     "step2Apk": "也可以通过页面顶部的“安装应用”安装 APK。",
@@ -1260,22 +1265,22 @@
   },
   "direct": {
     "title": "直接连接这台电脑",
-    "intro": "在外面也能用手机连接这台电脑。只需在这台电脑上安装免费的 Tailscale，手机扫描二维码即可。",
+    "intro": "只需在这台电脑上安装的免费应用。开始后会先检查是否已安装。",
     "introNote": "开启后，这台电脑会有一个互联网地址。知道地址的人可以打开起始页面，但只有扫码配对的手机才能查看会话。包含电脑名称的地址会记录在公开的证书日志中。",
-    "turnOn": "开启直接连接",
+    "turnOn": "开始",
     "turnOff": "关闭直接连接",
-    "install": "请在这台电脑上安装 Tailscale 并登录。完成后会自动进入下一步。",
+    "install": "尚未安装。安装并登录后会进入下一步。",
     "installAction": "下载 Tailscale",
-    "signIn": "请登录 Tailscale 并打开连接。完成后会自动继续。",
+    "signIn": "已安装。请登录 Tailscale 并打开连接。",
     "signInAction": "打开 Tailscale",
-    "approve": "需要在你的 Tailscale 账户中允许一次公开访问（Funnel）。在批准页面允许后会自动继续。",
+    "approve": "需要在 Tailscale 账号中允许一次互联网访问（Funnel）。",
     "approveAction": "打开批准页面",
     "portBusy": "这台电脑上的其他 Tailscale serve 设置占用了所需端口。关闭该设置后会自动继续。",
     "failed": "Tailscale 未能打开地址，稍后会重试。",
     "starting": "正在准备地址。",
-    "ready": "已确认可以从外面连接。请用手机扫描下方二维码。",
+    "ready": "已确认可从外网访问。请用手机扫描二维码。",
     "readyNote": "电脑需要开机且不能休眠。退出 SeeAgents 后地址也会关闭；如果异常退出，会在下次启动时关闭。",
-    "qrWaits": "完成上面的步骤后会显示二维码。",
+    "qrWaits": "完成步骤后这里会显示二维码。",
     "settingsDesc": "通过 Tailscale 为这台电脑创建公开地址，在外面也能用手机连接。包含电脑名称的地址会记录在公开的证书日志中。已配对的手机也可以重新连接。剩余步骤显示在“移动设备”页面。开启期间不使用下方的中继服务器。",
     "approveNote": "请使用这台电脑登录 Tailscale 的账户打开。如果出现错误，请检查浏览器是否登录了其他账户。公司或团队的 Tailscale 可能需要管理员允许。",
     "opening": "地址已创建，正在确认能否从互联网打开。首次可能需要几分钟，打开后会显示二维码。",
@@ -1569,5 +1574,18 @@
     "automatic": "自动选择",
     "inheritModel": "使用设置 · {model}",
     "sessionTitle": "此会话中运行中"
-  }
+  },
+  "connect.lead": "在手机上查看并回复这台电脑的会话。手机无需安装任何东西。",
+  "connect.step1": "安装并登录 Tailscale",
+  "connect.step2": "开放这台电脑的互联网地址",
+  "connect.step3": "用手机相机扫描二维码",
+  "connect.waitTailscale": "正在等待 Tailscale",
+  "connect.waitApprove": "正在等待批准。允许后请回到此窗口。",
+  "connect.checking": "正在检查",
+  "connect.example": "示例画面",
+  "connect.done": "手机已连接",
+  "connect.doneBody": "现在可以在手机上查看会话。",
+  "connect.after": "连接之后",
+  "connect.home": "添加到主屏幕",
+  "connect.push": "接收通知"
 }

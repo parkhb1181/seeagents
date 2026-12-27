@@ -74,7 +74,7 @@ export function PaceLine({ pace, clock }: { pace: WindowPace; clock: '12h' | '24
 }
 
 /** When a limit resets: a short form for rows ("in 2d 4h") and the full sentence for tooltips. */
-function resetTexts(iso: string | null, t: TFn, lang: Lang, clock: '12h' | '24h') {
+export function resetTexts(iso: string | null, t: TFn, lang: Lang, clock: '12h' | '24h') {
   const resetIn = secondsUntil(iso);
   const resetAt = `${fmtDate(iso, lang)} ${fmtTime(iso, lang, clock)}`;
   const full = resetIn == null ? t('acct.noReset') : resetIn > 0 ? t('acct.resetIn', { time: fmtDuration(resetIn, lang), when: resetAt }) : t('acct.resetSoon');

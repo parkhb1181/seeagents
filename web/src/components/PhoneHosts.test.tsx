@@ -39,6 +39,7 @@ it('forgets the computer shown, on this phone only and after a question', async 
   const press = (label: string) => act(async () => button(label).props.onClick());
 
   await act(async () => { view = create(<HostSwitcher />); });
+  await press('Computer menu');
   await press('Remove computer from this phone');
   expect(view.root.findByProps({ role: 'dialog' }).props['aria-label']).toBe('Remove Office?');
   // Ending its notices can fail: said before, not after.
@@ -48,6 +49,7 @@ it('forgets the computer shown, on this phone only and after a question', async 
   expect(stored().hosts).toHaveLength(2);
 
   // Not forgotten halfway: the question stays, with what went wrong.
+  await press('Computer menu');
   await press('Remove computer from this phone');
   await press('Remove');
   expect(stored().hosts).toHaveLength(2);

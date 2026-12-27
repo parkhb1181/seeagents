@@ -150,10 +150,10 @@ it('takes nothing from a limit that has reset since the last good reading', () =
   try {
     expect(overallQuota([account])).toBe(95);
     const [card, usage, tray, foot] = screens();
-    for (const html of [card, usage]) {
-      expect(html).toMatch(/class="quota-ring-pct"[^>]*>95%</);
-      expect(html).toContain('No data');
-    }
+    // The table has a column for each limit; the usage screen a ring for the tightest.
+    expect(card).toMatch(/acct-cell-five.*?<strong>—<.*?acct-cell-week.*?<strong>95%</);
+    expect(usage).toMatch(/class="quota-ring-pct"[^>]*>95%</);
+    for (const html of [card, usage]) expect(html).toContain('No data');
     for (const html of [card, usage, tray, foot]) {
       expect(html).toMatch(/95%/);
       expect(html).not.toMatch(/\b0%( left)?</);
@@ -168,7 +168,7 @@ it('takes nothing from a limit that has reset since the last good reading', () =
     account.windows[0].resets_at = at(-1);
     account.last_error = null;
     expect(overallQuota([account])).toBe(0);
-    expect(screens()[0]).toMatch(/class="quota-ring-pct"[^>]*>0%</);
+    expect(screens()[0]).toMatch(/acct-cell-five.*?<strong>0%</);
   } finally {
     account.windows = windows;
     account.last_error = null;

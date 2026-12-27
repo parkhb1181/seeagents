@@ -55,6 +55,7 @@ const ROW_PAGE = 40;
 const NO_FOLDERS: NonNullable<Settings['sidebarFolders']> = {};
 const EMPTY_SESSIONS: BoardSession[] = [];
 const NO_META: SessionMeta = {};
+const URGENT: BoardSession['status'][] = ['needs', 'failed', 'running'];
 
 export const Sidebar = memo(function Sidebar({
   open, narrow, stack = false, active = true, canCreate = true,
@@ -73,6 +74,7 @@ export const Sidebar = memo(function Sidebar({
   onDragStart,
   libraryView,
   accountsOpen = false,
+  mobileOpen = false,
   onNewSession,
   onPalette,
   onAgent,
@@ -103,6 +105,7 @@ export const Sidebar = memo(function Sidebar({
   /** The library page open in the main area, if any. */
   libraryView: LibraryView | null;
   accountsOpen?: boolean;
+  mobileOpen?: boolean;
   onNewSession: () => void;
   onPalette: () => void;
   onAgent?: OpenAgent;
@@ -130,7 +133,14 @@ export const Sidebar = memo(function Sidebar({
   const folders = settings.sidebarFolders ?? NO_FOLDERS;
   const changeFolder = useCallback<ChangeFolder>((key, mode) => patch({ sidebarFolders: { [key]: mode } }), [patch]);
   const hideAgentRuns = settings.sidebarHideAgentRuns === true;
-  const { groups, archived, stored } = useMemo(() => groupByProject(sessions, meta, deferredQuery, folders, settings.pinnedFolders, hideAgentRuns), [sessions, meta, deferredQuery, folders, settings.pinnedFolders, hideAgentRuns]);
+  const { groups: grouped, archived, stored } = useMemo(() => groupByProject(sessions, meta, deferredQuery, folders, settings.pinnedFolders, hideAgentRuns), [sessions, meta, deferredQuery, folders, settings.pinnedFolders, hideAgentRuns]);
+  // A phone lists what waits, failed or runs first, flat and with its folder; the folders under it hold the rest.
+  const urgent = useMemo(() => stack && deferredQuery.trim() === '' ? grouped.filter(g => g.key !== 'pinned').flatMap(g => g.sessions)
+    .filter(s => URGENT.includes(s.status))
+    .sort((a, b) => URGENT.indexOf(a.status) - URGENT.indexOf(b.status) || (b.updated_at ?? '').localeCompare(a.updated_at ?? '')) : EMPTY_SESSIONS,
+  [stack, grouped, deferredQuery]);
+  const groups = useMemo(() => urgent.length ? grouped.map(g => g.key === 'pinned' ? g : { ...g, sessions: g.sessions.filter(s => !urgent.includes(s)) })
+    .filter(g => g.key === 'pinned' || g.sessions.length || g.runs.length || settings.pinnedFolders?.[g.key] != null) : grouped, [grouped, urgent, settings.pinnedFolders]);
   const storedKeys = useMemo(() => {
     const entries = Object.entries(folders);
     return {
@@ -342,7 +352,7 @@ export const Sidebar = memo(function Sidebar({
     [update, updateRow, onOpen, onAgent, onOpenNew, onOpenWindow, onDragStart, start, movePin, setMenuFor, select, archiveSelected, openTrash, onPhone, stack],
   );
 
-  const renderRow = (s: BoardSession, pinZone = false) => {
+  const renderRow = (s: BoardSession, pinZone = false, place?: string) => {
     const key = sessionKey(s);
     const m = meta[key] ?? NO_META;
     const paneNo = paneNumbers.get(key);
@@ -364,6 +374,7 @@ export const Sidebar = memo(function Sidebar({
         stack={stack}
         splitBelow={!stack && onPhone && Boolean(focusedKey) && key !== focusedKey}
         pinZone={pinZone}
+        place={place}
         directionalSplit={!stack && menuOpen && !onPhone && Boolean(focusedKey) && key !== focusedKey}
         canMoveUp={pinZone && menuOpen && siblings.get(key)?.[0] !== s}
         canMoveDown={pinZone && menuOpen && siblings.get(key)?.at(-1) !== s}
@@ -385,7 +396,8 @@ export const Sidebar = memo(function Sidebar({
       paneNo={paneNumbers.get(key)} onOpen={onOpen} onOpenNew={onOpenNew} />;
   };
 
-  const foot = <SidebarFoot compact={!open} accountsOpen={accountsOpen}
+  const foot = <SidebarFoot compact={!open}
+    action={(onPhone || stack) && <Button type="button" variant="primary" disabled={!canCreate} onClick={onNewSession}>{t('library.newSession')}</Button>} accountsOpen={accountsOpen}
     agents={onAgent && <AgentsButton sessions={sessions} onOpen={onAgent} focusedKey={focusedKey}
       waiting={sessions.filter(s => s.status === 'needs' && !meta[sessionKey(s)]?.archived)} onRequest={onRequest ?? onOpen} />} />;
 
@@ -419,8 +431,7 @@ export const Sidebar = memo(function Sidebar({
         {temporary}
         {!stack && toggle}
       </div>
-      {(onPhone || stack) && <Button type="button" small disabled={!canCreate} onClick={onNewSession}>{t('library.newSession')}</Button>}
-      {!onPhone && !stack && <SidebarNav active={libraryView} onNew={onNewSession} onView={onLibrary} onPalette={onPalette} />}
+      {!onPhone && !stack && <SidebarNav active={libraryView} mobileOpen={mobileOpen} onNew={onNewSession} onView={onLibrary} onPalette={onPalette} />}
       <div className="search">
         <Search size={14} aria-hidden="true" />
         <input
@@ -453,6 +464,9 @@ export const Sidebar = memo(function Sidebar({
       )}
 
       <div className={`sidebar-scroll${dragKey ? ' is-dragging' : ''}`}>
+        {urgent.length > 0 && <section className="group phone-now" aria-label={t('sidebar.now')}>
+          <ul>{urgent.map(s => renderRow(s, false, folderOf(s)))}</ul>
+        </section>}
         <section className={`group group-pinned${showPinZone ? '' : ' pin-empty'}${drop?.kind === 'pin' ? ' drop-on' : ''}`} data-drop="pin">
           <h2 className="session-list-head">
             <span className="group-head">
@@ -483,16 +497,16 @@ export const Sidebar = memo(function Sidebar({
           })}
           {!pinned.length && !namedGroups.length && showPinZone && <p className="pin-drop-hint">{t('sidebar.pinDrop')}</p>}
         </section>
-        <button className="other-sessions-toggle" type="button" aria-expanded={otherSessionsOpen} data-drop="unpin"
+        {(showPinZone || !otherSessionsOpen) && <button className="other-sessions-toggle" type="button" aria-expanded={otherSessionsOpen} data-drop="unpin"
           onClick={() => patch({ sidebarOthersCollapsed: otherSessionsOpen })}>
           <ChevronRight size={14} aria-hidden="true" />{t('sidebar.otherSessions')}
-        </button>
+        </button>}
         {otherSessionsOpen && <>
         {loading && sessions.length === 0 && <Skeleton lines={6} />}
         {!loading && sessions.length === 0 && !groups.length && <EmptyState className="muted small sidebar-empty">{t('sidebar.empty')}</EmptyState>}
         {!loading && hideAgentRuns && !groups.length && !trimmed && sessions.some(isBackgroundAgentSession) &&
           <EmptyState className="muted small sidebar-empty">{t('sidebar.agentRunsHidden')}</EmptyState>}
-        {sessions.length > 0 && groups.length === 0 && trimmed !== '' && (
+        {sessions.length > 0 && groups.length === 0 && !urgent.length && trimmed !== '' && (
           <EmptyState className="muted small sidebar-empty">{t('sidebar.noMatch', { q: trimmed })}</EmptyState>
         )}
         <div className={`group-list${drop?.kind === 'unpin' ? ' drop-on' : ''}`} data-drop="unpin">

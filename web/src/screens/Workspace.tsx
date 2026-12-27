@@ -1,3 +1,4 @@
+import { keepScroll } from '../lib/transcriptScroll';
 import { useDocumentVisible, useWindowFocused } from '../lib/useLive';
 import { useNarrowScreen } from '../lib/phoneViewport';
 import { conversationMap, headsOnly, type ConversationLink } from '../lib/conversations';
@@ -65,11 +66,13 @@ function MountedPane({ slotId, children }: { slotId: string; children: ReactNode
     element.style.display = 'contents';
     return element;
   });
+  const [restoreScroll] = useState(() => keepScroll(host));
   const [ready, setReady] = useState(false);
   useLayoutEffect(() => {
     const slot = document.getElementById(slotId);
     if (slot && host.parentNode !== slot) {
       slot.appendChild(host);
+      restoreScroll();
       setReady(true);
     }
   });
@@ -977,12 +980,14 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
       const cells = col.panes.flatMap((ref, r) => {
         const index = col.start + r;
         const slotId = `${slotPrefix}-${index}`;
+        const share = !single && col.panes.length > 1 ? { flex: `${heights[r]} 1 0` } : undefined;
         mounted.push(<MountedPane key={paneKey(ref)} slotId={slotId}>
-          {renderPane(ref, index, !single && col.panes.length > 1 ? { flex: `${heights[r]} 1 0` } : undefined)}
+          {renderPane(ref, index, share)}
         </MountedPane>);
         const pane = <div key={paneKey(ref)} id={slotId} role={solo ? undefined : 'tabpanel'}
           aria-labelledby={solo ? undefined : `${slotId}-tab`}
-          style={{ display: single && index !== focus ? 'none' : 'contents' }} />;
+          className={single && index !== focus ? undefined : 'pane-slot'}
+          style={{ display: single && index !== focus ? 'none' : undefined, ...share }} />;
         return single || r === 0
           ? [pane]
           : [
@@ -998,8 +1003,9 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
             ];
       });
       const column = (
+        // By place: a new session in its first pane must not rebuild the panes under it.
         <div
-          key={`col-${paneKey(col.panes[0])}`}
+          key={`col-${c}`}
           className="pane-col"
           style={{
             display: (single && (focus < col.start || focus >= col.start + col.panes.length)) || (!single && colHidden(c)) ? 'none' : undefined,

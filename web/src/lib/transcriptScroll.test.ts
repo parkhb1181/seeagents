@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { followsScroll, nearBottom, scrollLayoutChanged, scrollToEnd } from './transcriptScroll';
+import { describe, expect, it, vi } from 'vitest';
+import { followsScroll, keepScroll, nearBottom, scrollLayoutChanged, scrollToEnd } from './transcriptScroll';
 
 describe('transcript auto-follow', () => {
   const bottom = { scrollTop: 600, scrollHeight: 1000, clientHeight: 400, clientWidth: 800 };
@@ -65,4 +65,22 @@ describe('transcript auto-follow', () => {
     view.scrollTop -= 140;
     expect(followsScroll(view, previous, true)).toBe(false);
   });
+});
+
+it('puts every scrolled part of a pane back after the pane moved in the page', () => {
+  const frames: (() => void)[] = [];
+  vi.stubGlobal('requestAnimationFrame', (f: () => void) => frames.push(f));
+  const part = (clientHeight: number) => ({ clientHeight, scrollTop: 0, scrollLeft: 0 }) as HTMLElement;
+  const chat = part(300), hidden = part(0), gone = part(100);
+  let heard: (e: { target: unknown }) => void = () => {};
+  const host = { addEventListener: (_: string, f: typeof heard) => { heard = f; }, contains: (el: unknown) => el !== gone } as unknown as HTMLElement;
+  const restore = keepScroll(host);
+  for (const [el, top] of [[chat, 885], [hidden, 5], [gone, 7]] as const) { el.scrollTop = top; heard({ target: el }); el.scrollTop = 0; }
+  restore();
+  expect([chat, hidden, gone].map(el => el.scrollTop)).toEqual([885, 0, 0]);
+  // The browser cut it short while the rows above had no height yet.
+  chat.scrollTop = 582; heard({ target: chat });
+  while (frames.length) frames.shift()!();
+  expect(chat.scrollTop).toBe(885);
+  vi.unstubAllGlobals();
 });

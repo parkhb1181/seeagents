@@ -391,7 +391,7 @@ export const SESSIONS: MockSession[] = [
     ageSeconds: 3,
     base: events([
       ['user', 'Make the sidebar easier to read'],
-      ['assistant', 'Sidebar.tsx 와 index.css 를 읽는 중입니다.'],
+      ['assistant', 'Reading Sidebar.tsx and index.css.'],
       ...SHOWCASE,
     ]),
     subEvents: {},

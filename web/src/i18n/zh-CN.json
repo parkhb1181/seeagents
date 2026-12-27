@@ -602,7 +602,7 @@
     "quotaTitle": "查看剩余额度（可选）",
     "quotaBody": "查找这台电脑上已登录的账户，显示剩余额度和重置时间。",
     "cliTitle": "先安装一个代理",
-    "cliBody": "在这台电脑上没有找到 claude、codex 或 agy 命令。安装其中一个并在终端登录后，此画面会自动更新。",
+    "cliBody": "在这台电脑上没有找到 claude、codex 或 agy 命令。请安装其中一个并在终端登录。安装后此提示会自动消失。",
     "cliGuide": "{name} 安装方法",
     "cliFound": "这台电脑上可用的代理：{names}"
   },
@@ -927,7 +927,8 @@
     "localOnly": "本地会话模式：此处仅显示通过 /phone 共享的会话。",
     "pushFailed": "未能开启通知。请在浏览器设置中检查是否允许此网站发送通知。",
     "pushRetry": "重试",
-    "hostMenu": "电脑菜单"
+    "hostMenu": "电脑菜单",
+    "goalOnComputer": "目标只能在电脑上开始或继续。在手机上可以查看、暂停和清除。"
   },
   "approvals": {
     "truncated": "内容过长，只显示了一部分。无法完整查看的请求不能允许。请拒绝，并要求分步执行。",

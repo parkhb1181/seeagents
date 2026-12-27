@@ -252,13 +252,47 @@ pub fn is_dangerous(provider: ProviderKind, axis: &str, option: &str) -> bool {
 /// the default named here. The CLI's own configuration never decides there, since it may
 /// be one that runs without asking, which only the computer may choose.
 pub fn phone_picks(provider: ProviderKind, picked: &Picks) -> Picks {
+    // The tests must not depend on whose computer they run on.
+    let config = (provider == ProviderKind::Codex && !cfg!(test)).then(codex_config);
+    complete_picks(provider, picked, &config.flatten().unwrap_or_default())
+}
+
+fn complete_picks(provider: ProviderKind, picked: &Picks, config: &toml::Table) -> Picks {
     let mut picks = picked.clone();
     for axis in axes(provider) {
-        picks
-            .entry(axis.id.to_owned())
-            .or_insert_with(|| axis.default.unwrap_or(PHONE_SANDBOX).to_owned());
+        picks.entry(axis.id.to_owned()).or_insert_with(|| {
+            stricter(provider, axis.id, config)
+                .or(axis.default)
+                .unwrap_or(PHONE_SANDBOX)
+                .to_owned()
+        });
     }
     picks
+}
+
+/// What the Codex configuration asks for on an axis, where that allows less than the
+/// default for phones.
+fn stricter(provider: ProviderKind, axis: &str, config: &toml::Table) -> Option<&'static str> {
+    if provider != ProviderKind::Codex {
+        return None;
+    }
+    let (key, strict) = match axis {
+        "sandbox" => ("sandbox_mode", "read-only"),
+        "approval" => ("approval_policy", "untrusted"),
+        _ => return None,
+    };
+    let profile = config
+        .get("profile")
+        .and_then(|name| config.get("profiles")?.get(name.as_str()?));
+    let said = profile
+        .and_then(|p| p.get(key))
+        .or_else(|| config.get(key))?;
+    (said.as_str() == Some(strict)).then_some(strict)
+}
+
+fn codex_config() -> Option<toml::Table> {
+    let file = super::config_dir("CODEX_HOME", ".codex")?.join("config.toml");
+    toml::from_str(&std::fs::read_to_string(file).ok()?).ok()
 }
 
 /// Codex's sandbox is the one axis without a default of its own.
@@ -661,6 +695,32 @@ mod tests {
             assert_eq!(picks.len(), axes(provider).len());
             assert_eq!(clean(provider, &picks).as_ref(), Ok(&picks));
             assert!(picks.iter().all(|(a, o)| !is_dangerous(provider, a, o)));
+        }
+        // A configuration that allows less than that stays in force, and one that allows
+        // more does not.
+        let config = |text: &str| toml::from_str::<toml::Table>(text).unwrap();
+        for (text, approval, sandbox) in [
+            (
+                "sandbox_mode = 'read-only'\napproval_policy = 'untrusted'",
+                "untrusted",
+                "read-only",
+            ),
+            (
+                "sandbox_mode = 'danger-full-access'\napproval_policy = 'never'",
+                "on-request",
+                "workspace-write",
+            ),
+            (
+                "profile = 'a'\nsandbox_mode = 'danger-full-access'\n[profiles.a]\nsandbox_mode = 'read-only'",
+                "on-request",
+                "read-only",
+            ),
+        ] {
+            assert_eq!(
+                complete_picks(ProviderKind::Codex, &Picks::new(), &config(text)),
+                p(&[("approval", approval), ("sandbox", sandbox)]),
+                "{text}"
+            );
         }
         let own = p(&[("sandbox", "read-only")]);
         assert_eq!(

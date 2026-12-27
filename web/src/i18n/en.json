@@ -602,7 +602,7 @@
     "quotaTitle": "See what quota is left (optional)",
     "quotaBody": "Finds the accounts signed in on this computer and shows what is left and when it resets.",
     "cliTitle": "Install an agent first",
-    "cliBody": "No claude, codex or agy command was found on this computer. Install one and sign in to it in a terminal; this screen then updates by itself.",
+    "cliBody": "No claude, codex or agy command was found on this computer. Install one and sign in to it in a terminal. This step goes away once it is installed.",
     "cliGuide": "How to install {name}",
     "cliFound": "Agents found on this computer: {names}"
   },
@@ -927,7 +927,8 @@
     "localOnly": "Local session mode: only sessions shared with /phone appear here.",
     "pushFailed": "Notifications could not be turned on. Check that this site may send them in the browser settings.",
     "pushRetry": "Try again",
-    "hostMenu": "Computer menu"
+    "hostMenu": "Computer menu",
+    "goalOnComputer": "A goal can only be started or resumed on the computer. Here you can see, pause and clear it."
   },
   "approvals": {
     "truncated": "Too long to show in full. A request you cannot read completely cannot be allowed. Deny it and ask for smaller steps.",

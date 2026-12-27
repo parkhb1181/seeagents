@@ -2244,6 +2244,14 @@ impl Remote {
         if method == "POST" && picks_dangerous(route, &body) {
             return (403, json!({ "error": "permission_computer_only" }));
         }
+        // A goal goes on by itself, in whatever mode the thread already runs.
+        if method == "POST"
+            && route.starts_with("/api/sessions/codex/")
+            && route.ends_with("/goal")
+            && !matches!(body["action"].as_str(), Some("get" | "pause" | "clear"))
+        {
+            return (403, json!({ "error": "goal_computer_only" }));
+        }
         let mut path = path.to_owned();
         if method == "POST"
             && let [
@@ -4637,6 +4645,18 @@ mod tests {
                 "/api/sessions/new",
                 json!({ "provider": "antigravity", "cwd": "/w/app", "prompt": "hi", "permission": { "mode": "bypass" } }),
                 Some("permission_computer_only"),
+            ),
+            (
+                "g1",
+                "/api/sessions/codex/abc/goal",
+                json!({ "action": "set", "objective": "x" }),
+                Some("goal_computer_only"),
+            ),
+            (
+                "g2",
+                "/api/sessions/codex/abc/goal",
+                json!({ "action": "resume" }),
+                Some("goal_computer_only"),
             ),
             // Any other mode passes this check (the test router has no such route).
             (

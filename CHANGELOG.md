@@ -35,6 +35,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - A phone can no longer switch a session, or start one, in a mode that runs without asking (Claude Bypass, Codex Never and Full access, Antigravity Skip permissions). Only the computer can.
 - A session started from a phone names every permission setting. Codex no longer falls back to the sandbox in its own configuration there, which could be full access. The same goes for a session you continue or branch from a phone, unless you picked its mode in SeeAgents on the computer. A stricter setting in your own `~/.codex/config.toml` (read-only, untrusted) stays in force; a project's own configuration is not read for this.
 - A Codex goal can be started or resumed only on the computer; a phone can see, pause and clear it.
+- Strangers can no longer tie up the app through the phone address with many unfinished requests: connections, and the time a request may take to arrive, are limited.
+- A public phone address is closed also when the app is out of file descriptors, and one left by an app that was killed is closed at the next start even with phone access off.
 - Turning phone access off closes the connection even when that cannot be saved, and a start with the lab off does not reopen it.
 - The QR says what a paired phone can do, including approving commands and starting sessions.
 - The relay no longer links OpenSSL; it encrypts and signs push notices with the RustCrypto libraries.

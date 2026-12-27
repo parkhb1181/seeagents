@@ -3,6 +3,7 @@
 //! Phones talk HTTPS, each desktop holds one WebSocket. The relay forwards `env` objects and
 //! pairing frames between them without ever decrypting anything; it only sees routing ids.
 
+mod limit;
 pub mod push;
 pub mod store;
 
@@ -15,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
@@ -25,6 +26,7 @@ use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use rand::RngCore;
 use serde::Deserialize;
@@ -61,6 +63,14 @@ pub struct Settings {
     /// New desktop ids registered per hour per client IP.
     pub registrations_per_hour: u32,
     pub max_sse_per_ip: usize,
+    /// Connections open at once; further ones wait until one ends.
+    pub max_connections: usize,
+    /// A connection on which nothing moves for this long is closed.
+    pub idle_timeout: Duration,
+    /// How long a phone may take to send a request's body (408 after).
+    pub body_timeout: Duration,
+    /// Request bodies being received at once per client IP.
+    pub max_bodies_per_ip: usize,
     /// Desktop registrations not seen for this long are forgotten.
     pub registration_ttl: Duration,
     /// Web Push deliveries per minute per desktop.
@@ -88,6 +98,11 @@ impl Default for Settings {
             pair_per_minute: 10,
             registrations_per_hour: 10,
             max_sse_per_ip: 10,
+            max_connections: 4096,
+            // Longer than proxies keep an unused connection (Tailscale 90 s, Caddy 120 s).
+            idle_timeout: Duration::from_secs(150),
+            body_timeout: Duration::from_secs(20),
+            max_bodies_per_ip: 16,
             registration_ttl: Duration::from_secs(90 * 24 * 3600),
             push_per_minute: 20,
             push_coalesce: Duration::from_secs(10),
@@ -162,6 +177,8 @@ pub struct Relay {
     events: Mutex<HashMap<String, broadcast::Sender<Arc<str>>>>,
     /// `"dev:<desktop>/<device>"` and `"ip:<client>"` → open SSE streams.
     sse: Mutex<HashMap<String, usize>>,
+    /// Client IP → request bodies being received.
+    bodies: Mutex<HashMap<String, usize>>,
     buckets: Mutex<HashMap<String, Bucket>>,
     /// Bounds outbound Web Push work (`max_push_in_flight`).
     push_slots: Arc<tokio::sync::Semaphore>,
@@ -194,6 +211,7 @@ impl Relay {
             pending: Mutex::default(),
             events: Mutex::default(),
             sse: Mutex::default(),
+            bodies: Mutex::default(),
             buckets: Mutex::default(),
         });
         relay.expire_stale();
@@ -523,6 +541,23 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
+struct BodyGuard<'a> {
+    relay: &'a Relay,
+    ip: &'a str,
+}
+
+impl Drop for BodyGuard<'_> {
+    fn drop(&mut self) {
+        let mut bodies = self.relay.bodies.lock().unwrap();
+        if let Some(n) = bodies.get_mut(self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                bodies.remove(self.ip);
+            }
+        }
+    }
+}
+
 struct SseGuard {
     relay: Arc<Relay>,
     /// The counters this stream holds a slot in.
@@ -666,6 +701,10 @@ pub fn router(relay: Arc<Relay>) -> Router {
             "/v1/{*rest}",
             any(|| async { status(StatusCode::NOT_FOUND) }),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            relay.clone(),
+            receive_body,
+        ))
         .with_state(relay)
         .layer(DefaultBodyLimit::max(max_body));
     app = match static_dir {
@@ -678,6 +717,46 @@ pub fn router(relay: Arc<Relay>) -> Router {
     app.layer(axum::middleware::from_fn(
         move |req: Request, next: Next| security_headers(req, next, hsts),
     ))
+}
+
+/// Counts a request with a body against its sender and receives the body, within limits:
+/// anyone can open a request and never finish it.
+async fn receive_body(
+    State(relay): State<Arc<Relay>>,
+    ip: ClientIp,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.body().is_end_stream() {
+        return next.run(req).await;
+    }
+    let s = &relay.settings;
+    let ip = ip.key();
+    if !relay.allow(format!("ip:{ip}"), s.ip_requests_per_minute, MINUTE) {
+        return status(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let (parts, body) = req.into_parts();
+    let body = {
+        {
+            let mut bodies = relay.bodies.lock().unwrap();
+            let open = bodies.entry(ip.clone()).or_insert(0);
+            if *open >= s.max_bodies_per_ip {
+                return status(StatusCode::TOO_MANY_REQUESTS);
+            }
+            *open += 1;
+        }
+        let _guard = BodyGuard {
+            relay: &relay,
+            ip: &ip,
+        };
+        match tokio::time::timeout(s.body_timeout, axum::body::to_bytes(body, s.max_body)).await {
+            Ok(Ok(body)) => body,
+            // Too long, or the connection broke off and nobody reads this.
+            Ok(Err(_)) => return status(StatusCode::PAYLOAD_TOO_LARGE),
+            Err(_) => return status(StatusCode::REQUEST_TIMEOUT),
+        }
+    };
+    next.run(Request::from_parts(parts, Body::from(body))).await
 }
 
 /// Serves the relay with peer addresses available, plus an hourly sweep of stale registrations.
@@ -698,8 +777,11 @@ pub async fn serve(
             relay.expire_stale();
         }
     });
+    let s = &relay.settings;
+    let listener = limit::Limited::new(listener, s.max_connections, s.idle_timeout);
     axum::serve(
-        listener,
+        // Only this wrapper hands the peer's address on for a listener of our own.
+        listener.tap_io(|_| {}),
         router(relay).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
@@ -957,7 +1039,6 @@ struct RpcBody {
 async fn rpc(
     State(relay): State<Arc<Relay>>,
     Path(desktop): Path<String>,
-    ip: ClientIp,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -971,9 +1052,6 @@ async fn rpc(
         return status(StatusCode::BAD_REQUEST);
     }
     let s = &relay.settings;
-    if !relay.allow(format!("ip:{}", ip.key()), s.ip_requests_per_minute, MINUTE) {
-        return status(StatusCode::TOO_MANY_REQUESTS);
-    }
     if let Err(res) = authenticate(&relay, &desktop, &req.device, header_token(&headers)) {
         return res;
     }
@@ -1026,9 +1104,7 @@ async fn pair(
     }
     let s = &relay.settings;
     let ip = ip.key();
-    if !relay.allow(format!("ip:{ip}"), s.ip_requests_per_minute, MINUTE)
-        || !relay.allow(format!("pair-ip:{ip}"), s.pair_per_minute, MINUTE)
-    {
+    if !relay.allow(format!("pair-ip:{ip}"), s.pair_per_minute, MINUTE) {
         tracing::info!(desktop = short(&desktop), "pairing attempts rate limited");
         return status(StatusCode::TOO_MANY_REQUESTS);
     }
@@ -1146,7 +1222,6 @@ struct PushBody {
 async fn push_subscribe(
     State(relay): State<Arc<Relay>>,
     Path(desktop): Path<String>,
-    ip: ClientIp,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1161,13 +1236,6 @@ async fn push_subscribe(
     }
     if req.subscription.to_string().len() > MAX_SUBSCRIPTION_BYTES {
         return status(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    if !relay.allow(
-        format!("ip:{}", ip.key()),
-        relay.settings.ip_requests_per_minute,
-        MINUTE,
-    ) {
-        return status(StatusCode::TOO_MANY_REQUESTS);
     }
     if let Err(res) = authenticate(&relay, &desktop, &req.device, header_token(&headers)) {
         return res;

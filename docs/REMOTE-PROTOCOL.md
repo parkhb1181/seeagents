@@ -133,6 +133,10 @@ per-device limit, SSE slot or push-subscription write: a device not listed for t
 
 Relay limits (`429` when exceeded, `400` for bad ids, `413` for big bodies):
 
+- a body has 20 s to arrive (`408`), and one client IP may have 16 of them under way; requests with a
+  body count against the client IP before it is received;
+- 4096 connections at once (64 for the relay inside the app); further ones wait. A connection on which
+  nothing moves for 150 s is closed;
 - body ≤ 256 KiB; ids must match `^[dp]_[0-9a-f]{32}$`;
 - rpc: 60/min per (desktop, device), counted only after the token checks out;
 - rpc + pair + events + push-subscribe: 120/min per client IP (failed token checks count here);

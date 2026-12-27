@@ -655,21 +655,24 @@ pub fn alive(pid: u32) -> bool {
         .is_some_and(|p| p.status() != ProcessStatus::Zombie)
 }
 
-/// Send `sig` (`TERM` / `KILL`) to `pid`, or to its whole group with `group`.
+/// Send `sig` (`TERM` / `KILL`, `0` only asks) to `pid`, or to its whole group with
+/// `group`. No command is run for it on Unix: that fails when the app is out of file
+/// descriptors, and the process would then pass for gone.
 pub fn signal(pid: u32, group: bool, sig: &str) -> bool {
     #[cfg(unix)]
     {
-        let target = if group {
-            format!("-{pid}")
-        } else {
-            pid.to_string()
+        let sig = match sig {
+            "0" => 0,
+            "TERM" => libc::SIGTERM,
+            "KILL" => libc::SIGKILL,
+            _ => return false,
         };
-        std::process::Command::new("kill")
-            .args(["-s", sig, "--", &target])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        // 0 is our own group and -1 every process there is.
+        let Some(pid) = i32::try_from(pid).ok().filter(|pid| *pid > 1) else {
+            return false;
+        };
+        // SAFETY: kill takes two integers and touches no memory of ours.
+        unsafe { libc::kill(if group { -pid } else { pid }, sig) == 0 }
     }
     #[cfg(windows)]
     {

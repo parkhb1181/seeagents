@@ -38,7 +38,7 @@ This is a personal project with no ties to Anthropic, OpenAI or Google.
 
 ## On your phone (experimental)
 
-You can read and answer sessions from a phone, but you need to run your own relay or be on the same Wi-Fi. The [guide](docs/GUIDE.md#phone-access) explains how.
+You can read and answer sessions from a phone. Install Tailscale (free) on the computer and it works from anywhere; the phone only scans a QR. The [guide](docs/GUIDE.md#phone-access) explains how.
 
 ## Building it
 

@@ -45,8 +45,9 @@ Your prompts still go to the company that runs the model, and its retention poli
 
 ## Phone access
 
-Still experimental. Open **Mobile** and scan the QR with your phone. First set up one of these:
+Still experimental. Open **Mobile**, follow the steps, and scan the QR that appears at the end. There are three ways to connect:
 
+- **Tailscale** works from anywhere and is installed on the computer only. Sign in, allow Funnel once, and the computer gets an internet address. Anyone who knows the address can open the first page, but only a phone that scanned the QR sees your sessions. The address contains the computer's name and stays in public certificate logs. It closes when you quit SeeAgents.
 - **A relay** works from anywhere. [Run your own](../relay/README.md) over HTTPS and enter its address in Settings. Messages are end-to-end encrypted, so the relay can't read them. There is no public relay.
 - **The same Wi-Fi** is off by default. The page loads over plain HTTP, so use it only on a network you trust. App notifications don't work this way.
 

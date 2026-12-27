@@ -602,6 +602,8 @@ export const api = {
   disableRemote: () => post<RemoteStatus>('/api/remote/disable'),
   removePhone: (id: string) => request<RemoteStatus>(`/api/remote/devices/${enc(id)}`, { method: 'DELETE' }),
   setRelay: (url: string | null) => request<RemoteStatus>('/api/remote/relay', { method: 'PUT', body: { url } }),
+  setDirect: (on: boolean) => request<RemoteStatus>('/api/remote/direct', { method: 'PUT', body: { on } }),
+  openTailscale: () => post<{ ok: boolean }>('/api/remote/direct/open-tailscale'),
   setLanHttp: (allow: boolean) => request<RemoteStatus>('/api/remote/lan', { method: 'PUT', body: { allow } }),
   /** Dev servers opened to paired phones (src/previews.rs). */
   getPreviews: (signal?: AbortSignal) => request<PreviewOverview>('/api/previews', { signal }),

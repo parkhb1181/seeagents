@@ -27,6 +27,7 @@ pub mod cli;
 pub(crate) mod conversations;
 pub mod delegate;
 pub mod desktop;
+mod direct;
 mod focus;
 mod git_ops;
 mod gpt_accounts;

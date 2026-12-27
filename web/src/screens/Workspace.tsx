@@ -80,8 +80,14 @@ function MountedPane({ slotId, children }: { slotId: string; children: ReactNode
   return ready && createPortal(children, host);
 }
 
-function Onboarding({ hasSessions, onNew }: { hasSessions: boolean; onNew: () => void }) {
+const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
+const INSTALL_GUIDES = [['Claude Code', 'https://code.claude.com/docs/en/setup'], ['Codex', 'https://developers.openai.com/codex/cli'], ['Antigravity', 'https://antigravity.google/docs/getting-started/?tab=cli']] as const;
+
+export function Onboarding({ hasSessions, onNew }: { hasSessions: boolean; onNew: () => void }) {
   const { t } = useT();
+  const { meta } = useSettings();
+  const installed = meta?.installed;
+  const none = installed?.length === 0;
   const discover = useDiscover();
   const [adding, setAdding] = useState(false);
   return (
@@ -90,11 +96,21 @@ function Onboarding({ hasSessions, onNew }: { hasSessions: boolean; onNew: () =>
       <h1>{t('onboard.title')}</h1>
       <p>{t('onboard.body')}</p>
       <div className="onboard-steps">
+        {none && <section>
+          <h2>{t('onboard.cliTitle')}</h2>
+          <p>{t('onboard.cliBody')}</p>
+          <div className="btn-row">
+            {INSTALL_GUIDES.map(([name, url]) => (
+              <a key={name} className="btn onboard-find" href={url} target="_blank" rel="noopener noreferrer">{t('onboard.cliGuide', { name })}</a>
+            ))}
+          </div>
+        </section>}
         <section>
           <h2>{t('onboard.openTitle')}</h2>
           <p>{t(hasSessions ? 'onboard.openBody' : 'onboard.openNone')}</p>
+          {!!installed?.length && <p>{t('onboard.cliFound', { names: installed.map(p => AGENT_NAMES[p]).join(', ') })}</p>}
           <div className="btn-row">
-            <button type="button" className="btn btn-primary" onClick={onNew}>{t('library.newSession')}</button>
+            <button type="button" className={none ? 'btn onboard-find' : 'btn btn-primary'} onClick={onNew}>{t('library.newSession')}</button>
           </div>
         </section>
         <section>

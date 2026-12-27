@@ -746,7 +746,7 @@ impl RemoteError {
             RemoteError::TooManyDevices => "Too many phones are paired. Remove one first.",
             RemoteError::BadRelay => "The relay address must start with https://",
             RemoteError::DirectNotReady => {
-                "Direct phone access is not ready yet. Finish the Tailscale steps under Mobile."
+                "Direct phone access is not ready yet. Finish the Tailscale steps under Phone."
             }
             RemoteError::LanOff => {
                 "Phone access on the local network (plain HTTP) is off. Set a relay, or turn \
@@ -1666,14 +1666,14 @@ impl Remote {
 
     pub fn disable(&self) -> Result<(), RemoteError> {
         let mut inner = self.lock();
-        self.update_saved(&mut inner, |s| {
-            s.enabled = false;
-            // A public address opens again only when the user asks for that itself.
-            s.direct = false;
-        })?;
+        // Closed first: a file that cannot be written must not keep an address open. The
+        // next change that can be saved then saves this too.
         inner.stop_transports();
         self.previews.close_all();
-        Ok(())
+        inner.saved.enabled = false;
+        // A public address opens again only when the user asks for that itself.
+        inner.saved.direct = false;
+        self.update_saved(&mut inner, |_| {})
     }
 
     /// Phone access is on, so previews may be served.
@@ -2306,6 +2306,9 @@ impl Remote {
             // in another folder), which also recreates a cleaned-up Claude scratch
             // folder the session recorded.
             obj.insert("cwd".into(), cwd.map(Value::String).unwrap_or(Value::Null));
+            // What nobody picked for this session must not come from the CLI's own
+            // configuration, which may run without asking.
+            obj.insert("from_phone".into(), json!(true));
         }
         if route == "/api/sessions/new" {
             // A new session only in a folder one of the board's sessions already uses,
@@ -4456,6 +4459,48 @@ mod tests {
             remote.dispatch("POST", "/api/sessions/new", body).await.0,
             400
         );
+    }
+
+    /// Nor may a session that was started in a terminal go on in such a mode from there.
+    #[tokio::test]
+    async fn a_message_from_a_phone_is_marked_as_one() {
+        let mut remote = Remote::in_memory();
+        Arc::get_mut(&mut remote).unwrap().board_fixture = Arc::new(crate::server::BoardAccess {
+            sessions: HashMap::from([(
+                "codex".into(),
+                HashMap::from([("abc".into(), Some("/w".into()))]),
+            )]),
+            folders: Default::default(),
+        });
+        let router = Router::new().route(
+            "/api/sessions/send",
+            post(|Json(body): Json<Value>| async move {
+                let req: crate::sessions::SendSessionPromptReq =
+                    serde_json::from_value(body).unwrap();
+                Json(json!(req.from_phone))
+            }),
+        );
+        remote.lock().dispatch = Some((router, "127.0.0.1:4747".parse().unwrap()));
+        let body = json!({ "provider": "codex", "session_id": "abc", "prompt": "hi", "from_phone": false });
+        assert_eq!(
+            remote.dispatch("POST", "/api/sessions/send", body).await,
+            (200, json!(true))
+        );
+    }
+
+    #[test]
+    fn turning_off_ends_phone_access_even_if_that_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Remote::new(dir.path());
+        remote.lock().saved.enabled = true;
+        remote.lock().saved.direct = true;
+        // A folder in the place of the file.
+        let _ = std::fs::remove_file(dir.path().join(FILE_NAME));
+        std::fs::create_dir_all(dir.path().join(FILE_NAME).join("x")).unwrap();
+        assert_eq!(remote.disable(), Err(RemoteError::Storage));
+        let status = remote.status();
+        assert!(!status.enabled && !status.direct.on);
+        assert!(!remote.previews_on());
     }
 
     #[tokio::test]

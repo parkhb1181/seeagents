@@ -8,6 +8,8 @@ Run a few Claude Code, Codex and Antigravity sessions at once and you lose track
 
 ## Install
 
+SeeAgents runs the agents' own command-line tools, so have at least one installed and signed in: [Claude Code](https://code.claude.com/docs/en/setup) (`claude`), [Codex](https://developers.openai.com/codex/cli) (`codex`) or the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) (`agy`). Without one you can still read existing sessions.
+
 Get it from the [releases page](https://github.com/parkhb1181/seeagents/releases/latest): `.exe` or `.msi` for Windows x64, `.dmg` for Apple Silicon Macs on macOS 13 or later.
 
 The builds aren't signed yet, so your system blocks them once. To open the app:

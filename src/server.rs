@@ -649,6 +649,10 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         .layer(axum::Extension(Closing(closing_rx)));
     // Phone requests are checked against an allow-list, then served by this same router.
     state.remote.set_scope(phone_scope(&current));
+    // Off under Labs, though turning it off may not have reached the phone file.
+    if !current.labs.phone_on() && state.remote.status().enabled {
+        let _ = state.remote.disable();
+    }
     state.remote.attach(app.clone(), addr, static_dir);
 
     let serve_task = tokio::spawn(async move {

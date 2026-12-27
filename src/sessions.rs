@@ -158,6 +158,10 @@ pub struct SendSessionPromptReq {
     /// Like `join`, not part of what is sent.
     #[serde(default, skip_serializing)]
     pub end_tasks: bool,
+    /// From a paired phone (set by `remote`): permissions nobody picked for the session
+    /// are the asking ones, not what the CLI's own configuration says.
+    #[serde(default, skip_serializing)]
+    pub from_phone: bool,
 }
 
 /// A model or effort name is passed to the CLI as one argument: letters, digits
@@ -3114,7 +3118,10 @@ async fn send_verified(
     }
     let checkpoint = crate::checkpoint::before_send(&req).await;
     let (provider, session) = (req.provider, req.session_id.clone());
-    let picks = session_picks(provider, &session, legacy.unwrap_or(&session));
+    let mut picks = session_picks(provider, &session, legacy.unwrap_or(&session));
+    if req.from_phone {
+        picks = perm::phone_picks(provider, &picks);
+    }
     let resp = send_prompt_inner(req, picks).await;
     crate::checkpoint::after_send(checkpoint, provider, &session, &resp).await;
     if let Ok(resp) = &resp
@@ -4887,6 +4894,7 @@ mod session_id_tests {
             resume_at: None,
             join: false,
             end_tasks: false,
+            from_phone: false,
         };
         assert_eq!(
             try_send_prompt(req).await.unwrap_err().message,

@@ -101,7 +101,7 @@
   },
   "nav": {
     "workspace": "Workspace",
-    "accounts": "Accounts · limits",
+    "accounts": "Accounts",
     "settings": "Settings",
     "toggleSidebar": "Toggle session list",
     "back": "← Workspace"
@@ -495,7 +495,7 @@
     "openWindow": "Open that window"
   },
   "acct": {
-    "title": "Accounts · limits",
+    "title": "Accounts",
     "syncNow": "Sync now",
     "add": "Add account",
     "useNext": "Use next",
@@ -600,7 +600,11 @@
     "openBody": "The sessions already on this computer are in the list on the left. Click one to open it here.",
     "openNone": "No session was found on this computer yet. Choose a folder to work in and start the first one.",
     "quotaTitle": "See what quota is left (optional)",
-    "quotaBody": "Finds the accounts signed in on this computer and shows what is left and when it resets."
+    "quotaBody": "Finds the accounts signed in on this computer and shows what is left and when it resets.",
+    "cliTitle": "Install an agent first",
+    "cliBody": "No claude, codex or agy command was found on this computer. Install one and sign in to it in a terminal; this screen then updates by itself.",
+    "cliGuide": "How to install {name}",
+    "cliFound": "Agents found on this computer: {names}"
   },
   "state": {
     "emptyTitle": "No agents running",
@@ -1548,7 +1552,7 @@
     "emailRequired": "An account email is required to verify the CLI login.",
     "continue": "Continue on another account",
     "continueHint": "If no permission mode was chosen for this session, the new one starts in plan mode.",
-    "noReady": "You need another recommended account with quota. Open a Claude account’s details in Accounts · limits and check its CLI profile login.",
+    "noReady": "You need another recommended account with quota. Open a Claude account’s details in Accounts and check its CLI profile login.",
     "auto": "Automatically continue on another account",
     "autoDesc": "When a managed Claude session hits a usage limit, start a new session on the next ready Claude account with a redacted conversation summary. If no permission mode was chosen for the old session, the new one starts in plan mode. Not while you have chosen another account to run on in Account limits.",
     "state": {
@@ -1557,7 +1561,7 @@
       "ready": "Ready",
       "mismatch": "Wrong account"
     },
-    "newSessionHint": "To use another account, open a Claude account’s details in Accounts · limits and set up its CLI profile."
+    "newSessionHint": "To use another account, open a Claude account’s details in Accounts and set up its CLI profile."
   },
   "agents": {
     "running": "Running",

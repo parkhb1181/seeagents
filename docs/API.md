@@ -236,7 +236,7 @@ settings that did not take effect; sending them again tries again.
   to manage its worktrees. Clearing a missing folder’s registration updates Git’s
   records. Deleting a selected worktree removes its checkout.
 - **Choose a Claude account.** On the desktop, open a Claude account’s details in
-  **Accounts · limits**. Set up its CLI profile, sign in with the displayed command,
+  **Accounts**. Set up its CLI profile, sign in with the displayed command,
   then select **Check sign-in**. A ready, enabled account appears in the new session form.
 
 ### `GET /api/board[?all=1]`

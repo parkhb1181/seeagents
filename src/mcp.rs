@@ -132,7 +132,7 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
     if stale_count > 0 {
         out.push_str(&lang.fill([
             "계정 {0}개의 한도를 갱신하지 못했습니다. 이전 값이 표시될 수 있습니다. 계정에서 새로고침하세요.\n\n",
-            "Accounts with a refresh error: {0}. Quotas may show older values. Try refreshing in Accounts · limits.\n\n",
+            "Accounts with a refresh error: {0}. Quotas may show older values. Try refreshing in Accounts.\n\n",
             "{0} 件のアカウントで利用枠を更新できませんでした。前回の値が表示される場合があります。アカウント画面で再度更新してください。\n\n",
             "有 {0} 个账号的额度未能刷新，显示的可能是上次获取的值。请在账号页面重试刷新。\n\n",
         ], &[&stale_count]));
@@ -183,7 +183,7 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
         } else {
             lang.pick([
                 "추천할 계정이 없습니다. 계정 화면에서 추적할 계정을 켜고 한도를 새로고침하세요.",
-                "No recommendations yet. Enable account tracking and refresh quotas in Accounts · limits.",
+                "No recommendations yet. Enable account tracking and refresh quotas in Accounts.",
                 "推奨できるアカウントはありません。アカウント画面で追跡を有効にして利用枠を更新してください。",
                 "暂无推荐账号。请在账号页面开启账号跟踪并刷新额度。",
             ]).into()

@@ -48,7 +48,7 @@ beforeEach(async () => {
   vi.stubGlobal('cancelAnimationFrame', () => {});
   vi.stubGlobal('document', Object.assign(new EventTarget(), {
     hidden: false, visibilityState: 'visible', hasFocus: () => true, documentElement: new EventTarget(), activeElement: null,
-    createElement: () => ({ style: {}, remove: vi.fn() }), getElementById: () => ({ appendChild() {} }),
+    createElement: () => ({ style: {}, remove: vi.fn(), addEventListener() {} }), getElementById: () => ({ appendChild() {} }),
     querySelector: (selector: string) => {
       const index = /^\[data-pane="(\d)"\]$/.exec(selector)?.[1];
       return index !== undefined && view.root.findAll(n => n.type === 'section' && n.props['data-pane'] === Number(index)).length

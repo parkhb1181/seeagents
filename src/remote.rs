@@ -746,7 +746,7 @@ impl RemoteError {
             RemoteError::TooManyDevices => "Too many phones are paired. Remove one first.",
             RemoteError::BadRelay => "The relay address must start with https://",
             RemoteError::DirectNotReady => {
-                "Direct phone access is not ready yet. Finish the Tailscale steps under Mobile."
+                "Direct phone access is not ready yet. Finish the Tailscale steps under Phone."
             }
             RemoteError::LanOff => {
                 "Phone access on the local network (plain HTTP) is off. Set a relay, or turn \
@@ -1327,6 +1327,12 @@ impl Remote {
         inner.saved.enabled && !inner.saved.devices.is_empty()
     }
 
+    /// Phone access is on, or phones were paired: someone uses it.
+    pub fn in_use(&self) -> bool {
+        let inner = self.lock();
+        inner.saved.enabled || !inner.saved.devices.is_empty()
+    }
+
     /// Turn phone access on: LAN listener (when there is a private address), relay
     /// connection (when configured) and the change watcher.
     pub async fn enable(self: &Arc<Self>) -> Result<(), RemoteError> {
@@ -1660,14 +1666,14 @@ impl Remote {
 
     pub fn disable(&self) -> Result<(), RemoteError> {
         let mut inner = self.lock();
-        self.update_saved(&mut inner, |s| {
-            s.enabled = false;
-            // A public address opens again only when the user asks for that itself.
-            s.direct = false;
-        })?;
+        // Closed first: a file that cannot be written must not keep an address open. The
+        // next change that can be saved then saves this too.
         inner.stop_transports();
         self.previews.close_all();
-        Ok(())
+        inner.saved.enabled = false;
+        // A public address opens again only when the user asks for that itself.
+        inner.saved.direct = false;
+        self.update_saved(&mut inner, |_| {})
     }
 
     /// Phone access is on, so previews may be served.
@@ -2238,6 +2244,14 @@ impl Remote {
         if method == "POST" && picks_dangerous(route, &body) {
             return (403, json!({ "error": "permission_computer_only" }));
         }
+        // A goal goes on by itself, in whatever mode the thread already runs.
+        if method == "POST"
+            && route.starts_with("/api/sessions/codex/")
+            && route.ends_with("/goal")
+            && !matches!(body["action"].as_str(), Some("get" | "pause" | "clear"))
+        {
+            return (403, json!({ "error": "goal_computer_only" }));
+        }
         let mut path = path.to_owned();
         if method == "POST"
             && let [
@@ -2300,6 +2314,9 @@ impl Remote {
             // in another folder), which also recreates a cleaned-up Claude scratch
             // folder the session recorded.
             obj.insert("cwd".into(), cwd.map(Value::String).unwrap_or(Value::Null));
+            // What nobody picked for this session must not come from the CLI's own
+            // configuration, which may run without asking.
+            obj.insert("from_phone".into(), json!(true));
         }
         if route == "/api/sessions/new" {
             // A new session only in a folder one of the board's sessions already uses,
@@ -2326,6 +2343,25 @@ impl Remote {
             }
             if cwd.is_empty() || !self.board_has_folder(&cwd) {
                 return (403, json!({ "error": "folder_not_on_board" }));
+            }
+            // What the phone did not pick is set here: the CLI's own default may be a
+            // mode that runs without asking.
+            use crate::sessions::perm;
+            if let Some(provider) = obj
+                .get("provider")
+                .and_then(|p| serde_json::from_value(p.clone()).ok())
+            {
+                let picked: perm::Picks = match obj.get("permission") {
+                    None | Some(Value::Null) => perm::Picks::new(),
+                    Some(picks) => match serde_json::from_value(picks.clone()) {
+                        Ok(picks) => picks,
+                        Err(_) => return (400, json!({ "error": "bad_request" })),
+                    },
+                };
+                obj.insert(
+                    "permission".into(),
+                    json!(perm::phone_picks(provider, &picked)),
+                );
             }
             // The board may still list a project that was moved or deleted since.
             let folder = tokio::task::spawn_blocking(move || std::path::Path::new(&cwd).is_dir());
@@ -4384,6 +4420,97 @@ mod tests {
         );
     }
 
+    /// The computer's own default may be a mode that runs without asking.
+    #[tokio::test]
+    async fn a_session_started_from_a_phone_names_every_permission() {
+        let folder = std::env::temp_dir();
+        let cwd = folder.to_string_lossy().into_owned();
+        let mut remote = Remote::in_memory();
+        Arc::get_mut(&mut remote).unwrap().board_fixture = Arc::new(crate::server::BoardAccess {
+            sessions: HashMap::new(),
+            folders: [cwd.clone()].into_iter().collect(),
+        });
+        let router = Router::new().route(
+            "/api/sessions/new",
+            post(|Json(body): Json<Value>| async move { Json(body["permission"].clone()) }),
+        );
+        remote.lock().dispatch = Some((router, "127.0.0.1:4747".parse().unwrap()));
+        for (provider, picked, want) in [
+            ("claude", json!(null), json!({ "mode": "manual" })),
+            (
+                "claude",
+                json!({ "mode": "plan" }),
+                json!({ "mode": "plan" }),
+            ),
+            (
+                "codex",
+                json!({}),
+                json!({ "approval": "on-request", "sandbox": "workspace-write" }),
+            ),
+            (
+                "codex",
+                json!({ "sandbox": "read-only" }),
+                json!({ "approval": "on-request", "sandbox": "read-only" }),
+            ),
+            ("antigravity", json!(null), json!({ "mode": "default" })),
+        ] {
+            let body =
+                json!({ "provider": provider, "cwd": cwd, "prompt": "hi", "permission": picked });
+            assert_eq!(
+                remote.dispatch("POST", "/api/sessions/new", body).await,
+                (200, want),
+                "{provider}"
+            );
+        }
+        let body = json!({ "provider": "claude", "cwd": cwd, "prompt": "hi", "permission": "x" });
+        assert_eq!(
+            remote.dispatch("POST", "/api/sessions/new", body).await.0,
+            400
+        );
+    }
+
+    /// Nor may a session that was started in a terminal go on in such a mode from there.
+    #[tokio::test]
+    async fn a_message_from_a_phone_is_marked_as_one() {
+        let mut remote = Remote::in_memory();
+        Arc::get_mut(&mut remote).unwrap().board_fixture = Arc::new(crate::server::BoardAccess {
+            sessions: HashMap::from([(
+                "codex".into(),
+                HashMap::from([("abc".into(), Some("/w".into()))]),
+            )]),
+            folders: Default::default(),
+        });
+        let router = Router::new().route(
+            "/api/sessions/send",
+            post(|Json(body): Json<Value>| async move {
+                let req: crate::sessions::SendSessionPromptReq =
+                    serde_json::from_value(body).unwrap();
+                Json(json!(req.from_phone))
+            }),
+        );
+        remote.lock().dispatch = Some((router, "127.0.0.1:4747".parse().unwrap()));
+        let body = json!({ "provider": "codex", "session_id": "abc", "prompt": "hi", "from_phone": false });
+        assert_eq!(
+            remote.dispatch("POST", "/api/sessions/send", body).await,
+            (200, json!(true))
+        );
+    }
+
+    #[test]
+    fn turning_off_ends_phone_access_even_if_that_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Remote::new(dir.path());
+        remote.lock().saved.enabled = true;
+        remote.lock().saved.direct = true;
+        // A folder in the place of the file.
+        let _ = std::fs::remove_file(dir.path().join(FILE_NAME));
+        std::fs::create_dir_all(dir.path().join(FILE_NAME).join("x")).unwrap();
+        assert_eq!(remote.disable(), Err(RemoteError::Storage));
+        let status = remote.status();
+        assert!(!status.enabled && !status.direct.on);
+        assert!(!remote.previews_on());
+    }
+
     #[tokio::test]
     async fn keys_work_only_on_their_path_and_sends_are_checked() {
         let mut remote = Remote::in_memory();
@@ -4518,6 +4645,18 @@ mod tests {
                 "/api/sessions/new",
                 json!({ "provider": "antigravity", "cwd": "/w/app", "prompt": "hi", "permission": { "mode": "bypass" } }),
                 Some("permission_computer_only"),
+            ),
+            (
+                "g1",
+                "/api/sessions/codex/abc/goal",
+                json!({ "action": "set", "objective": "x" }),
+                Some("goal_computer_only"),
+            ),
+            (
+                "g2",
+                "/api/sessions/codex/abc/goal",
+                json!({ "action": "resume" }),
+                Some("goal_computer_only"),
             ),
             // Any other mode passes this check (the test router has no such route).
             (

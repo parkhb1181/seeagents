@@ -1,3 +1,4 @@
+import { keepScroll } from '../lib/transcriptScroll';
 import { useDocumentVisible, useWindowFocused } from '../lib/useLive';
 import { useNarrowScreen } from '../lib/phoneViewport';
 import { conversationMap, headsOnly, type ConversationLink } from '../lib/conversations';
@@ -39,6 +40,7 @@ import { useData, useSessionMeta, useSettings } from '../state/app';
 import { NOT_APPLIED } from '../state/settings';
 import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef, MessageTarget } from '../types';
 
+const Mobile = lazy(() => import('./Mobile').then(m => ({ default: m.Mobile })));
 const Accounts = lazy(() => import('./Accounts').then(m => ({ default: m.Accounts })));
 const LibraryPanel = lazy(() => import('../components/Library').then((m) => ({ default: m.LibraryPanel })));
 const NewSessionPane = lazy(() => import('../components/NewSessionDialog').then(m => ({ default: m.NewSessionPane })));
@@ -64,11 +66,13 @@ function MountedPane({ slotId, children }: { slotId: string; children: ReactNode
     element.style.display = 'contents';
     return element;
   });
+  const [restoreScroll] = useState(() => keepScroll(host));
   const [ready, setReady] = useState(false);
   useLayoutEffect(() => {
     const slot = document.getElementById(slotId);
     if (slot && host.parentNode !== slot) {
       slot.appendChild(host);
+      restoreScroll();
       setReady(true);
     }
   });
@@ -76,8 +80,14 @@ function MountedPane({ slotId, children }: { slotId: string; children: ReactNode
   return ready && createPortal(children, host);
 }
 
-function Onboarding() {
+const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
+const INSTALL_GUIDES = [['Claude Code', 'https://code.claude.com/docs/en/setup'], ['Codex', 'https://developers.openai.com/codex/cli'], ['Antigravity', 'https://antigravity.google/docs/getting-started/?tab=cli']] as const;
+
+export function Onboarding({ hasSessions, onNew }: { hasSessions: boolean; onNew: () => void }) {
   const { t } = useT();
+  const { meta } = useSettings();
+  const installed = meta?.installed;
+  const none = installed?.length === 0;
   const discover = useDiscover();
   const [adding, setAdding] = useState(false);
   return (
@@ -85,25 +95,48 @@ function Onboarding() {
       <Mark size={56} />
       <h1>{t('onboard.title')}</h1>
       <p>{t('onboard.body')}</p>
-      <div className="btn-row">
-        <button type="button" className="btn btn-primary btn-lg" disabled={discover.busy} onClick={discover.run}>
-          {discover.busy ? t('common.loading') : t('onboard.detect')}
-        </button>
-        <button type="button" className="btn btn-lg" onClick={() => setAdding(true)}>
-          {t('acct.add')}
-        </button>
+      <div className="onboard-steps">
+        {none && <section>
+          <h2>{t('onboard.cliTitle')}</h2>
+          <p>{t('onboard.cliBody')}</p>
+          <div className="btn-row">
+            {INSTALL_GUIDES.map(([name, url]) => (
+              <a key={name} className="btn onboard-find" href={url} target="_blank" rel="noopener noreferrer">{t('onboard.cliGuide', { name })}</a>
+            ))}
+          </div>
+        </section>}
+        <section>
+          <h2>{t('onboard.openTitle')}</h2>
+          <p>{t(hasSessions ? 'onboard.openBody' : 'onboard.openNone')}</p>
+          {!!installed?.length && <p>{t('onboard.cliFound', { names: installed.map(p => AGENT_NAMES[p]).join(', ') })}</p>}
+          <div className="btn-row">
+            <button type="button" className={none ? 'btn onboard-find' : 'btn btn-primary'} onClick={onNew}>{t('library.newSession')}</button>
+          </div>
+        </section>
+        <section>
+          <h2>{t('onboard.quotaTitle')}</h2>
+          <p>{t('onboard.quotaBody')}</p>
+          <div className="btn-row">
+            <button type="button" className="btn onboard-find" disabled={discover.busy} onClick={discover.run}>
+              {discover.busy ? t('common.loading') : t('onboard.detect')}
+            </button>
+            <button type="button" className="btn" onClick={() => setAdding(true)}>
+              {t('acct.add')}
+            </button>
+          </div>
+          <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted'} style={{ whiteSpace: 'pre-line' }} role="status">
+            {discover.result?.text}
+          </p>
+        </section>
       </div>
-      <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted'} style={{ whiteSpace: 'pre-line' }} role="status">
-        {discover.result?.text}
-      </p>
-      <section className="onboard-explain" aria-label={t('onboard.readsTitle')}>
-        <h2>{t('onboard.readsTitle')}</h2>
+      <details className="onboard-explain">
+        <summary>{t('onboard.readsTitle')}</summary>
         <ul>
           <li>{t('onboard.reads1')}</li>
           <li>{t('onboard.reads2')}</li>
           <li>{t('onboard.reads3')}</li>
         </ul>
-      </section>
+      </details>
       {adding && <AddAccountDialog onClose={() => setAdding(false)} />}
     </div>
   );
@@ -111,7 +144,7 @@ function Onboarding() {
 
 let workspacePainted = false;
 
-export function Workspace({ openParam, solo = null, accountsOpen = false }: { openParam: string | null; solo?: string | null; accountsOpen?: boolean }) {
+export function Workspace({ openParam, solo = null, accountsOpen = false, mobileOpen = false }: { openParam: string | null; solo?: string | null; accountsOpen?: boolean; mobileOpen?: boolean }) {
   const { t } = useT();
   const { board, dashboard } = useData();
   const { settings, meta: computer, loaded, patch, saveError } = useSettings();
@@ -165,14 +198,14 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     agentTrigger.current?.focus({ preventScroll: true });
   }, []);
   const [selectedLibrary, selectLibrary] = useState<LibraryView | null>(null);
-  const libraryView = accountsOpen ? 'accounts' : selectedLibrary;
+  const libraryView = accountsOpen ? 'accounts' : mobileOpen ? 'mobile' : selectedLibrary;
   const setLibraryView = useCallback((next: LibraryView | null) => {
-    if (parseHash(location.hash).name === 'accounts') location.hash = '#/';
+    if (['accounts', 'mobile'].includes(parseHash(location.hash).name)) location.hash = '#/';
     selectLibrary(next);
   }, []);
   useEffect(() => {
-    if (restored && accountsOpen && narrow) dispatch({ type: 'sidebar', open: false });
-  }, [accountsOpen, narrow, restored]);
+    if (restored && (accountsOpen || mobileOpen) && narrow) dispatch({ type: 'sidebar', open: false });
+  }, [accountsOpen, mobileOpen, narrow, restored]);
   const [palette, setPalette] = useState(false);
   const [announce, setAnnounce] = useState('');
   const [keysHelp, setKeysHelp] = useState(false);
@@ -943,7 +976,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       </div>
     );
   } else if (count === 0 && !phoneMode() && dashboard.data && dashboard.data.accounts.length === 0) {
-    main = <Onboarding />;
+    main = <Onboarding hasSessions={sessions.length > 0} onNew={showNewSession} />;
   } else if (sessions.length === 0 && count === 0) {
     main = (
       <div className="center-state">
@@ -963,12 +996,14 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       const cells = col.panes.flatMap((ref, r) => {
         const index = col.start + r;
         const slotId = `${slotPrefix}-${index}`;
+        const share = !single && col.panes.length > 1 ? { flex: `${heights[r]} 1 0` } : undefined;
         mounted.push(<MountedPane key={paneKey(ref)} slotId={slotId}>
-          {renderPane(ref, index, !single && col.panes.length > 1 ? { flex: `${heights[r]} 1 0` } : undefined)}
+          {renderPane(ref, index, share)}
         </MountedPane>);
         const pane = <div key={paneKey(ref)} id={slotId} role={solo ? undefined : 'tabpanel'}
           aria-labelledby={solo ? undefined : `${slotId}-tab`}
-          style={{ display: single && index !== focus ? 'none' : 'contents' }} />;
+          className={single && index !== focus ? undefined : 'pane-slot'}
+          style={{ display: single && index !== focus ? 'none' : undefined, ...share }} />;
         return single || r === 0
           ? [pane]
           : [
@@ -984,8 +1019,9 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
             ];
       });
       const column = (
+        // By place: a new session in its first pane must not rebuild the panes under it.
         <div
-          key={`col-${paneKey(col.panes[0])}`}
+          key={`col-${c}`}
           className="pane-col"
           style={{
             display: (single && (focus < col.start || focus >= col.start + col.panes.length)) || (!single && colHidden(c)) ? 'none' : undefined,
@@ -1048,8 +1084,9 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
             onOpenNew={openNew}
             onOpenWindow={openInWindow}
             onDragStart={onDragStart}
-            libraryView={accountsOpen ? null : selectedLibrary}
+            libraryView={accountsOpen || mobileOpen ? null : selectedLibrary}
             accountsOpen={accountsOpen}
+            mobileOpen={mobileOpen}
             onNewSession={showNewSession}
             onPalette={showPalette}
             onAgent={openAgent}
@@ -1062,7 +1099,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         <main id="main" className="panes-wrap" inert={covered}>
           {blockedLink && <a className="banner" href={soloHash(blockedLink.provider, blockedLink.id)} target="_blank" rel="noopener"
             onClick={() => setBlockedLink(null)}>{t('sidebar.openWindow')} · {byKey.get(paneKey(blockedLink))?.title ?? blockedLink.id}</a>}
-          {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} origin={approvalOrigin} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : visibleKeys)} />}
+          {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} origin={approvalOrigin} elsewhere={!libraryView && Boolean(focusedKey)} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : visibleKeys)} />}
           {!solo && <TabStrip panelPrefix={slotPrefix} panes={layout.panes} focus={focus} max={paneLimit}
             byKey={byKey} terminalStates={terminalStates} sessions={sessions} folders={folders} onFocus={tabFocus}
             onArrange={phone || narrow || libraryView ? undefined : () => {
@@ -1080,7 +1117,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
                 </div>
               }
             >
-              {libraryView === 'accounts' ? <Accounts onUsage={() => showLibrary('usage')} /> : <LibraryPanel
+              {libraryView === 'accounts' ? <Accounts onUsage={() => showLibrary('usage')} /> : libraryView === 'mobile' ? <Mobile embedded /> : <LibraryPanel
                 view={libraryView}
                 folders={folders}
                 onClose={() => setLibraryView(null)}

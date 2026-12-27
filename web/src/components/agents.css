@@ -49,8 +49,8 @@
   color: var(--on-accent);
 }
 .agents-button .agents-count.agents-waiting {
-  background: var(--needs);
-  color: var(--on-accent);
+  background: var(--brand-lime);
+  color: #141414;
 }
 .agents-popover {
   position: absolute;

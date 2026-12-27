@@ -78,23 +78,11 @@ it('preserves plain text and escapes CSV delimiters, quotes and line breaks', ()
   expect(csvText('a,"b"\rc')).toBe('"a,""b""\rc"');
 });
 
-it('keeps current quota and range controls in separate sections even during loading', () => {
+it('keeps the range controls while loading and points to the accounts for what is left', () => {
   const html = renderToStaticMarkup(createElement(UsageView));
-  const quota = html.slice(html.indexOf('id="usage-quota-title"'), html.indexOf('id="usage-statistics-title"'));
-  const stats = html.slice(html.indexOf('id="usage-statistics-title"'));
-  expect(quota).toContain('Current quota');
-  expect(quota).toContain('Work account');
-  expect(quota).toContain('Plus');
-  expect(quota).toContain('prov-codex');
-  expect(quota).toContain('74% left');
-  expect(quota).not.toContain('Paused account');
-  expect(quota).not.toContain('30 days');
-  expect(quota).not.toContain('CSV');
-  expect(stats).toContain('Token &amp; cost statistics');
-  expect(stats).toContain('7 days');
-  expect(stats).toContain('30 days');
-  expect(stats).toContain('90 days');
-  expect(stats).toContain('CSV');
+  expect(html).toContain('href="#/accounts"');
+  expect(html).not.toContain('Work account');
+  for (const text of ['Used on this computer', '7 days', '30 days', '90 days', 'CSV']) expect(html).toContain(text);
 });
 
 it('excludes failed readings from overall quota', () => {
@@ -125,7 +113,6 @@ it('leaves accounts of a provider that is off out everywhere but on the account 
   try {
     const html = (screen: Parameters<typeof renderToStaticMarkup>[0]) => renderToStaticMarkup(screen);
     expect(html(createElement(Accounts, {}))).toContain('Switched off');
-    expect(html(createElement(UsageView))).not.toContain('Switched off');
     expect(html(createElement(Tray))).not.toMatch(/Switched off|tray-acct[^>]*>Claude/);
     expect(html(createElement(SidebarFoot, { compact: false, accountsOpen: false }))).not.toContain('Switched off');
   } finally {
@@ -144,17 +131,15 @@ it('takes nothing from a limit that has reset since the last good reading', () =
   account.last_error = 'Local login asleep. Open or run Codex once.';
   account.quota_eligible = true;
   const screens = () => [
-    createElement(Accounts, {}), createElement(UsageView), createElement(Tray),
+    createElement(Accounts, {}), createElement(Tray),
     createElement(SidebarFoot, { compact: false, accountsOpen: false }),
   ].map(screen => renderToStaticMarkup(screen));
   try {
     expect(overallQuota([account])).toBe(95);
-    const [card, usage, tray, foot] = screens();
-    for (const html of [card, usage]) {
-      expect(html).toMatch(/class="quota-ring-pct"[^>]*>95%</);
-      expect(html).toContain('No data');
-    }
-    for (const html of [card, usage, tray, foot]) {
+    const [card, tray, foot] = screens();
+    expect(card).toMatch(/acct-cell-five.*?<strong>—<.*?acct-cell-week.*?<strong>95%</);
+    expect(card).toContain('No data');
+    for (const html of [card, tray, foot]) {
       expect(html).toMatch(/95%/);
       expect(html).not.toMatch(/\b0%( left)?</);
     }
@@ -168,7 +153,7 @@ it('takes nothing from a limit that has reset since the last good reading', () =
     account.windows[0].resets_at = at(-1);
     account.last_error = null;
     expect(overallQuota([account])).toBe(0);
-    expect(screens()[0]).toMatch(/class="quota-ring-pct"[^>]*>0%</);
+    expect(screens()[0]).toMatch(/acct-cell-five.*?<strong>0%</);
   } finally {
     account.windows = windows;
     account.last_error = null;
@@ -176,7 +161,7 @@ it('takes nothing from a limit that has reset since the last good reading', () =
   }
 });
 
-it('dates failed readings on the account card, in current quota, the tray and the sidebar', () => {
+it('dates failed readings on the account card, the tray and the sidebar', () => {
   const account = accounts[0];
   account.last_error = 'offline';
   try {
@@ -185,14 +170,12 @@ it('dates failed readings on the account card, in current quota, the tray and th
       account.last_synced_at = time;
       const card = renderToStaticMarkup(createElement(Accounts, {}));
       expect(card).toContain(`Sync failed: offline · ${expected}</p>`);
-      const usage = renderToStaticMarkup(createElement(UsageView));
-      expect(usage).toContain(`Sync failed · </span>${expected}`);
       const warning = `Sync failed · ${expected}`;
       const tray = renderToStaticMarkup(createElement(Tray));
       expect(tray).toContain(warning);
       expect(tray).toContain('All quota checks failed');
       expect(card).toContain('All quota checks failed');
-      expect(tray).toContain('Dashboard updated now');
+      expect(tray).toContain('Last checked: now');
       expect(tray).not.toContain('Synced now');
       const foot = renderToStaticMarkup(createElement(SidebarFoot, { compact: false, accountsOpen: false }));
       expect(foot).toContain('foot-warn');
@@ -201,6 +184,18 @@ it('dates failed readings on the account card, in current quota, the tray and th
     }
   } finally {
     account.last_error = account.last_synced_at = null;
+  }
+});
+
+it('says a login has to be done again instead of showing the raw message', () => {
+  for (const lang of LANGS) {
+    const t: TFn = (key, params) => translate(lang, key, params);
+    for (const raw of ['No refresh token: sign in again', 'Token expired: sign in again']) {
+      expect(syncErrorText(raw, t, false)).toBe(t('acct.signInAgain'));
+    }
+    expect(syncErrorText('The Claude login expired. Run Claude Code with this account once, then try again.', t, false))
+      .toBe(t('acct.asleep', { app: 'Claude Code' }));
+    expect(syncErrorText('offline', t, false)).toBe('offline');
   }
 });
 

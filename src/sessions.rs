@@ -158,6 +158,10 @@ pub struct SendSessionPromptReq {
     /// Like `join`, not part of what is sent.
     #[serde(default, skip_serializing)]
     pub end_tasks: bool,
+    /// From a paired phone (set by `remote`): permissions nobody picked for the session
+    /// are the asking ones, not what the CLI's own configuration says.
+    #[serde(default, skip_serializing)]
+    pub from_phone: bool,
 }
 
 /// A model or effort name is passed to the CLI as one argument: letters, digits
@@ -3114,7 +3118,15 @@ async fn send_verified(
     }
     let checkpoint = crate::checkpoint::before_send(&req).await;
     let (provider, session) = (req.provider, req.session_id.clone());
-    let picks = session_picks(provider, &session, legacy.unwrap_or(&session));
+    let mut picks = session_picks(provider, &session, legacy.unwrap_or(&session));
+    if req.from_phone {
+        picks = perm::phone_picks(provider, &picks);
+        // Written down, as a queued message reads them again when its turn comes. A
+        // branch gets its own, the session it leaves is not changed.
+        if !req.fork {
+            perm::initialize(provider, &session, &picks).await?;
+        }
+    }
     let resp = send_prompt_inner(req, picks).await;
     crate::checkpoint::after_send(checkpoint, provider, &session, &resp).await;
     if let Ok(resp) = &resp
@@ -4001,15 +4013,17 @@ pub(crate) fn claude_models() -> ProviderModels {
     }
 }
 
+/// The folder an agent keeps its configuration in.
+fn config_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(fallback)))
+}
+
 /// `GET /api/models`: what the model and effort pickers offer. Codex lists what its own
 /// model cache says.
 pub fn available_models() -> ModelsResp {
-    let config_dir = |variable, fallback| {
-        std::env::var_os(variable)
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|h| h.join(fallback)))
-    };
     let claude_settings: Option<Value> = config_dir("CLAUDE_CONFIG_DIR", ".claude")
         .and_then(|p| fs::read(p.join("settings.json")).ok())
         .and_then(|b| serde_json::from_slice(&b).ok());
@@ -4887,6 +4901,7 @@ mod session_id_tests {
             resume_at: None,
             join: false,
             end_tasks: false,
+            from_phone: false,
         };
         assert_eq!(
             try_send_prompt(req).await.unwrap_err().message,

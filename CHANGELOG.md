@@ -5,13 +5,29 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
-- Connect a phone directly to this computer from anywhere, without running a relay. Turn on **Connect directly to this computer** on the Mobile page: Tailscale (free, on the computer only) gives it a public HTTPS address, and the phone just scans the QR. The page leads through installing Tailscale, signing in and allowing Funnel once, and shows the QR once the address really opens from the internet. Messages stay end-to-end encrypted, app notifications work, and the address closes when you turn it or phone access off, or quit SeeAgents.
+- **Settings › Labs** holds features still being tested. The phone connection is there and off by default; if you already use it, it stays on. Turning it off ends the connection and keeps the paired phones.
+- Connect a phone directly to this computer from anywhere, without running a relay. Turn on **Connect directly to this computer** on the Phone page: Tailscale (free, on the computer only) gives it a public HTTPS address, and the phone just scans the QR. The page leads through installing Tailscale, signing in and allowing Funnel once, and shows the QR once the address really opens from the internet. Messages stay end-to-end encrypted, app notifications work, and the address closes when you turn it or phone access off, or quit SeeAgents.
 
 ### Changed
-- Phone access is marked as experimental, and the Mobile page says what it needs: direct access, a relay you run yourself, or same-Wi-Fi access. The ready-made Android app only works with the author's own relay.
+- New look: neutral colours, fewer boxes, and a mark for each session state you can tell apart by shape. Lime now means "waiting for you".
+- Accounts are a table in the order to use them, with what is left of the 5-hour, weekly and per-model limits side by side.
+- **Phone** is in the sidebar once you turn it on in Labs, and leads through three steps. On the phone, sessions that wait, failed or run come first, with their folder and status in words.
+- A permission request from another session says so, and a session started in another app says why it can only be answered there.
+- Phone access is marked as experimental, and the Phone page says what it needs: direct access, a relay you run yourself, or same-Wi-Fi access. The ready-made Android app only works with the author's own relay.
+- **Usage** shows only what was used. What is left of each limit is on the accounts page.
+- Advice on which account to use is in plain words, a login that expired says so in your language, and ntfy and webhook notices moved to Settings › Notifications.
+
+### Fixed
+- Handing a conversation to another agent no longer scrolls the pane under or over it to the top.
+- The first screen says when no agent's command is installed and links to how to install one.
+- The first screen says that no account is needed, puts opening a session first, and no longer calls the providers' undocumented quota API official.
 
 ### Security
 - A phone can no longer switch a session, or start one, in a mode that runs without asking (Claude Bypass, Codex Never and Full access, Antigravity Skip permissions). Only the computer can.
+- A session started from a phone names every permission setting. Codex no longer falls back to the sandbox in its own configuration there, which could be full access. The same goes for a session you continue or branch from a phone, unless you picked its mode in SeeAgents on the computer. A stricter Codex configuration (read-only, untrusted) stays in force.
+- A Codex goal can be started or resumed only on the computer; a phone can see, pause and clear it.
+- Turning phone access off closes the connection even when that cannot be saved, and a start with the lab off does not reopen it.
+- The QR says what a paired phone can do, including approving commands and starting sessions.
 - The relay no longer links OpenSSL; it encrypts and signs push notices with the RustCrypto libraries.
 
 ## [1.1.0] - 2026-12-26

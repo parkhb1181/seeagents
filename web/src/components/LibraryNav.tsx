@@ -1,5 +1,5 @@
-import type { ReactNode } from 'react';
-import { Command, Clock, Copy, Plug, Plus, Smartphone } from 'lucide-react';
+import { useState } from 'react';
+import { ChevronRight } from 'lucide-react';
 import { paletteKeys } from './Shortcuts';
 import { useT } from '../i18n';
 
@@ -24,29 +24,42 @@ export function takeSearchSeed(): string {
   return q;
 }
 
-/** The sidebar's top menu: new session, artifacts, scheduled, plugins, phone. Search is
- *  the filter box below it (Enter searches the conversations); usage sits with the limits. */
+const MORE_KEY = 'seeagents.sidebar.more';
+
+/** The sidebar's top menu: new session, the phone once it is on under Labs, the rest under "More" (open or folded
+ *  as last left). Search is the filter box below it; usage sits with the limits. */
 export function SidebarNav({
   active,
+  phone,
+  mobileOpen = false,
   onNew,
   onView,
   onPalette,
 }: {
   active: LibraryView | null;
+  phone: boolean;
+  mobileOpen?: boolean;
   onNew: () => void;
   onView: (view: LibraryView) => void;
   onPalette: () => void;
 }) {
   const { t } = useT();
-  const item = (view: LibraryView, icon: ReactNode, label: string) => (
+  const [opened, setOpened] = useState(() => {
+    try { return localStorage.getItem(MORE_KEY) === '1'; } catch { return false; }
+  });
+  const more = opened || active === 'artifacts' || active === 'scheduled' || active === 'plugins';
+  const toggleMore = () => {
+    setOpened(!more);
+    try { localStorage.setItem(MORE_KEY, more ? '0' : '1'); } catch { /* Holds for this page. */ }
+  };
+  const item = (view: LibraryView, label: string) => (
     <li>
       <button
         type="button"
-        className={`nav-item${active === view ? ' on' : ''}`}
+        className={`nav-item nav-sub${active === view ? ' on' : ''}`}
         aria-current={active === view ? 'page' : undefined}
         onClick={() => onView(view)}
       >
-        {icon}
         <span>{label}</span>
       </button>
     </li>
@@ -55,25 +68,30 @@ export function SidebarNav({
     <ul className="sidebar-nav">
       <li>
         <button type="button" className="nav-item" onClick={onNew}>
-          <Plus size={16} aria-hidden="true" />
           <span>{t('library.new')}</span>
         </button>
       </li>
-      <li>
-        <button type="button" className="nav-item" title={t('palette.hint', { shortcut: paletteKeys.join('+') })} aria-keyshortcuts="Control+Shift+P Meta+Shift+P" onClick={onPalette}>
-          <Command size={16} aria-hidden="true" />
-          <span>{t('palette.title')}</span>
-        </button>
-      </li>
-      {item('artifacts', <Copy size={16} aria-hidden="true" />, t('library.artifacts'))}
-      {item('scheduled', <Clock size={16} aria-hidden="true" />, t('library.scheduled'))}
-      {item('plugins', <Plug size={16} aria-hidden="true" />, t('library.plugins'))}
-      <li>
-        <a href="#/mobile" className="nav-item">
-          <Smartphone size={16} aria-hidden="true" />
+      {phone && <li>
+        <a href="#/mobile" className={`nav-item${mobileOpen ? ' on' : ''}`} aria-current={mobileOpen ? 'page' : undefined}>
           <span>{t('mobile.title')}</span>
         </a>
+      </li>}
+      <li>
+        <button type="button" className="nav-item" aria-expanded={more} onClick={toggleMore}>
+          <span>{t('library.moreViews')}</span>
+          <ChevronRight size={12} className="group-chev" aria-hidden="true" />
+        </button>
       </li>
+      {more && <>
+        <li>
+          <button type="button" className="nav-item nav-sub" title={t('palette.hint', { shortcut: paletteKeys.join('+') })} aria-keyshortcuts="Control+Shift+P Meta+Shift+P" onClick={onPalette}>
+            <span>{t('palette.title')}</span>
+          </button>
+        </li>
+        {item('artifacts', t('library.artifacts'))}
+        {item('scheduled', t('library.scheduled'))}
+        {item('plugins', t('library.plugins'))}
+      </>}
     </ul>
   );
 }

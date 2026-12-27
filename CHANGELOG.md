@@ -4,6 +4,15 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-28
+
+### Highlights
+- New look: neutral colours, fewer boxes, and a mark for each session state you can tell apart by shape.
+- Accounts are a table in the order to use them, with every limit side by side.
+- Settings › Labs holds features still being tested. Connecting a phone is there and off by default.
+- A phone can no longer start or switch a session to a mode that runs without asking.
+- The first screen helps when no agent is installed yet.
+
 ### Added
 - **Settings › Labs** holds features still being tested. The phone connection is there and off by default; if you already use it, it stays on. Turning it off ends the connection and keeps the paired phones.
 - Connect a phone directly to this computer from anywhere, without running a relay. Turn on **Connect directly to this computer** on the Phone page: Tailscale (free, on the computer only) gives it a public HTTPS address, and the phone just scans the QR. The page leads through installing Tailscale, signing in and allowing Funnel once, and shows the QR once the address really opens from the internet. Messages stay end-to-end encrypted, app notifications work, and the address closes when you turn it or phone access off, or quit SeeAgents.
@@ -24,7 +33,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ### Security
 - A phone can no longer switch a session, or start one, in a mode that runs without asking (Claude Bypass, Codex Never and Full access, Antigravity Skip permissions). Only the computer can.
-- A session started from a phone names every permission setting. Codex no longer falls back to the sandbox in its own configuration there, which could be full access. The same goes for a session you continue or branch from a phone, unless you picked its mode in SeeAgents on the computer. A stricter Codex configuration (read-only, untrusted) stays in force.
+- A session started from a phone names every permission setting. Codex no longer falls back to the sandbox in its own configuration there, which could be full access. The same goes for a session you continue or branch from a phone, unless you picked its mode in SeeAgents on the computer. A stricter setting in your own `~/.codex/config.toml` (read-only, untrusted) stays in force; a project's own configuration is not read for this.
 - A Codex goal can be started or resumed only on the computer; a phone can see, pause and clear it.
 - Turning phone access off closes the connection even when that cannot be saved, and a start with the lab off does not reopen it.
 - The QR says what a paired phone can do, including approving commands and starting sessions.

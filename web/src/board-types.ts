@@ -115,6 +115,17 @@ export interface BoardSession {
   /** Additive, optional: "terminal" | "desktop" | free-form name of the external writer. */
   writer_app?: string | null;
   queue_unavailable?: boolean;
+  /** Addresses of the pull requests it opened, oldest first. */
+  prs?: string[];
+}
+
+/** What GitHub says about one of them. Without `state`: it could not be asked. */
+export interface PullRequestSummary {
+  url: string;
+  title?: string;
+  state?: 'open' | 'draft' | 'merged' | 'closed';
+  additions?: number;
+  deletions?: number;
 }
 
 export interface BoardSnapshot {
@@ -327,6 +338,8 @@ export interface SessionMeta {
   archiveRestoredAt?: string;
   /** When the user last looked at it (RFC 3339). A finish after this shows blue. */
   seenAt?: string;
+  /** Pull requests opened from Review: the session's own log does not know them. */
+  prs?: Record<string, boolean>;
   /** Model and effort chosen in the composer for the next messages. */
   model?: string;
   effort?: string;

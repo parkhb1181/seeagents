@@ -11,7 +11,7 @@ import { Onboarding } from './Workspace';
 
 beforeEach(() => vi.stubGlobal('document', { createElement: () => ({}) }));
 afterEach(() => vi.unstubAllGlobals());
-const page = () => renderToStaticMarkup(<Onboarding hasSessions={false} onNew={() => {}} />);
+const page = () => renderToStaticMarkup(<Onboarding count={0} onNew={() => {}} onFind={() => {}} />);
 
 it('asks for an agent first when none is installed', () => {
   found.installed = [];

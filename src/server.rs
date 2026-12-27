@@ -1135,6 +1135,8 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/remote/devices/{id}", delete(delete_remote_device))
         .route("/remote/relay", put(put_remote_relay))
         .route("/remote/lan", put(put_remote_lan))
+        .route("/remote/direct", put(put_remote_direct))
+        .route("/remote/direct/open-tailscale", post(post_open_tailscale))
         .route("/approvals", get(get_approvals))
         .route("/approvals/request", post(post_approval_request))
         .route("/approvals/{id}", post(post_approval_answer))
@@ -1788,6 +1790,34 @@ async fn put_remote_lan(
     match state.remote.set_lan_http(req.allow).await {
         Ok(()) => Json(state.remote.status()).into_response(),
         Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DirectReq {
+    on: bool,
+}
+
+/// Let phones reach this computer directly through Tailscale Funnel, or stop that.
+async fn put_remote_direct(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DirectReq>,
+) -> axum::response::Response {
+    match state.remote.set_direct(req.on).await {
+        Ok(()) => Json(state.remote.status()).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Bring up the Tailscale app, where the user signs in.
+async fn post_open_tailscale() -> axum::response::Response {
+    match tokio::task::spawn_blocking(crate::direct::open_app).await {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        _ => error_json(
+            StatusCode::NOT_FOUND,
+            "tailscale_not_opened",
+            "The Tailscale app could not be opened.",
+        ),
     }
 }
 

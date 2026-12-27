@@ -43,7 +43,7 @@ const oauth = new Map<string, { view: OAuthSessionView; polls: number }>();
 const claudeLogins = new Map<string, number>();
 
 // Phone access: an in-memory stand-in with one fake phone after the first QR.
-let remote: RemoteStatus = { enabled: false, address: null, relay_url: null, relay_connected: false, lan_http: false, offer_expires_at: null, devices: [], max_devices: 5 };
+let remote: RemoteStatus = { enabled: false, address: null, relay_url: null, relay_connected: false, direct: { on: false, url: null, state: 'off' }, lan_http: false, offer_expires_at: null, devices: [], max_devices: 5 };
 function mockRemote(method: string, seg: string[], body?: unknown): unknown {
   if (seg[1] === 'pair') {
     const expires = new Date(Date.now() + 5 * 60_000).toISOString();
@@ -55,10 +55,24 @@ function mockRemote(method: string, seg: string[], body?: unknown): unknown {
       devices: remote.devices.length ? remote.devices : [{ id: 'p1', name: 'iPhone', paired_at: new Date().toISOString(), last_seen: null }],
     };
     const qr = '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240"><rect width="240" height="240" fill="#fff"/><rect x="20" y="20" width="60" height="60"/><rect x="160" y="20" width="60" height="60"/><rect x="20" y="160" width="60" height="60"/></svg>';
-    const offer: PairingOffer = { url: 'http://192.168.0.10:4748/#p=demo&d=d_00000000000000000000000000000000', qr_svg: qr, address: remote.address ?? '', expires_at: expires, via: 'lan' };
+    const offer: PairingOffer = { url: 'http://192.168.0.10:4748/#p=demo&d=d_00000000000000000000000000000000', qr_svg: qr, address: remote.address ?? '', expires_at: expires, via: remote.direct.on ? 'relay' : 'lan' };
     return offer;
   }
   if (seg[1] === 'disable') remote = { ...remote, enabled: false, address: null, offer_expires_at: null };
+  if (seg[1] === 'direct' && seg[2] === 'open-tailscale') return { ok: true };
+  if (seg[1] === 'direct' && method === 'PUT') {
+    const on = Boolean((body as { on?: boolean } | undefined)?.on);
+    // `?direct=needs_approval` shows one of the steps on the demo server.
+    const state = (new URLSearchParams(location.search).get('direct') ?? 'ready') as RemoteStatus['direct']['state'];
+    remote = {
+      ...remote,
+      enabled: on || remote.enabled,
+      offer_expires_at: null,
+      direct: on
+        ? { on, state, confirmed: true, url: state === 'ready' ? 'https://my-mac.example.ts.net' : null, approve_url: 'https://login.tailscale.com/f/funnel', detail: 'listener already exists' }
+        : { on, state: 'off', url: null },
+    };
+  }
   if (seg[1] === 'lan' && method === 'PUT') remote = { ...remote, lan_http: Boolean((body as { allow?: boolean } | undefined)?.allow) };
   if (seg[1] === 'relay' && method === 'PUT') remote = { ...remote, relay_url: ((body as { url?: string } | undefined)?.url ?? null) || null };
   if (seg[1] === 'devices' && method === 'DELETE') remote = { ...remote, devices: remote.devices.filter((d) => d.id !== seg[2]) };

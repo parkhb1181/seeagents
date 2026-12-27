@@ -76,7 +76,12 @@ Conversation content, prompts and file contents leave this computer only through
   between your computer and the phone; the relay cannot read messages, but it
   handles what it needs to deliver them: ids of the computer and the phone, hashes that check their access, when the
   computer was last connected, the phone's name while pairing, and the browser's push address and keys if you turn
-  on notifications. All but the name are stored on the relay. Direct Wi-Fi pairing
+  on notifications. All but the name are stored on the relay. With direct access through Tailscale, that relay runs inside SeeAgents
+  and keeps this data in `phone-direct/` in the app data folder. The computer then has a public address, which
+  contains its Tailscale name and is listed in public certificate logs; to see whether it opens from the internet, SeeAgents
+  looks that name up at Cloudflare's public DNS (`cloudflare-dns.com`) each time it opens; Tailscale passes the still-encrypted connection on,
+  and notifications go from your computer to the push service of the phone's browser (Google, Apple, Mozilla or Microsoft).
+  Direct Wi-Fi pairing
   serves the pairing page over plain HTTP on your local network.
 - **External notifications** (ntfy or a webhook) send what you chose in Settings, such as session titles and
   projects.

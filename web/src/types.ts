@@ -328,6 +328,19 @@ export interface PhoneDevice {
   last_seen: string | null;
 }
 
+/** Phones reach this computer directly through Tailscale (src/direct.rs). */
+export interface DirectAccessStatus {
+  on: boolean;
+  url: string | null;
+  state: 'off' | 'starting' | 'not_installed' | 'not_running' | 'needs_approval' | 'port_busy' | 'failed' | 'opening' | 'ready';
+  /** `ready`: false when this network did not let SeeAgents see it from the internet. */
+  confirmed?: boolean;
+  /** `needs_approval`: Tailscale's page to allow it. */
+  approve_url?: string;
+  /** `failed`: what the Tailscale command said last. */
+  detail?: string;
+}
+
 export interface RemoteStatus {
   enabled: boolean;
   error?: string;
@@ -335,6 +348,7 @@ export interface RemoteStatus {
   /** Relay that lets the phone reach this computer away from home. */
   relay_url: string | null;
   relay_connected: boolean;
+  direct: DirectAccessStatus;
   /** Phones may pair and connect on the local network over plain HTTP (opt-in). */
   lan_http: boolean;
   offer_expires_at: string | null;

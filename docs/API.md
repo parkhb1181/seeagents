@@ -840,15 +840,17 @@ numbers are those of the whole session, not of this run: Codex reports only that
 
 ## Phone access (preview, off by default)
 Use the authenticated loopback API to choose a transport, create a pairing offer or
-remove a device. A new installation needs either a relay URL or explicit LAN access.
+remove a device. A new installation needs direct access, a relay URL or explicit LAN access.
 
 | Route | Request and result |
 | --- | --- |
-| `GET /api/remote` | Status object with `enabled, lan_http, address, relay_url, relay_connected, offer_expires_at, devices: [{id,name,paired_at,last_seen}], max_devices`. Address, relay URL, offer expiry and last seen can be null. |
+| `GET /api/remote` | Status object with `enabled, lan_http, address, relay_url, relay_connected, direct: {on,url,state}, offer_expires_at, devices: [{id,name,paired_at,last_seen}], max_devices`. Address, relay URL, offer expiry and last seen can be null. |
 | `PUT /api/remote/lan` | `{"allow":true}` opts into plain HTTP on the LAN. False closes the LAN listener. Returns status. |
-| `PUT /api/remote/relay` | `{url}` sets the HTTPS relay URL (`http` also accepted for `localhost` or `127.0.0.1`). Use `null` to clear it. Returns status or `400 bad_relay_url`. |
-| `POST /api/remote/pair` | Enables access and replaces the previous offer. Returns `{url, qr_svg, address, expires_at, via}`, with `via` equal to `lan` or `relay`. Possible failures include `409 lan_http_off`, `503 no_lan_address`, and `503 lan_bind_failed`. |
-| `POST /api/remote/disable` | Stops LAN and relay access and cancels the current offer. Returns status. Paired devices and their keys are kept and can reconnect when access is enabled again. |
+| `PUT /api/remote/direct` | `{"on":true}` turns phone access on and publishes the relay inside the app through Tailscale Funnel; false closes that address (and phone access, if neither a relay nor LAN access is set). Returns status. `direct.state` is `off`, `starting`, `not_installed`, `not_running`, `needs_approval` (with `approve_url`), `port_busy`, `failed` (with `detail`), `opening` (published, but not yet seen from the internet) or `ready` (with `confirmed`; false when the check did not succeed within three minutes). No QR is made before `ready`. The configured relay is not used while this is on. |
+| `POST /api/remote/direct/open-tailscale` | Opens the Tailscale app (macOS, Windows). `404 tailscale_not_opened` otherwise. |
+| `PUT /api/remote/relay` | `{url}` sets the HTTPS relay URL (`http` also accepted for `localhost` or `127.0.0.1`). Use `null` to clear it. A URL turns direct access off. Returns status or `400 bad_relay_url`. |
+| `POST /api/remote/pair` | Enables access and replaces the previous offer. Returns `{url, qr_svg, address, expires_at, via}`, with `via` equal to `lan` or `relay`. Possible failures include `409 lan_http_off`, `409 direct_not_ready`, `503 no_lan_address`, and `503 lan_bind_failed`. |
+| `POST /api/remote/disable` | Stops LAN and relay access and cancels the current offer, and turns direct access off. Returns status. Paired devices and their keys are kept and can reconnect when access is enabled again. |
 | `DELETE /api/remote/devices/{id}` | Revokes that device's pairing. It must pair again for access. Returns status or `404 device_not_found`. |
 
 The **LAN phone listener** serves the web app over plain HTTP on the advertised private

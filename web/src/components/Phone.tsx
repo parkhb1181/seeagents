@@ -167,6 +167,7 @@ function PhoneBridge() {
   translate.current = t;
   const refresh = useRef(board.refresh);
   refresh.current = board.refresh;
+  const [pushFailed, setPushFailed] = useState(false);
   const [push, setPush] = useState<'off' | 'on' | 'unsupported'>(() =>
     typeof Notification === 'undefined' || !window.isSecureContext || loadCreds()?.via === 'lan'
       ? 'unsupported'
@@ -276,10 +277,10 @@ function PhoneBridge() {
   }
   if (push !== 'off') return null;
   return (
-    <div className="phone-banner phone-push-offer">
-      {t('phoneApp.pushOffer')}{' '}
-      <button type="button" className="link-btn" onClick={() => enablePush().then((ok) => setPush(ok ? 'on' : 'unsupported'), () => setPush('unsupported'))}>
-        {t('phoneApp.pushOn')}
+    <div className="phone-banner phone-push-offer" role="status">
+      {t(pushFailed ? 'phoneApp.pushFailed' : 'phoneApp.pushOffer')}{' '}
+      <button type="button" className="link-btn" onClick={() => enablePush().then((ok) => { setPush(ok ? 'on' : 'off'); setPushFailed(!ok); }, () => { setPush('off'); setPushFailed(true); })}>
+        {t(pushFailed ? 'phoneApp.pushRetry' : 'phoneApp.pushOn')}
       </button>
     </div>
   );

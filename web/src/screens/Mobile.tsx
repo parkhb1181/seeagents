@@ -126,7 +126,7 @@ export function Mobile() {
               <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}`} alt={t('phone.qrAlt')} width={260} height={260} />
             ) : (
               <div className="mobile-qr-empty">
-                <p>{waiting && !fresh && (!qrError || qrError === 'direct_not_ready') ? t('direct.qrWaits') : nothing && !qrError ? t('mobile.start') : off && !qrError ? t('mobile.off') : used ? <span role="status">{t('mobile.used')}</span> : expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : t('common.loading')}</p>
+                <p>{waiting && !fresh && (!qrError || qrError === 'direct_not_ready') ? t('direct.qrWaits') : nothing && !qrError ? <>{t('mobile.start')}{remote.devices.length > 0 && <> {t('mobile.pairedReturn')}</>}</> : off && !qrError ? t('mobile.off') : used ? <span role="status">{t('mobile.used')}</span> : expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : t('common.loading')}</p>
                 {!offer && qrError?.startsWith('lan_http_off') && <a className="link-btn" href="#/settings?tab=phone">{t('phone.openSettings')}</a>}
               </div>
             )}

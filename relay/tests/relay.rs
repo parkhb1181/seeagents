@@ -389,6 +389,7 @@ async fn a_request_is_not_written_after_the_phone_was_told_it_failed() {
     let settings = Settings {
         rpc_timeout: Duration::from_millis(500),
         max_body: 1024 * 1024,
+        max_bodies_per_ip: 64,
         ..Settings::default()
     };
     let t = start_with(settings, PushOutcome::Sent).await;
@@ -1314,4 +1315,139 @@ async fn a_relay_for_one_desktop_refuses_every_other() {
     let t = start_with(settings, PushOutcome::Sent).await;
     assert_eq!(http_status(connect(&t, DESKTOP2, Some(SECRET)).await), 403);
     assert!(connect(&t, DESKTOP, Some(SECRET)).await.is_ok());
+}
+
+/// Opens a request and never finishes its body.
+async fn unfinished(t: &TestRelay, ip: &str) -> TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut s = TcpStream::connect(t.http.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    let head = format!(
+        "POST /v1/pair/{DESKTOP} HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: {ip}\r\nContent-Length: 1000\r\n\r\n{{"
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    s
+}
+
+async fn answer(s: &mut TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut text = String::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_string(&mut text))
+        .await
+        .expect("the connection is closed")
+        .unwrap();
+    text
+}
+
+#[tokio::test]
+async fn a_body_that_never_ends_is_given_up() {
+    let t = start_with(
+        Settings {
+            body_timeout: Duration::from_millis(300),
+            ..trusting()
+        },
+        PushOutcome::Sent,
+    )
+    .await;
+    let mut s = unfinished(&t, "203.0.113.1").await;
+    assert!(answer(&mut s).await.starts_with("HTTP/1.1 408"));
+}
+
+#[tokio::test]
+async fn one_address_cannot_open_many_unfinished_requests() {
+    let t = start_with(
+        Settings {
+            max_bodies_per_ip: 2,
+            body_timeout: Duration::from_millis(1500),
+            ..trusting()
+        },
+        PushOutcome::Sent,
+    )
+    .await;
+    let mut held = [
+        unfinished(&t, "203.0.113.1").await,
+        unfinished(&t, "203.0.113.1").await,
+    ];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut third = unfinished(&t, "203.0.113.1").await;
+    assert!(answer(&mut third).await.starts_with("HTTP/1.1 429"));
+    let pair = async |ip| {
+        post_from(
+            &t,
+            &format!("/v1/pair/{DESKTOP}"),
+            json!({ "proof": "x" }),
+            Some(ip),
+        )
+        .await
+        .status()
+    };
+    assert_eq!(pair("203.0.113.2").await, 503, "others are not affected");
+    for s in &mut held {
+        assert!(answer(s).await.starts_with("HTTP/1.1 408"));
+    }
+    assert_eq!(pair("203.0.113.1").await, 503, "its places are free again");
+}
+
+#[tokio::test]
+async fn connections_are_capped_and_idle_ones_make_room() {
+    let t = start_with(
+        Settings {
+            max_connections: 3,
+            idle_timeout: Duration::from_millis(1000),
+            ..trusting()
+        },
+        PushOutcome::Sent,
+    )
+    .await;
+    let addr = t.http.trim_start_matches("http://").to_owned();
+    let mut silent = Vec::new();
+    for _ in 0..3 {
+        silent.push(TcpStream::connect(&addr).await.unwrap());
+    }
+    let ask = || t.client.get(format!("{}/healthz", t.http)).send();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), ask())
+            .await
+            .is_err(),
+        "every place is taken"
+    );
+    let ok = tokio::time::timeout(Duration::from_secs(5), ask())
+        .await
+        .expect("silent connections were closed")
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+}
+
+#[tokio::test]
+async fn pings_and_keepalives_count_as_activity() {
+    let t = start_with(
+        Settings {
+            idle_timeout: Duration::from_millis(600),
+            ping_interval: Duration::from_millis(150),
+            sse_keepalive: Duration::from_millis(150),
+            ..Settings::default()
+        },
+        PushOutcome::Sent,
+    )
+    .await;
+    let mut ws = desktop(&t).await;
+    let mut sse = open_sse(&t, DESKTOP, PHONE_A).await;
+    assert_eq!(sse.status(), 200);
+    let until = tokio::time::Instant::now() + Duration::from_millis(1800);
+    while tokio::time::Instant::now() < until {
+        if tokio::time::timeout(Duration::from_millis(100), ws.next())
+            .await
+            .is_ok()
+        {
+            send_json(&mut ws, json!({ "type": "pong" })).await;
+        }
+    }
+    send_json(
+        &mut ws,
+        json!({ "type": "event", "device": PHONE_A, "env": { "n": "late" } }),
+    )
+    .await;
+    let line = read_data_line(&mut sse, Duration::from_secs(3)).await;
+    assert!(line.unwrap().contains("late"));
 }

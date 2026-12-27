@@ -257,9 +257,9 @@ pub(crate) fn terminal_env(cmd: &mut CommandBuilder) {
     }
 }
 
-/// Every terminal holds three descriptors, and macOS starts apps with a limit of 256.
+/// Every terminal holds three descriptors, every phone connection one or two, and macOS starts apps with a limit of 256.
 #[cfg(unix)]
-fn allow_open_files() {
+pub(crate) fn allow_open_files() {
     const WANTED: libc::rlim_t = 1024;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {

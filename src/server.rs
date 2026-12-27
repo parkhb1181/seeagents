@@ -653,6 +653,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     if !current.labs.phone_on() && state.remote.status().enabled {
         let _ = state.remote.disable();
     }
+    state.remote.end_left_over_tunnel().await;
     state.remote.attach(app.clone(), addr, static_dir);
 
     let serve_task = tokio::spawn(async move {

@@ -1421,6 +1421,19 @@ impl Remote {
         Ok(())
     }
 
+    /// A tunnel an earlier run left behind is ended also while phone access is off: its
+    /// address would stay public. Before anything starts one of its own.
+    pub async fn end_left_over_tunnel(&self) {
+        let resumes = {
+            let inner = self.lock();
+            inner.saved.enabled && inner.saved.direct
+        };
+        let dir = self.file.as_ref().and_then(|f| f.parent());
+        if let Some(dir) = dir.map(PathBuf::from).filter(|_| !resumes) {
+            let _ = tokio::task::spawn_blocking(move || direct::end_left_over(&dir)).await;
+        }
+    }
+
     fn start_direct(self: &Arc<Self>) {
         let mut inner = self.lock();
         if inner.closed || !inner.saved.enabled || !inner.saved.direct {
@@ -5531,6 +5544,30 @@ mod tests {
             Err(e) => assert_eq!(e, RemoteError::NoLanAddress),
         }
         remote.shutdown();
+    }
+
+    /// A tunnel that outlived the app is ended at the next start, also with phone access off.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tunnel_left_behind_is_ended_while_phone_access_is_off() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut left = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = left.id();
+        let started = crate::sessions::owned::registry::start_time(pid).unwrap();
+        let note = dir.path().join("phone-direct/tailscale.json");
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        std::fs::write(&note, json!({ "pid": pid, "started": started }).to_string()).unwrap();
+        let reaper = std::thread::spawn(move || left.wait());
+        let remote = Remote::new(dir.path());
+        assert!(!remote.status().enabled);
+        remote.end_left_over_tunnel().await;
+        assert!(!reaper.join().unwrap().unwrap().success(), "it was ended");
+        assert!(!note.exists());
     }
 
     /// The whole way with a stand-in for the `tailscale` command: signed out, waiting for

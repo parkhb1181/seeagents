@@ -1255,7 +1255,8 @@
     "start": "Turn on direct access above and the QR appears here.",
     "another": "Connect another phone",
     "qrWarning": "A phone paired with this QR can read conversations and send messages to agents. Scan it only with your own phone, and do not share it.",
-    "step2Apk": "Or install the APK with \"Install app\" at the top of the page."
+    "step2Apk": "Or install the APK with \"Install app\" at the top of the page.",
+    "pairedReturn": "Phones already paired can then connect again too."
   },
   "direct": {
     "title": "Connect directly to this computer",

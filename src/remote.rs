@@ -1090,6 +1090,8 @@ impl Remote {
             if let Some(origin) = saved.relay_url.as_deref().and_then(relay_origin) {
                 saved.relay_url = Some(origin);
             }
+            // Off is off: a public address opens again only when that itself is turned on.
+            saved.direct &= saved.enabled;
             let now = Utc::now().timestamp_millis();
             saved.writes.retain(|_, expires| *expires >= now);
             Ok(saved)
@@ -5514,6 +5516,11 @@ esac
         // Off means off: a new QR alone does not publish anything again. The port is kept.
         assert!(!remote.status().direct.on);
         assert_eq!(remote.direct_port(), Some(443));
+        // Nor does a file that says otherwise.
+        remote.lock().saved.direct = true;
+        let saved = remote.lock().saved.clone();
+        Remote::write_file(&at("data").join(FILE_NAME), &saved).unwrap();
+        assert!(!Remote::new(&at("data")).status().direct.on);
     }
 
     #[tokio::test]

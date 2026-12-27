@@ -462,6 +462,12 @@ pub(crate) async fn run(remote: Weak<Remote>, host: Host, find: fn() -> Option<P
         };
         let Some(serve) = json(&tailscale, &["serve", "status", "--json"]).await else {
             // Which ports are free is not known: ask again.
+            me.set_direct_state(
+                host.run,
+                State::Failed {
+                    detail: "tailscale serve status".into(),
+                },
+            );
             drop(me);
             tokio::time::sleep(POLL).await;
             continue;
@@ -528,6 +534,7 @@ async fn tunnel(
     let mut asked = false;
     let mut published_at = None;
     let mut confirmed = false;
+    let mut settled = false;
     let mut missed = false;
     let started = tokio::time::Instant::now();
     let mut look = tokio::time::interval(Duration::from_secs(1));
@@ -562,18 +569,18 @@ async fn tunnel(
                 }
                 if let Some(at) = published_at && up && !confirmed {
                     confirmed = reachable(tailscale, name, port).await;
-                    if confirmed || at.elapsed() > UNSEEN {
+                    settled = confirmed || at.elapsed() > UNSEEN;
+                    if settled {
                         remote.upgrade()?.set_direct_state(host.run, State::Ready { confirmed });
-                    }
-                    if confirmed {
                         look = tokio::time::interval_at(tokio::time::Instant::now() + RECHECK, RECHECK);
-                        tracing::info!("phones can reach this computer directly");
+                        tracing::info!(confirmed, "phones can reach this computer directly");
                     }
-                } else if published_at.is_none() {
+                }
+                if published_at.is_none() {
                     if !asked && started.elapsed() > PUBLISH {
                         break State::Failed { detail: last };
                     }
-                } else if !up || tailnet_name(tailscale).await.as_deref() != Some(name) {
+                } else if !up || settled && tailnet_name(tailscale).await.as_deref() != Some(name) {
                     // Signed out, switched off or renamed: start over. One late answer (the
                     // computer just woke up) does not cut off the phones.
                     if missed {

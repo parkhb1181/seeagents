@@ -167,7 +167,7 @@ Older desktops fall back to the two individual reads. Session transcript, subage
 `POST`: `/api/sessions/send` (no `cwd` from the phone: the desktop uses the board's),
 `/api/sessions/stop`, `/api/approvals/{id}`, `/api/sessions/{provider}/{id}/permission-mode`
 (a session on the board only), `/api/sessions/{provider}/{id}/compact` and
-`/api/sessions/codex/{id}/goal` (a session on the board only), `/api/phone/approve` (single-use ticket only),
+`/api/sessions/codex/{id}/goal` (a session on the board only; `set` and `resume` are refused with `403 goal_computer_only`), `/api/phone/approve` (single-use ticket only),
 `/api/phone/previews/ticket` (only for a port already allowed on the computer),
 `/api/sessions/new` (only an existing board folder, no shell prompts or worktrees),
 and `/api/attachments` (message images only, server-chosen names). A paired phone can read a thumbnail at `GET /api/attachments/{name}/preview`.

@@ -8,6 +8,7 @@
 
 use crate::review::{MAX_DIFF, gh_at, git, git_capped, git_plain};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -31,20 +32,29 @@ pub struct FileState {
     pub stamp: String,
 }
 
-/// What is staged, by path: mode and object. Empty before the first commit.
-async fn staged_versions(top: &Path) -> std::collections::HashMap<String, String> {
-    let args = [
-        "diff-index",
-        "--cached",
-        "--raw",
-        "-z",
-        "--no-renames",
-        "HEAD",
-    ];
-    let (raw, _) = git_capped(top, &args, MAX_DIFF).await.unwrap_or_default();
+/// What is staged, by path: mode and object.
+async fn staged_versions(top: &Path) -> Result<HashMap<String, String>, String> {
+    let against = |tree| {
+        [
+            "diff-index",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-renames",
+            tree,
+        ]
+    };
+    let raw = match git_capped(top, &against("HEAD"), MAX_DIFF).await {
+        Ok((raw, _)) => raw,
+        // Before the first commit: the empty tree.
+        Err(_) => {
+            let empty = against("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+            git_capped(top, &empty, MAX_DIFF).await?.0
+        }
+    };
     let raw = String::from_utf8_lossy(&raw);
     let mut parts = raw.split('\0');
-    let mut staged = std::collections::HashMap::new();
+    let mut staged = HashMap::new();
     // `:<old mode> <new mode> <old object> <new object> <status>`, then the path.
     while let (Some(about), Some(path)) = (parts.next(), parts.next()) {
         let mut fields = about.split(' ').skip(1);
@@ -52,7 +62,7 @@ async fn staged_versions(top: &Path) -> std::collections::HashMap<String, String
             staged.insert(path.to_owned(), format!("{mode}-{object}"));
         }
     }
-    staged
+    Ok(staged)
 }
 
 /// Size and modification time of `file` itself, `|`, and what is staged of it. A review that
@@ -88,7 +98,7 @@ pub async fn file_states(dir: &Path) -> Result<(Vec<FileState>, bool), String> {
     }
     let mut files = parse_status(&raw);
     let top = toplevel(dir).await?;
-    let staged = staged_versions(&top).await;
+    let staged = staged_versions(&top).await.unwrap_or_default();
     let files = tokio::task::spawn_blocking(move || {
         for file in &mut files {
             file.stamp = stamp(&top.join(&file.path), staged.get(&file.path));
@@ -814,7 +824,7 @@ async fn still_shown(dir: &Path, area: crate::review::Area, shown: &str) -> Resu
 /// Refuse when one of `paths` was saved or staged after the review that gave its stamp in `stamps`.
 async fn still_stamped(dir: &Path, paths: &[String], stamps: &Stamps) -> Result<(), String> {
     let top = toplevel(dir).await?;
-    let staged = staged_versions(&top).await;
+    let staged = staged_versions(&top).await?;
     let now = |p: &String| stamp(&top.join(p), staged.get(p));
     let same = |p: &String| {
         stamps.get(p).is_none_or(|s| {

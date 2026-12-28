@@ -420,14 +420,14 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
                 e.target.value = '';
               }} />
           </>}
+          <span className="draft-choice">{terminal ? t('tabs.terminal') : (models?.[provider] && (choice.model ? modelLabel(models[provider], provider, choice.model) : defaultModelLabel(models[provider]))) || choice.model || agentNames[provider]}</span>
+          {busy && <span role="status">{t('tx.sending')}</span>}
           {!terminal && <VoiceInput field={input} disabled={busy} onText={words => {
             const text = promptNow.current.trim() ? `${promptNow.current.trimEnd()} ${words}` : words;
             promptNow.current = text;
             setPrompt(text);
             saveDraft(draftId, text, imageSlots.current);
           }} />}
-          <span className="draft-choice">{terminal ? t('tabs.terminal') : (models?.[provider] && (choice.model ? modelLabel(models[provider], provider, choice.model) : defaultModelLabel(models[provider]))) || choice.model || agentNames[provider]}</span>
-          {busy && <span role="status">{t('tx.sending')}</span>}
           {configuring || terminal ? <Button data-start type="button" small variant="primary" disabled={!canStart} onClick={start}>
             {t('library.saveAndStart')} <CornerDownLeft size={14} aria-hidden="true" />
           </Button> :

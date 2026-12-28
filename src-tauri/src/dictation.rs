@@ -4,12 +4,12 @@
 //! two permissions, WebView2 has no service behind it). The system's writes into any text
 //! field, shows the words as they are said and keeps listening; the same key ends it.
 
-/// Start dictation, or end it. On the main thread.
+/// Start dictation, or end it. On the main thread. Whether the system took it.
 #[cfg(target_os = "macos")]
-pub fn toggle() {
+pub fn toggle() -> bool {
     use objc2::{MainThreadMarker, sel};
     let Some(main) = MainThreadMarker::new() else {
-        return;
+        return false;
     };
     let app = objc2_app_kit::NSApplication::sharedApplication(main);
     // SAFETY: the action of the Edit menu's "Start Dictation…", which takes any sender.
@@ -17,22 +17,38 @@ pub fn toggle() {
     if !taken {
         tracing::warn!("nothing took the dictation action");
     }
+    taken
 }
 
 /// Windows has no call for voice typing, only its keys: Win+H.
 #[cfg(windows)]
-pub fn toggle() {
+pub fn toggle() -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-        VK_H, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, SendInput, VK_H, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL,
+        VK_RMENU, VK_RSHIFT, VK_RWIN,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    // The keys go to whichever window is in front: only while that is ours.
+    let mut owner = 0;
+    // SAFETY: asks for the process of a window handle, which may be null; `owner` outlives it.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut owner) };
+    if owner != std::process::id() {
+        return false;
+    }
     let key = |vk, flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
                 wScan: 0,
-                dwFlags: flags,
+                dwFlags: if [VK_RCONTROL, VK_RMENU, VK_LWIN, VK_RWIN].contains(&vk) {
+                    flags | KEYEVENTF_EXTENDEDKEY
+                } else {
+                    flags
+                },
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -46,6 +62,7 @@ pub fn toggle() {
         VK_RSHIFT,
         VK_LMENU,
         VK_RMENU,
+        VK_RWIN,
     ];
     // SAFETY: reads the state of one key.
     let held = held
@@ -63,7 +80,10 @@ pub fn toggle() {
     if sent as usize != keys.len() {
         tracing::warn!(sent, "Windows did not take the voice typing keys");
     }
+    sent as usize == keys.len()
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-pub fn toggle() {}
+pub fn toggle() -> bool {
+    false
+}

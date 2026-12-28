@@ -47,7 +47,8 @@ export function attachFiles(files: File[], { draft, shown, directory = false, on
     upload.then(
       result => {
         const wanted = uploadEnded(draft);
-        if (!shown()) { if (wanted) deliverUpload(draft, { id, ...result }); return; }
+        // Taken out before the box went away: not wanted either.
+        if (!shown()) { if (wanted && current().some(item => item.id === id)) deliverUpload(draft, { id, ...result }); return; }
         update(list => list.map(item => item.id === id && !item.path ? { id, ...result } : item));
       },
       (e: unknown) => {

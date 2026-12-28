@@ -4,7 +4,7 @@
 .find-session ul { height: min(52vh, 380px); margin: 0; padding: 0; overflow: auto; list-style: none; }
 .find-session li button {
   display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) minmax(0, 28%) 76px;
+  grid-template-columns: 16px minmax(0, 1fr) minmax(0, 28%) 88px;
   align-items: center;
   gap: var(--space-4);
   width: 100%;
@@ -18,6 +18,6 @@
 .find-folder, .find-date { color: var(--text-2); font-size: var(--font-size-meta); }
 .find-date { text-align: right; font-variant-numeric: tabular-nums; }
 @media (max-width: 560px) {
-  .find-session li button { grid-template-columns: 16px minmax(0, 1fr) 76px; }
+  .find-session li button { grid-template-columns: 16px minmax(0, 1fr) 88px; }
   .find-folder { display: none; }
 }

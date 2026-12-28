@@ -1088,7 +1088,10 @@ pub async fn send(
             continue;
         }
         if denies_artifact(&args) && !denies_artifact(&run.args) {
-            return Err("Local session mode takes effect after the current turn finishes.".into());
+            return Err(
+                "Keeping artifacts on this computer takes effect after the current turn finishes."
+                    .into(),
+            );
         }
         if switch == Switch::Restart {
             return Err("the session must be idle to change permission mode".into());

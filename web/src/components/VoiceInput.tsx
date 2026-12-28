@@ -137,7 +137,7 @@ export function VoiceInput({ disabled, field, onText }: { disabled: boolean; fie
     field.current?.focus();
     if (system) {
       setFailed(null);
-      api.dictate().then(({ ok }) => { if (!ok) setFailed('composer.voiceFailed'); }, () => setFailed('composer.voiceFailed'));
+      api.dictate().then(({ ok }) => { if (!ok) setFailed('composer.voiceSystem'); }, () => setFailed('composer.voiceSystem'));
       return;
     }
     if (!ctor) return;
@@ -169,13 +169,13 @@ export function VoiceInput({ disabled, field, onText }: { disabled: boolean; fie
   if (!system && !ctor && phoneMode()) return null;
   const label = listening ? t('composer.voiceStop') : t('composer.voiceStart');
   return <>
-    <IconButton className="icon-act" disabled={disabled || (!system && !ctor)} label={label} aria-pressed={system ? undefined : listening}
+    <IconButton className={listening ? 'icon-act voice-act is-on' : 'icon-act voice-act'} disabled={disabled || (!system && !ctor)} label={label} aria-pressed={system ? undefined : listening}
       title={!system && !ctor ? t('composer.voiceFailed') : `${label} (${voiceKeys.join('+')})`} onClick={toggle}>
       <Mic size={17} aria-hidden="true" />
     </IconButton>
     {(listening || failed) && <p className={failed ? 'voice-live failed' : 'voice-live'}>
       <span role="status">{t(failed ?? 'composer.voiceListening')}</span>
-      {interim && <span aria-hidden="true">{interim}</span>}
+      {interim && <span aria-hidden="true">{interim.length > 48 ? `…${interim.slice(-48)}` : interim}</span>}
     </p>}
   </>;
 }

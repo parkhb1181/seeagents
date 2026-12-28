@@ -4,6 +4,15 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-28
+
+### Highlights
+- See and open the pull requests a session made, from its row in the list.
+- Find any session on this computer and go on with it, whichever app it was started in.
+- Voice input in the desktop app.
+- Models are named with the version they run.
+- Claude artifacts can stay on this computer, and be used in a session of another agent.
+
 ### Added
 - A session row shows how many pull requests the session opened. Point at the number to see each one's title, state and size, and open it. The details come from your own GitHub CLI (`gh`) and are asked for only when the card opens.
 - **Find a session** on the first screen and wherever no session is open: look through every Claude Code, Codex and Antigravity session on this computer, whichever app it was started in, and go on with it.

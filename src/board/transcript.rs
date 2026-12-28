@@ -1408,12 +1408,37 @@ pub fn agy_result_text(content: &str) -> String {
         .to_owned()
 }
 
+/// An answer with the path of each page it embeds (`<agent-embed src="file:///…">`), which
+/// only Antigravity's own app can draw.
+fn agy_embeds(text: &str) -> String {
+    const OPEN: &str = "<agent-embed src=\"";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(OPEN) {
+        let Some((src, tail)) = after.split_once("\">") else {
+            break;
+        };
+        let path = reqwest::Url::parse(src)
+            .ok()
+            .filter(|url| url.scheme() == "file")
+            .and_then(|url| url.to_file_path().ok());
+        let shown = path.map_or_else(|| src.to_owned(), |path| path.display().to_string());
+        out.push_str(before);
+        out.push_str(&format!("`{shown}`"));
+        rest = tail
+            .trim_start()
+            .strip_prefix("</agent-embed>")
+            .unwrap_or(tail);
+    }
+    out + rest
+}
+
 fn antigravity_record(emit: &mut Emitter, record_type: &str, record: &Value) {
     let text = |key: &str| record.get(key).and_then(Value::as_str).unwrap_or("");
     match record_type {
         "USER_INPUT" => emit.add("user", text("content"), "", false),
         "PLANNER_RESPONSE" => {
-            emit.add("assistant", text("content"), "", false);
+            emit.add("assistant", &agy_embeds(text("content")), "", false);
             for (index, call) in record
                 .get("tool_calls")
                 .and_then(Value::as_array)
@@ -2663,6 +2688,89 @@ pub(crate) mod tests {
                 .iter()
                 .any(|l| l.kind == "command" && l.text == "$ git status")
         );
+    }
+
+    #[test]
+    fn wrapper_tags_never_reach_the_chat() {
+        let shown = |text: &str| {
+            let row = json!({"type": "user", "message": {"role": "user", "content": text}});
+            let events = json_events(&records(&jsonl(&[row]), 0));
+            events.first().map(|e| e.text.clone())
+        };
+        let says = |text: &str| Some(text.to_owned());
+        // A command: as it was typed; nothing for one without arguments.
+        let command = |args: &str| {
+            format!(
+                "<command-message>ship</command-message>\n<command-name>/ship</command-name>\n\
+                 <command-args>{args}</command-args>"
+            )
+        };
+        assert_eq!(shown(&command("")), None);
+        assert_eq!(
+            shown(&command("the fix <b>now</b>")),
+            says("/ship the fix <b>now</b>")
+        );
+        assert_eq!(shown("<command-args></command-args>"), None);
+        // Pasted text keeps its words, with or without an id on the closing tag.
+        assert_eq!(
+            shown("<pasted_content id=\"1a\">log</pasted_content id=\"1a\"> why?"),
+            says("log why?")
+        );
+        assert_eq!(
+            shown("<pasted_content>log</pasted_content> why?"),
+            says("log why?")
+        );
+        // What an app put in front of the person's words, or sent on its own.
+        assert_eq!(
+            shown(
+                "<artifact-view-context artifact=\"x\">seen<artifact-content-authored-by-others/>\
+                 </artifact-view-context>\nmake it blue"
+            ),
+            says("make it blue")
+        );
+        for event in ["side-sessions-event", "ci-monitor-event"] {
+            assert_eq!(
+                shown(&format!(
+                    "<system-reminder>a</system-reminder>\n<{event}>done</{event}>"
+                )),
+                None
+            );
+        }
+        assert_eq!(
+            shown("<fork-boilerplate>rules</fork-boilerplate>\nYour directive: look"),
+            says("Your directive: look")
+        );
+        assert_eq!(
+            shown(
+                "<system-reminder>a</system-reminder>\n<scheduled-task name=\"n\">\nTidy up.\n</scheduled-task>"
+            ),
+            says("Tidy up.")
+        );
+        // Antigravity: a long request loses its middle, with the tag that closed it.
+        let agy = |kind: &str, text: &str| {
+            let row = json!({"step_index": 0, "type": kind, "status": "DONE", "content": text,
+                "created_at": "2026-11-30T23:00:00Z"});
+            json_events(&records(&jsonl(&[row]), 0))[0].text.clone()
+        };
+        assert_eq!(
+            agy(
+                "USER_INPUT",
+                "<USER_REQUEST>\nplan it<truncated 52 bytes>x</PLAN></ADDITIONAL_METADATA>\n\
+                 <USER_SETTINGS_CHANGE>y</USER_SETTINGS_CHANGE>"
+            ),
+            "plan it …"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            agy(
+                "PLANNER_RESPONSE",
+                "Done:\n<agent-embed src=\"file:///a/my%20page.html\"></agent-embed>\nLook."
+            ),
+            "Done:\n`/a/my page.html`\nLook."
+        );
+        // The person writing about a tag.
+        let about = "why is <command-args></command-args> in the chat?";
+        assert_eq!(shown(about), says(about));
     }
 
     #[test]

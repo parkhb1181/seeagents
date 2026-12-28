@@ -14,7 +14,8 @@ data for structure, copy and behaviour. Brand SVGs: `web/public/brand/*.svg`.
 ## 1. Brand
 
 - Name: **SeeAgents** (one word, capital S and A). Wordmark = "S" + two-eye glyph + "Agents"; the "ee" is always the
-  eye glyph, never typed letters. Accessible name of the wordmark is "SeeAgents".
+  eye glyph, never typed letters. The letters are outlines of Nunito Black, and the eyes
+  are as tall as the small letters with a ring in the text colour. Accessible name of the wordmark is "SeeAgents".
 - Mark: two neon-lime eyes with ink outlines and transparent surroundings, looking right. Small (≤24px) variant has
   bigger eyes, thicker outline, no glint. The mark keeps the same eyes for every session state, including in the tray.
   SVG geometry: `web/public/brand/seeagents-mark.svg` and `web/public/brand/seeagents-mark-small.svg`.

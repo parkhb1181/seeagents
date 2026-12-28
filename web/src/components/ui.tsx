@@ -10,6 +10,7 @@ import { useT, type TKey } from '../i18n';
 import { splitRedacted } from '../lib/blocks';
 import { describeError } from '../lib/apiError';
 import { fmtPercent, quotaLevel } from '../lib/format';
+import { WORDMARK } from '../lib/wordmark';
 import type { AgentStatus } from '../types';
 
 const INK = '#111111';
@@ -21,19 +22,19 @@ export function Mark({ size = 22 }: { size?: number }) {
   return <img className="mark" src={src} width={size} height={size} alt="" draggable={false} />;
 }
 
-/** "S" + two-eye glyph + "Agents". The "ee" is always the glyph; the accessible name is "SeeAgents". */
-export function Wordmark({ size = 15 }: { size?: number }) {
+/** "S" + two-eye glyph + "Agents". The "ee" is always the glyph; the accessible name is "SeeAgents".
+ *  The letters are outlines (Nunito Black), so they look the same on every system. */
+export function Wordmark({ size = 17 }: { size?: number }) {
   return (
-    <span role="img" aria-label="SeeAgents" className="wordmark" style={{ fontSize: size }}>
-      <span aria-hidden="true">S</span>
-      <svg aria-hidden="true" viewBox="0 0 49 26" height="0.72em" width="1.36em">
-        <circle cx="12" cy="13" r="10" fill={ACCENT} stroke={INK} strokeWidth="3" />
-        <circle cx="37" cy="13" r="10" fill={ACCENT} stroke={INK} strokeWidth="3" />
-        <circle cx="14.2" cy="13" r="3.9" fill={INK} />
-        <circle cx="39.2" cy="13" r="3.9" fill={INK} />
-      </svg>
-      <span aria-hidden="true">Agents</span>
-    </span>
+    <svg role="img" aria-label="SeeAgents" className="wordmark" viewBox="3 -93 512 115.5" height={size * 1.155} width={size * 5.12}>
+      <path fill="currentColor" d={WORDMARK} />
+      <g transform="translate(68.1 -52.5) scale(2.348)">
+        <circle cx="11.5" cy="11.5" r="10" fill={ACCENT} stroke="currentColor" strokeWidth="3" />
+        <circle cx="34.5" cy="11.5" r="10" fill={ACCENT} stroke="currentColor" strokeWidth="3" />
+        <circle cx="13.7" cy="11.5" r="3.9" fill={INK} />
+        <circle cx="36.7" cy="11.5" r="3.9" fill={INK} />
+      </g>
+    </svg>
   );
 }
 

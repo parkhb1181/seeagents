@@ -457,14 +457,27 @@ impl FileStats {
             Some("function_call_output" | "custom_tool_call_output")
                 if self.pr_calls.remove(call) =>
             {
-                // `gh` prints the address last, after what it says about the push.
-                let output = payload.get("output").map(Value::to_string);
-                let output = output.unwrap_or_default();
-                let last = output
-                    .rmatch_indices("https://")
-                    .find_map(|(at, _)| pull_request_url(&output[at..]));
-                if let Some(url) = last {
-                    self.add_pr(&url);
+                // Text, or a list of texts; a text can itself be JSON with the output inside.
+                let output = match payload.get("output") {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(Value::Array(parts)) => {
+                        let texts = parts.iter().filter_map(|p| p.get("text")?.as_str());
+                        texts.collect::<Vec<_>>().join("\n")
+                    }
+                    _ => return,
+                };
+                // `gh` prints the address last, on a line of its own; for one that was there
+                // before, it fails and says so.
+                if output.contains("already exists") {
+                    return;
+                }
+                let output = output.replace("\\n", "\n").replace('"', "\n");
+                let mut lines = output.lines().rev().map(str::trim);
+                let made = lines.find(|l| {
+                    l.starts_with("https://") && pull_request_url(l).is_some_and(|url| url == *l)
+                });
+                if let Some(url) = made {
+                    self.add_pr(url);
                 }
             }
             _ => {}
@@ -906,6 +919,26 @@ mod tests {
             codex.add_line(LogKind::Codex, line.as_bytes());
         }
         assert_eq!(codex.prs, [url(5)]);
+        // As the `exec` tool records it: a script, and its output in parts.
+        let made = format!("Creating pull request\n{}\n", url(6));
+        let failed = format!(
+            "a pull request for branch \"x\" already exists:\n{}\n",
+            url(7)
+        );
+        let found = format!("docs/a.md: run gh pr create, see {} for one\n", url(8));
+        let inside = json!({"chunk_id": "1", "output": format!("{}\n", url(9))}).to_string();
+        for (n, said) in [made, failed, found, inside].into_iter().enumerate() {
+            let input = r#"text(await tools.exec_command({cmd:"gh pr create --fill"}))"#;
+            let call = json!({"type": "custom_tool_call", "call_id": n.to_string(), "name": "exec", "input": input});
+            let parts = json!([
+                {"type": "input_text", "text": "Script completed\nWall time 1.0 seconds\nOutput:\n"},
+                {"type": "input_text", "text": said},
+            ]);
+            let result = json!({"type": "custom_tool_call_output", "call_id": n.to_string(), "output": parts});
+            codex.add_line(LogKind::Codex, item(call).as_bytes());
+            codex.add_line(LogKind::Codex, item(result).as_bytes());
+        }
+        assert_eq!(codex.prs, [url(5), url(6), url(9)]);
     }
 
     #[test]

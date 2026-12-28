@@ -43,8 +43,8 @@ export function useUndoAvailable(session: Pick<BoardSession, 'provider' | 'id' |
 
 /** Windows writes one folder as `C:\\Repo`, `c:/repo` and `\\\\?\\C:\\Repo`. */
 function folderKey(path: string): string {
-  const plain = path.replace(/^\\\\\?\\(?=[a-z]:)/i, '').replace(/[\\/]+$/, '');
-  return /^[a-z]:/i.test(plain) ? plain.replace(/\\/g, '/').toLowerCase() : plain;
+  const plain = path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:)/i, '').replace(/[\\/]+$/, '');
+  return /^([a-z]:|\\\\)/i.test(plain) ? plain.replace(/\\/g, '/').toLowerCase() : plain;
 }
 
 /** One folder is the other or holds it, so restoring files reaches both. A worktree inside

@@ -161,16 +161,13 @@ fn capture_files() -> io::Result<(File, File)> {
 /// `agy models`, ended after `RUN_FOR`.
 fn run(bin: &Path) -> Option<String> {
     let (writer, reader) = capture_files().ok()?;
-    let mut child = crate::platform::Hidden::hidden(&mut std::process::Command::new(bin))
-        .arg("models")
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("models")
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(std::process::Stdio::null())
         .stdout(writer)
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    #[cfg(windows)]
-    let _job = crate::terminal::job_of(&child);
+        .stderr(std::process::Stdio::null());
+    let (mut child, _tree) = crate::terminal::spawn_tree(&mut cmd).ok()?;
     let deadline = Instant::now() + RUN_FOR;
     loop {
         match child.try_wait() {

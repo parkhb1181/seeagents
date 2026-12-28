@@ -22,7 +22,7 @@ import * as phone from '../lib/phone';
 import { PhoneWorkspace } from '../screens/PhoneWorkspace';
 import { readDraft, saveDraft } from '../lib/composerDraft';
 import { parseHash, parseOpenKey } from '../lib/route';
-import { phoneDraftPane } from '../lib/draftPane';
+import { clearNewSessionDraft, phoneDraftPane } from '../lib/draftPane';
 import { DraftAttachments } from './MessageImages';
 import { ProviderField } from './SessionFields';
 
@@ -323,7 +323,7 @@ it('waits for a file on its way, and tells one that failed', async () => {
   // Arriving after the form was closed, it does not bring the draft back.
   await paste(files(1));
   await act(async () => view.unmount());
-  saveDraft(id, '', []);
+  clearNewSessionDraft(id);
   await act(async () => finish('/a/attachments/late'));
   expect(readDraft(id)).toBeUndefined();
   await openDraft(id);

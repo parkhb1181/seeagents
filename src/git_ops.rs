@@ -26,22 +26,48 @@ pub struct FileState {
     /// `git status` letter for the work tree (`' '` when nothing is left to stage).
     pub unstaged: char,
     pub untracked: bool,
-    /// Changes when the file is saved (nothing is read for it): what [`files`] compares for
+    /// Changes when the file is saved or staged (nothing is read for it): what [`files`] compares for
     /// a file whose content the diff leaves out. Only set by [`file_states`].
     pub stamp: String,
 }
 
-/// Size and modification time of `file` itself, as one opaque value.
-fn stamp(file: &Path) -> String {
+/// What is staged, by path: mode and object. Empty before the first commit.
+async fn staged_versions(top: &Path) -> std::collections::HashMap<String, String> {
+    let args = [
+        "diff-index",
+        "--cached",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "HEAD",
+    ];
+    let (raw, _) = git_capped(top, &args, MAX_DIFF).await.unwrap_or_default();
+    let raw = String::from_utf8_lossy(&raw);
+    let mut parts = raw.split('\0');
+    let mut staged = std::collections::HashMap::new();
+    // `:<old mode> <new mode> <old object> <new object> <status>`, then the path.
+    while let (Some(about), Some(path)) = (parts.next(), parts.next()) {
+        let mut fields = about.split(' ').skip(1);
+        if let (Some(mode), Some(object)) = (fields.next(), fields.nth(1)) {
+            staged.insert(path.to_owned(), format!("{mode}-{object}"));
+        }
+    }
+    staged
+}
+
+/// Size and modification time of `file` itself, `|`, and what is staged of it. A review that
+/// shows all of the file sends back only the end of it: its diff tells the rest.
+fn stamp(file: &Path, staged: Option<&String>) -> String {
+    let staged = staged.map_or("", |s| s);
     let Ok(meta) = file.symlink_metadata() else {
-        return "missing".into();
+        return format!("missing|{staged}");
     };
     let at = meta
         .modified()
         .ok()
         .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    format!("{:x}-{at:x}", meta.len())
+    format!("{:x}-{at:x}|{staged}", meta.len())
 }
 
 const STATUS: [&str; 5] = [
@@ -62,9 +88,10 @@ pub async fn file_states(dir: &Path) -> Result<(Vec<FileState>, bool), String> {
     }
     let mut files = parse_status(&raw);
     let top = toplevel(dir).await?;
+    let staged = staged_versions(&top).await;
     let files = tokio::task::spawn_blocking(move || {
         for file in &mut files {
-            file.stamp = stamp(&top.join(&file.path));
+            file.stamp = stamp(&top.join(&file.path), staged.get(&file.path));
         }
         files
     })
@@ -784,10 +811,17 @@ async fn still_shown(dir: &Path, area: crate::review::Area, shown: &str) -> Resu
     }
 }
 
-/// Refuse when one of `paths` was saved after the review that gave its stamp in `stamps`.
+/// Refuse when one of `paths` was saved or staged after the review that gave its stamp in `stamps`.
 async fn still_stamped(dir: &Path, paths: &[String], stamps: &Stamps) -> Result<(), String> {
     let top = toplevel(dir).await?;
-    let same = |p: &String| stamps.get(p).is_none_or(|s| *s == stamp(&top.join(p)));
+    let staged = staged_versions(&top).await;
+    let now = |p: &String| stamp(&top.join(p), staged.get(p));
+    let same = |p: &String| {
+        stamps.get(p).is_none_or(|s| {
+            let now = now(p);
+            *s == now || (s.starts_with('|') && now.ends_with(s.as_str()))
+        })
+    };
     if paths.iter().all(same) {
         Ok(())
     } else {
@@ -1125,6 +1159,18 @@ mod tests {
             let answer = still_stamped(&dir.join("sub"), &paths, &stamps).await;
             assert_eq!(answer.is_ok(), same, "{stamps:?} {answer:?}");
         }
+        let staged_part = |files: &serde_json::Value| {
+            let all = files[0]["stamp"].as_str().unwrap();
+            let end = all[all.find('|').unwrap()..].to_owned();
+            Stamps::from([(paths[0].clone(), end)])
+        };
+        let part = staged_part(&after);
+        assert!(still_stamped(&dir, &paths, &part).await.is_ok());
+        // Staged by someone else, the file itself as it was.
+        run(&dir, &["add", "big.txt"]);
+        let staged = still_stamped(&dir, &paths, &given(&after, 0)).await;
+        assert_eq!(staged.unwrap_err(), "file_changed");
+        assert!(still_stamped(&dir, &paths, &part).await.is_err());
         std::fs::remove_file(dir.join("sub/new.bin")).unwrap();
         let gone = still_stamped(&dir, &paths, &given(&after, 1)).await;
         assert_eq!(gone.unwrap_err(), "file_changed");

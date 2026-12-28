@@ -123,9 +123,8 @@ fn parse(line: &str) -> Option<Known> {
 
 /// Ask `bin`, ended after `RUN_FOR`.
 fn ask(bin: &Path) -> Option<Known> {
-    let mut child = crate::platform::cli_command(bin)
-        .into_std()
-        .args(["-p", "--verbose", "--no-session-persistence"])
+    let mut cmd = crate::platform::cli_command(bin).into_std();
+    cmd.args(["-p", "--verbose", "--no-session-persistence"])
         .args(["--input-format", "stream-json"])
         .args(["--output-format", "stream-json"])
         // Nothing of the user's starts for this: no hooks, no MCP servers.
@@ -137,11 +136,8 @@ fn ask(bin: &Path) -> Option<Known> {
         .env_remove(super::owned::registry::OWNED_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    #[cfg(windows)]
-    let _job = crate::terminal::job_of(&child);
+        .stderr(Stdio::null());
+    let (mut child, _tree) = crate::terminal::spawn_tree(&mut cmd).ok()?;
     let mut stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
     let (send, answer) = std::sync::mpsc::channel();

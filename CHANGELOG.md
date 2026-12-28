@@ -23,6 +23,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - A failed rewind no longer writes over a file someone saved in the meantime.
 - A branch named `seeagents` no longer stops new worktrees.
 - The space bar presses **Start** in a new session.
+- A file still uploading in a new session is kept when you go to another session.
+- Discarding a file asks again when another version of it was staged in the meantime.
 - Windows: a file two agents spell differently (`C:\Repo`, `c:/repo`) is listed once, found with either slash, and counted when a rewind would reach another session's files.
 - Windows: asking an agent for its models leaves no process behind, a CLI uses the `node.exe` installed beside it, and staged files are updated even when another program holds Git's index for a moment.
 

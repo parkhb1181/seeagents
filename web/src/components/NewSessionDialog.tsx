@@ -10,10 +10,10 @@ import { useT } from '../i18n';
 import type { BoardProvider } from '../types';
 import { ArrowUp, CornerDownLeft, Paperclip, Settings2, X } from 'lucide-react';
 import { newTerminalRef } from '../lib/terminals';
-import { readDraft, sameDraft, saveDraft, watchDraft, type DraftImage } from '../lib/composerDraft';
+import { readDraft, sameDraft, saveDraft, receiveUploads, watchDraft, type DraftImage } from '../lib/composerDraft';
 import { clearNewSessionDraft, draftFolder, draftPicks, finishNewSessionDraft, rememberPhoneDraft, starts, type StartResult } from '../lib/draftPane';
 import { attachmentLines } from '../lib/attach';
-import { attachFiles, MAX_ATTACHMENTS, useFileDrop } from '../lib/attachFiles';
+import { attachFiles, nextId, MAX_ATTACHMENTS, useFileDrop } from '../lib/attachFiles';
 import { errorText } from '../lib/apiError';
 import { DraftAttachments } from './MessageImages';
 import { isUnsaved, onRecoveryKey, savedValue, saveValue } from '../lib/recoveryStorage';
@@ -108,7 +108,14 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
   const [error, setError] = useState<string | null>(null);
   const [attachError, setAttachError] = useState('');
   const open = useRef(true);
-  useEffect(() => { open.current = true; return () => { open.current = false; }; }, []);
+  useEffect(() => {
+    open.current = true;
+    const stop = receiveUploads(draftId, image => {
+      setImages([...imageSlots.current, { ...image, id: nextId(imageSlots.current) }]);
+      saveDraft(draftId, latestPrompt.current, imageSlots.current);
+    });
+    return () => { open.current = false; stop(); };
+  }, [draftId]);
   const problem = (e: unknown) => {
     const code = e instanceof Error ? e.message : String(e);
     if (worktreeErrors[code]) return t(worktreeErrors[code]);
@@ -205,10 +212,8 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
     if (busy) return;
     if (terminal) return setAttachError(t('composer.terminalFiles', { terminal: t('tabs.terminal') }));
     setAttachError('');
-    attachFiles(files, { directory, onPhone: phoneMode(), current: () => imageSlots.current, t,
+    attachFiles(files, { draft: draftId, shown: () => open.current, directory, onPhone: phoneMode(), current: () => imageSlots.current, t,
       update: change => {
-        // Closed meanwhile: the draft may be discarded, sent or open elsewhere.
-        if (!open.current) return;
         setImages(change(imageSlots.current));
         saveDraft(draftId, latestPrompt.current, imageSlots.current);
       },

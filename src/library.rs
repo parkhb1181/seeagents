@@ -675,10 +675,14 @@ const RECORDS_READ: usize = 400;
 /// The last change of each file, by path.
 /// One key per file: Windows tells no `C:\Repo` from `c:\repo`.
 fn file_key(path: &str) -> String {
-    if cfg!(windows) {
-        path.to_lowercase()
-    } else {
-        path.to_owned()
+    if !cfg!(windows) {
+        return path.to_owned();
+    }
+    let path = path.to_lowercase();
+    match path.strip_prefix(r"\\?\") {
+        Some(share) if share.starts_with(r"unc\") => format!(r"\\{}", &share[4..]),
+        Some(plain) => plain.to_owned(),
+        None => path,
     }
 }
 

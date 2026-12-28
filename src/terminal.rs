@@ -246,6 +246,9 @@ fn spawn_shell(slave: &dyn SlavePty, cwd: &Path) -> Result<Box<dyn Child + Send 
 pub(crate) fn terminal_env(cmd: &mut CommandBuilder) {
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
+    if crate::settings::current().privacy.keeps_artifacts() {
+        cmd.env("CLAUDE_CODE_DISABLE_ARTIFACT", "1");
+    }
     // An app started from the Finder or the Dock has no locale, and the shell then takes
     // every character outside ASCII for single bytes. A locale the person set stays.
     #[cfg(unix)]

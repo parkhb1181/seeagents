@@ -19,6 +19,7 @@ import { SessionNameInput, sessionMenuItems } from './SessionMenu';
 import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
 import { archiveChange, restoreArchive } from '../lib/archive';
 import { PrBadge, sessionPrs } from './PrBadge';
+import { modelLabel } from './ModelCard';
 import { AgentMark, ProviderMark, StatusDot } from './ui';
 
 /** Subagents listed under their session, minus the ones that only repeat its title
@@ -240,7 +241,7 @@ export const SessionRow = memo(function SessionRow({
               <ProviderMark
                 provider={s.provider}
                 size={12}
-                title={[s.provider === 'claude' ? 'Claude Code' : s.provider === 'codex' ? 'Codex' : 'Antigravity', s.model, s.effort]
+                title={[s.provider === 'claude' ? 'Claude Code' : s.provider === 'codex' ? 'Codex' : 'Antigravity', modelLabel(null, s.provider, s.model), s.effort]
                   .filter(Boolean)
                   .join(' · ')}
               />

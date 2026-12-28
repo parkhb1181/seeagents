@@ -1319,7 +1319,7 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove(crate::sessions::owned::registry::OWNED_ENV);
-    if target == Target::Claude && settings.privacy.local_sessions_only {
+    if target == Target::Claude && settings.privacy.keeps_artifacts() {
         cmd.env("CLAUDE_CODE_DISABLE_ARTIFACT", "1");
     }
     if measured_subscription {

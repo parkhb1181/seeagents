@@ -454,17 +454,17 @@ impl FileStats {
                     self.pr_calls.insert(call.to_owned());
                 }
             }
-            Some("function_call_output" | "custom_tool_call_output") => {
-                if self.pr_calls.remove(call) {
-                    // `gh` prints the address last, after what it says about the push.
-                    let output = payload.get("output").map(Value::to_string);
-                    let output = output.unwrap_or_default();
-                    let last = output
-                        .rmatch_indices("https://")
-                        .find_map(|(at, _)| pull_request_url(&output[at..]));
-                    if let Some(url) = last {
-                        self.add_pr(&url);
-                    }
+            Some("function_call_output" | "custom_tool_call_output")
+                if self.pr_calls.remove(call) =>
+            {
+                // `gh` prints the address last, after what it says about the push.
+                let output = payload.get("output").map(Value::to_string);
+                let output = output.unwrap_or_default();
+                let last = output
+                    .rmatch_indices("https://")
+                    .find_map(|(at, _)| pull_request_url(&output[at..]));
+                if let Some(url) = last {
+                    self.add_pr(&url);
                 }
             }
             _ => {}

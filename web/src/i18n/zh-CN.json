@@ -494,7 +494,8 @@
     "phoneShare": "将此会话共享到手机",
     "phoneUnshare": "停止共享到手机",
     "phoneLimit": "无法将此会话共享到手机。最多可共享 50 个会话，请先停止共享其他会话后再试。",
-    "openWindow": "打开那个窗口"
+    "openWindow": "打开那个窗口",
+    "suggestionFill": "填入"
   },
   "acct": {
     "title": "账号 · 额度",
@@ -760,7 +761,7 @@
     "keepAwake": "智能体工作时防止电脑自动睡眠",
     "keepAwakeDesc": "在 macOS 和 Windows 上，SeeAgents 执行任务时会阻止电脑自动睡眠。等待你输入时不生效，屏幕仍可自动关闭。",
     "suggest": "推荐下一条消息",
-    "suggestDesc": "Claude 每轮回复结束后，在输入框上方显示可能的下一条消息。会多用少量额度。更改从下一条消息起生效。",
+    "suggestDesc": "Claude 每轮回复结束后，在输入框中以浅色显示可能的下一条消息，按 Tab 填入。会多用少量额度。更改从下一条消息起生效。",
     "nReset": "额度恢复倒计时",
     "nResetDesc": "当 5 小时或每周额度剩余不超过 5% 时，在距重置 15 分钟、5 分钟和 1 分钟以内及重置后提醒。几乎用完的 5 小时额度恢复时也会提醒。",
     "nEvaporate": "剩余额度重置提醒",
@@ -772,7 +773,9 @@
     "labPhoneDesc": "在手机上查看并继续会话。从外面连接需要在这台电脑上安装免费应用 Tailscale，手机无需安装。关闭后手机连接会立即断开，已配对的手机列表会保留。",
     "labPhoneOpen": "连接手机",
     "labPhoneOpenDesc": "按步骤操作后会显示二维码。",
-    "open": "打开"
+    "open": "打开",
+    "artifactsLocal": "Claude 工件只保存在本机",
+    "artifactsLocalDesc": "不发布到 claude.ai 账户，而是保存为文件。可从工件列表打开，或交给 Codex、Antigravity。适用于之后启动的 Claude 会话和终端；已发布的内容不受影响。"
   },
   "quota": {
     "resetInShort": "距重置 {time}",
@@ -1066,7 +1069,8 @@
     "artifactsNoMatch": "没有与“{q}”匹配的文件。请清空筛选条件或输入其他文件名。",
     "artifactsCut": "共 {total} 个文件，仅显示最近的 {n} 个。输入文件名或会话名可查找其余文件。",
     "artifactsPartial": "记录过多，未能全部读取。仅在较早会话中更改的文件可能未列出。",
-    "moreViews": "更多"
+    "moreViews": "更多",
+    "useIn": "在新会话中使用"
   },
   "notices": {
     "title": "离开期间",

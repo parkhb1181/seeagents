@@ -22,6 +22,7 @@ import { RecoveryNotice } from '../components/RecoveryNotice';
 import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
+import { saveDraft } from '../lib/composerDraft';
 import { clearNewSessionDraft, draftHasWork, isDraftPane, newDraftPane, setDraftFolder } from '../lib/draftPane';
 import { focusedFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { columnsThatFit, splitterWidth, visibleColumns } from '../lib/paneWindow';
@@ -101,7 +102,7 @@ export function Onboarding({ count, onNew, onFind }: { count: number; onNew: () 
           <dd>{none ? t('onboard.agentsNone') : installed.map(p => AGENT_NAMES[p]).join(', ')}</dd>
           {none && <dd className="btn-row">
             {INSTALL_GUIDES.map(([name, url]) => (
-              <a key={name} className="btn onboard-find" href={url} target="_blank" rel="noopener noreferrer">{t('onboard.cliGuide', { name })}</a>
+              <a key={name} className="btn" href={url} target="_blank" rel="noopener noreferrer">{t('onboard.cliGuide', { name })}</a>
             ))}
           </dd>}
         </div>}
@@ -109,7 +110,7 @@ export function Onboarding({ count, onNew, onFind }: { count: number; onNew: () 
           <dt>{t('onboard.sessions')}</dt>
           <dd>{count ? t('onboard.sessionsSome', { n: count }) : t('onboard.sessionsNone')}</dd>
           <dd className="btn-row">
-            <button type="button" className={none ? 'btn onboard-find' : 'btn btn-primary'} onClick={onFind}>{t('findSession.open')}</button>
+            <button type="button" className="btn" onClick={onFind}>{t('findSession.open')}</button>
             <button type="button" className="btn" onClick={onNew}>{t('library.newSession')}</button>
           </dd>
         </div>
@@ -117,7 +118,7 @@ export function Onboarding({ count, onNew, onFind }: { count: number; onNew: () 
           <dt>{t('onboard.quota')}</dt>
           <dd>{t('onboard.quotaNone')}</dd>
           <dd className="btn-row">
-            <button type="button" className="btn onboard-find" disabled={discover.busy} onClick={discover.run}>
+            <button type="button" className="btn" disabled={discover.busy} onClick={discover.run}>
               {discover.busy ? t('common.loading') : t('onboard.detect')}
             </button>
             <button type="button" className="btn" onClick={() => setAdding(true)}>{t('acct.add')}</button>
@@ -883,6 +884,15 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
     if (layout.panes.length < paneLimit) addTab(draft);
     else open(draft);
   }, [settings, computer?.installed, layout.panes.length, paneLimit, addTab, open, focusedRef, focusedSession]);
+  /** A new session of `provider` that starts from a file another agent made. */
+  const useFile = useCallback((provider: BoardProvider, file: { path: string; cwd: string }) => {
+    const draft = newDraftPane(provider);
+    if (file.cwd) { draftFolders.current.set(draft.id, file.cwd); setDraftFolder(draft.id, file.cwd); }
+    saveDraft(draft.id, `${file.path}\n`, []);
+    setLibraryView(null);
+    if (layout.panes.length < paneLimit) addTab(draft);
+    else open(draft);
+  }, [layout.panes.length, paneLimit, addTab, open]);
   const tabMove = useCallback((from: number, to: number) => rearrange({ type: 'move', from, to }), [rearrange]);
   const tabFocus = (index: number) => { setLibraryView(null); focusPane(index); };
   const showLibrary = useCallback((v: LibraryView) => {
@@ -1123,6 +1133,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
                 folders={folders}
                 onClose={() => setLibraryView(null)}
                 onOpenSession={openFound}
+                onUseFile={useFile}
               />}
             </Suspense>
           )}

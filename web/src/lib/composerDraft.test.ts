@@ -199,3 +199,21 @@ it('tells another window that its draft was sent, but leaves one edited there', 
     expect(here.readDraft('claude:edited')?.text).toBe('old copy, and more');
   } finally { stop.forEach(end => end()); vi.unstubAllGlobals(); }
 });
+
+it('leaves a newer draft another window stored when the older copy is sent', async () => {
+  const storage = await import('./recoveryStorage');
+  const { readDraft, saveDraft, watchDraft } = await import('./composerDraft');
+  vi.stubGlobal('window', new EventTarget());
+  saveDraft('claude:older', 'older', []);
+  const stop = watchDraft('claude:older', vi.fn(), vi.fn());
+  try {
+    const read = vi.spyOn(storage, 'savedValue').mockReturnValue({ text: 'older, and more', images: [] });
+    const write = vi.spyOn(storage, 'saveValue');
+    saveDraft('claude:older', '', []);
+    saveDraft('claude:older', '', []);
+    expect(write).not.toHaveBeenCalled();
+    expect(readDraft('claude:older')?.text).toBe('older, and more');
+    read.mockRestore();
+    write.mockRestore();
+  } finally { stop(); vi.unstubAllGlobals(); }
+});

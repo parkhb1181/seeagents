@@ -853,7 +853,7 @@ fn suggestions_changed(suggests: bool, wanted: bool, can: impl FnOnce() -> bool)
 const LOCAL_ARTIFACT_DENY: &str = "--disallowedTools=Artifact";
 
 fn restrict_claude_session(cli: Cli, args: &mut Vec<String>) {
-    if cli == Cli::Claude && crate::settings::current().privacy.local_sessions_only {
+    if cli == Cli::Claude && crate::settings::current().privacy.keeps_artifacts() {
         args.push(LOCAL_ARTIFACT_DENY.to_owned());
     }
 }

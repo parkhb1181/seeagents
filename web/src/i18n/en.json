@@ -494,7 +494,8 @@
     "phoneShare": "Share this session with phone",
     "phoneUnshare": "Stop sharing with phone",
     "phoneLimit": "This session can't be shared with the phone. Up to 50 sessions can be shared; stop sharing another one and try again.",
-    "openWindow": "Open that window"
+    "openWindow": "Open that window",
+    "suggestionFill": "Use"
   },
   "acct": {
     "title": "Accounts",
@@ -760,7 +761,7 @@
     "keepAwake": "Keep the computer awake while agents work",
     "keepAwakeDesc": "On macOS and Windows, the display can turn off while SeeAgents works. The computer can sleep when agents are waiting for you.",
     "suggest": "Suggest the next message",
-    "suggestDesc": "After each Claude turn, offer a likely next message above the message box. Uses a little extra quota. A change applies from the next message.",
+    "suggestDesc": "After each Claude turn, show a likely next message faintly in the message box; Tab fills it in. Uses a little extra quota. A change applies from the next message.",
     "nReset": "Limit reset countdown",
     "nResetDesc": "When a 5-hour or weekly quota has 5% or less left, notify within 15, 5 and 1 minute of reset, and just after it resets. Also when a nearly used-up 5-hour quota has recovered.",
     "nEvaporate": "Unused quota reset reminder",
@@ -772,7 +773,9 @@
     "labPhoneDesc": "Read and continue your sessions on a phone. Connecting from outside needs the free app Tailscale on this computer; the phone does not need it. Turning this off ends phone connections at once and keeps the list of paired phones.",
     "labPhoneOpen": "Connect a phone",
     "labPhoneOpenDesc": "Follow the steps and a QR appears.",
-    "open": "Open"
+    "open": "Open",
+    "artifactsLocal": "Keep Claude artifacts on this computer",
+    "artifactsLocalDesc": "Claude writes a file instead of publishing to the claude.ai account. Open it from Artifacts, or hand it to Codex or Antigravity. Applies to Claude sessions and terminals started from now on; what is already published stays."
   },
   "quota": {
     "resetInShort": "Reset in {time}",
@@ -1066,7 +1069,8 @@
     "artifactsNoMatch": "No files match “{q}”. Clear the filter or enter another filename.",
     "artifactsCut": "Showing the {n} most recent of {total} files. Type a file or session name to find the others.",
     "artifactsPartial": "Too many sessions to read them all: files changed only in the oldest ones may be missing.",
-    "moreViews": "More"
+    "moreViews": "More",
+    "useIn": "Use in a new session"
   },
   "notices": {
     "title": "While you were away",

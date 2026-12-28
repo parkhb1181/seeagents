@@ -8,8 +8,13 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - A session row shows how many pull requests the session opened. Point at the number to see each one's title, state and size, and open it. The details come from your own GitHub CLI (`gh`) and are asked for only when the card opens.
 - **Find a session** on the first screen and wherever no session is open: look through every Claude Code, Codex and Antigravity session on this computer, whichever app it was started in, and go on with it.
 
+- **Settings › Privacy › Keep Claude artifacts on this computer**: Claude writes its pages to a file instead of publishing them to the claude.ai account. It used to come only with local session mode.
+- **Artifacts**: use a file in a new session of Claude Code, Codex or Antigravity.
+
 ### Changed
 - The first screen is a short table: agents, sessions, quota.
+- A suggested next message stands faintly in the message box instead of in a bar above it. Tab fills it in.
+- Models are named with the version they run: "Opus 5.6" instead of "Opus", also for the default, which used to say "Selected at runtime". Claude Code itself is asked what its names stand for, and older versions it offers can be picked.
 
 ## [1.2.0] - 2026-12-28
 

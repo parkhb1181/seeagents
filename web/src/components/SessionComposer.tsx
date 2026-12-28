@@ -2,7 +2,7 @@ import { DraftAttachments } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
 import { Button, IconButton, EmptyState } from './common';
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
-import { CornerDownLeft, Plus, Sparkles, Square, X } from 'lucide-react';
+import { CornerDownLeft, Plus, Square, X } from 'lucide-react';
 import { bindQueuedFork, canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, waitsForTasks, watchQueue, type Dispatched, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
@@ -1173,14 +1173,6 @@ export const SessionComposer = memo(function SessionComposer({
           </div>
         )}
         {unsaved && <p className="inline-error small" role="status">{t('common.unsaved')}</p>}
-        {offered && (
-          <button type="button" className="next-suggestion" title={t('composer.suggestionUse')} onClick={takeSuggestion}>
-            <Sparkles size={14} aria-hidden="true" />
-            <span className="sr-only">{t('composer.suggestion')}</span>
-            <span className="next-suggestion-text">{offered}</span>
-            {!onPhone && <kbd>Tab</kbd>}
-          </button>
-        )}
         {images.length > 0 && <DraftAttachments images={images} remove={id => setImages(list => list.filter(i => i.id !== id))} />}
       </div>
       <div className={`composer-box${locked ? ' locked' : ''}${bash ? ' bash' : ''}`}>
@@ -1221,36 +1213,48 @@ export const SessionComposer = memo(function SessionComposer({
           </IconButton>
           {plusOpen && <Menu label={t('composer.plus')} up items={plusItems} onClose={() => setPlusOpen(false)} />}
         </div>
-        <textarea
-          ref={input}
-          aria-autocomplete={slashQuery !== null ? 'list' : undefined}
-          aria-controls={shown.length ? slashId : undefined}
-          aria-activedescendant={activeSlash >= 0 ? `${slashId}-${activeSlash}` : undefined}
-          rows={1}
-          value={bash ? text.slice(1) : text}
-          disabled={locked}
-          title={locked && phoneReady ? lockedReason : undefined}
-          aria-label={t('composer.label', { title })}
-          placeholder={
-            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? lockedReason
-              : queueAction ? t('composer.phQueue', { key: SEND_KEYS[appSettings.sendKey].join('+') })
-              : autoFollowUp && running ? t('composer.phJoin') : t('composer.phIdle')
-          }
-          onChange={(e) => {
-            recall.current = -1;
-            const next = bash ? `!${e.target.value}` : e.target.value;
-            saveDraft(key, next, images);
-            setText(next);
-          }}
-          onKeyDown={onKeyDown}
-          onPaste={(e) => {
-            const files = Array.from(e.clipboardData.files);
-            if (files.length > 0) {
-              e.preventDefault();
-              addFiles(files);
+        <div className="composer-field">
+          <textarea
+            ref={input}
+            aria-autocomplete={slashQuery !== null ? 'list' : undefined}
+            aria-controls={shown.length ? slashId : undefined}
+            aria-activedescendant={activeSlash >= 0 ? `${slashId}-${activeSlash}` : undefined}
+            rows={1}
+            value={bash ? text.slice(1) : text}
+            disabled={locked}
+            title={locked && phoneReady ? lockedReason : undefined}
+            aria-label={t('composer.label', { title })}
+            placeholder={
+              // A space: the suggestion stands where the hint would.
+              offered ? ' ' : !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? lockedReason
+                : queueAction ? t('composer.phQueue', { key: SEND_KEYS[appSettings.sendKey].join('+') })
+                : autoFollowUp && running ? t('composer.phJoin') : t('composer.phIdle')
             }
-          }}
-        />
+            onChange={(e) => {
+              recall.current = -1;
+              const next = bash ? `!${e.target.value}` : e.target.value;
+              saveDraft(key, next, images);
+              setText(next);
+            }}
+            onKeyDown={onKeyDown}
+            onPaste={(e) => {
+              const files = Array.from(e.clipboardData.files);
+              if (files.length > 0) {
+                e.preventDefault();
+                addFiles(files);
+              }
+            }}
+          />
+          {offered && (
+            <div className="next-suggestion">
+              <span className="next-suggestion-text" aria-hidden="true">{offered}</span>
+              <button type="button" title={t('composer.suggestionUse')} onClick={takeSuggestion}>
+                <span className="sr-only">{t('composer.suggestion')}: {offered}</span>
+                <kbd aria-hidden="true">{onPhone ? t('composer.suggestionFill') : 'Tab'}</kbd>
+              </button>
+            </div>
+          )}
+        </div>
         <input
           ref={fileInput}
           type="file"

@@ -1,14 +1,30 @@
-import { EmptyState } from './common';
+import { EmptyState, IconButton } from './common';
 import { useEffect, useState } from 'react';
-import { Search } from 'lucide-react';
+import { MessageSquarePlus, Search } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
-import type { ArtifactPage, PaneRef } from '../types';
+import type { ArtifactPage, BoardProvider, PaneRef } from '../types';
 import { ProviderMark, ListState, Skeleton } from './ui';
 import { useDateFmt } from './libraryFormat';
 import { FileActions } from './FileActions';
+import { Menu } from './Menu';
+import { agentNames } from '../lib/conversations';
 
-export function ArtifactsView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }) {
+function UseIn({ onPick }: { onPick: (provider: BoardProvider) => void }) {
+  const { t } = useT();
+  const [open, setOpen] = useState(false);
+  return (
+    <span className="library-use">
+      <IconButton label={t('library.useIn')} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+        <MessageSquarePlus size={14} aria-hidden="true" />
+      </IconButton>
+      {open && <Menu label={t('library.useIn')} align="right" onClose={() => setOpen(false)}
+        items={(Object.keys(agentNames) as BoardProvider[]).map(p => ({ key: p, label: <><ProviderMark provider={p} size={14} /> {agentNames[p]}</>, onSelect: () => onPick(p) }))} />}
+    </span>
+  );
+}
+
+export function ArtifactsView({ onOpenSession, onUse }: { onOpenSession: (ref: PaneRef) => void; /** Start a session with this file in another agent. */ onUse?: (provider: BoardProvider, file: { path: string; cwd: string }) => void }) {
   const { t } = useT();
   const fmt = useDateFmt();
   const [page, setPage] = useState<ArtifactPage | null>(null);
@@ -74,6 +90,7 @@ export function ArtifactsView({ onOpenSession }: { onOpenSession: (ref: PaneRef)
               <span className={`tag tag-${a.action}`}>{t(`library.action.${a.action}` as const)}</span>
               {!a.exists && <span className="tag">{t('library.missing')}</span>}
               <span className="grow" />
+              {onUse && a.exists && <UseIn onPick={provider => onUse(provider, a)} />}
               <FileActions path={a.path} exists={a.exists} />
             </span>
             <span className="muted small library-path">{a.path}</span>

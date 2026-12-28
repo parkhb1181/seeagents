@@ -1773,7 +1773,7 @@ html.mask .temporary-user:hover,
 html.mask .md:hover,
 html.mask .tx-cmd-list:hover,
 html.mask .sub-log:hover,
-html.mask .next-suggestion:hover .next-suggestion-text,
+html.mask .composer-field:hover .next-suggestion-text,
 html.mask .approval-detail:hover,
 html.mask .question:hover,
 html.mask .question:focus-within,
@@ -2258,7 +2258,7 @@ html:lang(ko) body { word-break: keep-all; overflow-wrap: break-word; }
 .onboard dd { min-width: 0; margin: 0; }
 .onboard dd:empty { display: none; }
 .onboard dd[role='status'] { grid-column: 2 / -1; }
-.onboard-find { border: 1px solid var(--border-strong); }
+.onboard dd .btn { justify-content: center; min-width: 112px; border: 1px solid var(--border-strong); }
 .onboard-explain { margin-top: var(--space-5); color: var(--text-2); }
 .onboard-explain summary { cursor: pointer; width: fit-content; }
 .onboard-explain ul { margin: var(--space-3) 0 0; padding: 0; list-style: none; line-height: 1.6; }
@@ -4107,7 +4107,7 @@ body.is-tray {
   .composer {
     padding-bottom: max(var(--space-4), env(safe-area-inset-bottom));
   }
-  .composer-box textarea {
+  .composer-box textarea, .next-suggestion {
     font-size: var(--font-size-heading); /* no zoom-on-focus in iOS Safari */
   }
   .model-card:not(.model-card-inline) {
@@ -5247,31 +5247,43 @@ a.nav-item { text-decoration: none; }
   color: var(--text-2);
 }
 
-/* A likely next message, offered above the empty message box. */
+/* A likely next message, faint in the empty message box where the hint would be. */
+.composer-field {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+}
+.composer-field > * { grid-area: 1 / 1; width: 100%; }
 .next-suggestion {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  max-width: 100%;
-  margin: 0 var(--space-1) var(--space-1);
-  padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: transparent;
-  color: var(--text-2);
-  font: inherit;
-  font-size: var(--font-size-control);
-  text-align: left;
-  cursor: pointer;
+  min-width: 0;
+  padding: 0 var(--space-2);
+  line-height: 1.5;
+  /* A click between the words lands in the box. */
+  pointer-events: none;
 }
-.next-suggestion:hover { color: var(--text); }
-.next-suggestion svg, .next-suggestion kbd { flex: none; }
 .next-suggestion-text {
   min-width: 0;
   overflow: hidden;
+  color: var(--text);
+  opacity: .6;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.next-suggestion button {
+  flex: none;
+  padding: var(--space-1) 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.next-suggestion button:hover { color: var(--text); }
 
 /* The send spot while a turn runs and nothing is typed: a filled stop square. */
 .btn-send.btn-stop {

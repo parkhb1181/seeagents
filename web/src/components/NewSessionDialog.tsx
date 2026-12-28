@@ -25,7 +25,7 @@ import type { ModelPick } from './ModelCard';
 import { AccountField, profileError, selectedAccount, useReadyAccounts } from './AccountProfile';
 import { agentNames, FolderField, ModelFields, ProviderField } from './SessionFields';
 import { useModelCatalog } from './useModelCatalog';
-import { startChoice } from './ModelCard';
+import { defaultModelLabel, modelLabel, startChoice } from './ModelCard';
 import { initialFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { useSessionMeta, useSettings } from '../state/app';
 import { sessionKey } from '../lib/status';
@@ -411,7 +411,7 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
                 e.target.value = '';
               }} />
           </>}
-          <span className="draft-choice">{terminal ? t('tabs.terminal') : choice.model || agentNames[provider]}</span>
+          <span className="draft-choice">{terminal ? t('tabs.terminal') : (models?.[provider] && (choice.model ? modelLabel(models[provider], provider, choice.model) : defaultModelLabel(models[provider]))) || choice.model || agentNames[provider]}</span>
           {busy && <span role="status">{t('tx.sending')}</span>}
           {configuring || terminal ? <Button data-start type="button" small variant="primary" disabled={!canStart} onClick={start}>
             {t('library.saveAndStart')} <CornerDownLeft size={14} aria-hidden="true" />

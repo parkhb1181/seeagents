@@ -1,6 +1,7 @@
 use crate::models::ProviderKind;
 
 pub(crate) mod agy_models;
+mod claude_models;
 pub(crate) mod owned;
 pub(crate) mod perm;
 pub(crate) mod workdirs;
@@ -4034,17 +4035,31 @@ pub fn available_models() -> ModelsResp {
             .as_str()
             .map(str::to_owned)
     };
-    let claude = ProviderModels {
+    // Both ask a program, so side by side.
+    let claude_bin = find_cli_binary(cli_name(ProviderKind::Claude));
+    let agy = find_cli_binary(cli_name(ProviderKind::Antigravity));
+    let (named, antigravity) = std::thread::scope(|s| {
+        let named = s.spawn(|| claude_models::known(claude_bin.as_deref()));
+        let agy = agy_models::provider_models(agy.as_deref());
+        (named.join().unwrap_or_default(), agy)
+    });
+    let mut claude = ProviderModels {
         default_model: std::env::var("ANTHROPIC_MODEL")
             .ok()
             .filter(|s| !s.is_empty())
-            .or_else(|| claude_value("model")),
+            .or_else(|| claude_value("model"))
+            .or(named.default),
         default_effort: claude_value("effortLevel"),
         ..claude_models()
     };
+    if !named.models.is_empty() {
+        claude.models = named.models;
+    }
 
     let codex_dir = config_dir("CODEX_HOME", ".codex");
     let mut codex_models = Vec::new();
+    // The level a model runs with when none is chosen.
+    let mut codex_levels = HashMap::new();
     if let Some(cache) = codex_dir
         .as_ref()
         .and_then(|h| fs::read(h.join("models_cache.json")).ok())
@@ -4093,6 +4108,9 @@ pub fn available_models() -> ModelsResp {
                         .collect()
                 })
                 .unwrap_or_default();
+            if let Some(level) = m.get("default_reasoning_level").and_then(Value::as_str) {
+                codex_levels.insert(id.to_owned(), level.to_owned());
+            }
             codex_models.push(ModelChoice {
                 id: id.to_owned(),
                 label: label.to_owned(),
@@ -4116,20 +4134,23 @@ pub fn available_models() -> ModelsResp {
             .as_str()
             .map(str::to_owned)
     };
+    // Without one in its configuration, Codex runs the first model it lists.
+    let codex_model =
+        toml_value("model").or_else(|| codex_models.first().map(|m: &ModelChoice| m.id.clone()));
     let codex = ProviderModels {
         models: codex_models,
         efforts: ["low", "medium", "high", "xhigh"]
             .map(str::to_owned)
             .to_vec(),
         fast: Vec::new(),
-        default_model: toml_value("model"),
-        default_effort: toml_value("model_reasoning_effort"),
+        default_effort: toml_value("model_reasoning_effort")
+            .or_else(|| codex_levels.remove(codex_model.as_ref()?)),
+        default_model: codex_model,
     };
-    let agy = find_cli_binary(cli_name(ProviderKind::Antigravity));
     ModelsResp {
         claude,
         codex,
-        antigravity: agy_models::provider_models(agy.as_deref()),
+        antigravity,
     }
 }
 

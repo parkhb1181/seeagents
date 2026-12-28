@@ -67,7 +67,6 @@
 
   --font: 'Noto Sans KR', 'Noto Sans JP', 'Noto Sans SC', system-ui, -apple-system, 'Segoe UI', 'Malgun Gothic', 'Yu Gothic UI', 'Microsoft YaHei UI', sans-serif;
   --mono: 'JetBrains Mono', ui-monospace, 'Cascadia Mono', Consolas, 'SF Mono', Menlo, monospace;
-  --wordmark: 'Space Grotesk', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
   --font-size-micro: 10px;
   --font-size-meta: 11px;
   --font-size-control: 12px;
@@ -394,16 +393,9 @@
   display: block;
 }
 .wordmark {
-  display: inline-flex;
-  align-items: center;
-  font-family: var(--wordmark);
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  line-height: 1;
+  display: block;
+  flex: none;
   color: var(--text);
-}
-.wordmark svg {
-  margin: 0 0.04em;
 }
 
 /* ───────── controls ───────── */

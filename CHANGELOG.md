@@ -21,6 +21,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - **Voice input** works in the desktop app: the microphone starts macOS dictation or Windows voice typing in the message box. It is also in a new session and the temporary chat, and has a shortcut (⌘/Ctrl+Shift+D). Terminals may use the microphone too, for the voice mode of an agent.
 
 ### Changed
+- The name in the app has rounder letters that go with its eyes, and looks the same on every system.
 - In a browser, voice input keeps listening until you stop it, shows the words while you speak, and says why it failed.
 - The first screen is a short table: agents, sessions, quota.
 - The settings that local session mode decides stand under it and say so.

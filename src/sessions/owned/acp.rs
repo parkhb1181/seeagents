@@ -1411,8 +1411,7 @@ async fn spawn(
     let mut cmd = crate::platform::cli_command(bin);
     crate::provider_login::configure(&mut cmd, AGY).await?;
     // Orca (stablyai/orca, MIT): antigravity-acp-launch-spec.ts.
-    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-        .env("LANG", "en_US.UTF-8")
+    cmd.env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .args(acp_args(skip_permissions))
         .current_dir(cwd)

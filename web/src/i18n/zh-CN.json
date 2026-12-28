@@ -15,7 +15,7 @@
     "server": "服务器出错。请稍后重试。",
     "badRequest": "无法处理该请求。",
     "folderMissing": "会话的文件夹已不存在：{folder}。请将其放回原处，或在新位置开始新会话。",
-    "cliMissing": "在电脑上找不到 `{cli}` 命令。请安装它，或在电脑上的 SeeAgents 中打开 设置 → {section} → “{field}”，填写其路径。",
+    "cliMissing": "在电脑上找不到 {cli} 命令。请安装它，或在电脑上的 SeeAgents 中打开 设置 → {section} → “{field}”，填写其路径。",
     "cliMissingAgy": "在电脑上找不到 `agy` 命令。请安装 Antigravity CLI 后重试。",
     "backgroundTasks": "会话中仍有开发服务器等后台任务在运行，发送这条消息会结束它们。请等待任务结束或自行停止后重试。",
     "sessionBusy": "会话正在工作，或已在终端等其他地方打开。请等待任务结束，或在那里退出后重试。",

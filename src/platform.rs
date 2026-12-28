@@ -386,6 +386,29 @@ pub fn find_cli_binary(name: &str) -> Option<PathBuf> {
                 .flatten()
         })
         .or_else(|| find_in_dirs(name, &manager_bin_dirs(), cfg!(windows)))
+        .or_else(|| {
+            // Codex's Windows app keeps its CLI to itself: nothing puts it on PATH.
+            let local = (name == "codex" && cfg!(windows)).then(dirs::data_local_dir)??;
+            find_in_dirs(name, &codex_app_dirs(&local), true)
+        })
+}
+
+/// Where the Codex app for Windows puts its programs: a folder per version under
+/// `OpenAI\Codex\bin`, named by a hash. The one with
+/// the newest `codex.exe` first.
+fn codex_app_dirs(local: &Path) -> Vec<PathBuf> {
+    let bin = local.join("OpenAI").join("Codex").join("bin");
+    let mut found: Vec<_> = std::fs::read_dir(bin)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let cli = e.path().join("codex.exe").metadata().ok()?;
+            Some((cli.modified().ok()?, e.path()))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().rev().map(|(_, dir)| dir).collect()
 }
 
 /// Where Node version managers put commands. They add these folders to the PATH in the
@@ -567,12 +590,20 @@ pub fn npm_shim_target(shim_text: &str, shim_dir: &Path) -> Option<PathBuf> {
 /// make arbitrary prompt text unsafe as an argument, so the shim is resolved
 /// to the real executable (or `node <script>`) first whenever possible.
 /// The command starts without a console window ([`Hidden`]), with a PATH on which it finds
-/// what it needs ([`path_for`]).
+/// what it needs ([`path_for`]). `agy` starts without its updater ([`AGY_NO_UPDATE`]).
 pub fn cli_command(bin: &Path) -> Command {
     let mut cmd = cli_command_for(bin);
-    cmd.hidden().env("PATH", path_for(bin));
+    cmd.hidden()
+        .env("PATH", path_for(bin))
+        .env(AGY_NO_UPDATE.0, AGY_NO_UPDATE.1);
     cmd
 }
+
+/// On macOS `agy` lives inside `Gemini.app` and its updater overwrites it there. macOS
+/// asks for the App Management permission each time, in the name of the app that started
+/// `agy`. Gemini brings its own updates. Set for every CLI, so that an `agy` started by
+/// another agent has it too.
+pub(crate) const AGY_NO_UPDATE: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
 
 /// [`enriched_path`] and, last, the folder of `bin`: a script from a Node version manager
 /// needs the `node` there. Last, so that every tool the CLI starts stays the same one.
@@ -803,6 +834,38 @@ mod tests {
         assert_eq!(found, b.join("codex"));
         assert!(find_in_dirs("claude", &[a, b], true).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_cli_we_start_lets_agy_replace_itself() {
+        for bin in ["agy", "claude", "codex"] {
+            let cmd = cli_command(Path::new(bin));
+            let set = cmd
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == AGY_NO_UPDATE.0 && v.is_some_and(|v| v == AGY_NO_UPDATE.1));
+            assert!(set, "{bin}");
+        }
+    }
+
+    #[test]
+    fn finds_the_cli_of_the_codex_app_for_windows() {
+        let local = tempfile::tempdir().unwrap();
+        assert!(codex_app_dirs(local.path()).is_empty());
+        let bin = local.path().join("OpenAI/Codex/bin");
+        for (dir, file, age) in [
+            ("a1", "codex.exe", 300),
+            ("b2", "codex.exe", 200),
+            ("c3", "rg.exe", 100),
+        ] {
+            let dir = bin.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = std::fs::File::create(dir.join(file)).unwrap();
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            file.set_modified(at).unwrap();
+        }
+        let found = find_in_dirs("codex", &codex_app_dirs(local.path()), true).unwrap();
+        assert_eq!(found, bin.join("b2").join("codex.exe"));
     }
 
     #[test]

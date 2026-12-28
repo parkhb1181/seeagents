@@ -163,7 +163,6 @@ fn run(bin: &Path) -> Option<String> {
     let (writer, reader) = capture_files().ok()?;
     let mut cmd = crate::platform::cli_command(bin).into_std();
     cmd.arg("models")
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(std::process::Stdio::null())
         .stdout(writer)
         .stderr(std::process::Stdio::null());

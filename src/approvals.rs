@@ -1,4 +1,4 @@
-//! Permission requests answered from SeeAgents (phone or desktop) — docs/MOBILE.md stage 4.
+//! Permission requests answered from SeeAgents (phone or desktop) (docs/REMOTE-PROTOCOL.md).
 //!
 //! Claude Code runs `seeagents approve-hook` for every `PermissionRequest` (installed
 //! only when `phoneApprovals` is on). The hook posts the request here and waits. When

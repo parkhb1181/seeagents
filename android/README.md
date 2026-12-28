@@ -17,8 +17,8 @@ Chrome이 없는 기기에서는 WebView로 대신 엽니다. 화면과 기능�
 ```bash
 cd android
 export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
-./gradlew assembleDebug                         # app/build/outputs/apk/debug/app-debug.apk
-./gradlew assembleDebug -PrelayHost=relay.example.com   # 다른 중계 서버
+# relayHost에 직접 띄운 중계 서버 주소를 넣습니다. 결과: app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleDebug -PrelayHost=relay.example.com
 ```
 
 ## 중계 서버 쪽: assetlinks.json
@@ -53,14 +53,11 @@ keyPassword=...
 
 ```bash
 keytool -genkeypair -v -keystore seeagents-release.jks -alias seeagents -keyalg RSA -keysize 2048 -validity 10000
-./gradlew bundleRelease     # Play 스토어용 app/build/outputs/bundle/release/app-release.aab
-./gradlew assembleRelease   # 직접 설치용 APK
+./gradlew bundleRelease -PrelayHost=relay.example.com     # Play 스토어용 app/build/outputs/bundle/release/app-release.aab
+./gradlew assembleRelease -PrelayHost=relay.example.com   # 직접 설치용 APK
 ```
 
 키와 비밀번호를 잃으면 같은 앱으로 업데이트할 수 없으니 따로 보관하세요.
-이 저장소 주인의 릴리스 키(`android/seeagents-release.jks`, SHA-256 `46:B9:02:…:08:43`)는 이미 만들어져 있고
-`relay.example.com`의 `assetlinks.json`에 등록돼 있습니다. 두 파일(`.jks`, `keystore.properties`)은 git에 없으니
-다른 곳에도 백업해 두세요.
 
 ## iOS
 

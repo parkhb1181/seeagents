@@ -312,7 +312,7 @@ struct AppState {
     updater: Arc<updater::UpdateManager>,
     guard: security::Guard,
     checkpoints: Arc<crate::chat_recovery::ReplyCheckpoints>,
-    /// Phone access over the LAN (off until the user asks for a QR; docs/MOBILE.md).
+    /// Phone access over the LAN (off until the user asks for a QR; docs/REMOTE-PROTOCOL.md).
     remote: Arc<remote::Remote>,
     port: u16,
     /// Encrypts what is kept for recovery; stays the same when the API token is replaced.

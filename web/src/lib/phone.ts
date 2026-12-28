@@ -251,14 +251,6 @@ export function workerLanguage(lang: string): Promise<void> {
 }
 
 /** Phone mode: on a phone origin with a pairing. */
-/** Where the Android app is published (a GitHub release asset of this repository). */
-/** The only relay the ready-made app opens (`relayHost` in android/gradle.properties). */
-export const APK_HOST = 'relay.example.com';
-export const APK_URL = 'https://github.com/parkhb1181/seeagents/releases/latest/download/seeagents-android.apk';
-/** Whether the ready-made app can use this pairing code: one through its own relay, not the local network. */
-export const opensInApk = (offer: { via: string; url: string } | null | undefined): boolean =>
-  offer?.via === 'relay' && URL.canParse(offer.url) && new URL(offer.url).host === APK_HOST;
-
 export const phoneMode = (): boolean => isPhoneOrigin() && loadCreds() !== null;
 
 /** The `#p=…&d=…&r=…` part of a pairing QR, when this page was opened from one. */

@@ -47,7 +47,7 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 # Redaction rules ported from agent-board need look-around and back-references
 fancy-regex = "0.16"
 regex = "1"
-# QR code for pairing a phone (docs/MOBILE.md); SVG only, no image stack
+# QR code for pairing a phone (docs/REMOTE-PROTOCOL.md); SVG only, no image stack
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 # Phone protocol (docs/REMOTE-PROTOCOL.md): NaCl secretbox, same as tweetnacl in the web app
 crypto_secretbox = { version = "0.1", features = ["std"] }

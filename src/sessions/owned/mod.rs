@@ -1,4 +1,4 @@
-//! Sessions SeeAgents keeps running itself, like Orca does with its own agents:
+//! Sessions SeeAgents keeps running itself:
 //! a follow-up goes straight to a process SeeAgents holds instead of a new CLI run
 //! each time, and no window comes forward.
 //!

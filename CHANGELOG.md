@@ -14,6 +14,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Opening another session no longer replaces a pane whose messages still wait to be sent; it opens beside it.
 - Links to `https://localhost` are not offered on a phone, which could not open them.
 
+### Removed
+- The ready-made Android app. It opened only one relay. Add the phone page to your home screen from the browser instead; `android/` still builds an app for your own relay.
+
 ### Fixed
 - A draft open in two windows is sent once: it goes from the other window as soon as it is sent.
 - Deleting the `/` that **+ › Commands** typed brings the draft back, and what you write next is saved.

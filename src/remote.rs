@@ -1,4 +1,4 @@
-//! Phone access ("폰 연결"): docs/MOBILE.md and docs/REMOTE-PROTOCOL.md.
+//! Phone access ("폰 연결"): docs/REMOTE-PROTOCOL.md.
 //!
 //! Off by default. A paired phone runs the same web app as the desktop and talks to
 //! this computer through one encrypted channel (NaCl secretbox with a key made for

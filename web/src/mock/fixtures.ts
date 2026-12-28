@@ -419,7 +419,7 @@ export const SESSIONS: MockSession[] = [
     base: events(
       [
         ['user', 'Review how the session list shows each state'],
-        ['assistant', 'Orca 의 세션 목록은 폴더별로 묶고 상태를 점 하나로 보여 줍니다.'],
+        ['assistant', '세션 목록은 폴더별로 묶고 상태를 점 하나로 보여 줍니다.'],
         ...SHOWCASE,
       ],
       0,

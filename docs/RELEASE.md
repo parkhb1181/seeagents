@@ -65,15 +65,7 @@ check for updates at all, and the release workflow refuses to run.
    | `SeeAgents_aarch64.app.tar.gz` (+ `.sig`) | macOS update package |
    | `latest.json` | update manifest the installed apps read |
 
-6. Attach the Android app to the draft as `seeagents-android.apk`. The phone page links to
-   `releases/latest/download/seeagents-android.apk`, so a release without it breaks that link. When `android/`
-   has not changed, take the file from the previous release:
-
-   ```bash
-   gh release download v<previous> -p seeagents-android.apk && gh release upload v<version> seeagents-android.apk
-   ```
-
-7. Install the draft's builds on a clean machine (checklist in section 5), then **publish** the draft.
+6. Install the draft's builds on a clean machine (checklist in section 5), then **publish** the draft.
 
 To rebuild an existing tag, run the workflow by hand (Actions → Release → Run workflow) with the tag name.
 

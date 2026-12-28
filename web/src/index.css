@@ -5608,7 +5608,7 @@ html.mask .voice-live > span + span { filter: blur(5px); }
   overflow-wrap: anywhere;
 }
 
-/* A single line break in an answer stays a line break (as in the Claude app), so
+/* A single line break in an answer stays a line break, so
    "one per line" output does not run together into one paragraph. */
 .md p {
   white-space: pre-line;

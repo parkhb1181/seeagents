@@ -2,7 +2,7 @@ import { MoreHorizontal } from 'lucide-react';
 import { Button, IconButton, InlineError } from './common';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
-import { APK_HOST, APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel, pushWanted } from '../lib/phone';
+import { enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel, pushWanted } from '../lib/phone';
 import { errorText } from '../lib/apiError';
 import { phonePairingError } from '../lib/pairing';
 import { useBoard } from '../state/app';
@@ -10,18 +10,6 @@ import { clearPhoneSnapshots } from '../lib/phoneCache';
 import { ConfirmDialog, Mark, StateCard } from './ui';
 import { CHANGED } from './Approvals';
 import { NOTICES } from './NoticesBar';
-
-const APK_DISMISSED = 'seeagents.apkDismissed';
-const IN_APP = 'seeagents.inApp';
-
-/**
- * Inside the Android app (a Trusted Web Activity) rather than a browser tab: the app opens
- * the page with an `android-app://` referrer, remembered for the rest of the visit.
- */
-function inApp(): boolean {
-  if (document.referrer.startsWith('android-app://')) sessionStorage.setItem(IN_APP, '1');
-  return sessionStorage.getItem(IN_APP) === '1' || window.matchMedia('(display-mode: standalone)').matches;
-}
 
 /**
  * On a phone origin, the app needs a pairing first: opened from the QR it pairs,
@@ -178,7 +166,6 @@ function PhoneBridge() {
         : 'off',
   );
   const [lost, setLost] = useState(false);
-  const [apkDismissed, setApkDismissed] = useState(() => localStorage.getItem(APK_DISMISSED) === '1');
 
   useEffect(() => {
     if (window.isSecureContext && 'serviceWorker' in navigator) {
@@ -249,30 +236,6 @@ function PhoneBridge() {
           }}
         >
           {t('phoneApp.forget')}
-        </button>
-      </div>
-    );
-  }
-  if (!inApp() && /Android/i.test(navigator.userAgent) && !apkDismissed && location.host === APK_HOST) {
-    // Opened in the phone's browser (from the QR): offer the app. It runs in the same
-    // browser and shares this page's storage, so it opens already paired. It only opens
-    // the relay it was built for: over Wi-Fi or another relay it would not be paired.
-    return (
-      <div className="phone-banner phone-push-offer">
-        {t('phoneApp.installApp')}{' '}
-        <a className="link-btn" href={APK_URL} rel="noreferrer noopener">
-          {t('phoneApp.installAction')}
-        </a>{' '}
-        <button
-          type="button"
-          className="link-btn"
-          aria-label={t('common.close')}
-          onClick={() => {
-            localStorage.setItem(APK_DISMISSED, '1');
-            setApkDismissed(true);
-          }}
-        >
-          ✕
         </button>
       </div>
     );

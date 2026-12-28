@@ -64,7 +64,7 @@ it('tells how to get the content of Git LFS files', () => {
   const skipped = ['not_ignored', 'lfs_pointer'].map(reason => ({ path: 'a.bin', reason }));
   const html = renderToStaticMarkup(<WorktreeSetup cwd="/r" created={{ path: '/w', branch: 'x', copied: [], skipped, setup }} />);
   expect(html).toContain('a.bin — Git LFS files like this one');
-  expect(html).toContain('`git lfs pull`');
+  expect(html).toContain('Run git lfs pull in');
 });
 
 it('names what only the worktree has before it is removed by force', () => {

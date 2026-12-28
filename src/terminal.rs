@@ -239,6 +239,13 @@ fn spawn_shell(slave: &dyn SlavePty, cwd: &Path) -> Result<Box<dyn Child + Send 
         CommandBuilder::new(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()));
     cmd.cwd(cwd);
     terminal_env(&mut cmd);
+    // "Resume here" types the bare name of the session's CLI.
+    let path = cmd.get_env("PATH").unwrap_or_default().to_owned();
+    let settings = crate::settings::current();
+    cmd.env(
+        "PATH",
+        crate::platform::path_with_clis(&path, |name| settings.find_cli(name)),
+    );
     slave.spawn_command(cmd).map_err(|e| e.to_string())
 }
 
@@ -246,8 +253,9 @@ fn spawn_shell(slave: &dyn SlavePty, cwd: &Path) -> Result<Box<dyn Child + Send 
 pub(crate) fn terminal_env(cmd: &mut CommandBuilder) {
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    let (key, value) = crate::platform::AGY_NO_UPDATE;
-    cmd.env(key, value);
+    if let Some((key, value)) = crate::platform::agy_no_update() {
+        cmd.env(key, value);
+    }
     if crate::settings::current().privacy.keeps_artifacts() {
         cmd.env("CLAUDE_CODE_DISABLE_ARTIFACT", "1");
     }

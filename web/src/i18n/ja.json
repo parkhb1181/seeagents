@@ -334,7 +334,7 @@
     "resendDraft": "入力欄は処理中です。準備ができたら再試行してください。",
     "voiceStart": "音声入力を開始",
     "voiceStop": "音声入力を停止",
-    "voiceFailed": "音声認識が利用できないか、許可されていません。",
+    "voiceFailed": "このブラウザーでは音声入力を使えません。",
     "label": "{title} への入力",
     "phJoin": "追加の指示を入力",
     "phQueue": "{key}: キューに追加",
@@ -495,7 +495,11 @@
     "phoneUnshare": "スマートフォン共有をオフ",
     "phoneLimit": "このセッションはスマートフォンに共有できません。共有できるのは最大 50 件です。別のセッションの共有をオフにしてから再度お試しください。",
     "openWindow": "そのウィンドウを開く",
-    "suggestionFill": "入力"
+    "suggestionFill": "入力",
+    "voiceListening": "聞き取り中",
+    "voiceDenied": "マイクがブロックされています。ブラウザーのサイト設定で許可してください。",
+    "voiceNoMic": "マイクが見つかりません。",
+    "voiceNetwork": "ブラウザーの音声認識サービスに接続できません。"
   },
   "acct": {
     "title": "アカウント・上限",

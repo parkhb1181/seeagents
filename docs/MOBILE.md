@@ -177,7 +177,7 @@ PC 웹 UI를 폰에서 그대로 쓰기 위해 필요한 기능 작업(디자인
 | `POST /api/sessions/shell` | 세션 폴더에서 임의 셸 명령 실행 — 토큰이 새면 원격 코드 실행 |
 | `POST /api/sessions/trash` | 세션 기록 파일을 휴지통으로 이동 — 되돌리기 어려운 파괴 동작 |
 | `POST /api/sessions/new` | 새 세션 시작과 `cwd` 지정 — 임의 폴더에서 에이전트 실행 |
-| `/api/settings`, `/api/accounts*`, `/api/oauth/*`, `/api/discover`, `/api/update/*`, `/api/setup/*`, `/api/app/quit`, `/api/remote/*` | 계정·자격 증명·설치·폰 연결 관리는 이 컴퓨터에서만 |
+| `/api/settings`, `/api/accounts*`, `/api/oauth/*`, `/api/discover`, `/api/update/*`, `/api/setup/*`, `/api/app/quit`, `/api/app/dictation`, `/api/remote/*` | 계정·자격 증명·설치·폰 연결 관리는 이 컴퓨터에서만 |
 | `POST /api/sessions/focus`, `/api/sessions/open` | 이 컴퓨터 화면을 조작 |
 
 `feat/sessions-login-workflow`에서 생긴 읽기 경로 `GET /api/history`·`/api/models`·`/api/commands`도 지금은 폰에 없다.

@@ -8,16 +8,16 @@ afterEach(() => vi.unstubAllGlobals());
 
 it('keeps a disabled microphone where no browser recognition API exists', () => {
   vi.stubGlobal('window', {});
-  const html = renderToStaticMarkup(createElement(VoiceInput, { disabled: false, onText: vi.fn() }));
+  const html = renderToStaticMarkup(createElement(VoiceInput, { disabled: false, field: { current: null }, onText: vi.fn() }));
   expect(html).toContain('disabled=""');
-  expect(html).toContain('Speech recognition unavailable or denied.');
+  expect(html).toContain('Voice input is not available in this browser.');
 });
 
 it('renders an accessible microphone for the prefixed browser API, disabled when the composer is locked', () => {
   class FakeRecognition {}
   vi.stubGlobal('window', { webkitSpeechRecognition: FakeRecognition });
   expect(speechConstructor(window)).toBe(FakeRecognition);
-  const html = renderToStaticMarkup(createElement(VoiceInput, { disabled: true, onText: vi.fn() }));
+  const html = renderToStaticMarkup(createElement(VoiceInput, { disabled: true, field: { current: null }, onText: vi.fn() }));
   expect(html).toContain('aria-label="Start dictation"');
   expect(html).toContain('disabled=""');
 });

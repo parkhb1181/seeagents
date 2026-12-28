@@ -792,6 +792,7 @@ Keep both recovery inputs on the local machine.
 | `POST /api/setup/install-cli` | | `{ ok, cli_path, skills_installed, status }` |
 | `POST /api/setup/autostart` | `{ enabled }` | `{ ok, launch_at_login, status }` |
 | `POST /api/setup/app-ax` | `{ trusted }` | `{ ok, trusted }` |
+| `POST /api/app/dictation` | | `{ ok }`: starts or ends the system's dictation in the focused text field of the desktop app (macOS dictation, Windows voice typing); `ok: false` without a shell |
 | `POST /api/app/quit` | | `{ ok }`: asks the desktop shell to quit; `ok: false` (and nothing happens) when the server runs without a shell |
 | `GET /api/update/status` | | `UpdateStatus` |
 | `GET /api/update/check?force=1` | | current `UpdateStatus`, even with `force=1`. The built-in HTTP updater is disabled in this build. |

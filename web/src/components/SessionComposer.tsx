@@ -1295,7 +1295,7 @@ export const SessionComposer = memo(function SessionComposer({
             <CornerDownLeft size={18} aria-hidden="true" />
           </IconButton>
         )}
-        {!bash && <VoiceInput key={key} disabled={locked || busy || !phoneActive} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
+        {!bash && <VoiceInput key={key} field={input} disabled={locked || !phoneActive} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
       </div>
       <ComposerFooter session={session} compacting={compacting || requestCompact}
         note={notice ?? (compacting

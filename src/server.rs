@@ -1139,6 +1139,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/setup/autostart", post(post_set_launch_at_login))
         .route("/setup/app-ax", post(post_parent_app_ax))
         .route("/app/quit", post(post_app_quit))
+        .route("/app/dictation", post(post_app_dictation))
         .route("/app/window", post(post_app_window))
         .route("/update/status", get(get_update_status))
         .route("/update/check", get(get_update_check))
@@ -4249,6 +4250,11 @@ async fn post_app_window(Json(req): Json<WindowReq>) -> impl IntoResponse {
         at,
     });
     Json(serde_json::json!({ "ok": ok })).into_response()
+}
+
+/// `POST /api/app/dictation`: the microphone button in the desktop app.
+async fn post_app_dictation() -> impl IntoResponse {
+    Json(serde_json::json!({ "ok": crate::desktop::request_dictation() }))
 }
 
 async fn post_app_quit() -> impl IntoResponse {

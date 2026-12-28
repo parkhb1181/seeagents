@@ -59,6 +59,9 @@ setting on:
   The pull request card on a session row does the same (`gh pr view`) for the pull requests that session opened, when
   you open the card.
   Committing, pushing and opening a pull request happen only when you choose them.
+- **The microphone button** in the desktop app starts your system's dictation; what it sends is up to macOS or Windows.
+  In a browser it uses that browser's speech recognition, which may send the sound to its maker (Chrome: Google).
+  SeeAgents itself gets only the text and records no sound.
 - No analytics or telemetry.
 
 Conversation content, prompts and file contents leave this computer only through something you start or turn on:

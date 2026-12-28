@@ -888,7 +888,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
   const useFile = useCallback((provider: BoardProvider, file: { path: string; cwd: string }) => {
     const draft = newDraftPane(provider);
     if (file.cwd) { draftFolders.current.set(draft.id, file.cwd); setDraftFolder(draft.id, file.cwd); }
-    saveDraft(draft.id, `${file.path}\n`, []);
+    // Quoted: a message that starts with `/` is a command to the agent.
+    saveDraft(draft.id, `\`${file.path}\`\n`, []);
     setLibraryView(null);
     if (layout.panes.length < paneLimit) addTab(draft);
     else open(draft);

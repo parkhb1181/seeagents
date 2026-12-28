@@ -1,22 +1,23 @@
-// @vitest-environment jsdom
-import { act } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
+import type { ReactNode } from 'react';
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '../api';
+
+vi.mock('react-dom', () => ({ createPortal: (children: ReactNode) => children }));
 import { PrBadge, sessionPrs } from './PrBadge';
 
 const url = (n: number) => `https://github.com/team/app/pull/${n}`;
-let root: Root;
-let host: HTMLElement;
+let view: ReactTestRenderer | undefined;
+const page = Object.assign(new EventTarget(), { body: {}, activeElement: null });
 beforeEach(() => {
-  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('document', page);
+  vi.stubGlobal('window', new EventTarget());
   vi.useFakeTimers();
-  host = document.body.appendChild(document.createElement('div'));
-  root = createRoot(host);
 });
-afterEach(() => { act(() => root.unmount()); host.remove(); vi.useRealTimers(); vi.restoreAllMocks(); });
-const card = () => document.querySelector('.pr-card');
-const over = (el: Element, type: string) => act(() => { el.dispatchEvent(new MouseEvent(type, { bubbles: true })); });
+afterEach(() => { act(() => view?.unmount()); view = undefined; vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+const card = () => view!.root.findAllByProps({ className: 'pr-card' })[0];
+const words = (node: ReactTestInstance | string): string => typeof node === 'string' ? node : node.children.map(words).join('');
 
 it('adds the ones opened from Review, each once', () => {
   expect(sessionPrs({}, {})).toEqual([]);
@@ -27,26 +28,26 @@ it('asks GitHub only when pointed at, and lists one it knows nothing about', asy
   const asked = vi.spyOn(api, 'pullRequests').mockResolvedValue({ pull_requests: [
     { url: url(1), title: 'First', state: 'merged', additions: 2971, deletions: 3 }, { url: url(2) },
   ] });
-  act(() => root.render(<PrBadge urls={`${url(1)}\n${url(2)}`} />));
-  const button = host.querySelector('button')!;
-  expect(button.textContent).toBe('2');
+  act(() => { view = create(<PrBadge urls={`${url(1)}\n${url(2)}`} />); });
+  const button = view!.root.findByType('button');
+  expect(words(button)).toBe('2');
   expect(asked).not.toHaveBeenCalled();
 
-  over(button, 'mouseover');
-  expect(card()).toBeNull(); // passing over is not enough
+  act(() => button.props.onMouseEnter());
+  expect(card()).toBeUndefined(); // passing over is not enough
   await act(async () => { await vi.advanceTimersByTimeAsync(200); });
   expect(asked).toHaveBeenCalledTimes(1);
-  const [first, second] = card()!.querySelectorAll('a');
-  expect(first.textContent).toContain('First');
-  expect(first.textContent).toContain(`+${(2971).toLocaleString()}`);
-  expect(first.querySelector('.pr-merged')).not.toBeNull();
-  expect(second.textContent).toContain('team/app #2');
+  const [first, second] = card().findAllByType('a');
+  expect(words(first)).toContain('First');
+  expect(words(first)).toContain(`+${(2971).toLocaleString()}`);
+  expect(first.findAllByProps({ className: 'pr-state pr-merged' })).toHaveLength(1);
+  expect(words(second)).toContain('team/app #2');
 
   // On the way from the badge to the card it stays.
-  over(button, 'mouseout');
-  over(card()!, 'mouseover');
+  act(() => button.props.onMouseLeave());
+  act(() => card().props.onMouseEnter());
   await act(async () => { await vi.advanceTimersByTimeAsync(500); });
-  expect(card()).not.toBeNull();
-  act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
-  expect(card()).toBeNull();
+  expect(card()).toBeDefined();
+  act(() => { page.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' })); });
+  expect(card()).toBeUndefined();
 });

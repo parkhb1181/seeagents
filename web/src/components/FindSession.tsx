@@ -17,13 +17,13 @@ export function FindSession({ onOpen, onClose }: { onOpen: (ref: PaneRef) => voi
   const { t, lang } = useT();
   const { settings: { privacy, sessionMeta, sidebarHideAgentRuns = false } } = useSettings();
   const [query, setQuery] = useState('');
-  const [page, setPage] = useState<HistoryPage | 'failed'>();
+  const [page, setPage] = useState<(HistoryPage & { q: string }) | 'failed'>();
   const q = query.trim();
   useEffect(() => {
     let live = true;
     const timer = setTimeout(() => {
       api.getHistory(q, LIMIT, false, undefined, undefined, sidebarHideAgentRuns).then(
-        next => { if (live) setPage(next); },
+        next => { if (live) setPage({ ...next, q }); },
         () => { if (live) setPage('failed'); },
       );
     }, q ? 250 : 0);
@@ -41,7 +41,7 @@ export function FindSession({ onOpen, onClose }: { onOpen: (ref: PaneRef) => voi
         </div>
         {!page && <p className="muted small" role="status">{t('common.loading')}</p>}
         {page === 'failed' && <InlineError>{t('findSession.failed')}</InlineError>}
-        {page && page !== 'failed' && !items.length && <EmptyState role="status">{q ? t('findSession.noMatch', { q }) : t('findSession.none')}</EmptyState>}
+        {page && page !== 'failed' && !items.length && <EmptyState role="status">{page.q !== q ? t('common.loading') : q ? t('findSession.noMatch', { q }) : t('findSession.none')}</EmptyState>}
         {items.length > 0 && <ul>
           {items.map(item => {
             const name = sessionMeta?.[sessionKey(item)]?.title?.trim() || item.title || t('sidebar.untitled');

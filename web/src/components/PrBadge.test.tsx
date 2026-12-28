@@ -38,7 +38,7 @@ it('asks GitHub only when pointed at, and lists one it knows nothing about', asy
   expect(asked).toHaveBeenCalledTimes(1);
   const [first, second] = card()!.querySelectorAll('a');
   expect(first.textContent).toContain('First');
-  expect(first.textContent).toContain('+2,971');
+  expect(first.textContent).toContain(`+${(2971).toLocaleString()}`);
   expect(first.querySelector('.pr-merged')).not.toBeNull();
   expect(second.textContent).toContain('team/app #2');
 

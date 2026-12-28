@@ -88,4 +88,8 @@ it('counts only sessions at work on the same files', () => {
   const all = [own, at('same', '/repo/web/'), at('above', '/repo'), at('asks', '/repo/web/src', 'needs'),
     at('idle', '/repo/web', 'done'), at('beside', '/repo/website'), at('tree', '/repo/web/.claude/worktrees/x'), at('none', null)];
   expect(workingBeside(all, own).map(s => s.id)).toEqual(['same', 'above', 'asks']);
+  // One Windows folder, written three ways.
+  const windows = at('own', 'C:\\Repo\\app', 'done');
+  const others = [at('slash', 'c:/repo/app'), at('long', '\\\\?\\C:\\Repo\\app\\src'), at('other', 'D:\\Repo\\app')];
+  expect(workingBeside(others, windows).map(s => s.id)).toEqual(['slash', 'long']);
 });

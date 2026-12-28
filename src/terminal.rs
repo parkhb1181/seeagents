@@ -312,6 +312,14 @@ pub(crate) fn resume_in_job(
     Ok(job)
 }
 
+/// Ends `child` with everything it starts from here on when dropped: a `.cmd` wrapper is
+/// not the program that runs.
+#[cfg(windows)]
+pub(crate) fn job_of(child: &std::process::Child) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::AsRawHandle;
+    process_job(child.as_raw_handle()).ok()
+}
+
 #[cfg(windows)]
 fn process_job(
     process: std::os::windows::io::RawHandle,

@@ -169,6 +169,8 @@ fn run(bin: &Path) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    #[cfg(windows)]
+    let _job = crate::terminal::job_of(&child);
     let deadline = Instant::now() + RUN_FOR;
     loop {
         match child.try_wait() {

@@ -1175,11 +1175,16 @@ async fn restore_entries(
         Err(e) => (false, e),
     };
     for (backup, file) in &kept {
-        // Not written: the changed file goes back to its place, also over a partial one.
+        // Not written: the changed file goes back to its place, also over the earlier
+        // version, but not over what someone saved there meanwhile.
         let done = if ok {
             std::fs::remove_file(backup)
-        } else {
+        } else if std::fs::symlink_metadata(file).is_err()
+            || is_checked_out(repo, &index, file).await
+        {
             std::fs::rename(backup, file)
+        } else {
+            Err(std::io::Error::other("restore_conflict"))
         };
         if let Err(e) = done {
             failed.push(format!("{e}; backup: {}", backup.display()));
@@ -1225,6 +1230,25 @@ fn check_ancestors(top: &Path, rel: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether `file` is what `index` holds for it.
+async fn is_checked_out(repo: &Repo, index: &TempIndex, file: &Path) -> bool {
+    let Some(path) = file.strip_prefix(&repo.top).ok().and_then(Path::to_str) else {
+        return false;
+    };
+    let args = [
+        "--literal-pathspecs",
+        "diff",
+        "--quiet",
+        "--no-ext-diff",
+        "--",
+        path,
+    ];
+    matches!(
+        git_status(&repo.top, &args, Some(&index.0), None, SNAPSHOT_TIMEOUT).await,
+        Ok((true, ..))
+    )
 }
 
 async fn matches_undo(repo: &Repo, backup: &Path, entry: &Entry) -> Result<bool, String> {

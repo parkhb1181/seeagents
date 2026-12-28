@@ -673,6 +673,15 @@ pub struct ArtifactPage {
 const RECORDS_READ: usize = 400;
 
 /// The last change of each file, by path.
+/// One key per file: Windows tells no `C:\Repo` from `c:\repo`.
+fn file_key(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
+
 type Latest = HashMap<String, (chrono::DateTime<chrono::Utc>, Artifact)>;
 
 /// Take over the changes that are newer than what is known of their file, as those of
@@ -684,10 +693,8 @@ fn keep_latest(
 ) {
     let title = summary(title, 80);
     for write in writes {
-        if latest
-            .get(&write.path)
-            .is_some_and(|(t, _)| *t > write.instant)
-        {
+        let file = file_key(&write.path);
+        if latest.get(&file).is_some_and(|(t, _)| *t > write.instant) {
             continue;
         }
         let name = Path::new(&write.path)
@@ -705,7 +712,7 @@ fn keep_latest(
             cwd: cwd.to_owned(),
             at: write.at.clone(),
         };
-        latest.insert(write.path.clone(), (write.instant, artifact));
+        latest.insert(file, (write.instant, artifact));
     }
 }
 
@@ -805,13 +812,21 @@ fn written_files(roots: &Roots, days: u64, cap: usize) -> (Latest, bool) {
 /// The newest `limit` of the files whose path or session title contains `query`
 /// (case-insensitive; empty: every file).
 fn artifact_page(latest: Latest, query: &str, limit: usize) -> (Vec<Artifact>, usize) {
-    let query = query.trim().to_lowercase();
+    let plain = |text: &str| {
+        let text = text.to_lowercase();
+        if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text
+        }
+    };
+    let query = plain(query.trim());
     let mut list: Vec<_> = latest
         .into_values()
         .filter(|(_, a)| {
             query.is_empty()
-                || a.path.to_lowercase().contains(&query)
-                || a.session_title.to_lowercase().contains(&query)
+                || plain(&a.path).contains(&query)
+                || plain(&a.session_title).contains(&query)
         })
         .collect();
     let total = list.len();
@@ -838,7 +853,10 @@ fn listed_artifacts(roots: &Roots, days: u64, query: &str, limit: usize) -> Arti
     // Every file found, not only the page: a search in one window must not take away
     // the files another window lists.
     if let Ok(mut allowed) = allowed().lock() {
-        allowed.artifacts = latest.keys().map(PathBuf::from).collect();
+        allowed.artifacts = latest
+            .values()
+            .map(|(_, a)| PathBuf::from(&a.path))
+            .collect();
     }
     let (items, total) = artifact_page(latest, query, limit);
     ArtifactPage {

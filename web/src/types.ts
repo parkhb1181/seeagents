@@ -295,6 +295,11 @@ export interface SetupStatus {
   total_steps: number;
 }
 
+export interface AppUpdate {
+  version: string;
+  phase: 'ready' | 'installing' | 'failed';
+}
+
 export interface UpdateStatus {
   current_version: string;
   current_commit: string;

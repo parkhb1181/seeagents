@@ -4,6 +4,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ## [Unreleased]
 
+### Added
+- **Restart to update** at the bottom of the sidebar and in **Settings › Updates** once a new version is downloaded. It used to be only in the menu of the tray icon, which a full menu bar can push out of sight. It asks first when sessions are working.
+
 ## [1.3.2] - 2026-12-28
 
 ### Fixed

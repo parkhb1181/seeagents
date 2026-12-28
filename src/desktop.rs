@@ -7,7 +7,7 @@
 
 use crate::{board::status::Status, i18n::Lang, server, settings};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
@@ -42,6 +42,65 @@ pub(crate) fn request_quit() -> bool {
 /// Resolves when the web UI asked to quit the app (`POST /api/app/quit`).
 pub async fn quit_requested() {
     QUIT.notified().await;
+}
+
+/// How far a downloaded app update is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdatePhase {
+    /// Downloaded and checked: a restart installs it.
+    Ready,
+    Installing,
+    /// The last try did not work; it can be tried again.
+    Failed,
+}
+
+/// The app update the shell has downloaded (`GET /api/app/update`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppUpdate {
+    pub version: String,
+    pub phase: UpdatePhase,
+}
+
+impl AppUpdate {
+    /// Begin installing. `false` while that is already under way.
+    fn begin(&mut self) -> bool {
+        let free = self.phase != UpdatePhase::Installing;
+        self.phase = UpdatePhase::Installing;
+        free
+    }
+}
+
+static UPDATE: std::sync::Mutex<Option<AppUpdate>> = std::sync::Mutex::new(None);
+static UPDATE_ASKED: Notify = Notify::const_new();
+
+/// The shell says what became of its update; `None` when it has none.
+pub fn set_app_update(update: Option<AppUpdate>) {
+    if let Ok(mut slot) = UPDATE.lock() {
+        *slot = update;
+    }
+}
+
+pub(crate) fn app_update() -> Option<AppUpdate> {
+    UPDATE.lock().ok()?.clone()
+}
+
+/// Ask the shell to install the downloaded update and restart. `false` when there is
+/// none, or when it is being installed already.
+pub(crate) fn request_update() -> bool {
+    let begun = shell_attached()
+        && UPDATE
+            .lock()
+            .is_ok_and(|mut slot| slot.as_mut().is_some_and(AppUpdate::begin));
+    if begun {
+        UPDATE_ASKED.notify_one();
+    }
+    begun
+}
+
+/// Resolves when the web UI asked to install the update (`POST /api/app/update`).
+pub async fn update_requested() {
+    UPDATE_ASKED.notified().await;
 }
 
 /// Ask the shell to start or end the system's dictation in the window in front. `false`
@@ -542,6 +601,22 @@ pub fn tray_quota() -> Option<TrayQuota> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_is_installed_once_at_a_time_and_again_after_a_failure() {
+        let mut update = AppUpdate {
+            version: "9.9.9".into(),
+            phase: UpdatePhase::Ready,
+        };
+        assert!(update.begin());
+        assert!(!update.begin());
+        update.phase = UpdatePhase::Failed;
+        assert!(update.begin());
+        assert_eq!(
+            serde_json::to_value(&update).unwrap(),
+            serde_json::json!({ "version": "9.9.9", "phase": "installing" })
+        );
+    }
 
     #[test]
     fn tray_uses_weekly_when_only_model_scoped_five_hour_is_available() {

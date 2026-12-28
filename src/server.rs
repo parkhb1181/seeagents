@@ -1139,6 +1139,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/setup/autostart", post(post_set_launch_at_login))
         .route("/setup/app-ax", post(post_parent_app_ax))
         .route("/app/quit", post(post_app_quit))
+        .route("/app/update", get(get_app_update).post(post_app_update))
         .route("/app/dictation", post(post_app_dictation))
         .route("/app/window", post(post_app_window))
         .route("/update/status", get(get_update_status))
@@ -4259,6 +4260,16 @@ async fn post_app_dictation() -> impl IntoResponse {
 
 async fn post_app_quit() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": crate::desktop::request_quit() }))
+}
+
+/// `GET /api/app/update`: the update the desktop app has downloaded, or `null`.
+async fn get_app_update() -> impl IntoResponse {
+    Json(crate::desktop::app_update())
+}
+
+/// `POST /api/app/update`: install it and restart the app.
+async fn post_app_update() -> impl IntoResponse {
+    Json(serde_json::json!({ "ok": crate::desktop::request_update() }))
 }
 
 async fn post_set_launch_at_login(

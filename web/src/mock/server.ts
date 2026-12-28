@@ -239,6 +239,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     if (method === 'GET' && seg[2] === 'preview' && attachmentImages.has(seg[1])) return { data: attachmentImages.get(seg[1]) };
     throw notFound();
   }
+  if (path === '/api/app/update') return null;
   if (path === '/api/diagnostics/responsiveness') return [];
   if (path === '/api/pull-requests') return { pull_requests: mockPullRequests(data.urls as string[]) };
   if (seg[0] === 'usage') {

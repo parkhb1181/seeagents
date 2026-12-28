@@ -2983,6 +2983,8 @@ body.is-tray {
 .rail-gauge.lv-critical {
   color: var(--failed);
 }
+.foot-update { width: 100%; }
+.foot-update-note { margin: 0; color: var(--failed); font-size: var(--font-size-meta); }
 .foot-row {
   display: flex;
   align-items: center;

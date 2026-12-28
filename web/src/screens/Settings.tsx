@@ -15,6 +15,8 @@ import { compactMinuteOptions, diagnostics, matchesSetting } from '../state/sett
 import { fmtTime } from '../lib/format';
 import { useFieldDraft } from '../lib/fieldDraft';
 import { pairingError } from '../lib/pairing';
+import { useAppUpdate } from '../lib/appUpdate';
+import { UpdateConfirm } from '../components/UpdateButton';
 import { useDashboard, useSettings } from '../state/app';
 import { NOT_APPLIED } from '../state/settings';
 import type { LangSetting, PairingOffer, QuotaRefresh, RemoteStatus, Settings as SettingsShape } from '../types';
@@ -112,6 +114,7 @@ function RowControl({ row }: { row: Row }) {
 export function Settings() {
   const { t, lang } = useT();
   const phone = phoneMode();
+  const appUpdate = useAppUpdate();
   const { settings: s, meta, patch, saveError } = useSettings();
   const phoneLab = s.labs?.phone === true;
   const dashboard = useDashboard();
@@ -175,6 +178,7 @@ export function Settings() {
   const version = meta?.version ?? '—';
   const os = meta?.platform === 'macos' ? 'macOS' : meta?.platform === 'linux' ? 'Linux' : 'Windows';
 
+  const ready = appUpdate.update;
   const checkUpdates = () => {
     setUpdate(t('common.loading'));
     api.checkUpdates().then(
@@ -545,6 +549,9 @@ export function Settings() {
       desc: t('set.updatesDesc'),
       rows: [
         { kind: 'toggle', label: t('set.autoUpdate'), desc: t('set.autoUpdateDesc'), value: s.updates.auto, set: (v) => patch({ updates: { auto: v } }) },
+        ...(ready ? [{ kind: 'button', label: t(ready.phase === 'failed' ? 'set.updateFailed' : 'set.updateReady', { v: ready.version }),
+          action: t(ready.phase === 'installing' ? 'set.updateInstalling' : 'set.updateRestart'), primary: true,
+          disabled: ready.phase === 'installing', onClick: appUpdate.start } as Row] : []),
         { kind: 'button', label: t('set.checkNow'), desc: update ?? t('set.currentVersion', { v: version }), action: t('set.checkAction'), onClick: checkUpdates },
       ],
     },
@@ -630,6 +637,7 @@ export function Settings() {
         </div>
       </nav>
       <main id="main" className="settings-main">
+        <UpdateConfirm state={appUpdate} />
         {(phoneError || (phoneLab && tab === 'phone' && remoteError)) && <p className="inline-error" role="alert">{phoneError ?? t('common.failed', { msg: remoteError ?? '' })}</p>}
         {saveError && (
           <p className="inline-error" role="alert">

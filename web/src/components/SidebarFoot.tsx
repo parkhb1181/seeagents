@@ -8,6 +8,7 @@ import { useWindowNames } from './useWindowNames';
 import { useDashboard, useSettings } from '../state/app';
 import type { PublicAccount } from '../types';
 import { ProviderMark } from './ui';
+import { UpdateButton } from './UpdateButton';
 
 /** Short reset time for the sidebar: the clock time within 20 hours, else a numeric date. */
 function footReset(iso: string | null | undefined, lang: Lang, clock: '24h' | '12h'): string {
@@ -48,6 +49,7 @@ export function SidebarFoot({ compact, accountsOpen, agents, action }: { compact
   if (compact) {
     return (
       <div className="rail-foot">
+        <UpdateButton compact />
         {agents}
         <a href="#/accounts" aria-current={accountsOpen ? 'page' : undefined} className={`icon-btn rail-gauge lv-${railLevel}`} aria-label={t('nav.accounts')} title={t('nav.accounts')}>
           <Gauge size={16} aria-hidden="true" />
@@ -98,6 +100,7 @@ export function SidebarFoot({ compact, accountsOpen, agents, action }: { compact
           })}
         </ul>
       )}
+      <UpdateButton />
       <div className="foot-row">
         {agents}
         <a href="#/accounts" aria-current={accountsOpen ? 'page' : undefined} className="foot-link" title={t('nav.accounts')}>

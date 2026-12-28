@@ -109,10 +109,10 @@ pub fn close_hint(lang: Lang) -> &'static str {
 pub fn update_ready(lang: Lang, version: &str) -> String {
     lang.fill(
         [
-            "{0} 업데이트 준비 완료 · 트레이 메뉴에서 재시작 시 설치",
-            "Update {0} ready · restart from the tray menu to install",
-            "{0} の更新準備完了 · トレイメニューから再起動でインストール",
-            "{0} 更新已就绪 · 从托盘菜单重启即可安装",
+            "{0} 업데이트 준비 완료 · 앱에서 다시 시작하면 설치",
+            "Update {0} ready · restart from the app to install",
+            "{0} の更新準備完了 · アプリから再起動でインストール",
+            "{0} 更新已就绪 · 在应用中重启即可安装",
         ],
         &[&version],
     )
@@ -152,7 +152,7 @@ pub fn autostart_failed(lang: Lang) -> &'static str {
 }
 
 pub fn update_retry(lang: Lang) -> &'static str {
-    lang.pick(["업데이트 설치에 실패했습니다. 현재 버전은 계속 실행 중이며 트레이 메뉴에서 다시 시도할 수 있습니다.", "Update installation failed. This version is still running. Retry from the tray menu.", "更新に失敗しました。現在のバージョンは動作中です。トレイメニューから再試行できます。", "更新安装失败。当前版本仍在运行，可从托盘菜单重试。"])
+    lang.pick(["업데이트 설치에 실패했습니다. 현재 버전은 계속 실행 중이며 앱에서 다시 시도할 수 있습니다.", "Update installation failed. This version is still running. Retry from the app.", "更新に失敗しました。現在のバージョンは動作中です。アプリから再試行できます。", "更新安装失败。当前版本仍在运行，可在应用中重试。"])
 }
 
 pub fn update_failed(lang: Lang) -> &'static str {

@@ -5,6 +5,7 @@ import type { Pending } from './lib/live';
 import type { CheckpointListing, CheckpointPreview, RewindInput, RewindResult } from './lib/checkpoints';
 import type { PermCatalog, PermPicks, PermState } from './lib/perm';
 import type {
+  AppUpdate,
   PullRequestSummary,
   ChatEvent,
   UsageRow,
@@ -624,5 +625,8 @@ export const api = {
   /** Not in the v1 contract yet; the desktop shell may add it. Callers must tolerate failure. */
   /** Start or end the system's dictation in the desktop app. */
   dictate: () => post<{ ok: boolean }>('/api/app/dictation'),
+  /** The update the desktop app has downloaded; `null` without one. */
+  getAppUpdate: (signal?: AbortSignal) => request<AppUpdate | null>('/api/app/update', { signal }),
+  installAppUpdate: () => post<{ ok: boolean }>('/api/app/update'),
   quitApp: () => post<{ ok: boolean }>('/api/app/quit'),
 };

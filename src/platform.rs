@@ -394,8 +394,8 @@ pub fn find_cli_binary(name: &str) -> Option<PathBuf> {
 }
 
 /// Where the Codex app for Windows puts its programs: a folder per version under
-/// `OpenAI\Codex\bin`, named by a hash. The one with
-/// the newest `codex.exe` first.
+/// `OpenAI\Codex\bin`, named by a hash. The one with the newest `codex.exe` first; one that
+/// an interrupted update left incomplete is passed over.
 fn codex_app_dirs(local: &Path) -> Vec<PathBuf> {
     let bin = local.join("OpenAI").join("Codex").join("bin");
     let mut found: Vec<_> = std::fs::read_dir(bin)
@@ -403,12 +403,56 @@ fn codex_app_dirs(local: &Path) -> Vec<PathBuf> {
         .flatten()
         .flatten()
         .filter_map(|e| {
-            let cli = e.path().join("codex.exe").metadata().ok()?;
-            Some((cli.modified().ok()?, e.path()))
+            let cli = e.path().join("codex.exe");
+            let modified = cli.metadata().ok()?.modified().ok()?;
+            is_whole_exe(&cli).then(|| (modified, e.path()))
         })
         .collect();
     found.sort();
     found.into_iter().rev().map(|(_, dir)| dir).collect()
+}
+
+/// Whether a Windows program is all there: its headers are, it is as long as they say, and
+/// its signature, which comes last, is not the zeros of a copy that stopped half way.
+fn is_whole_exe(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    fn check(path: &Path) -> Option<bool> {
+        let mut file = std::fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let mut head = Vec::new();
+        file.by_ref().take(8192).read_to_end(&mut head).ok()?;
+        let u16_at = |at: usize| Some(u16::from_le_bytes(head.get(at..at + 2)?.try_into().ok()?));
+        let u32_at = |at: usize| Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?));
+        // The offset of the headers is the file's own word: keep it inside what was read.
+        let pe = u32_at(0x3c).filter(|&at| at < 4096)? as usize;
+        if !head.starts_with(b"MZ") || head.get(pe..pe + 4)? != b"PE\0\0" {
+            return Some(false);
+        }
+        let sections = u16_at(pe + 6).filter(|&n| n > 0)? as usize;
+        let optional = pe + 24;
+        let kind = u16_at(optional).filter(|kind| [0x10b, 0x20b].contains(kind))?;
+        let table = optional + u16_at(pe + 20)? as usize;
+        for section in (0..sections).map(|i| table + i * 40) {
+            let end = u64::from(u32_at(section + 16)?) + u64::from(u32_at(section + 20)?);
+            if end > len {
+                return Some(false);
+            }
+        }
+        // The fifth data directory: where the signature is in the file, and its size.
+        let directories = optional + if kind == 0x20b { 112 } else { 96 };
+        let (at, size) = (u32_at(directories + 32)?, u32_at(directories + 36)?);
+        if size == 0 {
+            return Some(true);
+        }
+        if u64::from(at) + u64::from(size) > len {
+            return Some(false);
+        }
+        let mut signature = [0; 4];
+        file.seek(SeekFrom::Start(at.into())).ok()?;
+        file.read_exact(&mut signature).ok()?;
+        Some(signature != [0; 4])
+    }
+    check(path).unwrap_or(false)
 }
 
 /// Where Node version managers put commands. They add these folders to the PATH in the
@@ -590,20 +634,58 @@ pub fn npm_shim_target(shim_text: &str, shim_dir: &Path) -> Option<PathBuf> {
 /// make arbitrary prompt text unsafe as an argument, so the shim is resolved
 /// to the real executable (or `node <script>`) first whenever possible.
 /// The command starts without a console window ([`Hidden`]), with a PATH on which it finds
-/// what it needs ([`path_for`]). `agy` starts without its updater ([`AGY_NO_UPDATE`]).
+/// what it needs ([`path_for`]). `agy` starts without its updater; so does one that the
+/// CLI starts itself, where that matters ([`agy_no_update`]).
 pub fn cli_command(bin: &Path) -> Command {
     let mut cmd = cli_command_for(bin);
-    cmd.hidden()
-        .env("PATH", path_for(bin))
-        .env(AGY_NO_UPDATE.0, AGY_NO_UPDATE.1);
+    cmd.hidden().env("PATH", path_for(bin));
+    if bin.file_stem().is_some_and(|name| name == "agy") {
+        cmd.env(AGY_NO_UPDATE.0, AGY_NO_UPDATE.1);
+    } else {
+        cmd.envs(agy_no_update());
+    }
     cmd
 }
 
 /// On macOS `agy` lives inside `Gemini.app` and its updater overwrites it there. macOS
 /// asks for the App Management permission each time, in the name of the app that started
-/// `agy`. Gemini brings its own updates. Set for every CLI, so that an `agy` started by
-/// another agent has it too.
-pub(crate) const AGY_NO_UPDATE: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+/// `agy`. Gemini brings its own updates.
+const AGY_NO_UPDATE: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+
+/// [`AGY_NO_UPDATE`] for a shell or another agent, which may start `agy`: only when the
+/// `agy` here is the one inside an app. One installed on its own keeps updating itself.
+pub(crate) fn agy_no_update() -> Option<(&'static str, &'static str)> {
+    let agy = cfg!(target_os = "macos")
+        .then(|| crate::settings::current().find_cli("agy"))
+        .flatten()?;
+    is_inside_app(&agy).then_some(AGY_NO_UPDATE)
+}
+
+/// Also when `path` is a link to a program in an app.
+fn is_inside_app(path: &Path) -> bool {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .ancestors()
+        .skip(1)
+        .any(|dir| dir.extension().is_some_and(|ext| ext == "app"))
+}
+
+/// `path` and, last, the folders of the CLIs that SeeAgents finds but a shell with this
+/// PATH does not: Codex's in its Windows app, `agy` in Gemini.app. `find` is the search.
+pub(crate) fn path_with_clis(
+    path: &std::ffi::OsStr,
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> std::ffi::OsString {
+    let mut parts: Vec<_> = std::env::split_paths(path).collect();
+    for name in ["claude", "codex", "agy"] {
+        if find_in_dirs(name, &parts, cfg!(windows)).is_none()
+            && let Some(dir) = find(name).as_deref().and_then(Path::parent)
+        {
+            parts.push(dir.to_path_buf());
+        }
+    }
+    std::env::join_paths(parts).unwrap_or_else(|_| path.to_owned())
+}
 
 /// [`enriched_path`] and, last, the folder of `bin`: a script from a Node version manager
 /// needs the `node` there. Last, so that every tool the CLI starts stays the same one.
@@ -837,15 +919,97 @@ mod tests {
     }
 
     #[test]
-    fn no_cli_we_start_lets_agy_replace_itself() {
-        for bin in ["agy", "claude", "codex"] {
-            let cmd = cli_command(Path::new(bin));
-            let set = cmd
+    fn agy_does_not_replace_itself_inside_an_app() {
+        let sets = |bin: &str| {
+            cli_command(Path::new(bin))
                 .as_std()
                 .get_envs()
-                .any(|(k, v)| k == AGY_NO_UPDATE.0 && v.is_some_and(|v| v == AGY_NO_UPDATE.1));
-            assert!(set, "{bin}");
+                .any(|(k, v)| k == AGY_NO_UPDATE.0 && v.is_some_and(|v| v == AGY_NO_UPDATE.1))
+        };
+        assert!(sets("agy"));
+        assert_eq!(sets("claude"), agy_no_update().is_some());
+
+        let dir = tempfile::tempdir().unwrap();
+        let helpers = dir.path().join("Gemini.app/Contents/Helpers");
+        std::fs::create_dir_all(&helpers).unwrap();
+        for file in [helpers.join("agy"), dir.path().join("agy")] {
+            std::fs::write(file, "").unwrap();
         }
+        assert!(is_inside_app(&helpers.join("agy")));
+        assert!(!is_inside_app(&dir.path().join("agy")));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("linked");
+            std::os::unix::fs::symlink(helpers.join("agy"), &link).unwrap();
+            assert!(is_inside_app(&link));
+        }
+    }
+
+    #[test]
+    fn a_shell_finds_the_clis_that_seeagents_finds() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |folder: &str, name: &str| {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = folder.join(&executable_names(name, cfg!(windows))[0]);
+            std::fs::write(&file, "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            file
+        };
+        make("own", "claude");
+        let codex = make("app", "codex");
+        let own = dir.path().join("own");
+        let path = path_with_clis(own.as_os_str(), |name| match name {
+            // On the PATH already: what the search would say does not matter.
+            "claude" => Some(dir.path().join("other").join("claude")),
+            "codex" => Some(codex.clone()),
+            _ => None,
+        });
+        let parts: Vec<_> = std::env::split_paths(&path).collect();
+        assert_eq!(parts, [own, dir.path().join("app")]);
+    }
+
+    /// The headers of a program with one section, and a signature at its end.
+    fn tiny_exe() -> Vec<u8> {
+        let mut exe = vec![0; 1024];
+        let mut put = |at: usize, bytes: &[u8]| exe[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, b"MZ");
+        put(0x3c, &64u32.to_le_bytes());
+        put(64, b"PE\0\0");
+        put(64 + 6, &1u16.to_le_bytes());
+        put(64 + 20, &240u16.to_le_bytes());
+        put(88, &0x20bu16.to_le_bytes());
+        put(88 + 112 + 32, &1000u32.to_le_bytes());
+        put(88 + 112 + 36, &24u32.to_le_bytes());
+        put(88 + 240 + 16, &488u32.to_le_bytes());
+        put(88 + 240 + 20, &512u32.to_le_bytes());
+        put(1000, &24u32.to_le_bytes());
+        exe
+    }
+
+    #[test]
+    fn an_incomplete_program_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = |bytes: &[u8]| {
+            let file = dir.path().join("codex.exe");
+            std::fs::write(&file, bytes).unwrap();
+            is_whole_exe(&file)
+        };
+        let exe = tiny_exe();
+        assert!(whole(&exe));
+        for cut in [0, 1, 70, 300, 600, 1010] {
+            assert!(!whole(&exe[..cut]), "{cut}");
+            // Windows gives a copy its full length before it writes the content.
+            let mut zeros = exe[..cut.min(1000)].to_vec();
+            zeros.resize(exe.len(), 0);
+            assert!(!whole(&zeros), "{cut} and zeros");
+        }
+        assert!(!whole(&[0xff; 9000]));
+        assert!(!is_whole_exe(&dir.path().join("none.exe")));
     }
 
     #[test]
@@ -857,10 +1021,18 @@ mod tests {
             ("a1", "codex.exe", 300),
             ("b2", "codex.exe", 200),
             ("c3", "rg.exe", 100),
+            ("d4", "codex.exe", 50),
         ] {
             let dir = bin.join(dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let file = std::fs::File::create(dir.join(file)).unwrap();
+            // The newest is one that an update did not finish.
+            let content = tiny_exe();
+            let content = &content[..if age == 50 { 600 } else { content.len() }];
+            std::fs::write(dir.join(file), content).unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(dir.join(file))
+                .unwrap();
             let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
             file.set_modified(at).unwrap();
         }

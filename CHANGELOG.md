@@ -19,6 +19,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Models are named with the version they run: "Opus 5.6" instead of "Opus", also for the default, which used to say "Selected at runtime". Claude Code itself is asked what its names stand for, and older versions it offers can be picked.
 
 ### Fixed
+- Tags such as `<command-args>` and `</pasted_content …>` no longer show in the chat. A slash command sent with arguments shows as it was typed.
 - The model and effort lists no longer come up empty when several views ask for them while the app starts.
 - A session on an older model version keeps it when it goes on with another account, unless that account's limit for the model is used up.
 - A failed rewind no longer writes over a file someone saved in the meantime.

@@ -869,6 +869,43 @@ fn strip_tag_block(input: &str, open_prefix: &str, close_tag: &str) -> String {
     s
 }
 
+/// What follows the first `close` (nothing when the block never ends).
+fn after_block<'a>(text: &'a str, close: &str) -> &'a str {
+    text.split_once(close).map_or("", |(_, rest)| rest)
+}
+
+/// Claude Code records a slash command as `<command-name>`, `<command-message>` and
+/// `<command-args>`, in any order: the command as it was typed, or nothing when it had no
+/// arguments (`/clear`). Any other text is returned as it is.
+fn typed_command(text: String) -> String {
+    let (mut name, mut args) = ("", "");
+    let mut rest = text.trim_start();
+    let whole = rest;
+    while let Some((tag, after)) = rest
+        .strip_prefix("<command-")
+        .and_then(|r| r.split_once('>'))
+        .filter(|(tag, _)| matches!(*tag, "name" | "message" | "args"))
+    {
+        let close = format!("</command-{tag}>");
+        let (body, next) = after.split_once(&close).unwrap_or((after, ""));
+        match tag {
+            "name" => name = body.trim(),
+            "args" => args = body.trim(),
+            _ => {}
+        }
+        rest = next.trim_start();
+    }
+    if rest.len() == whole.len() {
+        return text;
+    }
+    let command = match (name, args) {
+        (_, "") => String::new(),
+        ("", args) => args.to_owned(),
+        (name, args) => format!("/{} {args}", name.trim_start_matches('/')),
+    };
+    format!("{command}\n{rest}").trim().to_owned()
+}
+
 fn strip_user_request_tags(raw: &str) -> String {
     // `!` shell runs attached to a message are not the person's words.
     let mut s = if raw.contains("<bash-input>") {
@@ -880,6 +917,13 @@ fn strip_user_request_tags(raw: &str) -> String {
         let after = &s[start + "<USER_REQUEST>".len()..];
         if let Some(end) = after.find("</USER_REQUEST>") {
             s = after[..end].trim().to_owned();
+        } else if let Some((asked, _)) = after
+            .split_once("<truncated ")
+            .filter(|(_, cut)| cut.contains("</ADDITIONAL_METADATA>"))
+        {
+            // Antigravity cuts the middle out of a long record, the closing tag too: what
+            // follows the cut runs on into its own notes.
+            s = format!("{} …", asked.trim());
         } else {
             s = after.trim().to_owned();
         }
@@ -895,17 +939,35 @@ fn strip_user_request_tags(raw: &str) -> String {
     );
     s = strip_tag_block(&s, "<recommended_plugins", "</recommended_plugins>");
     s = strip_tag_block(&s, "<system-reminder>", "</system-reminder>");
-    s = strip_tag_block(&s, "<command-message>", "</command-message>");
-    s = strip_tag_block(&s, "<command-name>", "</command-name>");
-    // Unwrap <pasted_content ...>...</pasted_content> keeping the real user text inside
-    while let Some(start) = s.find("<pasted_content") {
-        if let Some(gt) = s[start..].find('>') {
-            s.replace_range(start..start + gt + 1, "");
-        } else {
-            break;
+    // Only in front: further on, the same tags are the person's own words.
+    for (open, close) in [
+        ("<artifact-view-context", "</artifact-view-context>"),
+        ("<side-sessions-event", "</side-sessions-event>"),
+        ("<ci-monitor-event", "</ci-monitor-event>"),
+        ("<fork-boilerplate", "</fork-boilerplate>"),
+    ] {
+        if s.trim_start().starts_with(open) {
+            s = after_block(&s, close).trim().to_owned();
         }
     }
-    s = s.replace("</pasted_content>", "");
+    s = typed_command(s);
+    // A scheduled run: the tag holds what it was asked to do.
+    if let Some((_, task)) = s
+        .trim_start()
+        .strip_prefix("<scheduled-task")
+        .and_then(|rest| rest.split_once('>'))
+    {
+        s = task.replacen("</scheduled-task>", "", 1).trim().to_owned();
+    }
+    // Unwrap <pasted_content ...>...</pasted_content ...> keeping the real user text inside
+    for tag in ["<pasted_content", "</pasted_content"] {
+        while let Some(start) = s.find(tag) {
+            let Some(gt) = s[start..].find('>') else {
+                break;
+            };
+            s.replace_range(start..start + gt + 1, "");
+        }
+    }
     s.trim().to_owned()
 }
 

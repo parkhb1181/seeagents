@@ -14,6 +14,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ### Changed
 - In a browser, voice input keeps listening until you stop it, shows the words while you speak, and says why it failed.
 - The first screen is a short table: agents, sessions, quota.
+- The settings that local session mode decides stand under it and say so.
 - A suggested next message stands faintly in the message box instead of in a bar above it. Tab fills it in.
 - Models are named with the version they run: "Opus 5.6" instead of "Opus", also for the default, which used to say "Selected at runtime". Claude Code itself is asked what its names stand for, and older versions it offers can be picked.
 

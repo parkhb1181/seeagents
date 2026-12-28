@@ -5310,11 +5310,10 @@ a.nav-item { text-decoration: none; }
   min-width: 0;
   overflow: hidden;
   color: var(--text);
-  direction: rtl;
   text-overflow: ellipsis;
-  unicode-bidi: plaintext;
   white-space: nowrap;
 }
+.voice-act.is-on, .voice-act.is-on:hover { background: var(--text); color: var(--surface); }
 html.mask .voice-live > span + span { filter: blur(5px); }
 
 /* The send spot while a turn runs and nothing is typed: a filled stop square. */
@@ -5984,6 +5983,8 @@ html.mask .voice-live > span + span { filter: blur(5px); }
 .draft-head, .draft-controls { display: flex; align-items: center; gap: var(--space-3); }
 .draft-head { padding: var(--space-3) var(--space-5); border-bottom: 1px solid var(--border); font-size: var(--font-size-label); }
 .draft-head .icon-btn, .draft-controls > :last-child { margin-inline-start: auto; }
+.draft-controls > .voice-act { margin-inline-start: auto; }
+.draft-controls > .voice-act ~ :last-child { margin-inline-start: 0; }
 .draft-space { flex: 1 1 0; }
 .draft-composer { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; margin: var(--space-4); padding: var(--space-3); border: 1px solid var(--border-strong); border-radius: var(--r-card); background: var(--surface); }
 .draft-composer:focus-within { border-color: var(--selected-outline); }

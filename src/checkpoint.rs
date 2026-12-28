@@ -1245,18 +1245,24 @@ fn put_back(backup: &Path, file: &Path, ours: Option<Saved>) -> std::io::Result<
         let aside = backup.with_extension("aside");
         std::fs::rename(file, &aside)?;
         if saved_at(&aside) != ours {
-            if std::fs::hard_link(&aside, file).is_ok() {
-                std::fs::remove_file(&aside)?;
-            }
-            return Err(std::io::Error::other("restore_conflict"));
+            let what = match move_to_free(&aside, file) {
+                Ok(()) => "restore_conflict".into(),
+                Err(_) => format!("restore_conflict; newer save: {}", aside.display()),
+            };
+            return Err(std::io::Error::other(what));
         }
         std::fs::remove_file(&aside)?;
     }
-    match std::fs::hard_link(backup, file) {
-        Ok(()) => std::fs::remove_file(backup),
-        // A disk without hard links.
-        Err(_) if std::fs::symlink_metadata(file).is_err() => std::fs::rename(backup, file),
-        Err(_) => Err(std::io::Error::other("restore_conflict")),
+    move_to_free(backup, file).map_err(|_| std::io::Error::other("restore_conflict"))
+}
+
+/// Move `from` to `to`, where nothing may be.
+fn move_to_free(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => std::fs::remove_file(from),
+        // No hard links on this disk, or not for this kind of file.
+        Err(_) if std::fs::symlink_metadata(to).is_err() => std::fs::rename(from, to),
+        Err(e) => Err(e),
     }
 }
 

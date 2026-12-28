@@ -4254,7 +4254,7 @@ async fn post_app_window(Json(req): Json<WindowReq>) -> impl IntoResponse {
 
 /// `POST /api/app/dictation`: the microphone button in the desktop app.
 async fn post_app_dictation() -> impl IntoResponse {
-    Json(serde_json::json!({ "ok": crate::desktop::request_dictation() }))
+    Json(serde_json::json!({ "ok": crate::desktop::request_dictation().await }))
 }
 
 async fn post_app_quit() -> impl IntoResponse {

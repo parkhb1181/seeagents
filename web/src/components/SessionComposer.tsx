@@ -588,7 +588,7 @@ export const SessionComposer = memo(function SessionComposer({
     setNotice(null);
     let manualPaste = false;
     // Still held by its queue entry (not by a Retry after that).
-    let held = Boolean(queued);
+    let inQueue = Boolean(queued);
     let waits: Dispatched;
     const deliver = () => {
       if (sendLock.current) {
@@ -648,7 +648,7 @@ export const SessionComposer = memo(function SessionComposer({
           const tasks = isBackgroundTasks(e);
           const differs = tasks || isTurnSettings(e);
           if (!differs) fail(e);
-          if (held && (differs || (immediate && dispatch.current.waitingForTurn && isRefusedSend(e)))) {
+          if (inQueue && (differs || (immediate && dispatch.current.waitingForTurn && isRefusedSend(e)))) {
             outbox.discard(pendingId);
             waits = tasks ? 'tasks' : 'wait';
             return;
@@ -675,7 +675,7 @@ export const SessionComposer = memo(function SessionComposer({
           else if (receipt && outbox.uncertain) outbox.uncertain(pendingId);
           else outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
         })
-        .finally(() => { held = false; sendLock.current = false; setBusy(false); });
+        .finally(() => { inQueue = false; setHeld(false); sendLock.current = false; setBusy(false); });
     };
     const done = Promise.resolve(deliver());
     if (holdDraft && override === undefined) delivering.set(key, { text, images, done });

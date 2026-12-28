@@ -554,7 +554,8 @@ fn agy_confirmed_writes(
 
 #[derive(Default)]
 struct ListedPaths {
-    artifacts: HashSet<PathBuf>,
+    /// By [`file_key`].
+    artifacts: HashSet<String>,
     extensions: HashSet<PathBuf>,
 }
 
@@ -678,7 +679,7 @@ fn file_key(path: &str) -> String {
     if !cfg!(windows) {
         return path.to_owned();
     }
-    let path = path.to_lowercase();
+    let path = path.to_lowercase().replace('/', r"\");
     match path.strip_prefix(r"\\?\") {
         Some(share) if share.starts_with(r"unc\") => format!(r"\\{}", &share[4..]),
         Some(plain) => plain.to_owned(),
@@ -857,10 +858,7 @@ fn listed_artifacts(roots: &Roots, days: u64, query: &str, limit: usize) -> Arti
     // Every file found, not only the page: a search in one window must not take away
     // the files another window lists.
     if let Ok(mut allowed) = allowed().lock() {
-        allowed.artifacts = latest
-            .values()
-            .map(|(_, a)| PathBuf::from(&a.path))
-            .collect();
+        allowed.artifacts = latest.keys().cloned().collect();
     }
     let (items, total) = artifact_page(latest, query, limit);
     ArtifactPage {
@@ -1061,7 +1059,9 @@ pub fn open_listed(path: &str, reveal: bool) -> Result<(), String> {
     let listed = allowed()
         .lock()
         // Agents write files: a folder now at such a path (an app bundle) is not one.
-        .map(|a| (a.artifacts.contains(&p) && p.is_file()) || a.extensions.contains(&p))
+        .map(|a| {
+            (a.artifacts.contains(&file_key(path)) && p.is_file()) || a.extensions.contains(&p)
+        })
         .unwrap_or(false);
     if !listed || !p.exists() {
         return Err("not_listed".into());
@@ -1242,7 +1242,13 @@ mod tests {
         let file = dir.join("work/main.rs");
         // Also a file the page itself leaves out.
         listed_artifacts(&roots, 1, "theme.css", 1);
-        assert!(allowed().lock().unwrap().artifacts.contains(&file));
+        assert!(
+            allowed()
+                .lock()
+                .unwrap()
+                .artifacts
+                .contains(&file_key(file.to_str().unwrap()))
+        );
         listed_artifacts(&Roots::default(), 1, "", 50);
         assert!(file.is_file());
         assert_eq!(

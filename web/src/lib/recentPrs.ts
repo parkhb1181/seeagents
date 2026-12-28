@@ -14,6 +14,12 @@ interface RecentPr {
 }
 
 // Derive the repo and number from the destination, including on GitHub Enterprise.
+/** The address the server gives this pull request, whatever follows it here. */
+export function prUrl(url: string): string | undefined {
+  const pr = pullRequest(url);
+  return pr && `https://${new URL(url).host}/${pr.repo}/pull/${pr.number}`;
+}
+
 export function pullRequest(url: unknown, title?: unknown): RecentPr | undefined {
   if (typeof url !== 'string' || !/^https:\/\/[^/\s\\]/i.test(url) || encoder.encode(url).length > 2048) return;
   let parsed: URL;

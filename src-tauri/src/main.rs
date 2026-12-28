@@ -395,8 +395,11 @@ fn start(app: &mut tauri::App) -> Result<(), StartError> {
     let speech = handle.clone();
     tauri::async_runtime::spawn(async move {
         loop {
-            desktop::dictation_requested().await;
-            if let Err(error) = speech.run_on_main_thread(dictation::toggle) {
+            let done = desktop::dictation_requested().await;
+            let start = move || {
+                let _ = done.send(dictation::toggle());
+            };
+            if let Err(error) = speech.run_on_main_thread(start) {
                 tracing::warn!(%error, "could not start dictation");
             }
         }

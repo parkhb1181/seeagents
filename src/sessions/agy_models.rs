@@ -161,7 +161,7 @@ fn capture_files() -> io::Result<(File, File)> {
 /// `agy models`, ended after `RUN_FOR`.
 fn run(bin: &Path) -> Option<String> {
     let (writer, reader) = capture_files().ok()?;
-    let mut cmd = std::process::Command::new(bin);
+    let mut cmd = crate::platform::cli_command(bin).into_std();
     cmd.arg("models")
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(std::process::Stdio::null())

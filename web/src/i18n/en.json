@@ -499,7 +499,8 @@
     "voiceListening": "Listening",
     "voiceDenied": "The microphone is blocked. Allow it in the browser's site settings.",
     "voiceNoMic": "No microphone was found.",
-    "voiceNetwork": "The browser could not reach its speech service."
+    "voiceNetwork": "The browser could not reach its speech service.",
+    "voiceSystem": "Dictation did not start. Check that it is turned on in the system settings."
   },
   "acct": {
     "title": "Accounts",
@@ -779,7 +780,9 @@
     "labPhoneOpenDesc": "Follow the steps and a QR appears.",
     "open": "Open",
     "artifactsLocal": "Keep Claude artifacts on this computer",
-    "artifactsLocalDesc": "Claude writes a file instead of publishing to the claude.ai account. Open it from Artifacts, or hand it to Codex or Antigravity. Applies to Claude sessions and terminals started from now on; what is already published stays."
+    "artifactsLocalDesc": "Claude writes a file instead of publishing to the claude.ai account. Open it from Artifacts, or hand it to Codex or Antigravity. Applies to Claude sessions and terminals started from now on; what is already published stays.",
+    "byLocalMode": "Always on in local session mode.",
+    "offInLocalMode": "Off in local session mode."
   },
   "quota": {
     "resetInShort": "Reset in {time}",
@@ -1233,7 +1236,7 @@
       "open": "open",
       "merged": "merged",
       "closed": "closed",
-      "draft": "Draft"
+      "draft": "draft"
     }
   },
   "usage": {

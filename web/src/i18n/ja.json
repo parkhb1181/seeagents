@@ -499,7 +499,8 @@
     "voiceListening": "聞き取り中",
     "voiceDenied": "マイクがブロックされています。ブラウザーのサイト設定で許可してください。",
     "voiceNoMic": "マイクが見つかりません。",
-    "voiceNetwork": "ブラウザーの音声認識サービスに接続できません。"
+    "voiceNetwork": "ブラウザーの音声認識サービスに接続できません。",
+    "voiceSystem": "音声入力を開始できませんでした。システム設定で有効になっているか確認してください。"
   },
   "acct": {
     "title": "アカウント・上限",
@@ -779,7 +780,9 @@
     "labPhoneOpenDesc": "手順どおりに進めるとQRが表示されます。",
     "open": "開く",
     "artifactsLocal": "Claude のアーティファクトをこの端末にのみ保存",
-    "artifactsLocalDesc": "claude.ai アカウントに公開せず、ファイルとして残します。アーティファクト一覧から開いたり、Codex や Antigravity に渡したりできます。これから開始する Claude セッションとターミナルに適用され、公開済みのものは残ります。"
+    "artifactsLocalDesc": "claude.ai アカウントに公開せず、ファイルとして残します。アーティファクト一覧から開いたり、Codex や Antigravity に渡したりできます。これから開始する Claude セッションとターミナルに適用され、公開済みのものは残ります。",
+    "byLocalMode": "ローカルセッションモードでは常にオンです。",
+    "offInLocalMode": "ローカルセッションモードではオフです。"
   },
   "quota": {
     "resetInShort": "リセットまで {time}",

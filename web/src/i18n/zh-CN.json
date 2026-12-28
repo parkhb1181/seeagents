@@ -499,7 +499,8 @@
     "voiceListening": "正在聆听",
     "voiceDenied": "麦克风已被阻止。请在浏览器的网站设置中允许。",
     "voiceNoMic": "未找到麦克风。",
-    "voiceNetwork": "浏览器无法连接语音识别服务。"
+    "voiceNetwork": "浏览器无法连接语音识别服务。",
+    "voiceSystem": "无法开始听写。请检查系统设置中是否已启用。"
   },
   "acct": {
     "title": "账号 · 额度",
@@ -779,7 +780,9 @@
     "labPhoneOpenDesc": "按步骤操作后会显示二维码。",
     "open": "打开",
     "artifactsLocal": "Claude 工件只保存在本机",
-    "artifactsLocalDesc": "不发布到 claude.ai 账户，而是保存为文件。可从工件列表打开，或交给 Codex、Antigravity。适用于之后启动的 Claude 会话和终端；已发布的内容不受影响。"
+    "artifactsLocalDesc": "不发布到 claude.ai 账户，而是保存为文件。可从工件列表打开，或交给 Codex、Antigravity。适用于之后启动的 Claude 会话和终端；已发布的内容不受影响。",
+    "byLocalMode": "在本地会话模式下始终开启。",
+    "offInLocalMode": "在本地会话模式下关闭。"
   },
   "quota": {
     "resetInShort": "距重置 {time}",

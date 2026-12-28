@@ -43,7 +43,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 [target.'cfg(windows)'.dependencies]
 # Toasts that report a click, so a notification can open its session.
 tauri-winrt-notification = "0.8"
-windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]  }
 
 [profile.release]
 codegen-units = 1

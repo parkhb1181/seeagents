@@ -471,7 +471,8 @@ impl FileStats {
                 if output.contains("already exists") {
                     return;
                 }
-                let output = output.replace("\\n", "\n").replace('"', "\n");
+                let output = output.replace("\\r", "\n").replace("\\n", "\n");
+                let output = output.replace('"', "\n");
                 let mut lines = output.lines().rev().map(str::trim);
                 let made = lines.find(|l| {
                     l.starts_with("https://") && pull_request_url(l).is_some_and(|url| url == *l)
@@ -926,7 +927,7 @@ mod tests {
             url(7)
         );
         let found = format!("docs/a.md: run gh pr create, see {} for one\n", url(8));
-        let inside = json!({"chunk_id": "1", "output": format!("{}\n", url(9))}).to_string();
+        let inside = json!({"chunk_id": "1", "output": format!("{}\r\n", url(9))}).to_string();
         for (n, said) in [made, failed, found, inside].into_iter().enumerate() {
             let input = r#"text(await tools.exec_command({cmd:"gh pr create --fill"}))"#;
             let call = json!({"type": "custom_tool_call", "call_id": n.to_string(), "name": "exec", "input": input});

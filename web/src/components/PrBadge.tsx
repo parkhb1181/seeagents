@@ -3,20 +3,20 @@ import { createPortal } from 'react-dom';
 import { GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
-import { openWebLink, pullRequest } from '../lib/recentPrs';
+import { openWebLink, prUrl, pullRequest } from '../lib/recentPrs';
 import type { BoardSession, PullRequestSummary, SessionMeta } from '../types';
 import { DISMISS_MENUS } from './Menu';
 
 /** The pull requests of a session, oldest first: those its log names, then those opened from Review. */
 export function sessionPrs(s: Pick<BoardSession, 'prs'>, m: SessionMeta = {}): string[] {
-  const own = Object.keys(m.prs ?? {}).filter(url => m.prs?.[url]);
+  const own = Object.keys(m.prs ?? {}).filter(url => m.prs?.[url]).flatMap(url => prUrl(url) ?? []);
   return own.length ? [...new Set([...(s.prs ?? []), ...own])] : s.prs ?? [];
 }
 
 const ICONS = { open: GitPullRequest, draft: GitPullRequestDraft, merged: GitMerge, closed: GitPullRequestClosed };
 /** Long enough to pass over a row on the way to another one, short enough to reach the card. */
 const OPEN_AFTER = 180;
-const CLOSE_AFTER = 160;
+const CLOSE_AFTER = 250;
 
 /** How many pull requests a session opened; pointing at it (or pressing it) lists them. */
 export function PrBadge({ urls }: { /** One address per line, so an unchanged list is the same value. */ urls: string }) {
@@ -55,11 +55,17 @@ export function PrBadge({ urls }: { /** One address per line, so an unchanged li
     };
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('keydown', key, true);
+    // The row it belongs to moved away; its own list may scroll.
+    const moved = (e: Event) => { if (!card.current?.contains(e.target as Node)) close(); };
+    document.addEventListener('scroll', moved, true);
+    window.addEventListener('resize', close);
     window.addEventListener(DISMISS_MENUS, close);
     return () => {
       gone = true;
       document.removeEventListener('pointerdown', outside, true);
       document.removeEventListener('keydown', key, true);
+      document.removeEventListener('scroll', moved, true);
+      window.removeEventListener('resize', close);
       window.removeEventListener(DISMISS_MENUS, close);
     };
   }, [open, urls]);

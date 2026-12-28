@@ -159,27 +159,27 @@ fn look(bin: &Path) {
     }
 }
 
-/// Blocking: the first call waits for Claude Code, later ones answer from the cache and
+/// Blocking: the first calls wait for Claude Code, later ones answer from the cache and
 /// look again behind.
 pub fn known(bin: Option<&Path>) -> Known {
     let Some(bin) = bin else {
         return Known::default();
     };
-    let first = {
-        let mut c = cache();
-        let due = !c.looking && c.next_look.is_none_or(|at| Instant::now() >= at);
-        let first = due && c.next_look.is_none();
-        c.looking |= due;
-        if due && !first {
-            let bin = bin.to_path_buf();
-            std::thread::spawn(move || look(&bin));
+    // Several views ask at once when the app opens: all of them wait for the one look.
+    static FIRST: Mutex<()> = Mutex::new(());
+    if cache().next_look.is_none() {
+        let _one = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+        if cache().next_look.is_none() {
+            look(bin);
         }
-        first
-    };
-    if first {
-        look(bin);
     }
-    cache().known.clone()
+    let mut c = cache();
+    if !c.looking && c.next_look.is_some_and(|at| Instant::now() >= at) {
+        c.looking = true;
+        let bin = bin.to_path_buf();
+        std::thread::spawn(move || look(&bin));
+    }
+    c.known.clone()
 }
 
 #[cfg(test)]

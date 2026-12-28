@@ -66,6 +66,7 @@
       "minimumSystemVersion": "13.0",
       "signingIdentity": "-",
       "hardenedRuntime": true,
+      "entitlements": "./Entitlements.plist",
       "dmg": {
         "windowSize": {
           "width": 660,

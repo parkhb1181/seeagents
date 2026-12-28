@@ -334,7 +334,7 @@
     "resendDraft": "输入框正忙，请在准备就绪后重试。",
     "voiceStart": "开始语音输入",
     "voiceStop": "停止语音输入",
-    "voiceFailed": "语音识别不可用或权限被拒绝。",
+    "voiceFailed": "此浏览器无法使用语音输入。",
     "label": "{title} 输入",
     "phJoin": "输入补充指令",
     "phQueue": "{key}：加入队列",
@@ -495,7 +495,11 @@
     "phoneUnshare": "停止共享到手机",
     "phoneLimit": "无法将此会话共享到手机。最多可共享 50 个会话，请先停止共享其他会话后再试。",
     "openWindow": "打开那个窗口",
-    "suggestionFill": "填入"
+    "suggestionFill": "填入",
+    "voiceListening": "正在聆听",
+    "voiceDenied": "麦克风已被阻止。请在浏览器的网站设置中允许。",
+    "voiceNoMic": "未找到麦克风。",
+    "voiceNetwork": "浏览器无法连接语音识别服务。"
   },
   "acct": {
     "title": "账号 · 额度",

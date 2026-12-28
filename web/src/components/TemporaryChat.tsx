@@ -7,6 +7,7 @@ import { handleMessageEnter } from '../lib/sendKey';
 import { useSettings } from '../state/app';
 import { IconButton, InlineError } from './common';
 import { Markdown } from './Markdown';
+import { VoiceInput } from './VoiceInput';
 
 export function TemporaryChat() {
   const { t } = useT();
@@ -81,6 +82,7 @@ export function TemporaryChat() {
         <IconButton className="icon-act btn-send" label={t('composer.send')} disabled={!draft.trim() || Boolean(pending)} onClick={send}>
           <CornerDownLeft size={18} aria-hidden="true" />
         </IconButton>
+        <VoiceInput field={field} disabled={Boolean(pending)} onText={words => setDraft(cur => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />
       </div>
   </main>;
 }

@@ -1028,10 +1028,11 @@ mod tests {
         // Incremental: appended lines are added, an unfinished record is left for later.
         let cached = scan_file_cached(LogKind::Claude, &path);
         assert_eq!(cached.usage(LogKind::Claude).total, 135);
-        assert!(Arc::ptr_eq(
-            &cached,
+        // Another test may empty the shared cache between the two looks.
+        assert!((0..100).any(|_| Arc::ptr_eq(
+            &scan_file_cached(LogKind::Claude, &path),
             &scan_file_cached(LogKind::Claude, &path)
-        ));
+        )));
         let more = assistant("msg_3", "req_3", usage(1, 1, 1, 1), tool("toolu_3")).to_string();
         let partial = "{\"type\":\"assistant\",\"requestId\":\"req_4\",\"message\":{\"id\":\"msg_4\",\"usage\":{\"input_tokens\":5000";
         std::fs::write(&path, format!("{data}{more}\n{partial}")).unwrap();

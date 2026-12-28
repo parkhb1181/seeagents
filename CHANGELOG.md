@@ -11,7 +11,10 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - **Settings › Privacy › Keep Claude artifacts on this computer**: Claude writes its pages to a file instead of publishing them to the claude.ai account. It used to come only with local session mode.
 - **Artifacts**: use a file in a new session of Claude Code, Codex or Antigravity.
 
+- **Voice input** works in the desktop app: the microphone starts macOS dictation or Windows voice typing in the message box. It is also in a new session and the temporary chat, and has a shortcut (⌘/Ctrl+Shift+D). Terminals may use the microphone too, for the voice mode of an agent.
+
 ### Changed
+- In a browser, voice input keeps listening until you stop it, shows the words while you speak, and says why it failed.
 - The first screen is a short table: agents, sessions, quota.
 - A suggested next message stands faintly in the message box instead of in a bar above it. Tab fills it in.
 - Models are named with the version they run: "Opus 5.6" instead of "Opus", also for the default, which used to say "Selected at runtime". Claude Code itself is asked what its names stand for, and older versions it offers can be picked.

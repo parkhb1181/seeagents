@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 
 static SHELL_ATTACHED: AtomicBool = AtomicBool::new(false);
 static QUIT: Notify = Notify::const_new();
+static DICTATION: Notify = Notify::const_new();
 static THEME_CHANGED: Notify = Notify::const_new();
 
 /// Tell the backend a desktop shell is hosting it. From then on the shell owns
@@ -39,6 +40,21 @@ pub(crate) fn request_quit() -> bool {
 /// Resolves when the web UI asked to quit the app (`POST /api/app/quit`).
 pub async fn quit_requested() {
     QUIT.notified().await;
+}
+
+/// Ask the shell to start or end the system's dictation in the window in front. `false`
+/// when no shell is attached.
+pub(crate) fn request_dictation() -> bool {
+    let attached = shell_attached();
+    if attached {
+        DICTATION.notify_one();
+    }
+    attached
+}
+
+/// Resolves when the web UI asked for dictation (`POST /api/app/dictation`).
+pub async fn dictation_requested() {
+    DICTATION.notified().await;
 }
 
 /// Wake the shell after a new theme preference has been published. There is no

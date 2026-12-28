@@ -204,6 +204,11 @@ fn guard_navigation<'a>(
     let label = label.to_owned();
     builder
         .initialization_script("window.__seeagentsNativeSignIn = true;")
+        .initialization_script(if cfg!(any(target_os = "macos", windows)) {
+            "window.__seeagentsDictation = true;"
+        } else {
+            ""
+        })
         // Match the web app's initial dark palette before its theme preference loads.
         .background_color(Color(0x26, 0x26, 0x24, 0xff))
         // Let the page see dropped files as HTML drop events (image attachments):

@@ -622,5 +622,7 @@ export const api = {
   // ── updates / app ──
   checkUpdates: () => request<UpdateStatus>('/api/update/check?force=1'),
   /** Not in the v1 contract yet; the desktop shell may add it. Callers must tolerate failure. */
+  /** Start or end the system's dictation in the desktop app. */
+  dictate: () => post<{ ok: boolean }>('/api/app/dictation'),
   quitApp: () => post<{ ok: boolean }>('/api/app/quit'),
 };

@@ -235,18 +235,21 @@ pub fn provider_models(bin: Option<&Path>) -> ProviderModels {
     let Some(bin) = bin else {
         return empty(Vec::new());
     };
-    let (first, stale) = {
-        let mut c = cache();
-        let first = c.next_refresh.is_none() && !c.refreshing;
-        let stale = c.next_refresh.is_some_and(|at| Instant::now() >= at) && !c.refreshing;
-        if first || stale {
-            c.refreshing = true;
+    // Several views ask at once when the app opens: all of them wait for the one list.
+    static FIRST: Mutex<()> = Mutex::new(());
+    if cache().next_refresh.is_none() {
+        let _one = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+        if cache().next_refresh.is_none() {
+            refresh(bin);
         }
-        (first, stale)
+    }
+    let stale = {
+        let mut c = cache();
+        let stale = c.next_refresh.is_some_and(|at| Instant::now() >= at) && !c.refreshing;
+        c.refreshing |= stale;
+        stale
     };
-    if first {
-        refresh(bin);
-    } else if stale {
+    if stale {
         let bin = bin.to_path_buf();
         std::thread::spawn(move || refresh(&bin));
     }

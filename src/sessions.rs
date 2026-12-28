@@ -4014,6 +4014,19 @@ pub(crate) fn claude_models() -> ProviderModels {
     }
 }
 
+/// [`claude_models`] with the versions Claude Code names, and the ones it has besides.
+/// Blocking.
+pub(crate) fn offered_claude_models() -> ProviderModels {
+    let bin = find_cli_binary(cli_name(ProviderKind::Claude));
+    let named = claude_models::known(bin.as_deref());
+    let mut offered = claude_models();
+    if !named.models.is_empty() {
+        offered.models = named.models;
+    }
+    offered.default_model = named.default;
+    offered
+}
+
 /// The folder an agent keeps its configuration in.
 fn config_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
     std::env::var_os(variable)
@@ -4036,25 +4049,21 @@ pub fn available_models() -> ModelsResp {
             .map(str::to_owned)
     };
     // Both ask a program, so side by side.
-    let claude_bin = find_cli_binary(cli_name(ProviderKind::Claude));
     let agy = find_cli_binary(cli_name(ProviderKind::Antigravity));
-    let (named, antigravity) = std::thread::scope(|s| {
-        let named = s.spawn(|| claude_models::known(claude_bin.as_deref()));
+    let (offered, antigravity) = std::thread::scope(|s| {
+        let offered = s.spawn(offered_claude_models);
         let agy = agy_models::provider_models(agy.as_deref());
-        (named.join().unwrap_or_default(), agy)
+        (offered.join().unwrap_or_else(|_| claude_models()), agy)
     });
-    let mut claude = ProviderModels {
+    let claude = ProviderModels {
         default_model: std::env::var("ANTHROPIC_MODEL")
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| claude_value("model"))
-            .or(named.default),
+            .or_else(|| offered.default_model.clone()),
         default_effort: claude_value("effortLevel"),
-        ..claude_models()
+        ..offered
     };
-    if !named.models.is_empty() {
-        claude.models = named.models;
-    }
 
     let codex_dir = config_dir("CODEX_HOME", ".codex");
     let mut codex_models = Vec::new();

@@ -24,6 +24,7 @@ import type { PermPicks } from '../lib/perm';
 import type { ModelPick } from './ModelCard';
 import { AccountField, profileError, selectedAccount, useReadyAccounts } from './AccountProfile';
 import { agentNames, FolderField, ModelFields, ProviderField } from './SessionFields';
+import { VoiceInput } from './VoiceInput';
 import { useModelCatalog } from './useModelCatalog';
 import { defaultModelLabel, modelLabel, startChoice } from './ModelCard';
 import { initialFolder, newSessionDefaults } from '../lib/newSessionDefaults';
@@ -97,6 +98,8 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
   const [draftUnsaved, optionsUnsaved, startUnsaved] = [useUnsaved('draft:' + draftId), useUnsaved('options:' + draftId), useUnsaved('start:' + draftId)];
   const unsaved = draftUnsaved || optionsUnsaved || startUnsaved;
   const input = useRef<HTMLTextAreaElement>(null);
+  const promptNow = useRef(prompt);
+  promptNow.current = prompt;
   const pane = useRef<HTMLElement>(null);
   const [showSettings, setConfiguring] = useState(saved?.configuring ?? true);
   const configuring = showSettings || (phoneMode() && !folders.includes(cwd));
@@ -411,6 +414,12 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
                 e.target.value = '';
               }} />
           </>}
+          {!terminal && <VoiceInput field={input} disabled={busy} onText={words => {
+            const text = promptNow.current.trim() ? `${promptNow.current.trimEnd()} ${words}` : words;
+            promptNow.current = text;
+            setPrompt(text);
+            saveDraft(draftId, text, imageSlots.current);
+          }} />}
           <span className="draft-choice">{terminal ? t('tabs.terminal') : (models?.[provider] && (choice.model ? modelLabel(models[provider], provider, choice.model) : defaultModelLabel(models[provider]))) || choice.model || agentNames[provider]}</span>
           {busy && <span role="status">{t('tx.sending')}</span>}
           {configuring || terminal ? <Button data-start type="button" small variant="primary" disabled={!canStart} onClick={start}>

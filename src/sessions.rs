@@ -166,14 +166,14 @@ pub struct SendSessionPromptReq {
 }
 
 /// A model or effort name is passed to the CLI as one argument: letters, digits
-/// and `.-_:[]` only, so nothing can turn it into another option or a shell word.
+/// and `.-_:[]@` only, so nothing can turn it into another option or a shell word.
 fn clean_choice(raw: Option<&str>) -> Option<String> {
     let v = raw?.trim();
     let ok = !v.is_empty()
         && v.len() <= 80
         && !v.starts_with('-')
         && v.chars()
-            .all(|c| c.is_ascii_alphanumeric() || ".-_:[]".contains(c));
+            .all(|c| c.is_ascii_alphanumeric() || ".-_:[]@".contains(c));
     ok.then(|| v.to_owned())
 }
 

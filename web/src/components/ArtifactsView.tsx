@@ -2,6 +2,7 @@ import { EmptyState, IconButton } from './common';
 import { useEffect, useState } from 'react';
 import { MessageSquarePlus, Search } from 'lucide-react';
 import { api } from '../api';
+import { useSettings } from '../state/app';
 import { useT } from '../i18n';
 import type { ArtifactPage, BoardProvider, PaneRef } from '../types';
 import { ProviderMark, ListState, Skeleton } from './ui';
@@ -13,13 +14,16 @@ import { agentNames } from '../lib/conversations';
 function UseIn({ onPick }: { onPick: (provider: BoardProvider) => void }) {
   const { t } = useT();
   const [open, setOpen] = useState(false);
+  const { providers } = useSettings().settings;
+  const offered = (Object.keys(agentNames) as BoardProvider[]).filter(p => providers[p]);
+  if (!offered.length) return null;
   return (
     <span className="library-use">
       <IconButton label={t('library.useIn')} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}>
         <MessageSquarePlus size={14} aria-hidden="true" />
       </IconButton>
       {open && <Menu label={t('library.useIn')} align="right" onClose={() => setOpen(false)}
-        items={(Object.keys(agentNames) as BoardProvider[]).map(p => ({ key: p, label: <><ProviderMark provider={p} size={14} /> {agentNames[p]}</>, onSelect: () => onPick(p) }))} />}
+        items={offered.map(p => ({ key: p, label: <><ProviderMark provider={p} size={14} /> {agentNames[p]}</>, onSelect: () => onPick(p) }))} />}
     </span>
   );
 }
@@ -66,8 +70,8 @@ export function ArtifactsView({ onOpenSession, onUse }: { onOpenSession: (ref: P
   const waiting = !!q && cut && !answer;
   const listed = q ? answer?.page : page;
   const shown = listed?.items ?? page.items.filter((a) => {
-    const f = q.toLowerCase();
-    return a.path.toLowerCase().includes(f) || a.session_title.toLowerCase().includes(f);
+    const plain = (text: string) => text.toLowerCase().replace(/\\/g, '/');
+    return [a.path, a.session_title].some(text => plain(text).includes(plain(q)));
   });
   return (
     <>

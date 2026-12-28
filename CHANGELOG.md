@@ -7,10 +7,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ### Added
 - A session row shows how many pull requests the session opened. Point at the number to see each one's title, state and size, and open it. The details come from your own GitHub CLI (`gh`) and are asked for only when the card opens.
 - **Find a session** on the first screen and wherever no session is open: look through every Claude Code, Codex and Antigravity session on this computer, whichever app it was started in, and go on with it.
-
 - **Settings › Privacy › Keep Claude artifacts on this computer**: Claude writes its pages to a file instead of publishing them to the claude.ai account. It used to come only with local session mode.
 - **Artifacts**: use a file in a new session of Claude Code, Codex or Antigravity.
-
 - **Voice input** works in the desktop app: the microphone starts macOS dictation or Windows voice typing in the message box. It is also in a new session and the temporary chat, and has a shortcut (⌘/Ctrl+Shift+D). Terminals may use the microphone too, for the voice mode of an agent.
 
 ### Changed
@@ -18,6 +16,15 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - The first screen is a short table: agents, sessions, quota.
 - A suggested next message stands faintly in the message box instead of in a bar above it. Tab fills it in.
 - Models are named with the version they run: "Opus 5.6" instead of "Opus", also for the default, which used to say "Selected at runtime". Claude Code itself is asked what its names stand for, and older versions it offers can be picked.
+
+### Fixed
+- The model and effort lists no longer come up empty when several views ask for them while the app starts.
+- A session on an older model version keeps it when it goes on with another account, unless that account's limit for the model is used up.
+- A failed rewind no longer writes over a file someone saved in the meantime.
+- A branch named `seeagents` no longer stops new worktrees.
+- The space bar presses **Start** in a new session.
+- Windows: a file two agents spell differently (`C:\Repo`, `c:/repo`) is listed once, found with either slash, and counted when a rewind would reach another session's files.
+- Windows: asking an agent for its models leaves no process behind, a CLI uses the `node.exe` installed beside it, and staged files are updated even when another program holds Git's index for a moment.
 
 ## [1.2.0] - 2026-12-28
 

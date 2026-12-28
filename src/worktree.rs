@@ -266,6 +266,21 @@ pub async fn create_numbered(
     name: &str,
     base: Option<&str>,
 ) -> Result<Created, String> {
+    // A branch `seeagents` leaves no room for `seeagents/task`, whatever its number.
+    let folder = name
+        .split_once('/')
+        .map(|(folder, _)| format!("refs/heads/{folder}"));
+    let flat = match folder {
+        Some(folder) => git(cwd, &["show-ref", "--verify", "--quiet", &folder])
+            .await
+            .is_ok(),
+        None => false,
+    };
+    let name = &if flat {
+        name.replace('/', "-")
+    } else {
+        name.to_owned()
+    };
     let mut made = create_with(cwd, name, base).await;
     for n in 2..=50 {
         if !matches!(&made, Err(e) if e == "branch_exists" || e == "worktree_exists") {
@@ -457,6 +472,21 @@ pub(crate) mod own_git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_branch_named_like_the_folder_of_new_ones_does_not_stop_them() {
+        if own_git::ran_apart() {
+            return;
+        }
+        let (_tmp, root) = own_git::repo(&[("a.txt", "a")]);
+        own_git::sh(&root, &["branch", "seeagents"]);
+        let made = create_numbered(&root, "seeagents/task", None)
+            .await
+            .unwrap();
+        assert!(Path::new(&made.path).is_dir());
+        let branches = own_git::sh(&root, &["branch", "--list", "seeagents-task"]);
+        assert!(branches.contains("seeagents-task"));
+    }
 
     #[tokio::test]
     async fn lfs_files_left_as_pointers_are_told() {

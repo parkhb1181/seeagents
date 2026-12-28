@@ -297,8 +297,9 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
         const button = target.closest('button');
         const startButton = button?.hasAttribute('data-start');
         if (button && button.tabIndex !== -1 && !startButton) return;
-        // Native button activation would otherwise bypass the shortcut.
-        if (startButton && (e.key === 'Enter' || prompt.trim())) e.preventDefault();
+        // Space presses the button it is on. Enter there would bypass the shortcut.
+        if (startButton && e.key === ' ') return;
+        if (startButton) e.preventDefault();
         const key = prompt.trim() ? settings.sendKey : 'enter';
         if (enterAction(e.nativeEvent, key, { newSession: true }) !== 'send') return;
         if (target instanceof HTMLSelectElement && CSS.supports('selector(select:open)') && target.matches(':open')) return;

@@ -30,9 +30,19 @@ pub struct Known {
     pub default: Option<String>,
 }
 
+type Program = (std::path::PathBuf, Option<std::time::SystemTime>);
+
+fn program(bin: &Path) -> Program {
+    let changed = std::fs::metadata(bin).and_then(|m| m.modified()).ok();
+    (bin.to_path_buf(), changed)
+}
+
 #[derive(Default)]
 struct Cache {
     known: Known,
+    /// The program `known` is from, and its state then: another one, or an update, may
+    /// have other models.
+    of: Option<Program>,
     next_look: Option<Instant>,
     looking: bool,
 }
@@ -83,6 +93,10 @@ fn parse(line: &str) -> Option<Known> {
             continue;
         };
         let resolved = m["resolvedModel"].as_str().unwrap_or(id);
+        // One the launch would not pass on is no choice.
+        if super::clean_choice(Some(id)).is_none() {
+            continue;
+        }
         if id == "default" {
             default = Some(resolved.to_owned());
             continue;
@@ -126,6 +140,8 @@ fn ask(bin: &Path) -> Option<Known> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    #[cfg(windows)]
+    let _job = crate::terminal::job_of(&child);
     let mut stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
     let (send, answer) = std::sync::mpsc::channel();
@@ -145,8 +161,13 @@ fn ask(bin: &Path) -> Option<Known> {
 }
 
 fn look(bin: &Path) {
+    let of = program(bin);
     let found = ask(bin);
     let mut c = cache();
+    if c.of.as_ref() != Some(&of) {
+        c.known = Known::default();
+        c.of = Some(of);
+    }
     c.looking = false;
     let wait = if found.is_some() {
         FRESH_FOR
@@ -167,9 +188,10 @@ pub fn known(bin: Option<&Path>) -> Known {
     };
     // Several views ask at once when the app opens: all of them wait for the one look.
     static FIRST: Mutex<()> = Mutex::new(());
-    if cache().next_look.is_none() {
+    let this = Some(program(bin));
+    if cache().of != this {
         let _one = FIRST.lock().unwrap_or_else(|e| e.into_inner());
-        if cache().next_look.is_none() {
+        if cache().of != this {
             look(bin);
         }
     }

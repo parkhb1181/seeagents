@@ -5313,7 +5313,7 @@ a.nav-item { text-decoration: none; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.voice-act.is-on, .voice-act.is-on:hover { background: var(--text); color: var(--surface); }
+.icon-btn.icon-act.voice-act.is-on:not(:disabled) { background: var(--surface-2); color: var(--failed); }
 html.mask .voice-live > span + span { filter: blur(5px); }
 
 /* The send spot while a turn runs and nothing is typed: a filled stop square. */

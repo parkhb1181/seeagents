@@ -722,8 +722,7 @@ fn parse_agy_version(text: &str) -> Option<(u32, u32, u32)> {
 
 fn agy_command(bin: &Path) -> Command {
     let mut cmd = crate::platform::cli_command(bin);
-    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

@@ -52,6 +52,9 @@ it('keeps listening through pauses until it is stopped, and shows words before t
   act(() => { vi.advanceTimersByTime(5000); s.onerror?.({ error: 'no-speech' }); s.onend?.(); });
   expect(s.start).toHaveBeenCalledTimes(2);
   expect(button().getAttribute('aria-pressed')).toBe('true');
+  // Two open results, of which only the second changed.
+  act(() => s.onresult?.({ resultIndex: 1, results: [{ isFinal: false, 0: { transcript: '앞' } }, { isFinal: false, 0: { transcript: '뒤' } }] }));
+  expect(status()).toContain('앞 뒤');
   const stop = vi.spyOn(s, 'stop');
   act(() => button().click());
   expect(stop).toHaveBeenCalled();
@@ -92,4 +95,18 @@ it('asks the desktop app for the system dictation, with the box focused', async 
   expect(document.activeElement).toBe(field.current);
   expect(Speech.made).toHaveLength(0);
   expect(status()).not.toBe('');
+});
+
+it('lets go of the microphone when its box goes out of sight', () => {
+  show();
+  act(() => button().click());
+  const [s] = Speech.made;
+  let seen = true;
+  field.current!.checkVisibility = () => seen;
+  act(() => { vi.advanceTimersByTime(1000); });
+  expect(s.abort).not.toHaveBeenCalled();
+  seen = false;
+  act(() => { vi.advanceTimersByTime(1000); });
+  expect(s.abort).toHaveBeenCalled();
+  expect(button().getAttribute('aria-pressed')).toBe('false');
 });

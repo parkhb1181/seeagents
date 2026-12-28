@@ -34,7 +34,7 @@ import { hasRecoveryRow, isUnsaved, onRecoveryKey, prepareRecovery, savedValue, 
 import type { DraftPicks } from '../lib/perm';
 import { useUnsaved } from '../lib/useUnsaved';
 import { startSession } from '../lib/startSession';
-import { freshInsert, readDraft, sameDraft, saveDraft, type ComposerDraft, type DraftImage, joinMoved, watchDraft } from '../lib/composerDraft';
+import { freshInsert, readDraft, sameDraft, saveDraft, type ComposerDraft, type DraftImage, joinMoved, receiveUploads, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
 import { cliMissingText, errorText, isAttachmentMissing, isBackgroundTasks, isRefusedSend, isTurnSettings } from '../lib/apiError';
@@ -195,6 +195,8 @@ export const SessionComposer = memo(function SessionComposer({
   const stopLock = useRef(false);
   const compactLock = useRef(false);
   const [stopping, setStopping] = useState(false);
+  /** The message on its way is still in the box: nothing may be added to it. */
+  const [held, setHeld] = useState(false);
   const [requestCompact, setRequestCompact] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [runs, setRuns] = useState<ShellRun[]>([]);
@@ -268,6 +270,12 @@ export const SessionComposer = memo(function SessionComposer({
   const resetPermission = useRef(draftPermission.reset);
   resetPermission.current = draftPermission.reset;
   // What a handoff confirmed later brings along, also through another window.
+  const shownKey = useRef('');
+  useEffect(() => {
+    shownKey.current = key;
+    const stop = receiveUploads(key, image => setImages(list => [...list, { ...image, id: nextId(list) }]));
+    return () => { shownKey.current = ''; stop(); };
+  }, [key]);
   useEffect(() => watchDraft(key, added => {
     if (menuDraft.current) menuDraft.current.text = joinMoved(menuDraft.current.text, added.text);
     else setText(current => joinMoved(current, added.text));
@@ -455,7 +463,7 @@ export const SessionComposer = memo(function SessionComposer({
   };
   const addFiles = (files: File[], directory = false) => {
     if (locked) return;
-    attachFiles(files, { directory, onPhone, current: () => imageSlots.current, update: setImages,
+    attachFiles(files, { draft: key, shown: () => shownKey.current === key, directory, onPhone, current: () => imageSlots.current, update: setImages,
       fail: text => setNotice({ tone: 'error', text }), t });
   };
   useImperativeHandle(fileDrop, () => ({ enabled: !locked, add: addFiles }));
@@ -556,6 +564,7 @@ export const SessionComposer = memo(function SessionComposer({
     const receipt = outbox.receipt?.(pendingId);
     const localCopyMissing = Boolean(receipt && !hasRecoveryRow(key, receipt.id));
     const holdDraft = session.provider === 'antigravity' || localCopyMissing;
+    setHeld(holdDraft);
     const submittedMenu = menuDraft.current;
     const clearSubmitted = () => {
       if (override !== undefined) return;
@@ -1295,7 +1304,7 @@ export const SessionComposer = memo(function SessionComposer({
             <CornerDownLeft size={18} aria-hidden="true" />
           </IconButton>
         )}
-        {!bash && <VoiceInput key={key} field={input} disabled={locked || !phoneActive} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
+        {!bash && <VoiceInput key={key} field={input} disabled={locked || !phoneActive || (busy && (held || session.provider === 'antigravity'))} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
       </div>
       <ComposerFooter session={session} compacting={compacting || requestCompact}
         note={notice ?? (compacting

@@ -33,6 +33,9 @@ const failure = (error?: string): TKey => error === 'not-allowed' || error === '
   : error === 'audio-capture' ? 'composer.voiceNoMic'
     : error === 'network' ? 'composer.voiceNetwork' : 'composer.voiceFailed';
 
+/** One microphone, one box: the one listening now, in whichever pane. */
+let owner: (() => void) | null = null;
+
 /** Ends this soon after they began, with nothing heard: the browser gives up on its own. */
 const TOO_SOON = 500;
 
@@ -59,12 +62,22 @@ export function VoiceInput({ disabled, field, onText }: { disabled: boolean; fie
     setInterim('');
     setFailed(why);
   };
-  useEffect(() => {
+  const drop = () => {
     const r = current.current;
-    if (!disabled || !r) return;
+    if (!r) return;
     end();
     release(r);
-  }, [disabled]);
+  };
+  useEffect(() => { if (disabled) drop(); }, [disabled]);
+  // Not for a box nobody sees any more: its pane or tab went behind another.
+  useEffect(() => {
+    if (!listening) return;
+    owner = drop;
+    const timer = setInterval(() => {
+      if (field.current?.checkVisibility?.({ visibilityProperty: true }) === false) drop();
+    }, 300);
+    return () => { clearInterval(timer); if (owner === drop) owner = null; };
+  }, [listening]);
   // It stands over the conversation: long enough to read, then gone.
   useEffect(() => {
     if (!failed) return;
@@ -92,11 +105,11 @@ export function VoiceInput({ disabled, field, onText }: { disabled: boolean; fie
       if (current.current !== r) return;
       quick = 0;
       let open = '';
-      for (let i = e.resultIndex; i < e.results.length; i++) {
+      // Earlier words may still be open while only later ones changed.
+      for (let i = 0; i < e.results.length; i++) {
         const words = e.results[i][0].transcript.trim();
         if (!words) continue;
-        if (e.results[i].isFinal) append.current(words);
-        else open += (open && ' ') + words;
+        if (e.results[i].isFinal) { if (i >= e.resultIndex) append.current(words); } else open += (open && ' ') + words;
       }
       setInterim(open);
     };
@@ -130,6 +143,7 @@ export function VoiceInput({ disabled, field, onText }: { disabled: boolean; fie
     if (!ctor) return;
     if (current.current) { current.current.stop(); return; }
     setFailed(null);
+    owner?.();
     try {
       listen(ctor);
       setListening(true);

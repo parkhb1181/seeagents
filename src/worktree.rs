@@ -267,15 +267,12 @@ pub async fn create_numbered(
     base: Option<&str>,
 ) -> Result<Created, String> {
     // A branch `seeagents` leaves no room for `seeagents/task`, whatever its number.
-    let folder = name
-        .split_once('/')
-        .map(|(folder, _)| format!("refs/heads/{folder}"));
-    let flat = match folder {
-        Some(folder) => git(cwd, &["show-ref", "--verify", "--quiet", &folder])
-            .await
-            .is_ok(),
-        None => false,
-    };
+    let mut flat = false;
+    for (at, _) in name.match_indices('/') {
+        let folder = format!("refs/heads/{}", &name[..at]);
+        let args = ["show-ref", "--verify", "--quiet", &folder];
+        flat |= git(cwd, &args).await.is_ok();
+    }
     let name = &if flat {
         name.replace('/', "-")
     } else {
@@ -486,6 +483,9 @@ mod tests {
         assert!(Path::new(&made.path).is_dir());
         let branches = own_git::sh(&root, &["branch", "--list", "seeagents-task"]);
         assert!(branches.contains("seeagents-task"));
+        own_git::sh(&root, &["branch", "team/task"]);
+        let made = create_numbered(&root, "team/task/fix", None).await.unwrap();
+        assert_eq!(made.branch, "team-task-fix");
     }
 
     #[tokio::test]

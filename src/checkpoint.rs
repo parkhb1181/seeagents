@@ -1179,12 +1179,10 @@ async fn restore_entries(
         // version, but not over what someone saved there meanwhile.
         let done = if ok {
             std::fs::remove_file(backup)
-        } else if std::fs::symlink_metadata(file).is_err()
-            || is_checked_out(repo, &index, file).await
-        {
-            std::fs::rename(backup, file)
         } else {
-            Err(std::io::Error::other("restore_conflict"))
+            let seen = saved_at(file);
+            let ours = seen.is_some() && is_checked_out(repo, &index, file).await;
+            put_back(backup, file, seen.filter(|_| ours))
         };
         if let Err(e) = done {
             failed.push(format!("{e}; backup: {}", backup.display()));
@@ -1230,6 +1228,36 @@ fn check_ancestors(top: &Path, rel: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+type Saved = (u64, Option<std::time::SystemTime>);
+
+/// Size and time of `file` itself: a move keeps both.
+fn saved_at(file: &Path) -> Option<Saved> {
+    let m = std::fs::symlink_metadata(file).ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+/// Move `backup` to `file` unless something else is there. `ours`: what may be replaced.
+/// That is moved aside first, so a save in between is seen and stays.
+fn put_back(backup: &Path, file: &Path, ours: Option<Saved>) -> std::io::Result<()> {
+    if ours.is_some() {
+        let aside = backup.with_extension("aside");
+        std::fs::rename(file, &aside)?;
+        if saved_at(&aside) != ours {
+            if std::fs::hard_link(&aside, file).is_ok() {
+                std::fs::remove_file(&aside)?;
+            }
+            return Err(std::io::Error::other("restore_conflict"));
+        }
+        std::fs::remove_file(&aside)?;
+    }
+    match std::fs::hard_link(backup, file) {
+        Ok(()) => std::fs::remove_file(backup),
+        // A disk without hard links.
+        Err(_) if std::fs::symlink_metadata(file).is_err() => std::fs::rename(backup, file),
+        Err(_) => Err(std::io::Error::other("restore_conflict")),
+    }
 }
 
 /// Whether `file` is what `index` holds for it.

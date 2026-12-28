@@ -80,6 +80,34 @@ export function saveDraft(key: string, text: string, images: DraftImage[], moved
   }
 }
 
+/** Uploads under way, by draft: they have no path yet, so the saved draft cannot hold them. */
+const uploads = new Map<string, number>();
+const receivers = new Map<string, (image: DraftImage) => void>();
+export const uploading = (key: string) => uploads.has(key);
+export const forgetUploads = (key: string) => { uploads.delete(key); };
+export const uploadStarted = (key: string) => { uploads.set(key, (uploads.get(key) ?? 0) + 1); };
+/** `false`: the draft was thrown away meanwhile. */
+export function uploadEnded(key: string): boolean {
+  const left = uploads.get(key);
+  if (left === undefined) return false;
+  if (left > 1) uploads.set(key, left - 1);
+  else uploads.delete(key);
+  return true;
+}
+/** The box of draft `key` on screen: `add` puts in what one before it began to upload. */
+export function receiveUploads(key: string, add: (image: DraftImage) => void): () => void {
+  receivers.set(key, add);
+  return () => { if (receivers.get(key) === add) receivers.delete(key); };
+}
+/** An upload whose own box is gone. */
+export function deliverUpload(key: string, image: DraftImage) {
+  const add = receivers.get(key);
+  if (add) return add(image);
+  const draft = readDraft(key);
+  const images = draft?.images ?? [];
+  saveDraft(key, draft?.text ?? '', [...images, { ...image, id: Math.max(0, ...images.map(i => i.id)) + 1 }]);
+}
+
 type AddDraft = (draft: MovedDraft) => void;
 const composers = new Map<string, AddDraft>();
 

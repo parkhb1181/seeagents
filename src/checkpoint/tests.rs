@@ -338,3 +338,28 @@ fn forks_after_assistant_record_without_including_later_replies() {
         .is_err()
     );
 }
+
+#[test]
+fn putting_a_file_back_never_replaces_a_newer_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backup, file) = (dir.path().join("0"), dir.path().join("a.txt"));
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    std::fs::write(&backup, "changed").unwrap();
+    std::fs::write(&file, "earlier").unwrap();
+    let ours = saved_at(&file);
+    // Saved by an editor after it was looked at, or not known at all.
+    std::fs::write(&file, "typed just now").unwrap();
+    for known in [ours, None] {
+        assert!(put_back(&backup, &file, known).is_err());
+        assert_eq!(
+            (&*read(&backup), &*read(&file)),
+            ("changed", "typed just now")
+        );
+    }
+    assert!(put_back(&backup, &file, saved_at(&file)).is_ok());
+    assert_eq!(read(&file), "changed");
+    std::fs::rename(&file, &backup).unwrap();
+    assert!(put_back(&backup, &file, None).is_ok());
+    assert_eq!(read(&file), "changed");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

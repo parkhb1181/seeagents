@@ -92,4 +92,6 @@ it('counts only sessions at work on the same files', () => {
   const windows = at('own', 'C:\\Repo\\app', 'done');
   const others = [at('slash', 'c:/repo/app'), at('long', '\\\\?\\C:\\Repo\\app\\src'), at('other', 'D:\\Repo\\app')];
   expect(workingBeside(others, windows).map(s => s.id)).toEqual(['slash', 'long']);
+  const share = at('own', '\\\\Server\\Share\\Repo', 'done');
+  expect(workingBeside([at('share', '\\\\server\\share\\repo\\src'), at('unc', '\\\\?\\UNC\\server\\share\\repo')], share)).toHaveLength(2);
 });

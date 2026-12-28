@@ -294,15 +294,22 @@ fn terminal_job(child: &dyn Child) -> io::Result<std::os::windows::io::OwnedHand
 pub(crate) fn resume_in_job(
     child: &tokio::process::Child,
 ) -> io::Result<std::os::windows::io::OwnedHandle> {
+    let process = child
+        .raw_handle()
+        .ok_or_else(|| io::Error::other("missing process handle"))?;
+    resume_handle_in_job(process)
+}
+
+#[cfg(windows)]
+fn resume_handle_in_job(
+    process: std::os::windows::io::RawHandle,
+) -> io::Result<std::os::windows::io::OwnedHandle> {
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtResumeProcess(process: std::os::windows::io::RawHandle) -> i32;
     }
-    let process = child
-        .raw_handle()
-        .ok_or_else(|| io::Error::other("missing process handle"))?;
     let job = process_job(process)?;
-    // SAFETY: child owns this handle for the duration of the call.
+    // SAFETY: the caller's child owns this handle for the duration of the call.
     let status = unsafe { NtResumeProcess(process) };
     if status < 0 {
         return Err(io::Error::other(format!(
@@ -312,12 +319,35 @@ pub(crate) fn resume_in_job(
     Ok(job)
 }
 
-/// Ends `child` with everything it starts from here on when dropped: a `.cmd` wrapper is
-/// not the program that runs.
+/// Ends everything the child started when dropped: on Windows a `.cmd` wrapper is not the
+/// program that runs.
 #[cfg(windows)]
-pub(crate) fn job_of(child: &std::process::Child) -> Option<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::AsRawHandle;
-    process_job(child.as_raw_handle()).ok()
+pub(crate) type ChildTree = std::os::windows::io::OwnedHandle;
+#[cfg(not(windows))]
+pub(crate) struct ChildTree;
+
+/// Start `cmd` without a window, as a tree of its own on Windows.
+pub(crate) fn spawn_tree(
+    cmd: &mut std::process::Command,
+) -> io::Result<(std::process::Child, ChildTree)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        cmd.creation_flags(
+            windows_sys::Win32::System::Threading::CREATE_SUSPENDED | crate::platform::NO_WINDOW,
+        );
+        let mut child = cmd.spawn()?;
+        match resume_handle_in_job(AsRawHandle::as_raw_handle(&child)) {
+            Ok(tree) => Ok((child, tree)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(e)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    Ok((cmd.spawn()?, ChildTree))
 }
 
 #[cfg(windows)]

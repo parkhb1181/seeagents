@@ -23,7 +23,8 @@ pub fn toggle() {
 #[cfg(windows)]
 pub fn toggle() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_H, VK_LWIN,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        VK_H, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
     };
     let key = |vk, flags| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -37,13 +38,27 @@ pub fn toggle() {
             },
         },
     };
-    let keys = [
+    // Those of the shortcut may still be down, and Ctrl+Shift+Win+H is something else.
+    let held = [
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LMENU,
+        VK_RMENU,
+    ];
+    // SAFETY: reads the state of one key.
+    let held = held
+        .into_iter()
+        .filter(|vk| unsafe { GetAsyncKeyState(i32::from(*vk)) } < 0);
+    let mut keys: Vec<INPUT> = held.map(|vk| key(vk, KEYEVENTF_KEYUP)).collect();
+    keys.extend([
         key(VK_LWIN, 0),
         key(VK_H, 0),
         key(VK_H, KEYEVENTF_KEYUP),
         key(VK_LWIN, KEYEVENTF_KEYUP),
-    ];
-    // SAFETY: `keys` is an array of that many initialised events.
+    ]);
+    // SAFETY: `keys` holds that many initialised events.
     let sent = unsafe { SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) };
     if sent as usize != keys.len() {
         tracing::warn!(sent, "Windows did not take the voice typing keys");

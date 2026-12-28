@@ -173,7 +173,9 @@
     "trashAntigravityBody": "将“{title}”的本地对话记录移到回收站。如果应用和 CLI 都有此会话的记录，将一起移动。Antigravity 会保留原始对话和产物。如果能找到所在仓库，文件检查点会被永久删除。",
     "trashClaudeBody": "将“{title}”的原始对话记录及其子智能体记录（如有）移到回收站。之后可以从回收站还原。如果能找到所在仓库，文件检查点会被永久删除。",
     "now": "待处理或进行中",
-    "moreAccounts": "另 {n} 个"
+    "moreAccounts": "另 {n} 个",
+    "prs": "此会话打开的 {n} 个 PR",
+    "prUnknown": "无法获取状态"
   },
   "pane": {
     "label": "窗格 {n}",
@@ -332,7 +334,7 @@
     "resendDraft": "输入框正忙，请在准备就绪后重试。",
     "voiceStart": "开始语音输入",
     "voiceStop": "停止语音输入",
-    "voiceFailed": "语音识别不可用或权限被拒绝。",
+    "voiceFailed": "此浏览器无法使用语音输入。",
     "label": "{title} 输入",
     "phJoin": "输入补充指令",
     "phQueue": "{key}：加入队列",
@@ -492,7 +494,13 @@
     "phoneShare": "将此会话共享到手机",
     "phoneUnshare": "停止共享到手机",
     "phoneLimit": "无法将此会话共享到手机。最多可共享 50 个会话，请先停止共享其他会话后再试。",
-    "openWindow": "打开那个窗口"
+    "openWindow": "打开那个窗口",
+    "suggestionFill": "填入",
+    "voiceListening": "正在聆听",
+    "voiceDenied": "麦克风已被阻止。请在浏览器的网站设置中允许。",
+    "voiceNoMic": "未找到麦克风。",
+    "voiceNetwork": "浏览器无法连接语音识别服务。",
+    "voiceSystem": "无法开始听写。请检查系统设置中是否已启用。"
   },
   "acct": {
     "title": "账号 · 额度",
@@ -589,22 +597,20 @@
     "removeYes": "删除"
   },
   "onboard": {
-    "title": "一个窗口，查看所有代理",
-    "body": "并排查看并继续 Claude Code、Codex 和 Antigravity 会话。无需连接账户即可使用。",
-    "detect": "查找这台电脑上的登录",
-    "readsTitle": "会读取和发送什么",
-    "reads1": "会话列表和对话内容来自本机记录。将会话移到回收站时，原始记录文件也会移入回收站。",
-    "reads2": "点击“查找这台电脑上的登录”后，会查找 Claude Code、Codex 和 Antigravity 账户。连接后也会自动发现新的登录。登录信息只保存在这台电脑上，只发送给签发它的公司。额度通过各公司应用使用的未公开文档的 API 查询。",
-    "reads3": "开启外部通知后，会发送项目名称，以及会话标题、权限请求摘要或问题摘要。Webhook 还会包含会话 ID 和通知时间。",
-    "openTitle": "打开会话",
-    "openBody": "这台电脑上已有的会话在左侧列表中，点击即可在此打开。",
-    "openNone": "这台电脑上还没有找到会话。选择工作文件夹，开始第一个会话。",
-    "quotaTitle": "查看剩余额度（可选）",
-    "quotaBody": "查找这台电脑上已登录的账户，显示剩余额度和重置时间。",
-    "cliTitle": "先安装一个代理",
-    "cliBody": "在这台电脑上没有找到 claude、codex 或 agy 命令。请安装其中一个并在终端登录。安装后此提示会自动消失。",
-    "cliGuide": "{name} 安装方法",
-    "cliFound": "这台电脑上可用的代理：{names}"
+    "title": "开始",
+    "detect": "查找登录",
+    "readsTitle": "数据处理",
+    "reads1": "会话：读取本机记录。移到回收站时，原始文件也会移动。",
+    "reads2": "登录：仅在点击“查找登录”时查找；连接任意一个后，会自动发现新的登录。只保存在本机，只发送给签发它的公司。额度通过各公司未公开的 API 查询。",
+    "reads3": "外部通知：仅在开启时发送项目名称，以及会话标题或权限请求、问题的摘要。Webhook 还包含会话 ID 和时间。",
+    "cliGuide": "安装 {name}",
+    "sessions": "会话",
+    "sessionsSome": "左侧列表中有 {n} 个",
+    "sessionsNone": "没有最近的会话",
+    "agents": "代理",
+    "agentsNone": "未安装。安装后在终端登录",
+    "quota": "额度",
+    "quotaNone": "未连接账户（可选）"
   },
   "state": {
     "emptyTitle": "无运行中的代理",
@@ -760,7 +766,7 @@
     "keepAwake": "智能体工作时防止电脑自动睡眠",
     "keepAwakeDesc": "在 macOS 和 Windows 上，SeeAgents 执行任务时会阻止电脑自动睡眠。等待你输入时不生效，屏幕仍可自动关闭。",
     "suggest": "推荐下一条消息",
-    "suggestDesc": "Claude 每轮回复结束后，在输入框上方显示可能的下一条消息。会多用少量额度。更改从下一条消息起生效。",
+    "suggestDesc": "Claude 每轮回复结束后，在输入框中以浅色显示可能的下一条消息，按 Tab 填入。会多用少量额度。更改从下一条消息起生效。",
     "nReset": "额度恢复倒计时",
     "nResetDesc": "当 5 小时或每周额度剩余不超过 5% 时，在距重置 15 分钟、5 分钟和 1 分钟以内及重置后提醒。几乎用完的 5 小时额度恢复时也会提醒。",
     "nEvaporate": "剩余额度重置提醒",
@@ -772,7 +778,11 @@
     "labPhoneDesc": "在手机上查看并继续会话。从外面连接需要在这台电脑上安装免费应用 Tailscale，手机无需安装。关闭后手机连接会立即断开，已配对的手机列表会保留。",
     "labPhoneOpen": "连接手机",
     "labPhoneOpenDesc": "按步骤操作后会显示二维码。",
-    "open": "打开"
+    "open": "打开",
+    "artifactsLocal": "Claude 工件只保存在本机",
+    "artifactsLocalDesc": "不发布到 claude.ai 账户，而是保存为文件。可从工件列表打开，或交给 Codex、Antigravity。适用于之后启动的 Claude 会话和终端；已发布的内容不受影响。",
+    "byLocalMode": "在本地会话模式下始终开启。",
+    "offInLocalMode": "在本地会话模式下关闭。"
   },
   "quota": {
     "resetInShort": "距重置 {time}",
@@ -1066,7 +1076,8 @@
     "artifactsNoMatch": "没有与“{q}”匹配的文件。请清空筛选条件或输入其他文件名。",
     "artifactsCut": "共 {total} 个文件，仅显示最近的 {n} 个。输入文件名或会话名可查找其余文件。",
     "artifactsPartial": "记录过多，未能全部读取。仅在较早会话中更改的文件可能未列出。",
-    "moreViews": "更多"
+    "moreViews": "更多",
+    "useIn": "在新会话中使用"
   },
   "notices": {
     "title": "离开期间",
@@ -1224,7 +1235,8 @@
     "prState": {
       "open": "进行中",
       "merged": "已合并",
-      "closed": "已关闭"
+      "closed": "已关闭",
+      "draft": "草稿"
     }
   },
   "usage": {
@@ -1601,5 +1613,11 @@
   "connect.doneBody": "现在可以在手机上查看会话。",
   "connect.after": "连接之后",
   "connect.home": "添加到主屏幕",
-  "connect.push": "接收通知"
+  "connect.push": "接收通知",
+  "findSession.open": "查找会话",
+  "findSession.placeholder": "标题或文件夹",
+  "findSession.none": "没有 Claude Code、Codex 或 Antigravity 记录",
+  "findSession.noMatch": "没有找到“{q}”",
+  "findSession.failed": "无法读取记录。",
+  "findSession.count": "{total} 个中的 {n} 个"
 }

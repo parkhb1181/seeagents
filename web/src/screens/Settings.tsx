@@ -518,9 +518,10 @@ export function Settings() {
       note: t('set.privacyNote'),
       rows: [
         { kind: 'toggle', label: t('set.localSessionsOnly'), desc: t('set.localSessionsDesc'), value: s.privacy.localSessionsOnly, set: (v) => patch({ privacy: { localSessionsOnly: v } }) },
+        { kind: 'toggle', label: t('set.artifactsLocal'), desc: t(s.privacy.localSessionsOnly ? 'set.byLocalMode' : 'set.artifactsLocalDesc'), value: s.privacy.localSessionsOnly || Boolean(s.privacy.artifactsLocal), disabled: s.privacy.localSessionsOnly, set: (v) => patch({ privacy: { artifactsLocal: v } }) },
+        { kind: 'toggle', label: t('set.resetNews'), desc: t(s.privacy.localSessionsOnly ? 'set.offInLocalMode' : 'set.resetNewsDesc'), value: s.privacy.resetNews && !s.privacy.localSessionsOnly, disabled: s.privacy.localSessionsOnly, set: (v) => patch({ privacy: { resetNews: v } }) },
         { kind: 'toggle', label: t('set.mask'), desc: t('set.maskDesc'), value: s.privacy.mask, set: (v) => patch({ privacy: { mask: v } }) },
         { kind: 'toggle', label: t('set.redact'), desc: t('set.redactDesc'), value: s.privacy.redactSecrets, set: (v) => patch({ privacy: { redactSecrets: v } }) },
-        { kind: 'toggle', label: t('set.resetNews'), desc: t('set.resetNewsDesc'), value: s.privacy.resetNews && !s.privacy.localSessionsOnly, disabled: s.privacy.localSessionsOnly, set: (v) => patch({ privacy: { resetNews: v } }) },
         { kind: 'button', label: t('set.dataDir'), desc: meta?.dataDir ?? t('set.dataDirDesc'), action: copied ? t('set.copied') : t('set.copyPath'), onClick: copyDataDir },
       ],
     },

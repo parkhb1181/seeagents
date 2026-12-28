@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it } from 'vitest';
-import { fromSlug, ModelCard, modelEfforts, modelLabel, sessionPick, startChoice } from './ModelCard';
+import { defaultModelLabel, fromSlug, ModelCard, modelEfforts, modelLabel, sessionPick, startChoice } from './ModelCard';
 
 it('displays an unfamiliar effort returned by the provider', () => {
   const pick = { model: 'm', effort: 'custom-effort', fast: '' };
@@ -132,8 +132,15 @@ it('names a reported model by its picker label, keeping the version a Claude id 
   expect(modelLabel(claude, 'claude', 'claude-opus-5-5')).toBe('Opus 5.5');
   expect(modelLabel(claude, 'claude', 'claude-haiku-4-5-20251001')).toBe('Haiku 4.5');
   expect(modelLabel(claude, 'claude', 'opus')).toBe('Opus');
-  expect(modelLabel(claude, 'claude', 'claude-mystery-1')).toBe('claude-mystery-1');
-  expect(modelLabel(null, 'claude', 'claude-opus-5-5')).toBe('claude-opus-5-5');
+  expect(modelLabel(claude, 'claude', 'claude-mystery-1')).toBe('Mystery 1');
+  expect(modelLabel(claude, 'claude', 'us.anthropic.claude-opus-5-6-v1:0')).toBe('Opus 5.6');
+  expect(modelLabel(claude, 'claude', 'opus[1m]')).toBe('Opus (1M)');
+  // The list names today's version; a session of an older one keeps its own.
+  const named = { ...claude, models: claude.models.map(m => m.id === 'opus' ? { ...m, label: 'Opus 5.6' } : m), default_model: 'opus' };
+  expect(modelLabel(named, 'claude', 'opus')).toBe('Opus 5.6');
+  expect(modelLabel(named, 'claude', 'claude-opus-4-7')).toBe('Opus 4.7');
+  expect(defaultModelLabel(named)).toBe('Opus 5.6');
+  expect(modelLabel(null, 'claude', 'claude-opus-5-5')).toBe('Opus 5.5');
   const codex = { models: [{ id: 'gpt-5.5', label: 'GPT-5.5', efforts: ['high'], fast: [] }], efforts: [], fast: [], default_model: null, default_effort: null };
   expect(modelLabel(codex, 'codex', 'gpt-5.5')).toBe('GPT-5.5');
   const agy = { models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['high'], fast: [] }], efforts: [], fast: [], default_model: null, default_effort: null };

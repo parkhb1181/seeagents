@@ -10,10 +10,13 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 static SHELL_ATTACHED: AtomicBool = AtomicBool::new(false);
 static QUIT: Notify = Notify::const_new();
+static DICTATION: Notify = Notify::const_new();
+static DICTATION_ASKED: std::sync::Mutex<Option<oneshot::Sender<bool>>> =
+    std::sync::Mutex::new(None);
 static THEME_CHANGED: Notify = Notify::const_new();
 
 /// Tell the backend a desktop shell is hosting it. From then on the shell owns
@@ -39,6 +42,32 @@ pub(crate) fn request_quit() -> bool {
 /// Resolves when the web UI asked to quit the app (`POST /api/app/quit`).
 pub async fn quit_requested() {
     QUIT.notified().await;
+}
+
+/// Ask the shell to start or end the system's dictation in the window in front. `false`
+/// when no shell is attached or the system did not take it.
+pub(crate) async fn request_dictation() -> bool {
+    if !shell_attached() {
+        return false;
+    }
+    let (done, taken) = oneshot::channel();
+    if let Ok(mut asked) = DICTATION_ASKED.lock() {
+        *asked = Some(done);
+    }
+    DICTATION.notify_one();
+    let taken = tokio::time::timeout(Duration::from_secs(3), taken).await;
+    matches!(taken, Ok(Ok(true)))
+}
+
+/// Resolves when the web UI asked for dictation (`POST /api/app/dictation`): send whether
+/// the system took it.
+pub async fn dictation_requested() -> oneshot::Sender<bool> {
+    loop {
+        DICTATION.notified().await;
+        if let Some(done) = DICTATION_ASKED.lock().ok().and_then(|mut a| a.take()) {
+            return done;
+        }
+    }
 }
 
 /// Wake the shell after a new theme preference has been published. There is no

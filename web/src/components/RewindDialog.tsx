@@ -41,11 +41,17 @@ export function useUndoAvailable(session: Pick<BoardSession, 'provider' | 'id' |
   return available;
 }
 
+/** Windows writes one folder as `C:\\Repo`, `c:/repo` and `\\\\?\\C:\\Repo`. */
+function folderKey(path: string): string {
+  const plain = path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:)/i, '').replace(/[\\/]+$/, '');
+  return /^([a-z]:|\\\\|\/\/)/i.test(plain) ? plain.replace(/\\/g, '/').toLowerCase() : plain;
+}
+
 /** One folder is the other or holds it, so restoring files reaches both. A worktree inside
  * a repository has files of its own. */
 function sameFiles(a: string | null, b: string | null): boolean {
   if (!a || !b) return false;
-  const [short, long] = [a, b].map(p => p.replace(/[\\/]+$/, '')).sort((x, y) => x.length - y.length);
+  const [short, long] = [a, b].map(folderKey).sort((x, y) => x.length - y.length);
   const rest = long.slice(short.length);
   return long.startsWith(short) && (!rest || /^[\\/]/.test(rest)) && !/[\\/]\.?worktrees[\\/]/.test(rest);
 }

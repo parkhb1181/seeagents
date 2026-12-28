@@ -157,7 +157,8 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
     const { staged, unstaged, stamp } = states.get(path) ?? {};
     const parts = files.filter((f) => f.path === path);
     const whole = parts.every((f) => f.raw && !f.partial);
-    return { diff: parts.map((f) => f.raw ?? '').join(''), staged, unstaged, stamp: whole ? undefined : stamp };
+    // The view of everything does not show which version is staged, and a discard goes back to that.
+    return { diff: parts.map((f) => f.raw ?? '').join(''), staged, unstaged, stamp: !whole ? stamp : area === 'all' ? stamp?.match(/\|.*/)?.[0] : undefined };
   };
   useLayoutEffect(() => {
     if (!discard) return;

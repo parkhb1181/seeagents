@@ -2,7 +2,7 @@ import { DraftAttachments } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
 import { Button, IconButton, EmptyState } from './common';
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
-import { CornerDownLeft, Plus, Sparkles, Square, X } from 'lucide-react';
+import { CornerDownLeft, Plus, Square, X } from 'lucide-react';
 import { bindQueuedFork, canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, waitsForTasks, watchQueue, type Dispatched, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
@@ -34,7 +34,7 @@ import { hasRecoveryRow, isUnsaved, onRecoveryKey, prepareRecovery, savedValue, 
 import type { DraftPicks } from '../lib/perm';
 import { useUnsaved } from '../lib/useUnsaved';
 import { startSession } from '../lib/startSession';
-import { freshInsert, readDraft, sameDraft, saveDraft, type ComposerDraft, type DraftImage, joinMoved, watchDraft } from '../lib/composerDraft';
+import { freshInsert, readDraft, sameDraft, saveDraft, type ComposerDraft, type DraftImage, joinMoved, receiveUploads, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
 import { cliMissingText, errorText, isAttachmentMissing, isBackgroundTasks, isRefusedSend, isTurnSettings } from '../lib/apiError';
@@ -195,6 +195,8 @@ export const SessionComposer = memo(function SessionComposer({
   const stopLock = useRef(false);
   const compactLock = useRef(false);
   const [stopping, setStopping] = useState(false);
+  /** The message on its way is still in the box: nothing may be added to it. */
+  const [held, setHeld] = useState(false);
   const [requestCompact, setRequestCompact] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [runs, setRuns] = useState<ShellRun[]>([]);
@@ -268,6 +270,12 @@ export const SessionComposer = memo(function SessionComposer({
   const resetPermission = useRef(draftPermission.reset);
   resetPermission.current = draftPermission.reset;
   // What a handoff confirmed later brings along, also through another window.
+  const shownKey = useRef('');
+  useEffect(() => {
+    shownKey.current = key;
+    const stop = receiveUploads(key, image => setImages(list => [...list, { ...image, id: nextId(list) }]));
+    return () => { shownKey.current = ''; stop(); };
+  }, [key]);
   useEffect(() => watchDraft(key, added => {
     if (menuDraft.current) menuDraft.current.text = joinMoved(menuDraft.current.text, added.text);
     else setText(current => joinMoved(current, added.text));
@@ -455,7 +463,7 @@ export const SessionComposer = memo(function SessionComposer({
   };
   const addFiles = (files: File[], directory = false) => {
     if (locked) return;
-    attachFiles(files, { directory, onPhone, current: () => imageSlots.current, update: setImages,
+    attachFiles(files, { draft: key, shown: () => shownKey.current === key, directory, onPhone, current: () => imageSlots.current, update: setImages,
       fail: text => setNotice({ tone: 'error', text }), t });
   };
   useImperativeHandle(fileDrop, () => ({ enabled: !locked, add: addFiles }));
@@ -556,6 +564,7 @@ export const SessionComposer = memo(function SessionComposer({
     const receipt = outbox.receipt?.(pendingId);
     const localCopyMissing = Boolean(receipt && !hasRecoveryRow(key, receipt.id));
     const holdDraft = session.provider === 'antigravity' || localCopyMissing;
+    setHeld(holdDraft);
     const submittedMenu = menuDraft.current;
     const clearSubmitted = () => {
       if (override !== undefined) return;
@@ -579,7 +588,7 @@ export const SessionComposer = memo(function SessionComposer({
     setNotice(null);
     let manualPaste = false;
     // Still held by its queue entry (not by a Retry after that).
-    let held = Boolean(queued);
+    let inQueue = Boolean(queued);
     let waits: Dispatched;
     const deliver = () => {
       if (sendLock.current) {
@@ -639,7 +648,7 @@ export const SessionComposer = memo(function SessionComposer({
           const tasks = isBackgroundTasks(e);
           const differs = tasks || isTurnSettings(e);
           if (!differs) fail(e);
-          if (held && (differs || (immediate && dispatch.current.waitingForTurn && isRefusedSend(e)))) {
+          if (inQueue && (differs || (immediate && dispatch.current.waitingForTurn && isRefusedSend(e)))) {
             outbox.discard(pendingId);
             waits = tasks ? 'tasks' : 'wait';
             return;
@@ -666,7 +675,7 @@ export const SessionComposer = memo(function SessionComposer({
           else if (receipt && outbox.uncertain) outbox.uncertain(pendingId);
           else outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
         })
-        .finally(() => { held = false; sendLock.current = false; setBusy(false); });
+        .finally(() => { inQueue = false; setHeld(false); sendLock.current = false; setBusy(false); });
     };
     const done = Promise.resolve(deliver());
     if (holdDraft && override === undefined) delivering.set(key, { text, images, done });
@@ -1173,14 +1182,6 @@ export const SessionComposer = memo(function SessionComposer({
           </div>
         )}
         {unsaved && <p className="inline-error small" role="status">{t('common.unsaved')}</p>}
-        {offered && (
-          <button type="button" className="next-suggestion" title={t('composer.suggestionUse')} onClick={takeSuggestion}>
-            <Sparkles size={14} aria-hidden="true" />
-            <span className="sr-only">{t('composer.suggestion')}</span>
-            <span className="next-suggestion-text">{offered}</span>
-            {!onPhone && <kbd>Tab</kbd>}
-          </button>
-        )}
         {images.length > 0 && <DraftAttachments images={images} remove={id => setImages(list => list.filter(i => i.id !== id))} />}
       </div>
       <div className={`composer-box${locked ? ' locked' : ''}${bash ? ' bash' : ''}`}>
@@ -1221,36 +1222,48 @@ export const SessionComposer = memo(function SessionComposer({
           </IconButton>
           {plusOpen && <Menu label={t('composer.plus')} up items={plusItems} onClose={() => setPlusOpen(false)} />}
         </div>
-        <textarea
-          ref={input}
-          aria-autocomplete={slashQuery !== null ? 'list' : undefined}
-          aria-controls={shown.length ? slashId : undefined}
-          aria-activedescendant={activeSlash >= 0 ? `${slashId}-${activeSlash}` : undefined}
-          rows={1}
-          value={bash ? text.slice(1) : text}
-          disabled={locked}
-          title={locked && phoneReady ? lockedReason : undefined}
-          aria-label={t('composer.label', { title })}
-          placeholder={
-            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? lockedReason
-              : queueAction ? t('composer.phQueue', { key: SEND_KEYS[appSettings.sendKey].join('+') })
-              : autoFollowUp && running ? t('composer.phJoin') : t('composer.phIdle')
-          }
-          onChange={(e) => {
-            recall.current = -1;
-            const next = bash ? `!${e.target.value}` : e.target.value;
-            saveDraft(key, next, images);
-            setText(next);
-          }}
-          onKeyDown={onKeyDown}
-          onPaste={(e) => {
-            const files = Array.from(e.clipboardData.files);
-            if (files.length > 0) {
-              e.preventDefault();
-              addFiles(files);
+        <div className="composer-field">
+          <textarea
+            ref={input}
+            aria-autocomplete={slashQuery !== null ? 'list' : undefined}
+            aria-controls={shown.length ? slashId : undefined}
+            aria-activedescendant={activeSlash >= 0 ? `${slashId}-${activeSlash}` : undefined}
+            rows={1}
+            value={bash ? text.slice(1) : text}
+            disabled={locked}
+            title={locked && phoneReady ? lockedReason : undefined}
+            aria-label={t('composer.label', { title })}
+            placeholder={
+              // A space: the suggestion stands where the hint would.
+              offered ? ' ' : !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? lockedReason
+                : queueAction ? t('composer.phQueue', { key: SEND_KEYS[appSettings.sendKey].join('+') })
+                : autoFollowUp && running ? t('composer.phJoin') : t('composer.phIdle')
             }
-          }}
-        />
+            onChange={(e) => {
+              recall.current = -1;
+              const next = bash ? `!${e.target.value}` : e.target.value;
+              saveDraft(key, next, images);
+              setText(next);
+            }}
+            onKeyDown={onKeyDown}
+            onPaste={(e) => {
+              const files = Array.from(e.clipboardData.files);
+              if (files.length > 0) {
+                e.preventDefault();
+                addFiles(files);
+              }
+            }}
+          />
+          {offered && (
+            <div className="next-suggestion">
+              <span className="next-suggestion-text" aria-hidden="true">{offered}</span>
+              <button type="button" title={t('composer.suggestionUse')} onClick={takeSuggestion}>
+                <span className="sr-only">{t('composer.suggestion')}: {offered}</span>
+                <kbd aria-hidden="true">{onPhone ? t('composer.suggestionFill') : 'Tab'}</kbd>
+              </button>
+            </div>
+          )}
+        </div>
         <input
           ref={fileInput}
           type="file"
@@ -1291,7 +1304,7 @@ export const SessionComposer = memo(function SessionComposer({
             <CornerDownLeft size={18} aria-hidden="true" />
           </IconButton>
         )}
-        {!bash && <VoiceInput key={key} disabled={locked || busy || !phoneActive} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
+        {!bash && <VoiceInput key={key} field={input} disabled={locked || !phoneActive || (busy && (held || session.provider === 'antigravity'))} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
       </div>
       <ComposerFooter session={session} compacting={compacting || requestCompact}
         note={notice ?? (compacting

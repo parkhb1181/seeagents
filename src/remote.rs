@@ -3772,6 +3772,7 @@ mod tests {
             ("PATCH", "/api/settings"),
             ("POST", "/api/settings"),
             ("POST", "/api/app/quit"),
+            ("POST", "/api/app/dictation"),
             ("POST", "/api/remote/pair"),
             ("GET", "/api/remote"),
             ("DELETE", "/api/accounts/x"),

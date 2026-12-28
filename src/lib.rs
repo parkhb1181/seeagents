@@ -52,6 +52,7 @@ mod previews;
 mod profiles;
 mod provider_login;
 mod providers;
+mod pull_requests;
 pub mod remote;
 pub mod responsiveness;
 mod review;

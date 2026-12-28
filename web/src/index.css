@@ -1773,7 +1773,7 @@ html.mask .temporary-user:hover,
 html.mask .md:hover,
 html.mask .tx-cmd-list:hover,
 html.mask .sub-log:hover,
-html.mask .next-suggestion:hover .next-suggestion-text,
+html.mask .composer-field:hover .next-suggestion-text,
 html.mask .approval-detail:hover,
 html.mask .question:hover,
 html.mask .question:focus-within,
@@ -2237,37 +2237,36 @@ html:lang(ko) body { word-break: keep-all; overflow-wrap: break-word; }
 
 .onboard {
   flex: 1 1 auto;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-5);
+  width: 100%;
+  max-width: 720px;
+  margin-inline: auto;
   padding: var(--space-9) var(--space-8);
   overflow: auto;
-  text-align: center;
 }
-.onboard h1 {
-  font-size: var(--font-size-display);
-  font-weight: 700;
+.onboard h1 { font-size: var(--font-size-title); font-weight: 700; }
+.onboard dl { margin: var(--space-5) 0 0; border-top: 1px solid var(--border-strong); }
+.onboard dl > div {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3) var(--space-5);
+  min-height: 56px;
+  padding: var(--space-4) 0;
+  border-bottom: 1px solid var(--border);
 }
-.onboard > p {
-  max-width: 480px;
-  color: var(--text-2);
-}
-.onboard-steps {
-  width: min(100%, 520px);
-  margin-top: var(--space-5);
-  text-align: left;
-}
-.onboard-steps section { display: grid; gap: var(--space-3); padding: var(--space-6) 0; border-top: 1px solid var(--border); }
-.onboard-steps h2 { margin: 0; font-size: var(--font-size-ui); font-weight: 700; }
-.onboard-steps section > p { margin: 0; color: var(--text-2); }
-.onboard-steps section > p:empty { display: none; }
-.onboard-steps .btn-row { margin-top: var(--space-2); }
-.onboard-find { border: 1px solid var(--border-strong); }
-.onboard-explain { width: min(100%, 520px); padding-top: var(--space-5); border-top: 1px solid var(--border); text-align: left; color: var(--text-2); }
+.onboard dt { color: var(--text-2); }
+.onboard dd { min-width: 0; margin: 0; }
+.onboard dd:empty { display: none; }
+.onboard dd[role='status'] { grid-column: 2 / -1; }
+.onboard dd .btn { justify-content: center; min-width: 112px; border: 1px solid var(--border-strong); }
+.onboard-explain { margin-top: var(--space-5); color: var(--text-2); }
 .onboard-explain summary { cursor: pointer; width: fit-content; }
-.onboard-explain ul { margin: var(--space-3) 0 0; padding-left: var(--space-6); list-style: disc; }
+.onboard-explain ul { margin: var(--space-3) 0 0; padding: 0; list-style: none; line-height: 1.6; }
+.onboard-explain li + li { margin-top: var(--space-2); }
+@media (max-width: 900px) {
+  .onboard dl > div { grid-template-columns: 96px minmax(0, 1fr); }
+  .onboard dd.btn-row { grid-column: 2; }
+}
 
 /* ───────── accounts ───────── */
 .page {
@@ -3160,6 +3159,71 @@ body.is-tray {
   transition: opacity var(--motion-fast) ease;
 }
 .row:has(.row-split) .row-acts { right: 36px; }
+/* The pull requests of a session stay in reach while its actions show beside them. */
+.row:has(.row-prs) .row-acts { right: 38px; }
+.row-prs {
+  flex: 0 0 38px;
+  align-self: stretch;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--font-size-meta);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.row-prs:hover,
+.row-prs[aria-expanded='true'] { color: var(--text); }
+.pr-card {
+  position: fixed;
+  z-index: 60;
+  width: 340px;
+  max-width: calc(100vw - 16px);
+  max-height: min(400px, calc(100vh - 16px));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+}
+.pr-card ul { margin: 0; padding: 0; list-style: none; }
+.pr-card a {
+  display: block;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--r-ctl);
+  color: var(--text);
+  text-decoration: none;
+}
+.pr-card a:hover,
+.pr-card a:focus-visible { background: var(--surface-2); }
+.pr-title,
+.pr-repo { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pr-title { display: block; font-size: var(--font-size-ui); }
+.pr-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: 2px;
+  color: var(--text-2);
+  font-size: var(--font-size-meta);
+  font-variant-numeric: tabular-nums;
+}
+.pr-state { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 4px; }
+.pr-open { color: var(--running); }
+.pr-merged { color: var(--bash); }
+.pr-closed { color: var(--failed); }
+.pr-repo { min-width: 0; }
+.pr-size { flex: 0 0 auto; margin-left: auto; }
+.pr-added { color: var(--running); }
+.pr-deleted { color: var(--failed); }
 .row-acts .icon-btn {
   width: 26px;
   height: 26px;
@@ -4043,7 +4107,7 @@ body.is-tray {
   .composer {
     padding-bottom: max(var(--space-4), env(safe-area-inset-bottom));
   }
-  .composer-box textarea {
+  .composer-box textarea, .next-suggestion {
     font-size: var(--font-size-heading); /* no zoom-on-focus in iOS Safari */
   }
   .model-card:not(.model-card-inline) {
@@ -5183,31 +5247,74 @@ a.nav-item { text-decoration: none; }
   color: var(--text-2);
 }
 
-/* A likely next message, offered above the empty message box. */
+/* A likely next message, faint in the empty message box where the hint would be. */
+.composer-field {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+}
+.composer-field > * { grid-area: 1 / 1; width: 100%; }
 .next-suggestion {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  max-width: 100%;
-  margin: 0 var(--space-1) var(--space-1);
-  padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: transparent;
-  color: var(--text-2);
-  font: inherit;
-  font-size: var(--font-size-control);
-  text-align: left;
-  cursor: pointer;
+  min-width: 0;
+  padding: 0 var(--space-2);
+  line-height: 1.5;
+  /* A click between the words lands in the box. */
+  pointer-events: none;
 }
-.next-suggestion:hover { color: var(--text); }
-.next-suggestion svg, .next-suggestion kbd { flex: none; }
 .next-suggestion-text {
   min-width: 0;
   overflow: hidden;
+  color: var(--text);
+  opacity: .6;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.next-suggestion button {
+  flex: none;
+  padding: var(--space-1) 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.next-suggestion button:hover { color: var(--text); }
+
+/* What the microphone hears, just above the message box. */
+.composer-box, .draft-composer { position: relative; }
+.voice-live {
+  position: absolute;
+  z-index: 2;
+  right: 0;
+  bottom: calc(100% + var(--space-1));
+  left: 0;
+  display: flex;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--font-size-control);
+}
+.voice-live > span:first-child { flex: none; }
+.voice-live.failed { color: var(--failed); }
+.voice-live.failed > span { flex: 1; }
+.voice-live > span + span {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.icon-btn.icon-act.voice-act.is-on:not(:disabled) { background: var(--surface-2); color: var(--failed); }
+html.mask .voice-live > span + span { filter: blur(5px); }
 
 /* The send spot while a turn runs and nothing is typed: a filled stop square. */
 .btn-send.btn-stop {
@@ -5876,6 +5983,8 @@ a.nav-item { text-decoration: none; }
 .draft-head, .draft-controls { display: flex; align-items: center; gap: var(--space-3); }
 .draft-head { padding: var(--space-3) var(--space-5); border-bottom: 1px solid var(--border); font-size: var(--font-size-label); }
 .draft-head .icon-btn, .draft-controls > :last-child { margin-inline-start: auto; }
+.draft-controls > .voice-act { margin-inline-start: auto; }
+.draft-controls > .voice-act ~ :last-child { margin-inline-start: 0; }
 .draft-space { flex: 1 1 0; }
 .draft-composer { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; margin: var(--space-4); padding: var(--space-3); border: 1px solid var(--border-strong); border-radius: var(--r-card); background: var(--surface); }
 .draft-composer:focus-within { border-color: var(--selected-outline); }

@@ -49,24 +49,33 @@ export function sessionPick(list: ProviderModels | null, provider: string, model
 /**
  * A model id as people read it: the picker's label when the list knows the model
  * (`gpt-5.5` → "GPT-5.5", Antigravity's `gemini-4-neon-high` → "Gemini 4 Neon"), and for
- * a full Claude id the alias's label with the version the id names
+ * a full Claude id the name and version in it
  * (`claude-opus-5-5` → "Opus 5.5"). Anything else stays as reported.
  */
 export function modelLabel(list: ProviderModels | null, provider: string, raw: string | null | undefined): string {
   const id = raw ?? '';
+  if (provider === 'claude') {
+    // A long-context pick is written as `opus[1m]`.
+    const wide = /^(.+)\[1m\]$/i.exec(id);
+    if (wide) return `${modelLabel(list, provider, wide[1])} (1M)`;
+    // The version is in the id itself, whether or not the list has this one.
+    const named = /(?:^|\.)claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?=$|[-@])/.exec(id);
+    if (named) return `${named[1][0].toUpperCase()}${named[1].slice(1)} ${named[2]}${named[3] ? `.${named[3]}` : ''}`;
+  }
   if (!list || !id) return id;
   const exact = list.models.find((m) => m.id === id);
   if (exact) return exact.label || id;
   const listed = list.models.find((m) => m.id === sessionPick(list, provider, id, null).model);
   if (!listed?.label) return id;
-  if (provider === 'claude' && !/\d/.test(listed.label)) {
-    const words = id.toLowerCase().split(/[-_.\s]+/);
-    const at = words.indexOf(listed.id.toLowerCase());
-    // Version parts follow the alias; a date stamp (`20251001`) does not count.
-    const version = at < 0 ? [] : words.slice(at + 1).filter((w) => /^\d{1,2}$/.test(w));
-    if (version.length) return `${listed.label} ${version.join('.')}`;
-  }
-  return listed.label;
+  // An id without a version, under a name that has one: which version it ran is not known.
+  return provider === 'claude' ? listed.label.replace(/ [\d.]+$/, '') : listed.label;
+}
+
+/** What a session that names no model runs with; empty when the CLI did not say. */
+export function defaultModelLabel(list: ProviderModels): string {
+  // Only Claude's list has these names, and its ids are not other providers'.
+  const claude = list.models.some(m => m.id === 'opus') || list.default_model?.includes('claude-');
+  return modelLabel(list, claude ? 'claude' : '', list.default_model);
 }
 
 /**
@@ -154,7 +163,7 @@ export function ModelCard({
   };
   const showEffort = Boolean(selectedEffort) || efforts.length > 0;
   const effortName = (e: string) => e ? effortLabel(t, e) : t('composer.modelDefault');
-  const cliModel = list.models.find(m => m.id === list.default_model)?.label || list.default_model;
+  const cliModel = defaultModelLabel(list);
   const inherited = sessionModel ? t('composer.sessionModel', { model: sessionModel.label })
     : cliModel ? t('composer.cliModel', { model: cliModel }) : t('composer.runtimeModel');
   const modelName = chosen.model ? model?.label || current.model : sessionModel?.label || cliModel || t('composer.runtimeModel');
@@ -163,7 +172,7 @@ export function ModelCard({
   const modelId = chosen.model ? current.model : sessionModel?.raw || sessionModel?.id || list.default_model || '';
   const chipTitle = modelId && modelId !== modelName ? `${modelSummary}\n${modelId}` : modelSummary;
   const inheritedEffort = list.default_effort && efforts.includes(list.default_effort) ? list.default_effort : '';
-  const effortDefault = inheritedEffort ? t('composer.defaultEffort', { effort: effortName(inheritedEffort) }) : t('composer.runtimeModel');
+  const effortDefault = inheritedEffort ? t('composer.defaultEffort', { effort: effortName(inheritedEffort) }) : t('composer.modelDefault');
   const changed = canReset ?? Boolean(chosen.model || chosen.effort || chosen.fast);
   const selectModel = (id: string) => {
     const nextId = id || sessionModel?.id || list.default_model || '';

@@ -15,12 +15,14 @@ import { dropTargetAt, previewBox, type DropRect, type DropZone } from '../lib/d
 import type { AgentTarget, OpenAgent } from '../components/AgentsButton';
 import { AgentPanel } from '../components/AgentPanel';
 import { Sidebar } from '../components/Sidebar';
+import { FindSession } from '../components/FindSession';
 import { CommandPalette, isPaletteKey, PALETTE_KEY } from '../components/CommandPalette';
 import { ShortcutsDialog, hasWorkspaceModifier, isHelpKey, isNextNeedsKey } from '../components/Shortcuts';
 import { RecoveryNotice } from '../components/RecoveryNotice';
 import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
+import { saveDraft } from '../lib/composerDraft';
 import { clearNewSessionDraft, draftHasWork, isDraftPane, newDraftPane, setDraftFolder } from '../lib/draftPane';
 import { focusedFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { columnsThatFit, splitterWidth, visibleColumns } from '../lib/paneWindow';
@@ -30,7 +32,8 @@ import type { ApprovalOrigin } from '../components/Approvals';
 import { usePaneLimit } from '../lib/displayPanes';
 import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
-import { Mark, Skeleton, StateCard } from '../components/ui';
+import { Skeleton, StateCard } from '../components/ui';
+import { Button } from '../components/common';
 import { useT } from '../i18n';
 import { EMPTY_LAYOUT, besideIndex, columnsOf, reduceLayout, paneKey, phoneLayout, startsWithoutLayout, type LayoutAction, type SplitSide } from '../lib/layout';
 import { parseHash, parseOpenKey, soloHash } from '../lib/route';
@@ -83,7 +86,7 @@ function MountedPane({ slotId, children }: { slotId: string; children: ReactNode
 const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
 const INSTALL_GUIDES = [['Claude Code', 'https://code.claude.com/docs/en/setup'], ['Codex', 'https://developers.openai.com/codex/cli'], ['Antigravity', 'https://antigravity.google/docs/getting-started/?tab=cli']] as const;
 
-export function Onboarding({ hasSessions, onNew }: { hasSessions: boolean; onNew: () => void }) {
+export function Onboarding({ count, onNew, onFind }: { count: number; onNew: () => void; onFind: () => void }) {
   const { t } = useT();
   const { meta } = useSettings();
   const installed = meta?.installed;
@@ -92,43 +95,39 @@ export function Onboarding({ hasSessions, onNew }: { hasSessions: boolean; onNew
   const [adding, setAdding] = useState(false);
   return (
     <div className="onboard">
-      <Mark size={56} />
       <h1>{t('onboard.title')}</h1>
-      <p>{t('onboard.body')}</p>
-      <div className="onboard-steps">
-        {none && <section>
-          <h2>{t('onboard.cliTitle')}</h2>
-          <p>{t('onboard.cliBody')}</p>
-          <div className="btn-row">
+      <dl>
+        {!!installed && <div>
+          <dt>{t('onboard.agents')}</dt>
+          <dd>{none ? t('onboard.agentsNone') : installed.map(p => AGENT_NAMES[p]).join(', ')}</dd>
+          {none && <dd className="btn-row">
             {INSTALL_GUIDES.map(([name, url]) => (
-              <a key={name} className="btn onboard-find" href={url} target="_blank" rel="noopener noreferrer">{t('onboard.cliGuide', { name })}</a>
+              <a key={name} className="btn" href={url} target="_blank" rel="noopener noreferrer">{t('onboard.cliGuide', { name })}</a>
             ))}
-          </div>
-        </section>}
-        <section>
-          <h2>{t('onboard.openTitle')}</h2>
-          <p>{t(hasSessions ? 'onboard.openBody' : 'onboard.openNone')}</p>
-          {!!installed?.length && <p>{t('onboard.cliFound', { names: installed.map(p => AGENT_NAMES[p]).join(', ') })}</p>}
-          <div className="btn-row">
-            <button type="button" className={none ? 'btn onboard-find' : 'btn btn-primary'} onClick={onNew}>{t('library.newSession')}</button>
-          </div>
-        </section>
-        <section>
-          <h2>{t('onboard.quotaTitle')}</h2>
-          <p>{t('onboard.quotaBody')}</p>
-          <div className="btn-row">
-            <button type="button" className="btn onboard-find" disabled={discover.busy} onClick={discover.run}>
+          </dd>}
+        </div>}
+        <div>
+          <dt>{t('onboard.sessions')}</dt>
+          <dd>{count ? t('onboard.sessionsSome', { n: count }) : t('onboard.sessionsNone')}</dd>
+          <dd className="btn-row">
+            <button type="button" className="btn" onClick={onFind}>{t('findSession.open')}</button>
+            <button type="button" className="btn" onClick={onNew}>{t('library.newSession')}</button>
+          </dd>
+        </div>
+        <div>
+          <dt>{t('onboard.quota')}</dt>
+          <dd>{t('onboard.quotaNone')}</dd>
+          <dd className="btn-row">
+            <button type="button" className="btn" disabled={discover.busy} onClick={discover.run}>
               {discover.busy ? t('common.loading') : t('onboard.detect')}
             </button>
-            <button type="button" className="btn" onClick={() => setAdding(true)}>
-              {t('acct.add')}
-            </button>
-          </div>
-          <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted'} style={{ whiteSpace: 'pre-line' }} role="status">
+            <button type="button" className="btn" onClick={() => setAdding(true)}>{t('acct.add')}</button>
+          </dd>
+          <dd className={discover.result?.tone === 'error' ? 'inline-error' : 'muted'} style={{ whiteSpace: 'pre-line' }} role="status">
             {discover.result?.text}
-          </p>
-        </section>
-      </div>
+          </dd>
+        </div>
+      </dl>
       <details className="onboard-explain">
         <summary>{t('onboard.readsTitle')}</summary>
         <ul>
@@ -207,6 +206,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
     if (restored && (accountsOpen || mobileOpen) && narrow) dispatch({ type: 'sidebar', open: false });
   }, [accountsOpen, mobileOpen, narrow, restored]);
   const [palette, setPalette] = useState(false);
+  const [finding, setFinding] = useState(false);
   const [announce, setAnnounce] = useState('');
   const [keysHelp, setKeysHelp] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -884,6 +884,16 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
     if (layout.panes.length < paneLimit) addTab(draft);
     else open(draft);
   }, [settings, computer?.installed, layout.panes.length, paneLimit, addTab, open, focusedRef, focusedSession]);
+  /** A new session of `provider` that starts from a file another agent made. */
+  const useFile = useCallback((provider: BoardProvider, file: { path: string; cwd: string }) => {
+    const draft = newDraftPane(provider);
+    if (file.cwd) { draftFolders.current.set(draft.id, file.cwd); setDraftFolder(draft.id, file.cwd); }
+    // Quoted: a message that starts with `/` is a command to the agent.
+    saveDraft(draft.id, `\`${file.path}\`\n`, []);
+    setLibraryView(null);
+    if (layout.panes.length < paneLimit) addTab(draft);
+    else open(draft);
+  }, [layout.panes.length, paneLimit, addTab, open]);
   const tabMove = useCallback((from: number, to: number) => rearrange({ type: 'move', from, to }), [rearrange]);
   const tabFocus = (index: number) => { setLibraryView(null); focusPane(index); };
   const showLibrary = useCallback((v: LibraryView) => {
@@ -962,6 +972,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
   const colHidden = (c: number) => c < shownCols.start || c >= shownCols.end;
   // A pane in a hidden column cannot show its approval: the bar on top has to.
   const visibleKeys = new Set(columns.slice(shownCols.start, shownCols.end).flatMap((c) => c.panes.map(paneKey)));
+  // A phone looks for its sessions in its own list.
+  const findButton = phone ? undefined : <Button variant="primary" onClick={() => setFinding(true)}>{t('findSession.open')}</Button>;
   let main;
   if (count === 0 && !board.data && board.loading) {
     main = (
@@ -976,17 +988,17 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
       </div>
     );
   } else if (count === 0 && !phoneMode() && dashboard.data && dashboard.data.accounts.length === 0) {
-    main = <Onboarding hasSessions={sessions.length > 0} onNew={showNewSession} />;
+    main = <Onboarding count={sessions.length} onNew={showNewSession} onFind={() => setFinding(true)} />;
   } else if (sessions.length === 0 && count === 0) {
     main = (
       <div className="center-state">
-        <StateCard title={t('state.emptyTitle')} body={t('state.emptyBody')} action={{ label: t('library.newSession'), onClick: showNewSession }} />
+        <StateCard title={t('state.emptyTitle')} body={t('state.emptyBody')} action={{ label: t('library.newSession'), onClick: showNewSession }}>{findButton}</StateCard>
       </div>
     );
   } else if (count === 0) {
     main = (
       <div className="center-state pane-placeholder">
-        <StateCard title={t('state.pickTitle')} body={t(phoneMode() ? 'state.pickPhone' : 'state.pickBody')} />
+        <StateCard title={t('state.pickTitle')} body={t(phoneMode() ? 'state.pickPhone' : 'state.pickBody')}>{findButton}</StateCard>
       </div>
     );
   } else {
@@ -1122,12 +1134,14 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
                 folders={folders}
                 onClose={() => setLibraryView(null)}
                 onOpenSession={openFound}
+                onUseFile={useFile}
               />}
             </Suspense>
           )}
           <div ref={panesRef} className="panes" style={libraryView ? { display: 'none' } : undefined}>{main}</div>
         </main>
         {agentTarget && <AgentPanel target={agentTarget} session={byKey.get(sessionKey(agentTarget))} onClose={closeAgent} />}
+        {finding && <FindSession onOpen={open} onClose={() => setFinding(false)} />}
         {palette && !phone && (
           <CommandPalette
             sessions={sessions}

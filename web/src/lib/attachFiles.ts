@@ -1,3 +1,4 @@
+import { deliverUpload, uploadEnded, uploadStarted } from './composerDraft';
 import { useState, type DragEvent } from 'react';
 import { api } from '../api';
 import type { TFn } from '../i18n';
@@ -12,7 +13,10 @@ export const MAX_ATTACHMENTS = 6;
  * Upload files pasted, dropped or picked for a message, as part of its draft: each is in
  * the list at once (without a path) and leaves it again when it cannot be attached.
  */
-export function attachFiles(files: File[], { directory = false, onPhone, current, update, fail, t }: {
+export function attachFiles(files: File[], { draft, shown, directory = false, onPhone, current, update, fail, t }: {
+  /** The draft they go into, and whether the box they were dropped on still shows it. */
+  draft: string;
+  shown: () => boolean;
   /** A folder was dropped with them. */
   directory?: boolean;
   onPhone: boolean;
@@ -39,9 +43,17 @@ export function attachFiles(files: File[], { directory = false, onPhone, current
         .catch(() => Promise.reject(new Error(t('composer.imageUnreadable'))))
         .then(async preview => ({ path: (await api.attachImage(preview)).path, preview }))
       : api.attachFile(file).then(({ path }) => ({ path, preview: '' }));
+    uploadStarted(draft);
     upload.then(
-      result => update(list => list.map(item => item.id === id && !item.path ? { id, ...result } : item)),
+      result => {
+        const wanted = uploadEnded(draft);
+        // Taken out before the box went away: not wanted either.
+        if (!shown()) { if (wanted && current().some(item => item.id === id)) deliverUpload(draft, { id, ...result }); return; }
+        update(list => list.map(item => item.id === id && !item.path ? { id, ...result } : item));
+      },
       (e: unknown) => {
+        uploadEnded(draft);
+        if (!shown()) return;
         update(list => list.filter(item => item.id !== id || item.path));
         fail(t('composer.attachFailed', { msg: errorText(t, e) }));
       },

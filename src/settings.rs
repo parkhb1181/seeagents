@@ -381,6 +381,9 @@ impl Default for RefreshSettings {
 pub struct PrivacySettings {
     /// Keep SeeAgents sessions on this desktop for every provider.
     pub local_sessions_only: bool,
+    /// Claude keeps the pages it makes (artifacts) as files here instead of publishing
+    /// them to the account.
+    pub artifacts_local: bool,
     /// Hide account emails and names in the UI (applied by the web UI).
     pub mask: bool,
     /// Mask secrets in everything read from transcripts.
@@ -391,10 +394,18 @@ pub struct PrivacySettings {
     pub telemetry: bool,
 }
 
+impl PrivacySettings {
+    /// Local session mode publishes nothing either.
+    pub fn keeps_artifacts(&self) -> bool {
+        self.local_sessions_only || self.artifacts_local
+    }
+}
+
 impl Default for PrivacySettings {
     fn default() -> Self {
         Self {
             local_sessions_only: false,
+            artifacts_local: false,
             mask: false,
             redact_secrets: true,
             reset_news: true,
@@ -1367,7 +1378,7 @@ mod tests {
                     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
                 },
                 "refresh": { "quota": "adaptive" },
-                "privacy": { "localSessionsOnly": false, "mask": false, "redactSecrets": true, "resetNews": true, "telemetry": false },
+                "privacy": { "localSessionsOnly": false, "artifactsLocal": false, "mask": false, "redactSecrets": true, "resetNews": true, "telemetry": false },
                 "updates": { "auto": true, "channel": "stable" },
                 "labs": { "phone": null },
                 "prices": []

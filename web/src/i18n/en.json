@@ -173,7 +173,9 @@
     "trashAntigravityBody": "Move the local transcript for “{title}” to Trash, including both app and CLI copies if present. Antigravity keeps its native conversation and artifacts. Its file checkpoints are deleted for good if SeeAgents finds their repository.",
     "trashClaudeBody": "Move the original transcript for “{title}” and any subagent records to Trash. You can restore them from Trash. Its file checkpoints are deleted for good if SeeAgents finds their repository.",
     "now": "Needs attention or working",
-    "moreAccounts": "{n} more"
+    "moreAccounts": "{n} more",
+    "prs": "{n} pull requests opened by this session",
+    "prUnknown": "Status not available"
   },
   "pane": {
     "label": "Pane {n}",
@@ -332,7 +334,7 @@
     "resendDraft": "The composer is busy. Try again when it is ready.",
     "voiceStart": "Start dictation",
     "voiceStop": "Stop dictation",
-    "voiceFailed": "Speech recognition unavailable or denied.",
+    "voiceFailed": "Voice input is not available in this browser.",
     "label": "Message to {title}",
     "phJoin": "Add a follow-up",
     "phQueue": "{key}: add to queue",
@@ -492,7 +494,13 @@
     "phoneShare": "Share this session with phone",
     "phoneUnshare": "Stop sharing with phone",
     "phoneLimit": "This session can't be shared with the phone. Up to 50 sessions can be shared; stop sharing another one and try again.",
-    "openWindow": "Open that window"
+    "openWindow": "Open that window",
+    "suggestionFill": "Use",
+    "voiceListening": "Listening",
+    "voiceDenied": "The microphone is blocked. Allow it in the browser's site settings.",
+    "voiceNoMic": "No microphone was found.",
+    "voiceNetwork": "The browser could not reach its speech service.",
+    "voiceSystem": "Dictation did not start. Check that it is turned on in the system settings."
   },
   "acct": {
     "title": "Accounts",
@@ -589,22 +597,20 @@
     "removeYes": "Remove"
   },
   "onboard": {
-    "title": "Every agent, one window",
-    "body": "Read your Claude Code, Codex and Antigravity sessions side by side and carry on from here. No account needs to be connected.",
-    "detect": "Find logins on this computer",
-    "readsTitle": "What SeeAgents reads and sends",
-    "reads1": "SeeAgents reads local history to show sessions and conversations. Moving a session to Trash moves its original transcript.",
-    "reads2": "Find logins on this computer looks for Claude Code, Codex and Antigravity accounts. Once one is connected, new logins are found by themselves. Login details stay on this computer and go only to the company that issued them. Quotas are read from the undocumented API each company’s own app uses.",
-    "reads3": "External notifications, when enabled, send the project name and a session title or a summary of a permission request or question. Webhooks also include the session ID and time.",
-    "openTitle": "Open a session",
-    "openBody": "The sessions already on this computer are in the list on the left. Click one to open it here.",
-    "openNone": "No session was found on this computer yet. Choose a folder to work in and start the first one.",
-    "quotaTitle": "See what quota is left (optional)",
-    "quotaBody": "Finds the accounts signed in on this computer and shows what is left and when it resets.",
-    "cliTitle": "Install an agent first",
-    "cliBody": "No claude, codex or agy command was found on this computer. Install one and sign in to it in a terminal. This step goes away once it is installed.",
-    "cliGuide": "How to install {name}",
-    "cliFound": "Agents found on this computer: {names}"
+    "title": "Start",
+    "detect": "Find logins",
+    "readsTitle": "Data handling",
+    "reads1": "Sessions: read from the history on this computer. Moving one to Trash moves its original file.",
+    "reads2": "Logins: looked for only when you press Find logins; once one is connected, new ones are found automatically. Kept on this computer and sent only to the company that issued them. Quota comes from each company’s undocumented API.",
+    "reads3": "External notifications: only when on. Sends the project name and the session title or a summary of a permission request or question. Webhooks add the session ID and time.",
+    "cliGuide": "Install {name}",
+    "sessions": "Sessions",
+    "sessionsSome": "{n} in the list on the left",
+    "sessionsNone": "No recent session",
+    "agents": "Agents",
+    "agentsNone": "None installed. Install one, then sign in from a terminal",
+    "quota": "Quota",
+    "quotaNone": "No account connected (optional)"
   },
   "state": {
     "emptyTitle": "No agents running",
@@ -760,7 +766,7 @@
     "keepAwake": "Keep the computer awake while agents work",
     "keepAwakeDesc": "On macOS and Windows, the display can turn off while SeeAgents works. The computer can sleep when agents are waiting for you.",
     "suggest": "Suggest the next message",
-    "suggestDesc": "After each Claude turn, offer a likely next message above the message box. Uses a little extra quota. A change applies from the next message.",
+    "suggestDesc": "After each Claude turn, show a likely next message faintly in the message box; Tab fills it in. Uses a little extra quota. A change applies from the next message.",
     "nReset": "Limit reset countdown",
     "nResetDesc": "When a 5-hour or weekly quota has 5% or less left, notify within 15, 5 and 1 minute of reset, and just after it resets. Also when a nearly used-up 5-hour quota has recovered.",
     "nEvaporate": "Unused quota reset reminder",
@@ -772,7 +778,11 @@
     "labPhoneDesc": "Read and continue your sessions on a phone. Connecting from outside needs the free app Tailscale on this computer; the phone does not need it. Turning this off ends phone connections at once and keeps the list of paired phones.",
     "labPhoneOpen": "Connect a phone",
     "labPhoneOpenDesc": "Follow the steps and a QR appears.",
-    "open": "Open"
+    "open": "Open",
+    "artifactsLocal": "Keep Claude artifacts on this computer",
+    "artifactsLocalDesc": "Claude writes a file instead of publishing to the claude.ai account. Open it from Artifacts, or hand it to Codex or Antigravity. Applies to Claude sessions and terminals started from now on; what is already published stays.",
+    "byLocalMode": "Always on in local session mode.",
+    "offInLocalMode": "Off in local session mode."
   },
   "quota": {
     "resetInShort": "Reset in {time}",
@@ -1066,7 +1076,8 @@
     "artifactsNoMatch": "No files match “{q}”. Clear the filter or enter another filename.",
     "artifactsCut": "Showing the {n} most recent of {total} files. Type a file or session name to find the others.",
     "artifactsPartial": "Too many sessions to read them all: files changed only in the oldest ones may be missing.",
-    "moreViews": "More"
+    "moreViews": "More",
+    "useIn": "Use in a new session"
   },
   "notices": {
     "title": "While you were away",
@@ -1224,7 +1235,8 @@
     "prState": {
       "open": "open",
       "merged": "merged",
-      "closed": "closed"
+      "closed": "closed",
+      "draft": "draft"
     }
   },
   "usage": {
@@ -1601,5 +1613,11 @@
   "connect.doneBody": "You can see your sessions on it now.",
   "connect.after": "Once connected",
   "connect.home": "Keep it on the home screen",
-  "connect.push": "Get notifications"
+  "connect.push": "Get notifications",
+  "findSession.open": "Find a session",
+  "findSession.placeholder": "Title or folder",
+  "findSession.none": "No Claude Code, Codex or Antigravity history",
+  "findSession.noMatch": "Nothing found for “{q}”",
+  "findSession.failed": "The history could not be read.",
+  "findSession.count": "{n} of {total}"
 }

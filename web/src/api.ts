@@ -5,6 +5,7 @@ import type { Pending } from './lib/live';
 import type { CheckpointListing, CheckpointPreview, RewindInput, RewindResult } from './lib/checkpoints';
 import type { PermCatalog, PermPicks, PermState } from './lib/perm';
 import type {
+  PullRequestSummary,
   ChatEvent,
   UsageRow,
   GitStatus,
@@ -371,6 +372,7 @@ export const api = {
   attachFile: (file: File) => request<{ path: string }>(`/api/attachments/file?name=${enc(file.name)}`, { method: 'POST', body: file }),
   attachImage: (data: string) => post<{ path: string }>('/api/attachments', { data }),
   getNotices: (since: number, signal?: AbortSignal) => request<NoticesPage>(`/api/notices?since=${since}`, { signal }),
+  pullRequests: (urls: string[]) => post<{ pull_requests: PullRequestSummary[] }>('/api/pull-requests', { urls }),
   openUrl: (url: string) => post<{ ok: boolean }>('/api/open-url', { url }),
   openFile: (path: string, reveal = false) => post<{ ok: boolean }>('/api/files/open', { path, reveal }),
   getSchedules: () => request<Schedule[]>('/api/schedules'),
@@ -620,5 +622,7 @@ export const api = {
   // ── updates / app ──
   checkUpdates: () => request<UpdateStatus>('/api/update/check?force=1'),
   /** Not in the v1 contract yet; the desktop shell may add it. Callers must tolerate failure. */
+  /** Start or end the system's dictation in the desktop app. */
+  dictate: () => post<{ ok: boolean }>('/api/app/dictation'),
   quitApp: () => post<{ ok: boolean }>('/api/app/quit'),
 };

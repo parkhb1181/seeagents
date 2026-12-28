@@ -266,6 +266,18 @@ pub async fn create_numbered(
     name: &str,
     base: Option<&str>,
 ) -> Result<Created, String> {
+    // A branch `seeagents` leaves no room for `seeagents/task`, whatever its number.
+    let mut flat = false;
+    for (at, _) in name.match_indices('/') {
+        let folder = format!("refs/heads/{}", &name[..at]);
+        let args = ["show-ref", "--verify", "--quiet", &folder];
+        flat |= git(cwd, &args).await.is_ok();
+    }
+    let name = &if flat {
+        name.replace('/', "-")
+    } else {
+        name.to_owned()
+    };
     let mut made = create_with(cwd, name, base).await;
     for n in 2..=50 {
         if !matches!(&made, Err(e) if e == "branch_exists" || e == "worktree_exists") {
@@ -457,6 +469,24 @@ pub(crate) mod own_git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_branch_named_like_the_folder_of_new_ones_does_not_stop_them() {
+        if own_git::ran_apart() {
+            return;
+        }
+        let (_tmp, root) = own_git::repo(&[("a.txt", "a")]);
+        own_git::sh(&root, &["branch", "seeagents"]);
+        let made = create_numbered(&root, "seeagents/task", None)
+            .await
+            .unwrap();
+        assert!(Path::new(&made.path).is_dir());
+        let branches = own_git::sh(&root, &["branch", "--list", "seeagents-task"]);
+        assert!(branches.contains("seeagents-task"));
+        own_git::sh(&root, &["branch", "team/task"]);
+        let made = create_numbered(&root, "team/task/fix", None).await.unwrap();
+        assert_eq!(made.branch, "team-task-fix");
+    }
 
     #[tokio::test]
     async fn lfs_files_left_as_pointers_are_told() {

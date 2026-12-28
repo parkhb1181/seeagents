@@ -246,6 +246,9 @@ fn spawn_shell(slave: &dyn SlavePty, cwd: &Path) -> Result<Box<dyn Child + Send 
 pub(crate) fn terminal_env(cmd: &mut CommandBuilder) {
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
+    if crate::settings::current().privacy.keeps_artifacts() {
+        cmd.env("CLAUDE_CODE_DISABLE_ARTIFACT", "1");
+    }
     // An app started from the Finder or the Dock has no locale, and the shell then takes
     // every character outside ASCII for single bytes. A locale the person set stays.
     #[cfg(unix)]
@@ -291,15 +294,22 @@ fn terminal_job(child: &dyn Child) -> io::Result<std::os::windows::io::OwnedHand
 pub(crate) fn resume_in_job(
     child: &tokio::process::Child,
 ) -> io::Result<std::os::windows::io::OwnedHandle> {
+    let process = child
+        .raw_handle()
+        .ok_or_else(|| io::Error::other("missing process handle"))?;
+    resume_handle_in_job(process)
+}
+
+#[cfg(windows)]
+fn resume_handle_in_job(
+    process: std::os::windows::io::RawHandle,
+) -> io::Result<std::os::windows::io::OwnedHandle> {
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtResumeProcess(process: std::os::windows::io::RawHandle) -> i32;
     }
-    let process = child
-        .raw_handle()
-        .ok_or_else(|| io::Error::other("missing process handle"))?;
     let job = process_job(process)?;
-    // SAFETY: child owns this handle for the duration of the call.
+    // SAFETY: the caller's child owns this handle for the duration of the call.
     let status = unsafe { NtResumeProcess(process) };
     if status < 0 {
         return Err(io::Error::other(format!(
@@ -307,6 +317,37 @@ pub(crate) fn resume_in_job(
         )));
     }
     Ok(job)
+}
+
+/// Ends everything the child started when dropped: on Windows a `.cmd` wrapper is not the
+/// program that runs.
+#[cfg(windows)]
+pub(crate) type ChildTree = std::os::windows::io::OwnedHandle;
+#[cfg(not(windows))]
+pub(crate) struct ChildTree;
+
+/// Start `cmd` without a window, as a tree of its own on Windows.
+pub(crate) fn spawn_tree(
+    cmd: &mut std::process::Command,
+) -> io::Result<(std::process::Child, ChildTree)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        cmd.creation_flags(
+            windows_sys::Win32::System::Threading::CREATE_SUSPENDED | crate::platform::NO_WINDOW,
+        );
+        let mut child = cmd.spawn()?;
+        match resume_handle_in_job(AsRawHandle::as_raw_handle(&child)) {
+            Ok(tree) => Ok((child, tree)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(e)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    Ok((cmd.spawn()?, ChildTree))
 }
 
 #[cfg(windows)]

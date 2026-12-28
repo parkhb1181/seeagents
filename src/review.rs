@@ -937,6 +937,19 @@ async fn revision(dir: &Path, name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.ok()?).trim().to_owned())
 }
 
+/// Move `from` over `to`. On Windows a scanner or an editor that holds `to` for a moment
+/// refuses that.
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = if cfg!(windows) { 10 } else { 1 };
+    loop {
+        tries -= 1;
+        match std::fs::rename(from, to) {
+            Err(_) if tries > 0 => std::thread::sleep(Duration::from_millis(50)),
+            done => return done,
+        }
+    }
+}
+
 /// The index at one moment.
 struct SavedIndex {
     path: PathBuf,
@@ -1024,7 +1037,7 @@ impl SavedIndex {
                 return std::fs::remove_file(&lock).and(removed);
             }
             written
-                .and_then(|()| std::fs::rename(&lock, &self.path))
+                .and_then(|()| replace_file(Path::new(&lock), &self.path))
                 .inspect_err(|_| {
                     let _ = std::fs::remove_file(&lock);
                 })

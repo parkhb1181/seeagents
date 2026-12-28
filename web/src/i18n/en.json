@@ -15,7 +15,7 @@
     "server": "The server ran into an error. Try again in a moment.",
     "badRequest": "The request could not be processed.",
     "folderMissing": "The session's folder is not there any more: {folder}. Put it back, or start a new session in the new place.",
-    "cliMissing": "The `{cli}` command was not found on the computer. Install it, or enter its path in SeeAgents on the computer: Settings → {section} → “{field}”.",
+    "cliMissing": "The {cli} command was not found on the computer. Install it, or enter its path in SeeAgents on the computer: Settings → {section} → “{field}”.",
     "cliMissingAgy": "The `agy` command was not found on the computer. Install the Antigravity CLI, then try again.",
     "backgroundTasks": "The session still has background tasks running, such as a dev server, and this message would end them. Try again once they have finished or you have stopped them.",
     "sessionBusy": "The session is working or is open somewhere else, such as a terminal. Wait for the turn to end or close it there, then try again.",

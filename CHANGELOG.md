@@ -4,6 +4,10 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+- Windows: the Codex that comes with the Codex app is found, so a session can start without installing the command line tool as well.
+- macOS: `agy` started from SeeAgents no longer updates itself inside Gemini.app, which made macOS ask for the App Management permission again and again.
+
 ## [1.3.0] - 2026-12-28
 
 ### Highlights

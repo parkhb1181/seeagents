@@ -1077,9 +1077,13 @@ pub fn open_listed(path: &str, reveal: bool) -> Result<(), String> {
             .arg(&p)
             .status();
         #[cfg(target_os = "windows")]
-        let status = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", p.display()))
-            .status();
+        let status = {
+            use std::os::windows::process::CommandExt;
+            // Explorer wants the quotes around the path only. A file name has none itself.
+            std::process::Command::new("explorer")
+                .raw_arg(format!("/select,\"{}\"", p.display()))
+                .status()
+        };
         status
             .map(|_| ())
             .map_err(|e| format!("reveal failed: {e}"))

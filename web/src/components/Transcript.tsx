@@ -14,6 +14,7 @@ import { isTextField } from '../lib/textField';
 import type { ChatEvent, ProviderKind } from '../types';
 import { RichText, Skeleton } from './ui';
 import { MaskedContent } from './MaskedContent';
+import { bookmarkedBlock } from '../lib/chapterKey';
 import type { RecapTarget } from '../lib/returnSummary';
 import { RecapTargetContext, OpenActivities, OpenActivitiesContext, ActivityGroup, transcriptRows, BlockView, TranscriptProviderContext, type PromptActions } from './TranscriptBlocks';
 import type { SessionEventsState } from './sessionEvents';
@@ -298,7 +299,7 @@ export const Transcript = memo(function Transcript({
   const [chapterDraft, setChapterDraft] = useState('');
   const [jump, setJump] = useState<string | null>(null);
   const [jumpFailed, setJumpFailed] = useState(false);
-  const wanted = jump ?? jumpTo;
+  const wanted = jump ? bookmarkedBlock(jump, blocks) : jumpTo;
   const showMessage = useCallback((message: HTMLElement) => {
     stick.current = false;
     setFollowing(false);
@@ -380,6 +381,7 @@ export const Transcript = memo(function Transcript({
     recordScroll();
   }, [reveal, changesOnly, recordScroll]);
 
+  const bookmarks = new Map(chapterEntries.map(([key, name]) => [bookmarkedBlock(key, blocks), { key, name }]));
   let lastUser = -1;
   if (pending.length === 0 && !showing) for (let i = blocks.length - 1; i >= 0 && lastUser < 0; i--) if (blocks[i].kind === 'user') lastUser = i;
   const empty = !state.loading && blocks.length === 0 && pending.length === 0 && !showing;
@@ -449,7 +451,7 @@ export const Transcript = memo(function Transcript({
               {rows.map(b => Array.isArray(b) ? (
                 <ActivityGroup key={b[0].key} blocks={b} active={live || state.activeRun} />
               ) : (
-                <BlockView key={b.key} block={b} readMore={state.readMore} actions={b === blocks[lastUser] ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} />
+                <BlockView key={b.key} block={b} readMore={state.readMore} actions={b === blocks[lastUser] ? prompt : undefined} rewind={rewind} fork={fork} chapterName={bookmarks.get(b.key)?.name} chapterSaved={bookmarks.get(b.key)?.key} onChapter={onChapter} />
               ))}
             </LiveTail>
           </OpenActivitiesContext.Provider></RecapTargetContext.Provider>}

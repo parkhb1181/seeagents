@@ -81,6 +81,15 @@ pub fn set_app_update(update: Option<AppUpdate>) {
     }
 }
 
+/// What a restart would stop: sessions at work here (or whose worktree is being set up),
+/// and open terminals.
+pub fn stopped_by_restart() -> (usize, usize) {
+    (
+        crate::sessions::owned::working() + crate::worktree_setup::running_count(),
+        crate::terminal::open_count(),
+    )
+}
+
 pub(crate) fn app_update() -> Option<AppUpdate> {
     UPDATE.lock().ok()?.clone()
 }

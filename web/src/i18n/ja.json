@@ -753,7 +753,7 @@
     "updateInstalling": "インストール中",
     "updateFailed": "バージョン {v} をインストールできませんでした。再試行できます。",
     "updateConfirm": "アプリを再起動しますか？",
-    "updateConfirmBody": "バージョン {v} をインストールしてアプリを開き直します。ここで作業中のセッション {n} 件は停止します。",
+    "updateConfirmBody": "バージョン {v} をインストールしてアプリを開き直します。ここで作業中のセッション {n} 件は停止し、開いているターミナル {m} 個は閉じます。",
     "checkNow": "今すぐ確認",
     "currentVersion": "現在のバージョン {v}",
     "checkAction": "アップデートを確認",

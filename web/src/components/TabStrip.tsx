@@ -194,7 +194,7 @@ export function TabStrip(props: TabStripProps) {
                 className="tab-main"
                 aria-selected={i === focus}
                 tabIndex={i === focus ? 0 : -1}
-                title={isTerminal(p) ? p.cwd : path ? `${maskEmails(title, hideEmails)} · ${path}` : title}
+                title={isTerminal(p) ? p.cwd : path ? `${maskEmails(title, hideEmails)} · ${path}` : maskEmails(title, hideEmails)}
                 aria-description={path}
                 onClick={() => { if (menuAnchor) setMenu(null); if (!suppressClick.current) onFocus(i); }}
                 onDoubleClick={session ? () => setRenaming(session) : undefined}
@@ -218,7 +218,7 @@ export function TabStrip(props: TabStripProps) {
                     {isDraftPane(p) ? <Plus size={12} aria-hidden="true" /> : <ProviderMark provider={p.provider} size={11} />}
                   </>
                 )}
-                <SessionLabel title={title} titleClassName="tab-title" />
+                <SessionLabel title={maskEmails(title, hideEmails)} titleClassName="tab-title" />
                 {s && <span className="sr-only">{t(`status.${s.status}`)}</span>}
               </button>}
               <button type="button" className="tab-close" tabIndex={-1} aria-label={t('tabs.close', { title })} title={isTerminal(p) ? t('tabs.closeTerminal', { name: title }) : t('tabs.close', { title })} onClick={() => onClose(i)}>

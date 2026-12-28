@@ -105,6 +105,11 @@ impl Record {
         }
     }
 
+    /// A turn or background tasks run in it.
+    pub(super) fn at_work(&self) -> bool {
+        self.held || self.state == State::Running
+    }
+
     /// A process SeeAgents started: fills in the identity read back from the OS.
     pub fn with_process(mut self, pid: u32, token: &str) -> Record {
         self.pid = Some(pid);
@@ -337,9 +342,14 @@ impl Drop for Reservation {
 
 /// Atomically decide whether a new spawn fits. Reservations belong to the
 /// actual caller and are returned even on errors or cancelled futures.
-pub(super) fn admit(max: usize) -> Result<Reservation, Room> {
+/// `keep`: a process that turned out to be in use after all; it is not to be let go.
+pub(super) fn admit(max: usize, keep: Option<&str>) -> Result<Reservation, Room> {
     let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
-    match room_with(&list(), max, *reserved) {
+    let mut records = list();
+    for r in records.iter_mut().filter(|r| Some(r.key.as_str()) == keep) {
+        r.evicting = true;
+    }
+    match room_with(&records, max, *reserved) {
         Room::Free => {
             *reserved += 1;
             Ok(Reservation)

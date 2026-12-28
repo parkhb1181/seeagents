@@ -132,7 +132,7 @@ it('offers the restart under Updates once a new version is downloaded', async ()
   const updates = () => view.root.findByProps({ className: 'settings-tabs' }).findAllByType('button').find(b => b.children.includes('Updates'))!;
   await act(async () => updates().props.onClick());
   expect(row()).toHaveLength(0);
-  state.update = { version: '9.9.9', phase: 'ready' };
+  state.update = { version: '9.9.9', phase: 'ready', sessions: 0, terminals: 0 };
   await act(async () => view.update(<Settings />));
   expect(row()).toHaveLength(1);
   row()[0].props.onClick();

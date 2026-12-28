@@ -14,6 +14,17 @@ export interface ComposerDraft {
 // Keep full previews only while the window is open. Uploaded files can be read again by name.
 const drafts = new Map<string, ComposerDraft>();
 
+/** The text a draft had when this window read it from the store. */
+const loaded = new Map<string, string>();
+
+/** A draft one window sent or cleared: the texts it had there, first and last. */
+interface Cleared { key: string; texts: string[]; images: string[] }
+let channel: BroadcastChannel | undefined;
+/** Tells the other windows, which may show the same draft. */
+function cleared(): BroadcastChannel | undefined {
+  return channel ??= typeof BroadcastChannel === 'undefined' ? undefined : new BroadcastChannel('seeagents-draft-cleared');
+}
+
 /** `mode`: `/new` or `/fork` was picked for it. */
 export type MovedDraft = ComposerDraft & { mode?: 'new' | 'fork' };
 
@@ -47,6 +58,7 @@ export function readDraft(key: string): ComposerDraft | undefined {
   if (current && sameDraft(current, saved)) return current;
   const draft = { text: saved.text, images: saved.images };
   drafts.set(key, draft);
+  loaded.set(key, draft.text);
   return draft;
 }
 
@@ -59,6 +71,9 @@ export function saveDraft(key: string, text: string, images: DraftImage[], moved
   const kept = images.filter((image) => image.path);
   const slot = slotOf(key);
   if (!text && !kept.length) {
+    const old = drafts.get(key);
+    if (old) cleared()?.postMessage({ key, texts: [old.text, loaded.get(key) ?? old.text], images: old.images.map(image => image.path) } satisfies Cleared);
+    loaded.delete(key);
     if (drafts.delete(key)) return saveValue(slot) !== false;
     return true;
   } else {
@@ -111,8 +126,10 @@ export function deliverUpload(key: string, image: DraftImage) {
 type AddDraft = (draft: MovedDraft) => void;
 const composers = new Map<string, AddDraft>();
 
-/** An open composer of session `key`: `add` puts a draft a handoff brings behind its text. */
-export function watchDraft(key: string, add: AddDraft): () => void {
+/** An open composer of session `key`: `add` puts a draft a handoff brings behind its text.
+ * `gone`: another window sent or cleared the draft this one shows. One that was edited
+ * here since stays, and is stored again. */
+export function watchDraft(key: string, add: AddDraft, gone?: (draft: ComposerDraft) => void): () => void {
   composers.set(key, add);
   for (const { id } of arrivals(key)) shown.add(id);
   const changed = (e: StorageEvent) => {
@@ -123,8 +140,21 @@ export function watchDraft(key: string, add: AddDraft): () => void {
       add(moved);
     }
   };
+  const emptied = ({ data }: MessageEvent<Cleared>) => {
+    const here = drafts.get(key);
+    if (data.key !== key || !here || !gone) return;
+    if (!data.texts.includes(here.text)) {
+      saveValue(slotOf(key), { text: here.text, images: withoutPreviews(here.images) });
+      return;
+    }
+    drafts.delete(key);
+    loaded.delete(key);
+    gone({ text: here.text, images: here.images.filter(image => data.images.includes(image.path)) });
+  };
   window.addEventListener('storage', changed);
+  cleared()?.addEventListener('message', emptied);
   return () => {
+    channel?.removeEventListener('message', emptied);
     window.removeEventListener('storage', changed);
     if (composers.get(key) === add) composers.delete(key);
   };

@@ -1,5 +1,7 @@
 import { UserMessageContent } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
+import { chapterKey } from '../lib/chapterKey';
+import { previewTarget } from '../lib/previews';
 import { IconButton, InlineError } from './common';
 import { RewindAction } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
@@ -324,7 +326,8 @@ export function shortPath(path: string, keep = 3): string {
 export function LinkButtons({ text }: { text: string }) {
   const { t } = useT();
   const onPhone = phoneMode();
-  const links = useMemo(() => findLinks(text), [text]);
+  // A phone reaches only plain `http:` servers of the computer.
+  const links = useMemo(() => findLinks(text).filter(l => !onPhone || !l.local || previewTarget(l.url)), [text, onPhone]);
   const [preview, setPreview] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   if (links.length === 0) return null;
@@ -358,13 +361,13 @@ export function LinkButtons({ text }: { text: string }) {
   );
 }
 
-export const BlockView = memo(function BlockView({ block, readMore, actions, rewind, fork, chapterName, onChapter, webActive = false }: { block: Block; readMore?: (key: string) => void; actions?: PromptActions; rewind?: (target: RewindTarget) => void; fork?: (target: RewindTarget) => void; chapterName?: string | null; onChapter?: (key: string, name: string | null) => void; webActive?: boolean }) {
+export const BlockView = memo(function BlockView({ block, readMore, actions, rewind, fork, chapterName, chapterSaved, onChapter, webActive = false }: { block: Block; readMore?: (key: string) => void; actions?: PromptActions; rewind?: (target: RewindTarget) => void; fork?: (target: RewindTarget) => void; chapterName?: string | null; chapterSaved?: string; onChapter?: (key: string, name: string | null) => void; webActive?: boolean }) {
   const { t } = useT();
   const authHelp = useContext(AuthHelpContext);
   const chapterLabel =t(chapterName ? 'chapter.remove' : 'chapter.pin');
   const chapter = onChapter && (block.kind === 'user' || block.kind === 'say') && (
     <IconButton className={`icon-sm${chapterName ? ' chapter-pinned' : ''}`} label={chapterLabel}
-      aria-pressed={Boolean(chapterName)} onClick={() => onChapter(block.key, chapterName ? null : firstLine(block.text))}>
+      aria-pressed={Boolean(chapterName)} onClick={() => onChapter(chapterSaved ?? chapterKey(block), chapterName ? null : firstLine(block.text))}>
       <Bookmark size={14} fill={chapterName ? 'currentColor' : 'none'} aria-hidden="true" />
     </IconButton>
   );

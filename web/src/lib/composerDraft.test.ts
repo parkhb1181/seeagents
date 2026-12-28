@@ -172,3 +172,28 @@ describe('two windows', () => {
     expect(there).toHaveBeenCalledOnce();
   });
 });
+
+it('tells another window that its draft was sent, but leaves one edited there', async () => {
+  vi.stubGlobal('window', new EventTarget());
+  const here = await import('./composerDraft');
+  vi.resetModules();
+  const there = await import('./composerDraft');
+  const settled = () => new Promise(resolve => setTimeout(resolve, 50));
+  const gone = vi.fn();
+  const stop = [here.watchDraft('claude:twice', vi.fn(), gone), here.watchDraft('claude:edited', vi.fn(), gone)];
+  try {
+    here.saveDraft('claude:twice', 'once only', []);
+    there.saveDraft('claude:twice', 'once only', []);
+    there.saveDraft('claude:twice', '', []);
+    await settled();
+    expect(gone).toHaveBeenCalledExactlyOnceWith({ text: 'once only', images: [] });
+    expect(here.readDraft('claude:twice')).toBeUndefined();
+
+    there.saveDraft('claude:edited', 'old copy', []);
+    here.saveDraft('claude:edited', 'old copy, and more', []);
+    there.saveDraft('claude:edited', '', []);
+    await settled();
+    expect(gone).toHaveBeenCalledOnce();
+    expect(here.readDraft('claude:edited')?.text).toBe('old copy, and more');
+  } finally { stop.forEach(end => end()); vi.unstubAllGlobals(); }
+});

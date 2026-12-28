@@ -620,6 +620,11 @@ pub fn close_all() -> Vec<tokio::sync::watch::Receiver<bool>> {
     std::mem::take(&mut *live)
 }
 
+/// How many terminals are open.
+pub(crate) fn open_count() -> usize {
+    registry().lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// Ids of the terminals running now.
 #[cfg(all(test, unix))]
 pub fn open_ids() -> Vec<String> {

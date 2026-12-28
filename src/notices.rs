@@ -339,6 +339,18 @@ pub fn ensure_watcher() {
     }));
 }
 
+/// The notices that go to ntfy or a webhook, as another company may see them.
+fn external_notices(fresh: &[Notice], s: &crate::settings::Settings) -> Vec<Notice> {
+    phone_candidates(fresh, &s.phone_notify)
+        .into_iter()
+        .cloned()
+        .map(|mut n| {
+            n.protect_text(s.privacy);
+            n
+        })
+        .collect()
+}
+
 /// `ntfy` / `webhook` from the `externalNotify` settings: the notices the user wants,
 /// while away (unless `whenActive`). Errors are logged, never retried.
 async fn send_external(fresh: &[Notice]) {
@@ -347,10 +359,7 @@ async fn send_external(fresh: &[Notice]) {
     if s.privacy.local_sessions_only || ext.kind == "off" || ext.url.trim().is_empty() {
         return;
     }
-    let wanted: Vec<&Notice> = fresh
-        .iter()
-        .filter(|n| push_allowed(n, &s.phone_notify))
-        .collect();
+    let wanted: Vec<Notice> = external_notices(fresh, &s);
     if wanted.is_empty() || quiet_now(&s) || !(s.phone_notify.when_active || user_away().await) {
         return;
     }
@@ -365,7 +374,7 @@ async fn send_external(fresh: &[Notice]) {
         return;
     };
     let req = if ext.kind == "ntfy" {
-        let first = wanted[0];
+        let first = &wanted[0];
         let lang = crate::desktop::language();
         let label = lang.pick(match first.kind {
             Kind::Needs => ["응답 필요", "Needs input", "入力待ち", "需要回应"],
@@ -417,7 +426,7 @@ async fn send_external(fresh: &[Notice]) {
         let notices: Vec<_> = wanted
             .iter()
             .map(|n| {
-                let mut n = (*n).clone();
+                let mut n = n.clone();
                 n.approval = None;
                 n
             })
@@ -465,6 +474,27 @@ mod tests {
 
     fn seen(s: &crate::desktop::SessionBrief) -> Seen {
         HashMap::from([(s.key(), (s.state, s.turn_at, Instant::now()))])
+    }
+
+    #[test]
+    fn another_company_gets_no_email_address_when_they_are_hidden() {
+        let notice = Notice {
+            seq: 1,
+            at: Utc::now(),
+            kind: Kind::Failed,
+            key: None,
+            project: Some("me@example.com".into()),
+            title: "mail me@example.com".into(),
+            approval: None,
+            is_question: false,
+        };
+        let mut s = crate::settings::Settings::default();
+        s.phone_notify.failed = true;
+        s.privacy.mask = true;
+        let sent = external_notices(&[notice], &s);
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].title.contains("me@example.com"));
+        assert!(!sent[0].project.as_ref().unwrap().contains("me@example.com"));
     }
 
     #[test]

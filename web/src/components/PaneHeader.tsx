@@ -237,7 +237,7 @@ export function PaneHeader({
             className="pane-title"
             aria-haspopup="menu"
             aria-expanded={menu}
-            title={path ? `${maskEmails(name, hideEmails)} · ${path}` : name}
+            title={path ? `${maskEmails(name, hideEmails)} · ${path}` : maskEmails(name, hideEmails)}
             aria-description={path}
             aria-keyshortcuts="F2"
             onDoubleClick={beginRename}
@@ -251,7 +251,7 @@ export function PaneHeader({
             }}
           >
             {session && <StatusDot status={session.status} researching={session.researching} />}
-            <SessionLabel title={name} className="pane-title-text" />
+            <SessionLabel title={maskEmails(name, hideEmails)} className="pane-title-text" />
             {session && <span className="sr-only">{t(`status.${session.status}`)}</span>}
             <ChevronDown size={14} aria-hidden="true" />
             <span className="sr-only">{t('pane.switch')}</span>
@@ -267,7 +267,7 @@ export function PaneHeader({
                 label: (
                   <>
                     <StatusDot status={s.status} />
-                    <SessionLabel title={s.title || t('sidebar.untitled')} project={folderOf(s)} />
+                    <SessionLabel title={maskEmails(s.title || t('sidebar.untitled'), hideEmails)} project={folderOf(s)} />
                     <span className="muted small">{t(`status.${s.status}`)}</span>
                   </>
                 ),

@@ -1,19 +1,13 @@
 import { useState } from 'react';
 import { api } from '../api';
-import type { BoardSession } from '../board-types';
 import { phoneMode } from './phone';
 import { usePoll } from './poll';
-import { allSessions } from './status';
-
-/** Sessions this app runs that are at work: a restart stops them. */
-export const workingHere = (sessions: BoardSession[]) =>
-  sessions.filter(s => s.managed && (s.status === 'running' || s.status === 'needs')).length;
 
 /** The update the desktop app has downloaded, and the restart that installs it. */
 export function useAppUpdate() {
   const [waiting, setWaiting] = useState(false);
-  /** How many working sessions the user is asked about, while asked. */
-  const [asking, setAsking] = useState<number | null>(null);
+  /** What would stop, while the user is asked about it. */
+  const [asking, setAsking] = useState<{ sessions: number; terminals: number } | null>(null);
   const { data, set, refresh } = usePoll(async signal => {
     const next = await api.getAppUpdate(signal);
     setWaiting(next?.phase === 'installing');
@@ -29,10 +23,9 @@ export function useAppUpdate() {
     api.installAppUpdate().then(refresh, refresh);
   };
   const start = () => {
-    // Asked of the server now: the list on screen can be some seconds old.
-    api.getBoard().then(board => {
-      const working = workingHere(allSessions(board));
-      if (working) setAsking(working);
+    // Asked of the server now: what is known here can be half a minute old.
+    api.getAppUpdate().then(next => {
+      if (next && (next.sessions || next.terminals)) setAsking(next);
       else install();
     }, refresh);
   };

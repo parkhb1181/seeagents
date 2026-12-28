@@ -270,6 +270,8 @@ impl ServerHandle {
         if let Err(error) = phone {
             tracing::warn!(%error, "phone shutdown failed");
         }
+        #[cfg(all(unix, not(test)))]
+        crate::worktree_setup::stop_all().await;
         let checkpoints = self.checkpoints.clone();
         let _ = tokio::task::spawn_blocking(move || checkpoints.flush()).await;
         let mut released = self.lease.released.subscribe();
@@ -3894,7 +3896,10 @@ async fn post_rewind(
     let Some(provider) = parse_provider(&provider) else {
         return error_json(StatusCode::NOT_FOUND, "not_found", "No such provider.");
     };
-    let result = crate::checkpoint::rewind(provider, &id, req).await;
+    // On its own: a page that goes away must not leave files half restored.
+    let result = tokio::spawn(async move { crate::checkpoint::rewind(provider, &id, req).await })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
     invalidate_board_cache();
     match result {
         Ok(r) => Json(r).into_response(),
@@ -4262,9 +4267,18 @@ async fn post_app_quit() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": crate::desktop::request_quit() }))
 }
 
-/// `GET /api/app/update`: the update the desktop app has downloaded, or `null`.
+/// `GET /api/app/update`: the update the desktop app has downloaded and what a restart
+/// would stop, or `null`.
 async fn get_app_update() -> impl IntoResponse {
-    Json(crate::desktop::app_update())
+    let (sessions, terminals) = crate::desktop::stopped_by_restart();
+    Json(crate::desktop::app_update().map(|update| {
+        serde_json::json!({
+            "version": update.version,
+            "phase": update.phase,
+            "sessions": sessions,
+            "terminals": terminals,
+        })
+    }))
 }
 
 /// `POST /api/app/update`: install it and restart the app.

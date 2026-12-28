@@ -443,6 +443,40 @@ pub(crate) fn ordered_sources(source: &Segment, links: &[Link], limit: usize) ->
     chain
 }
 
+/// The first two requests of `segment` that lie before `oldest`, read from its beginning.
+fn opening_requests(
+    segment: &Segment,
+    oldest: u64,
+    read: &mut impl FnMut(&Segment, Option<u64>) -> Option<crate::board::SessionEvents>,
+) -> Vec<ChatEvent> {
+    // Pages are read backwards from a place in the file: from ever further in, until
+    // there are two requests before it.
+    let mut end = 64 * 1024;
+    loop {
+        let end_here = oldest.min(end);
+        let mut found: Vec<ChatEvent> = Vec::new();
+        let mut before = Some(end_here);
+        while let Some(at) = before {
+            let Some(page) = read(segment, Some(at)) else {
+                break;
+            };
+            let mut users: Vec<_> = page
+                .events
+                .into_iter()
+                .filter(|e| e.kind == "user" && !e.text.trim().is_empty())
+                .collect();
+            users.append(&mut found);
+            users.truncate(2);
+            found = users;
+            before = page.next_before.filter(|&n| n < at);
+        }
+        if found.len() == 2 || end_here == oldest {
+            return found;
+        }
+        end *= 8;
+    }
+}
+
 fn handoff_history(
     source: &Segment,
     links: &[Link],
@@ -477,6 +511,15 @@ fn handoff_history(
             if before.is_none() || (index != 0 && requests >= 6) {
                 break;
             }
+        }
+        if index == 0
+            && let Some(oldest) = before
+        {
+            // A long conversation: the pages above did not reach its first requests.
+            let early = opening_requests(segment, oldest, &mut read);
+            root_requests += early.len();
+            requests += early.len();
+            events.splice(0..0, early);
         }
         if index == 0 && requests > 6 {
             // Reserve the opening request and a separate constraint, then keep
@@ -1023,6 +1066,50 @@ mod tests {
         assert!(prompt.contains("Do not change the API"));
         assert!(prompt.contains("Parser tests passed"));
         assert!(!prompt.contains("old seed"));
+    }
+
+    #[test]
+    fn a_long_conversation_still_hands_over_its_first_requests() {
+        let source = Segment {
+            provider: ProviderKind::Codex,
+            id: "long".into(),
+        };
+        let rows: Vec<(u64, &str, String)> = (0..2000u64)
+            .map(|n| match n {
+                3 => (n * 1000, "user", "Fix the parser".to_owned()),
+                9 => (n * 1000, "user", "Do not change the API".to_owned()),
+                n if n > 1990 => (n * 1000, "user", format!("go on {n}")),
+                n => (n * 1000, "tool", "ran".to_owned()),
+            })
+            .collect();
+        let history = handoff_history(&source, &[], |_, before| {
+            let end = rows.partition_point(|r| before.is_none_or(|b| r.0 < b));
+            let start = end.saturating_sub(120);
+            let events = rows[start..end]
+                .iter()
+                .map(|(offset, kind, text)| ChatEvent {
+                    offset: *offset,
+                    ..event(if *kind == "user" { "user" } else { "tool" }, text)
+                })
+                .collect();
+            page(events, (start > 0).then(|| rows[start].0))
+        });
+        let requests: Vec<_> = history
+            .iter()
+            .filter(|e| e.kind == "user")
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                "Fix the parser",
+                "Do not change the API",
+                "go on 1996",
+                "go on 1997",
+                "go on 1998",
+                "go on 1999"
+            ]
+        );
     }
 
     #[test]

@@ -1842,6 +1842,10 @@ fn claude_point(mut file: std::fs::File, offset: u64) -> Result<String, String> 
     let mut buf = Vec::new();
     read_line(&mut r, &mut buf).map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_slice(&buf).map_err(|_| "not_a_message".to_owned())?;
+    // Written while a turn ran, and taken into it: there is no conversation before it.
+    if v["type"] == "attachment" && v["attachment"]["type"] == "queued_command" {
+        return Err("conversation_unsupported".into());
+    }
     if v["type"] != "user" {
         return Err("not_a_message".into());
     }
@@ -1882,6 +1886,10 @@ fn codex_point(file: std::fs::File, offset: u64) -> Result<String, String> {
     let mut at = 0u64;
     let mut turns: Vec<String> = Vec::new();
     let mut first_user: Option<String> = None;
+    // The kinds of record the turn's first message was written as (Codex writes it twice),
+    // and whether the agent did something after it.
+    let mut written_as: Vec<String> = Vec::new();
+    let mut worked = false;
     while at < offset {
         let n = read_line(&mut r, &mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -1903,12 +1911,20 @@ fn codex_point(file: std::fs::File, offset: u64) -> Result<String, String> {
         {
             turns.push(t.to_owned());
             first_user = None;
+            written_as.clear();
+            worked = false;
         }
-        if !turns.is_empty()
-            && first_user.is_none()
-            && let Some(msg) = codex_user_text(&v)
-        {
-            first_user = Some(msg);
+        if turns.is_empty() {
+            continue;
+        }
+        if let Some(msg) = codex_user_text(&v) {
+            first_user.get_or_insert(msg);
+            written_as.push(v["type"].as_str().unwrap_or("").to_owned());
+        } else if first_user.is_some() {
+            worked |= codex_assistant_text(&v).is_some()
+                || v["payload"]["type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.ends_with("_call") || kind.ends_with("_call_output"));
         }
     }
     if at != offset {
@@ -1917,7 +1933,12 @@ fn codex_point(file: std::fs::File, offset: u64) -> Result<String, String> {
     read_line(&mut r, &mut buf).map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_slice(&buf).map_err(|_| "not_a_message")?;
     let selected = codex_user_text(&v).ok_or("not_a_message")?;
-    if first_user.as_ref().is_some_and(|first| first != &selected) {
+    // The same words sent again while the turn ran are another message.
+    let again = worked || written_as.iter().any(|kind| v["type"] == kind.as_str());
+    if first_user
+        .as_ref()
+        .is_some_and(|first| again || first != &selected)
+    {
         return Err("conversation_unsupported".into());
     }
     // The message belongs to the last turn begun; the branch keeps the one before.

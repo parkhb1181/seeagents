@@ -6,14 +6,14 @@ import { ConfirmDialog } from './ui';
 
 type AppUpdateState = ReturnType<typeof useAppUpdate>;
 
-/** Asked before a restart that would stop working sessions. */
+/** Asked before a restart that would stop sessions at work or close terminals. */
 export function UpdateConfirm({ state }: { state: AppUpdateState }) {
   const { t } = useT();
   const { update, asking, install, cancel } = state;
   if (!update || asking === null) return null;
   return (
     <ConfirmDialog title={t('set.updateConfirm')} confirmVariant="primary" confirmLabel={t('set.updateRestart')} onConfirm={install} onClose={cancel}>
-      <p>{t('set.updateConfirmBody', { v: update.version, n: asking })}</p>
+      <p>{t('set.updateConfirmBody', { v: update.version, n: asking.sessions, m: asking.terminals })}</p>
     </ConfirmDialog>
   );
 }

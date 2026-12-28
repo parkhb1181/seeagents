@@ -6,6 +6,8 @@ import '@xterm/xterm/css/xterm.css';
 import { useReducedMotion } from '../lib/useLive';
 import { MOCK } from '../api';
 import { useT } from '../i18n';
+import { useSettings } from '../state/app';
+import { shellProgram } from '../lib/terminals';
 import type { PaneRef } from '../types';
 import type { TerminalState } from '../lib/terminals';
 import { REPLAY_MARK, replayGate } from '../lib/terminalReplay';
@@ -45,6 +47,7 @@ export function TerminalPanel({
   onState?: (state: TerminalState) => void;
 }) {
   const { t } = useT();
+  const { settings } = useSettings();
   const hintId = useId();
   const header = useRef<HTMLElement>(null);
   const terminal = useRef<Terminal | null>(null);
@@ -177,12 +180,13 @@ export function TerminalPanel({
 
   const resumeHere = () => {
     if (!resume || !SAFE_ID.test(resume.id)) return;
+    const { codexPath, claudePath } = settings.sessions;
     const cmd =
       resume.provider === 'codex'
-        ? `codex resume ${resume.id}`
+        ? `${shellProgram(codexPath, 'codex')} resume ${resume.id}`
         : resume.provider === 'antigravity'
           ? `agy --conversation ${resume.id}`
-          : `claude --resume ${resume.id}`;
+          : `${shellProgram(claudePath, 'claude')} --resume ${resume.id}`;
     sock.current?.readyState === WebSocket.OPEN && sock.current.send(JSON.stringify({ t: 'in', d: `${cmd}\r` }));
   };
 

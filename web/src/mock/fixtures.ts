@@ -756,7 +756,7 @@ export function buildDashboard(accounts: PublicAccount[], lang: string): Dashboa
 }
 
 export const META: Meta = {
-  version: '1.3.2-demo',
+  version: '1.3.3-demo',
   platform: 'windows',
   locale: typeof navigator === 'undefined' ? 'en' : navigator.language,
   dataDir: '/demo/data/SeeAgents',

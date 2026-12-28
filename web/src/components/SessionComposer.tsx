@@ -236,8 +236,15 @@ export const SessionComposer = memo(function SessionComposer({
         setNotice({ tone: 'ok', text: t('composer.resendDraft') });
       } else send(insert.text);
     }
-    else if (insert.mode === 'replace') setText(insert.text);
-    else setText((cur) => joinMoved(cur.trimEnd(), insert.text));
+    else {
+      // Behind what is being written, also when a command is typed over it (+ menu).
+      const draft = menuDraft.current?.text;
+      menuDraft.current = null;
+      setText((cur) => {
+        const written = draft ?? cur;
+        return written.trim() === insert.text.trim() ? insert.text : joinMoved(written.trimEnd(), insert.text);
+      });
+    }
     input.current?.focus();
     // `input` is a ref; only a new insert should run this.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -286,9 +293,17 @@ export const SessionComposer = memo(function SessionComposer({
       setForkNext(added.mode === 'fork');
     }
     if (added.images.length) setImages(list => [...list, ...added.images.map(image => ({ ...image, id: nextId(list) }))]);
+  }, gone => {
+    // Sent (or cleared) in another window: it must not go out a second time from here.
+    if (menuDraft.current) {
+      if (menuDraft.current.text === gone.text) menuDraft.current = { text: '', start: 0, end: 0 };
+    } else setText(current => current === gone.text ? '' : current);
+    setImages(list => list.filter(image => !gone.images.some(sent => sent.path === image.path)));
   }), [key, session.provider]);
   // While a command is typed over the draft (+ menu), the draft itself is what to keep.
-  useEffect(() => { saveDraft(key, menuDraft.current?.text ?? text, images); }, [key, text, images]);
+  const draftToKeep = (typed: string) => !menuDraft.current ? typed
+    : /^[/!]/.test(typed) ? menuDraft.current.text : joinMoved(menuDraft.current.text, typed);
+  useEffect(() => { saveDraft(key, draftToKeep(text), images); }, [key, text, images]);
   /** The queue's mode as all windows know it: only a change made here is written. */
   const sharedMode = useRef(queuedBefore);
   const shareQueueMode = (mode: 'new' | 'fork' | null) => { sharedMode.current = mode; saveQueueMode(key, mode); };
@@ -899,7 +914,7 @@ export const SessionComposer = memo(function SessionComposer({
         return;
       }
     }
-    // Esc with nothing typed stops a turn this app runs (as in Orca and the Claude app).
+    // Esc with nothing typed stops a turn this app runs.
     if (e.key === 'Escape' && canStop && !text) {
       e.preventDefault();
       stop();
@@ -1242,7 +1257,9 @@ export const SessionComposer = memo(function SessionComposer({
             onChange={(e) => {
               recall.current = -1;
               const next = bash ? `!${e.target.value}` : e.target.value;
-              saveDraft(key, next, images);
+              // The command from the + menu was deleted: back to the draft it was typed over.
+              if (!next && menuDraft.current) { finishMenu(); return; }
+              saveDraft(key, draftToKeep(next), images);
               setText(next);
             }}
             onKeyDown={onKeyDown}
@@ -1286,7 +1303,7 @@ export const SessionComposer = memo(function SessionComposer({
             {t('composer.fork')} ×
           </button>
         )}
-        {/* Working and nothing typed: the send spot stops the turn (as in the Claude app).
+        {/* Working and nothing typed: the send spot stops the turn.
             While busy, Enter and the send button queue the message (or join the turn where
             the provider supports it); each queued item has its own "send now". */}
         {canStop && (text.trim() || images.length > 0) && <IconButton className="icon-act btn-stop" label={t('composer.stop')} disabled={stopping} onClick={stop}><Square size={14} fill="currentColor" aria-hidden="true" /></IconButton>}

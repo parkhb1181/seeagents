@@ -751,7 +751,17 @@ fn codex_ask(method: &str, params: &Value, file: Option<&str>) -> Option<CodexAs
             let mut ids = Vec::new();
             let mut questions = Vec::new();
             for q in list {
-                let text = str_at(q, "/question")?.to_owned();
+                // Answers go by the text of their question: two alike are told apart.
+                let asked = str_at(q, "/question")?;
+                let mut text = asked.to_owned();
+                let mut n = 2;
+                while ids
+                    .iter()
+                    .any(|(there, _): &(String, String)| *there == text)
+                {
+                    text = format!("{asked} ({n})");
+                    n += 1;
+                }
                 let options: Vec<QuestionOption> = q
                     .get("options")
                     .and_then(Value::as_array)
@@ -2933,6 +2943,11 @@ pub(crate) async fn switch_when_idle(
 /// Close the shared server only when nothing would be cut off: no send or sweep in
 /// progress, the server done with its handshake, no turn running or starting in any
 /// thread, no message queued and nothing asked. Returns whether it closed.
+/// Goes on by itself between turns.
+pub(super) fn has_goal(thread: &str) -> bool {
+    state().threads.get(thread).is_some_and(|t| t.goal_active)
+}
+
 pub(super) async fn close_if_idle() -> bool {
     let Ok(_ops) = OPS.try_write() else {
         return false;

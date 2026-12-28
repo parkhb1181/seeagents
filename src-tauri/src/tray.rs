@@ -62,6 +62,10 @@ pub fn create(app: &AppHandle, lang: Lang) -> tauri::Result<TrayIcon> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             MENU_OPEN => shell::show_main(app, None),
             MENU_SETTINGS => shell::show_main(app, Some("#/settings")),
+            // The window asks first when something would stop.
+            MENU_UPDATE if seeagents::desktop::stopped_by_restart() != (0, 0) => {
+                shell::show_main(app, Some("#/settings?tab=updates"))
+            }
             MENU_UPDATE => updates::install_pending(app, "tray_update"),
             MENU_QUIT => shell::quit(app, "tray_menu"),
             _ => {}

@@ -39,7 +39,7 @@ it('replaces surviving hits in place by provider and id when indexing finishes',
   await tick(300);
   expect(view.root.findAllByProps({ className: 'library-title' }).map(n => n.children[0])).toEqual(['same', 'Claude', 'new']);
   const snippet = view.root.findAllByProps({ className: 'library-snippet' })[0];
-  expect(snippet.children).toContain('fresh almond');
+  expect(snippet.findByProps({ className: 'library-snippet-text' }).children).toContain('fresh almond');
   expect(snippet.findAllByProps({ className: 'muted' })[1].children.join('')).toContain(translate('en', 'library.more', { n: 4 }));
 });
 

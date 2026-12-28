@@ -139,8 +139,8 @@ describe('pending messages', () => {
     expect(reconcilePending(list, key, [...displayed, event(21, 'go')])).toEqual([]);
   });
 
-  it('matches the exact attachment left after Claude separates shell runs', () => {
-    const key = 'claude:shell-images';
+  it.each(['claude', 'codex', 'antigravity'])('matches the exact attachment left after shell runs are taken out for %s', provider => {
+    const key = `${provider}:shell-images`;
     const text = 'Compare this';
     const body = text + '\n\n[Attached image: /tmp/a.png]';
     const shell = '<bash-input>pwd</bash-input>\n<bash-stdout>/tmp</bash-stdout>';

@@ -23,6 +23,7 @@ import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Pho
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
 import { saveDraft } from '../lib/composerDraft';
+import { queueEntries } from '../lib/sessionQueue';
 import { clearNewSessionDraft, draftHasWork, isDraftPane, newDraftPane, setDraftFolder } from '../lib/draftPane';
 import { focusedFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { columnsThatFit, splitterWidth, visibleColumns } from '../lib/paneWindow';
@@ -477,7 +478,9 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
       revealFocused();
     }
     // Closing a new-session tab deletes what was written in it and forgets its worktree.
-    const keep = panes.filter(pane => isDraftPane(pane) && draftHasWork(pane.id)).map(paneKey);
+    // Messages waiting in a session's queue are sent by its open pane.
+    const keep = panes.filter(pane => isDraftPane(pane) ? draftHasWork(pane.id)
+      : !phoneMode() && !isTerminal(pane) && queueEntries(paneKey(pane)).length > 0).map(paneKey);
     const action: LayoutAction = { type: 'open', ref, keepFocused: Boolean(here && keep.includes(paneKey(here))), keep };
     const shown = panes.some(pane => paneKey(pane) === paneKey(ref));
     if (!shown && !phoneMode() && reduceLayout(paneLimit, layoutRef.current, action) === layoutRef.current) return false;
@@ -629,6 +632,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
     if (!active || !strip) return null;
     const box = strip.getBoundingClientRect();
     if (x < box.left || x >= box.right || y < box.top || y >= box.bottom) return null;
+    // In a narrow window the list lies over the panes: a drop there is one in the list.
+    if (document.elementsFromPoint(x, y).some(el => el.closest('.sidebar'))) return null;
     const { panes } = layoutRef.current;
     if (panes.length === 0) {
       const rect = { index: 0, left: box.left, top: box.top, width: box.width, height: box.height };

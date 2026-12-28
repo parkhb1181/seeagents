@@ -28,6 +28,8 @@ const done = allSessions(data).find(s => s.status === 'done')!;
 data.groups = { running: [], needs: [], failed: [], stopped: [], unknown: [], done: [done] };
 const setup = { sources: [], copy: [], run: [], trusted: false, error: null };
 
+/** What lies under the pointer. */
+let under: { closest: (selector: string) => unknown }[] = [];
 beforeEach(async () => {
   focusSection = vi.fn();
   const rows = new Map<string, string>([['seeagents.apiToken', 'fixture-login']]);
@@ -47,7 +49,7 @@ beforeEach(async () => {
   vi.stubGlobal('requestAnimationFrame', (run: () => void) => { run(); return 0; });
   vi.stubGlobal('cancelAnimationFrame', () => {});
   vi.stubGlobal('document', Object.assign(new EventTarget(), {
-    hidden: false, visibilityState: 'visible', hasFocus: () => true, documentElement: new EventTarget(), activeElement: null,
+    elementsFromPoint: () => under, hidden: false, visibilityState: 'visible', hasFocus: () => true, documentElement: new EventTarget(), activeElement: null,
     createElement: () => ({ style: {}, remove: vi.fn(), addEventListener() {} }), getElementById: () => ({ appendChild() {} }),
     querySelector: (selector: string) => {
       const index = /^\[data-pane="(\d)"\]$/.exec(selector)?.[1];
@@ -129,6 +131,14 @@ it.each([['dropped', dropInTheMiddle], ['clicked', click], ['linked', follow]] a
   await show();
   expect(sessionShown()).toBe(true);
   expect(draftShown()).toBe(false);
+});
+
+it('leaves the panes alone when the list over them is where it is dropped', async () => {
+  await open('draft:covered');
+  under = [{ closest: selector => selector === '.sidebar' ? {} : null }];
+  try { await dropInTheMiddle(); } finally { under = []; }
+  expect(sessionShown()).toBe(false);
+  expect(draftShown()).toBe(true);
 });
 
 it.each(WORK.flatMap(kind => ([['dropped', dropInTheMiddle], ['clicked', click], ['linked', follow]] as const).map(([how, show]) => [how, kind, show] as const)))('puts a %s session beside a new session with %s', async (_, kind, show) => {

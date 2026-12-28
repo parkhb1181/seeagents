@@ -794,7 +794,7 @@ Keep both recovery inputs on the local machine.
 | `POST /api/setup/app-ax` | `{ trusted }` | `{ ok, trusted }` |
 | `POST /api/app/dictation` | | `{ ok }`: starts or ends the system's dictation in the focused text field of the desktop app (macOS dictation, Windows voice typing); `ok: false` without a shell |
 | `POST /api/app/quit` | | `{ ok }`: asks the desktop shell to quit; `ok: false` (and nothing happens) when the server runs without a shell |
-| `GET /api/app/update` | | `{ version, phase }` of the update the desktop app has downloaded, `phase` `ready` \| `installing` \| `failed`; `null` without one |
+| `GET /api/app/update` | | `{ version, phase, sessions, terminals }` of the update the desktop app has downloaded, `phase` `ready` \| `installing` \| `failed`, and how many working sessions and open terminals a restart ends; `null` without one |
 | `POST /api/app/update` | | `{ ok }`: installs it and restarts the app, which stops the sessions it runs; `ok: false` without a downloaded update or while it is being installed |
 | `GET /api/update/status` | | `UpdateStatus` |
 | `GET /api/update/check?force=1` | | current `UpdateStatus`, even with `force=1`. The built-in HTTP updater is disabled in this build. |

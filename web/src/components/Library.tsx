@@ -1,7 +1,7 @@
 import { IconButton } from './common';
 import { X } from 'lucide-react';
 import { useT } from '../i18n';
-import type { PaneRef } from '../types';
+import type { BoardProvider, PaneRef } from '../types';
 import { UsageView } from './UsageView';
 import type { LibraryView } from './LibraryNav';
 import { SearchView } from './SearchView';
@@ -18,12 +18,14 @@ export function LibraryPanel({
   folders,
   onClose,
   onOpenSession,
+  onUseFile,
 }: {
   view: LibraryView;
   folders: string[];
   onClose: () => void;
   /** `message`: the key of the one to open it at. */
   onOpenSession: (ref: PaneRef, message?: string) => void;
+  onUseFile?: (provider: BoardProvider, file: { path: string; cwd: string }) => void;
 }) {
   const { t } = useT();
   const title = {
@@ -44,7 +46,7 @@ export function LibraryPanel({
       </header>
       <div className={`library-body${view === 'usage' ? ' usage-body' : ''}`}>
         {view === 'search' && <SearchView onOpenSession={onOpenSession} />}
-        {view === 'artifacts' && <ArtifactsView onOpenSession={onOpenSession} />}
+        {view === 'artifacts' && <ArtifactsView onOpenSession={onOpenSession} onUse={onUseFile} />}
         {view === 'scheduled' && <ScheduledView folders={folders} />}
         {view === 'plugins' && <PluginsView />}
         {view === 'usage' && <UsageView />}

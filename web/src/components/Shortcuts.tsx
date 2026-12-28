@@ -4,6 +4,7 @@ import { isTextField } from '../lib/textField';
 import { useSettings } from '../state/app';
 import type { Settings } from '../types';
 import { Dialog } from './ui';
+import { voiceKeys } from './VoiceInput';
 
 export { MOD, hasWorkspaceModifier } from '../lib/sendKey';
 
@@ -36,6 +37,7 @@ const groups = (sendKey: Settings['sendKey']): { title: TKey; rows: [TKey, strin
     rows: [
       ['keys.send', SEND_KEYS[sendKey]],
       ['keys.newline', sendKey === 'enter' ? SEND_KEYS.shiftEnter : SEND_KEYS.enter],
+      ['composer.voiceStart', voiceKeys],
       ['keys.recall', ['↑', '↓']],
       ['keys.stop', ['Esc']],
       ['keys.slash', ['/']],

@@ -853,7 +853,7 @@ fn suggestions_changed(suggests: bool, wanted: bool, can: impl FnOnce() -> bool)
 const LOCAL_ARTIFACT_DENY: &str = "--disallowedTools=Artifact";
 
 fn restrict_claude_session(cli: Cli, args: &mut Vec<String>) {
-    if cli == Cli::Claude && crate::settings::current().privacy.local_sessions_only {
+    if cli == Cli::Claude && crate::settings::current().privacy.keeps_artifacts() {
         args.push(LOCAL_ARTIFACT_DENY.to_owned());
     }
 }
@@ -1088,7 +1088,10 @@ pub async fn send(
             continue;
         }
         if denies_artifact(&args) && !denies_artifact(&run.args) {
-            return Err("Local session mode takes effect after the current turn finishes.".into());
+            return Err(
+                "Keeping artifacts on this computer takes effect after the current turn finishes."
+                    .into(),
+            );
         }
         if switch == Switch::Restart {
             return Err("the session must be idle to change permission mode".into());

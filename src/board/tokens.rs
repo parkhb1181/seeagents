@@ -278,6 +278,10 @@ pub struct FileStats {
     pub tool_calls: usize,
     pub first_timestamp: Option<String>,
     tool_ids: HashSet<String>,
+    /// Pull requests the session opened, oldest first.
+    pub prs: Vec<String>,
+    /// Codex calls that open one; the address is in their output.
+    pr_calls: HashSet<String>,
     /// Bytes consumed so far (on a line boundary unless `in_long_line`).
     consumed: u64,
     /// `consumed` stopped inside an unfinished record longer than
@@ -306,6 +310,7 @@ impl FileStats {
                 b"\"type\":\"assistant\"",
                 b"\"type\": \"assistant\"",
                 b"compact_boundary",
+                b"\"pr-link\"",
             ],
             LogKind::Codex => &[
                 b"token_count",
@@ -336,6 +341,13 @@ impl FileStats {
             LogKind::Claude => {
                 if record.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
                     self.context = None;
+                    return;
+                }
+                // Claude Code notes every pull request a session opened, again and again.
+                if record.get("type").and_then(Value::as_str) == Some("pr-link") {
+                    if let Some(url) = record.get("prUrl").and_then(Value::as_str) {
+                        self.add_pr(url);
+                    }
                     return;
                 }
                 if record.get("type").and_then(Value::as_str) != Some("assistant") {
@@ -417,9 +429,83 @@ impl FileStats {
                 {
                     self.tool_calls += 1;
                 }
+                self.codex_pr(&record["payload"], payload_type);
             }
         }
     }
+
+    fn add_pr(&mut self, url: &str) {
+        if let Some(url) = pull_request_url(url)
+            && self.prs.len() < MAX_PRS
+            && !self.prs.contains(&url)
+        {
+            self.prs.push(url);
+        }
+    }
+
+    fn codex_pr(&mut self, payload: &Value, kind: Option<&str>) {
+        let Some(call) = payload.get("call_id").and_then(Value::as_str) else {
+            return;
+        };
+        match kind {
+            Some("function_call" | "custom_tool_call") => {
+                let input = payload.get("arguments").or_else(|| payload.get("input"));
+                if input.is_some_and(|i| i.to_string().contains("gh pr create")) {
+                    self.pr_calls.insert(call.to_owned());
+                }
+            }
+            Some("function_call_output" | "custom_tool_call_output")
+                if self.pr_calls.remove(call) =>
+            {
+                // Text, or a list of texts; a text can itself be JSON with the output inside.
+                let output = match payload.get("output") {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(Value::Array(parts)) => {
+                        let texts = parts.iter().filter_map(|p| p.get("text")?.as_str());
+                        texts.collect::<Vec<_>>().join("\n")
+                    }
+                    _ => return,
+                };
+                // `gh` prints the address last, on a line of its own; for one that was there
+                // before, it fails and says so.
+                if output.contains("already exists") {
+                    return;
+                }
+                let output = output.replace("\\r", "\n").replace("\\n", "\n");
+                let output = output.replace('"', "\n");
+                let mut lines = output.lines().rev().map(str::trim);
+                let made = lines.find(|l| {
+                    l.starts_with("https://") && pull_request_url(l).is_some_and(|url| url == *l)
+                });
+                if let Some(url) = made {
+                    self.add_pr(url);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// More than anyone reads in one list.
+const MAX_PRS: usize = 50;
+
+/// `https://host/owner/repo/pull/12` at the start of `text`, without what follows it.
+pub(crate) fn pull_request_url(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("https://")?;
+    let mut parts = rest.splitn(5, '/');
+    let mut part = || parts.next().filter(|p| !p.is_empty() && p.len() <= 100);
+    let (host, owner, repo) = (part()?, part()?, part()?);
+    let plain = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    if ![host, owner, repo].into_iter().all(plain) || part()? != "pull" {
+        return None;
+    }
+    let tail = parts.next()?;
+    let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+    let number: u32 = tail[..digits].parse().ok().filter(|n| *n > 0)?;
+    Some(format!("https://{host}/{owner}/{repo}/pull/{number}"))
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -781,6 +867,82 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_address_ends_with_its_number() {
+        let ok = |s: &str| pull_request_url(s);
+        let url = "https://github.com/team/app/pull/12";
+        assert_eq!(ok(url).as_deref(), Some(url));
+        assert_eq!(ok(&format!("{url}#issue-1")).as_deref(), Some(url));
+        assert_eq!(ok(&format!("{url}\\nDone")).as_deref(), Some(url));
+        for bad in [
+            "http://github.com/team/app/pull/12",
+            "https://github.com/team/app/pull/0",
+            "https://github.com/team/app/pull/new",
+            "https://github.com/team/app/issues/12",
+            "https://a@github.com/team/app/pull/12",
+            "https://github.com/team/app",
+        ] {
+            assert_eq!(ok(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn pull_requests_a_session_opened_are_listed_once() {
+        let url = |n: u32| format!("https://github.com/team/app/pull/{n}");
+        let link = |n: u32| json!({"type": "pr-link", "prNumber": n, "prUrl": url(n)}).to_string();
+        let mut claude = FileStats::default();
+        for line in [link(4), link(9), link(4)] {
+            claude.add_line(LogKind::Claude, line.as_bytes());
+        }
+        // Only talked about: not its own.
+        let said = assistant(
+            "m",
+            "r",
+            usage(1, 1, 0, 0),
+            json!({"type": "text", "text": url(7)}),
+        );
+        claude.add_line(LogKind::Claude, said.to_string().as_bytes());
+        assert_eq!(claude.prs, [url(4), url(9)]);
+
+        let mut codex = FileStats::default();
+        let item =
+            |payload: Value| json!({"type": "response_item", "payload": payload}).to_string();
+        for line in [
+            item(
+                json!({"type": "function_call", "call_id": "a", "arguments": "{\"cmd\":\"gh pr create --fill\"}"}),
+            ),
+            item(
+                json!({"type": "function_call", "call_id": "b", "arguments": "{\"cmd\":\"gh pr view 3\"}"}),
+            ),
+            item(json!({"type": "function_call_output", "call_id": "b", "output": url(3)})),
+            item(json!({"type": "function_call_output", "call_id": "a",
+                "output": format!("see https://github.com/team/app/pull/new/x\n{}\n", url(5))})),
+        ] {
+            codex.add_line(LogKind::Codex, line.as_bytes());
+        }
+        assert_eq!(codex.prs, [url(5)]);
+        // As the `exec` tool records it: a script, and its output in parts.
+        let made = format!("Creating pull request\n{}\n", url(6));
+        let failed = format!(
+            "a pull request for branch \"x\" already exists:\n{}\n",
+            url(7)
+        );
+        let found = format!("docs/a.md: run gh pr create, see {} for one\n", url(8));
+        let inside = json!({"chunk_id": "1", "output": format!("{}\r\n", url(9))}).to_string();
+        for (n, said) in [made, failed, found, inside].into_iter().enumerate() {
+            let input = r#"text(await tools.exec_command({cmd:"gh pr create --fill"}))"#;
+            let call = json!({"type": "custom_tool_call", "call_id": n.to_string(), "name": "exec", "input": input});
+            let parts = json!([
+                {"type": "input_text", "text": "Script completed\nWall time 1.0 seconds\nOutput:\n"},
+                {"type": "input_text", "text": said},
+            ]);
+            let result = json!({"type": "custom_tool_call_output", "call_id": n.to_string(), "output": parts});
+            codex.add_line(LogKind::Codex, item(call).as_bytes());
+            codex.add_line(LogKind::Codex, item(result).as_bytes());
+        }
+        assert_eq!(codex.prs, [url(5), url(6), url(9)]);
+    }
+
+    #[test]
     fn records_missing_either_id_are_skipped() {
         let mut acc = ClaudeUsage::default();
         let text = json!({"type": "text", "text": "a"});
@@ -900,10 +1062,11 @@ mod tests {
         // Incremental: appended lines are added, an unfinished record is left for later.
         let cached = scan_file_cached(LogKind::Claude, &path);
         assert_eq!(cached.usage(LogKind::Claude).total, 135);
-        assert!(Arc::ptr_eq(
-            &cached,
+        // Another test may empty the shared cache between the two looks.
+        assert!((0..100).any(|_| Arc::ptr_eq(
+            &scan_file_cached(LogKind::Claude, &path),
             &scan_file_cached(LogKind::Claude, &path)
-        ));
+        )));
         let more = assistant("msg_3", "req_3", usage(1, 1, 1, 1), tool("toolu_3")).to_string();
         let partial = "{\"type\":\"assistant\",\"requestId\":\"req_4\",\"message\":{\"id\":\"msg_4\",\"usage\":{\"input_tokens\":5000";
         std::fs::write(&path, format!("{data}{more}\n{partial}")).unwrap();

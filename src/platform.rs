@@ -629,7 +629,11 @@ fn cli_command_for(bin: &Path) -> Command {
         if is_exe {
             return Command::new(target);
         }
-        let node = find_cli_binary("node").unwrap_or_else(|| PathBuf::from("node"));
+        // As the shim itself: the `node.exe` beside it comes first.
+        let node = Some(dir.join("node.exe"))
+            .filter(|node| node.is_file())
+            .or_else(|| find_cli_binary("node"))
+            .unwrap_or_else(|| PathBuf::from("node"));
         let mut cmd = Command::new(node);
         cmd.arg(target);
         return cmd;

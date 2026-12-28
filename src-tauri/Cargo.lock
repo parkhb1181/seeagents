@@ -4306,6 +4306,8 @@ version = "1.2.0"
 dependencies = [
  "chrono",
  "mac-notification-sys",
+ "objc2",
+ "objc2-app-kit",
  "open",
  "resvg",
  "seeagents",
@@ -4322,6 +4324,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

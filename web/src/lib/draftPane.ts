@@ -1,5 +1,5 @@
 import type { BoardProvider, LayoutPane, PaneRef } from '../types';
-import { readDraft, saveDraft, type ComposerDraft } from './composerDraft';
+import { forgetUploads, readDraft, saveDraft, uploading, type ComposerDraft } from './composerDraft';
 import { phoneMode } from './phone';
 import type { DraftPicks, PermPicks } from './perm';
 import { newReceiptId, savedValue, saveValue } from './recoveryStorage';
@@ -23,6 +23,7 @@ export function rememberPhoneDraft(id: string, provider: BoardProvider) {
 
 export function clearNewSessionDraft(id: string) {
   if (phoneMode() && savedValue<PaneRef>(PHONE_DRAFT)?.id === id) saveValue(PHONE_DRAFT);
+  forgetUploads(id);
   saveDraft(id, '', []);
   saveValue('options:' + id);
   saveValue('folder:' + id);
@@ -36,7 +37,7 @@ export const starts = new Map<string, { finish?: (result: StartResult) => void }
  * attached, a start under way, or the worktree made for it. */
 export function draftHasWork(id: string): boolean {
   const draft = readDraft(id);
-  return Boolean(draft?.text.trim() || draft?.images.length) || starts.has(id)
+  return Boolean(draft?.text.trim() || draft?.images.length) || starts.has(id) || uploading(id)
     || Boolean(savedValue<{ created?: unknown }>('options:' + id)?.created);
 }
 

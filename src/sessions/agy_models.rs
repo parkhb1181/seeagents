@@ -161,14 +161,13 @@ fn capture_files() -> io::Result<(File, File)> {
 /// `agy models`, ended after `RUN_FOR`.
 fn run(bin: &Path) -> Option<String> {
     let (writer, reader) = capture_files().ok()?;
-    let mut child = crate::platform::Hidden::hidden(&mut std::process::Command::new(bin))
-        .arg("models")
+    let mut cmd = crate::platform::cli_command(bin).into_std();
+    cmd.arg("models")
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(std::process::Stdio::null())
         .stdout(writer)
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(std::process::Stdio::null());
+    let (mut child, _tree) = crate::terminal::spawn_tree(&mut cmd).ok()?;
     let deadline = Instant::now() + RUN_FOR;
     loop {
         match child.try_wait() {
@@ -235,18 +234,21 @@ pub fn provider_models(bin: Option<&Path>) -> ProviderModels {
     let Some(bin) = bin else {
         return empty(Vec::new());
     };
-    let (first, stale) = {
-        let mut c = cache();
-        let first = c.next_refresh.is_none() && !c.refreshing;
-        let stale = c.next_refresh.is_some_and(|at| Instant::now() >= at) && !c.refreshing;
-        if first || stale {
-            c.refreshing = true;
+    // Several views ask at once when the app opens: all of them wait for the one list.
+    static FIRST: Mutex<()> = Mutex::new(());
+    if cache().next_refresh.is_none() {
+        let _one = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+        if cache().next_refresh.is_none() {
+            refresh(bin);
         }
-        (first, stale)
+    }
+    let stale = {
+        let mut c = cache();
+        let stale = c.next_refresh.is_some_and(|at| Instant::now() >= at) && !c.refreshing;
+        c.refreshing |= stale;
+        stale
     };
-    if first {
-        refresh(bin);
-    } else if stale {
+    if stale {
         let bin = bin.to_path_buf();
         std::thread::spawn(move || refresh(&bin));
     }

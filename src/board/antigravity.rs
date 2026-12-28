@@ -1017,6 +1017,8 @@ pub(super) fn board_sessions(
                 &conversation.id,
             ),
             limit,
+            // Its log does not say which command opened one.
+            prs: Vec::new(),
         };
         out.push((session, prompt_lines));
     }

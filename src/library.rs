@@ -554,7 +554,8 @@ fn agy_confirmed_writes(
 
 #[derive(Default)]
 struct ListedPaths {
-    artifacts: HashSet<PathBuf>,
+    /// By [`file_key`].
+    artifacts: HashSet<String>,
     extensions: HashSet<PathBuf>,
 }
 
@@ -673,6 +674,19 @@ pub struct ArtifactPage {
 const RECORDS_READ: usize = 400;
 
 /// The last change of each file, by path.
+/// One key per file: Windows tells no `C:\Repo` from `c:\repo`.
+fn file_key(path: &str) -> String {
+    if !cfg!(windows) {
+        return path.to_owned();
+    }
+    let path = path.to_lowercase().replace('/', r"\");
+    match path.strip_prefix(r"\\?\") {
+        Some(share) if share.starts_with(r"unc\") => format!(r"\\{}", &share[4..]),
+        Some(plain) => plain.to_owned(),
+        None => path,
+    }
+}
+
 type Latest = HashMap<String, (chrono::DateTime<chrono::Utc>, Artifact)>;
 
 /// Take over the changes that are newer than what is known of their file, as those of
@@ -684,10 +698,8 @@ fn keep_latest(
 ) {
     let title = summary(title, 80);
     for write in writes {
-        if latest
-            .get(&write.path)
-            .is_some_and(|(t, _)| *t > write.instant)
-        {
+        let file = file_key(&write.path);
+        if latest.get(&file).is_some_and(|(t, _)| *t > write.instant) {
             continue;
         }
         let name = Path::new(&write.path)
@@ -705,7 +717,7 @@ fn keep_latest(
             cwd: cwd.to_owned(),
             at: write.at.clone(),
         };
-        latest.insert(write.path.clone(), (write.instant, artifact));
+        latest.insert(file, (write.instant, artifact));
     }
 }
 
@@ -805,13 +817,21 @@ fn written_files(roots: &Roots, days: u64, cap: usize) -> (Latest, bool) {
 /// The newest `limit` of the files whose path or session title contains `query`
 /// (case-insensitive; empty: every file).
 fn artifact_page(latest: Latest, query: &str, limit: usize) -> (Vec<Artifact>, usize) {
-    let query = query.trim().to_lowercase();
+    let plain = |text: &str| {
+        let text = text.to_lowercase();
+        if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text
+        }
+    };
+    let query = plain(query.trim());
     let mut list: Vec<_> = latest
         .into_values()
         .filter(|(_, a)| {
             query.is_empty()
-                || a.path.to_lowercase().contains(&query)
-                || a.session_title.to_lowercase().contains(&query)
+                || plain(&a.path).contains(&query)
+                || plain(&a.session_title).contains(&query)
         })
         .collect();
     let total = list.len();
@@ -838,7 +858,7 @@ fn listed_artifacts(roots: &Roots, days: u64, query: &str, limit: usize) -> Arti
     // Every file found, not only the page: a search in one window must not take away
     // the files another window lists.
     if let Ok(mut allowed) = allowed().lock() {
-        allowed.artifacts = latest.keys().map(PathBuf::from).collect();
+        allowed.artifacts = latest.keys().cloned().collect();
     }
     let (items, total) = artifact_page(latest, query, limit);
     ArtifactPage {
@@ -1039,7 +1059,9 @@ pub fn open_listed(path: &str, reveal: bool) -> Result<(), String> {
     let listed = allowed()
         .lock()
         // Agents write files: a folder now at such a path (an app bundle) is not one.
-        .map(|a| (a.artifacts.contains(&p) && p.is_file()) || a.extensions.contains(&p))
+        .map(|a| {
+            (a.artifacts.contains(&file_key(path)) && p.is_file()) || a.extensions.contains(&p)
+        })
         .unwrap_or(false);
     if !listed || !p.exists() {
         return Err("not_listed".into());
@@ -1220,7 +1242,13 @@ mod tests {
         let file = dir.join("work/main.rs");
         // Also a file the page itself leaves out.
         listed_artifacts(&roots, 1, "theme.css", 1);
-        assert!(allowed().lock().unwrap().artifacts.contains(&file));
+        assert!(
+            allowed()
+                .lock()
+                .unwrap()
+                .artifacts
+                .contains(&file_key(file.to_str().unwrap()))
+        );
         listed_artifacts(&Roots::default(), 1, "", 50);
         assert!(file.is_file());
         assert_eq!(

@@ -9,6 +9,7 @@ import type { LiveSnapshot } from '../lib/live';
 import type { ConversationLink } from '../lib/conversations';
 import type { AccountProfile, ChatEvent, DeepPartial, OAuthSessionView, PairingOffer, Preview, PreviewOverview, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
 import {
+  mockPullRequests,
   DEFAULT_SETTINGS,
   META,
   SESSIONS,
@@ -239,6 +240,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     throw notFound();
   }
   if (path === '/api/diagnostics/responsiveness') return [];
+  if (path === '/api/pull-requests') return { pull_requests: mockPullRequests(data.urls as string[]) };
   if (seg[0] === 'usage') {
     const page = (rows: unknown[]) => ({ rows, skipped: { oversized: 0, unparsable: 0, unreadable_files: 0 } });
     if (EMPTY) return page([]);
@@ -266,10 +268,17 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   }
   if (seg[0] === 'models') {
     return {
-      claude: { models: [{ id: 'fable', label: 'Fable', efforts: [], fast: [] }, { id: 'opus', label: 'Opus', efforts: [], fast: [] }, { id: 'sonnet', label: 'Sonnet', efforts: [], fast: [] }], efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: [{ id: 'fast', name: 'Fast', description: 'Faster output' }], default_model: null, default_effort: null },
+      claude: { models: [{ id: 'fable', label: 'Fable 5.2', efforts: [], fast: [] }, { id: 'opus', label: 'Opus 5.6', efforts: [], fast: [] }, { id: 'sonnet', label: 'Sonnet 5.6', efforts: [], fast: [] }], efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: [{ id: 'fast', name: 'Fast', description: 'Faster output' }], default_model: 'opus', default_effort: null },
       antigravity: { models: [{ id: 'gemini-demo-neon', label: 'Gemini Demo Neon', efforts: ['low', 'medium', 'high', 'xhigh'], fast: [] }, { id: 'gemini-demo-orchestrator', label: 'Orchestrator (Demo)', efforts: [], fast: [] }], efforts: [], fast: [], default_model: null, default_effort: null },
       codex: { models: [{ id: 'gpt-demo', label: 'GPT-Demo', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: [{ id: 'priority', name: 'Fast', description: '2x speed' }, { id: 'ultrafast', name: 'Ultrafast', description: 'Fastest' }] }], efforts: ['low', 'medium', 'high'], fast: [], default_model: 'gpt-demo', default_effort: 'medium' },
     };
+  }
+  if (seg[0] === 'artifacts') {
+    const items = [['report.html', 'created', true], ['notes/plan.md', 'edited', true], ['old-draft.html', 'deleted', false]].map(([file, action, exists]) => ({
+      path: `/demo/projects/docs-site/${file}`, name: String(file).split('/').pop(), action, exists, provider: 'claude',
+      session_id: 'demo', session_title: 'Tidy up the deploy script', cwd: '/demo/projects/docs-site', at: new Date().toISOString(),
+    }));
+    return { items, total: items.length, partial: false };
   }
   if (seg[0] === 'permission-modes') return PERM_CATALOG;
   if (seg[0] === 'sessions' && seg[3] === 'permission-mode') {

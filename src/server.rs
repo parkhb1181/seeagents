@@ -986,6 +986,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/extensions", get(get_extensions))
         .route("/files/open", post(post_open_file))
         .route("/open-url", post(post_open_url))
+        .route("/pull-requests", post(post_pull_requests))
         .route("/notices", get(get_notices))
         .route("/usage", get(get_usage))
         .route("/ports", get(get_ports))
@@ -1138,6 +1139,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/setup/autostart", post(post_set_launch_at_login))
         .route("/setup/app-ax", post(post_parent_app_ax))
         .route("/app/quit", post(post_app_quit))
+        .route("/app/dictation", post(post_app_dictation))
         .route("/app/window", post(post_app_window))
         .route("/update/status", get(get_update_status))
         .route("/update/check", get(get_update_check))
@@ -3246,6 +3248,17 @@ struct OpenUrlReq {
 }
 
 /// Open a web address an agent mentioned in the default browser (http/https only).
+#[derive(Deserialize)]
+struct PullRequestsReq {
+    urls: Vec<String>,
+}
+
+/// Title, state and size of the pull requests on a session's card, through `gh`.
+async fn post_pull_requests(Json(req): Json<PullRequestsReq>) -> impl IntoResponse {
+    let found = crate::pull_requests::summaries(&req.urls).await;
+    Json(serde_json::json!({ "pull_requests": found }))
+}
+
 async fn post_open_url(Json(req): Json<OpenUrlReq>) -> axum::response::Response {
     // Open exactly what was checked (the parsed form), not the raw string.
     let parsed = (req.url.len() <= 2048)
@@ -4237,6 +4250,11 @@ async fn post_app_window(Json(req): Json<WindowReq>) -> impl IntoResponse {
         at,
     });
     Json(serde_json::json!({ "ok": ok })).into_response()
+}
+
+/// `POST /api/app/dictation`: the microphone button in the desktop app.
+async fn post_app_dictation() -> impl IntoResponse {
+    Json(serde_json::json!({ "ok": crate::desktop::request_dictation().await }))
 }
 
 async fn post_app_quit() -> impl IntoResponse {

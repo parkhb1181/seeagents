@@ -1175,11 +1175,14 @@ async fn restore_entries(
         Err(e) => (false, e),
     };
     for (backup, file) in &kept {
-        // Not written: the changed file goes back to its place, also over a partial one.
+        // Not written: the changed file goes back to its place, also over the earlier
+        // version, but not over what someone saved there meanwhile.
         let done = if ok {
             std::fs::remove_file(backup)
         } else {
-            std::fs::rename(backup, file)
+            let seen = saved_at(file);
+            let ours = seen.is_some() && is_checked_out(repo, &index, file).await;
+            put_back(backup, file, seen.filter(|_| ours))
         };
         if let Err(e) = done {
             failed.push(format!("{e}; backup: {}", backup.display()));
@@ -1225,6 +1228,61 @@ fn check_ancestors(top: &Path, rel: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+type Saved = (u64, Option<std::time::SystemTime>);
+
+/// Size and time of `file` itself: a move keeps both.
+fn saved_at(file: &Path) -> Option<Saved> {
+    let m = std::fs::symlink_metadata(file).ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+/// Move `backup` to `file` unless something else is there. `ours`: what may be replaced.
+/// That is moved aside first, so a save in between is seen and stays.
+fn put_back(backup: &Path, file: &Path, ours: Option<Saved>) -> std::io::Result<()> {
+    if ours.is_some() {
+        let aside = backup.with_extension("aside");
+        std::fs::rename(file, &aside)?;
+        if saved_at(&aside) != ours {
+            let what = match move_to_free(&aside, file) {
+                Ok(()) => "restore_conflict".into(),
+                Err(_) => format!("restore_conflict; newer save: {}", aside.display()),
+            };
+            return Err(std::io::Error::other(what));
+        }
+        std::fs::remove_file(&aside)?;
+    }
+    move_to_free(backup, file).map_err(|_| std::io::Error::other("restore_conflict"))
+}
+
+/// Move `from` to `to`, where nothing may be.
+fn move_to_free(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => std::fs::remove_file(from),
+        // No hard links on this disk, or not for this kind of file.
+        Err(_) if std::fs::symlink_metadata(to).is_err() => std::fs::rename(from, to),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `file` is what `index` holds for it.
+async fn is_checked_out(repo: &Repo, index: &TempIndex, file: &Path) -> bool {
+    let Some(path) = file.strip_prefix(&repo.top).ok().and_then(Path::to_str) else {
+        return false;
+    };
+    let args = [
+        "--literal-pathspecs",
+        "diff",
+        "--quiet",
+        "--no-ext-diff",
+        "--",
+        path,
+    ];
+    matches!(
+        git_status(&repo.top, &args, Some(&index.0), None, SNAPSHOT_TIMEOUT).await,
+        Ok((true, ..))
+    )
 }
 
 async fn matches_undo(repo: &Repo, backup: &Path, entry: &Entry) -> Result<bool, String> {

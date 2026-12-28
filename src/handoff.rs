@@ -275,6 +275,9 @@ fn carried(
         (!value.is_empty()).then(|| value.to_owned())
     };
     let used_up = |model: &str| {
+        // A limit names the family: "Opus Weekly" also counts `claude-opus-5-5`.
+        let model = model.strip_prefix("claude-").unwrap_or(model);
+        let model = model.split(['-', '[']).next().unwrap_or(model);
         account.windows.iter().any(|w| {
             !crate::advisor::primary_window(w)
                 && w.label.to_ascii_lowercase().contains(model)
@@ -446,7 +449,7 @@ pub async fn handoff(
     check_account(store, req.provider, Some(&account_id)).await?;
 
     let session = crate::sessions::owned::key(provider, &key);
-    let offered = tokio::task::spawn_blocking(crate::sessions::claude_models)
+    let offered = tokio::task::spawn_blocking(crate::sessions::offered_claude_models)
         .await
         .map_err(|e| e.to_string())?;
     let settings = crate::settings::current();
@@ -879,7 +882,8 @@ mod tests {
             }))
             .unwrap()
         };
-        let offered = crate::sessions::claude_models();
+        let mut offered = crate::sessions::claude_models();
+        offered.models[0].id = "claude-opus-5-5".into();
         let take = |meta: serde_json::Value, account: &AccountRecord| {
             carried(Some(&meta), &offered, account).map(|v| v.unwrap_or_default())
         };
@@ -889,6 +893,9 @@ mod tests {
         // Its own limit is used up there; that of another model does not matter.
         let spent = account("Opus Weekly", 1.0);
         assert_eq!(take(chosen.clone(), &spent), ["", "high", "fast"]);
+        let older = serde_json::json!({"model": "claude-opus-5-5"});
+        assert_eq!(take(older.clone(), &free), ["claude-opus-5-5", "", ""]);
+        assert_eq!(take(older, &spent), ["", "", ""]);
         let other = account("Sonnet Weekly", 1.0);
         assert_eq!(take(chosen, &other), ["opus", "high", "fast"]);
         // Defaults and what Claude does not have.

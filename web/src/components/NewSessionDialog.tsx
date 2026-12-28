@@ -10,10 +10,10 @@ import { useT } from '../i18n';
 import type { BoardProvider } from '../types';
 import { ArrowUp, CornerDownLeft, Paperclip, Settings2, X } from 'lucide-react';
 import { newTerminalRef } from '../lib/terminals';
-import { readDraft, sameDraft, saveDraft, watchDraft, type DraftImage } from '../lib/composerDraft';
+import { readDraft, sameDraft, saveDraft, receiveUploads, watchDraft, type DraftImage } from '../lib/composerDraft';
 import { clearNewSessionDraft, draftFolder, draftPicks, finishNewSessionDraft, rememberPhoneDraft, starts, type StartResult } from '../lib/draftPane';
 import { attachmentLines } from '../lib/attach';
-import { attachFiles, MAX_ATTACHMENTS, useFileDrop } from '../lib/attachFiles';
+import { attachFiles, nextId, MAX_ATTACHMENTS, useFileDrop } from '../lib/attachFiles';
 import { errorText } from '../lib/apiError';
 import { DraftAttachments } from './MessageImages';
 import { isUnsaved, onRecoveryKey, savedValue, saveValue } from '../lib/recoveryStorage';
@@ -24,8 +24,9 @@ import type { PermPicks } from '../lib/perm';
 import type { ModelPick } from './ModelCard';
 import { AccountField, profileError, selectedAccount, useReadyAccounts } from './AccountProfile';
 import { agentNames, FolderField, ModelFields, ProviderField } from './SessionFields';
+import { VoiceInput } from './VoiceInput';
 import { useModelCatalog } from './useModelCatalog';
-import { startChoice } from './ModelCard';
+import { defaultModelLabel, modelLabel, startChoice } from './ModelCard';
 import { initialFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { useSessionMeta, useSettings } from '../state/app';
 import { sessionKey } from '../lib/status';
@@ -97,6 +98,8 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
   const [draftUnsaved, optionsUnsaved, startUnsaved] = [useUnsaved('draft:' + draftId), useUnsaved('options:' + draftId), useUnsaved('start:' + draftId)];
   const unsaved = draftUnsaved || optionsUnsaved || startUnsaved;
   const input = useRef<HTMLTextAreaElement>(null);
+  const promptNow = useRef(prompt);
+  promptNow.current = prompt;
   const pane = useRef<HTMLElement>(null);
   const [showSettings, setConfiguring] = useState(saved?.configuring ?? true);
   const configuring = showSettings || (phoneMode() && !folders.includes(cwd));
@@ -105,7 +108,14 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
   const [error, setError] = useState<string | null>(null);
   const [attachError, setAttachError] = useState('');
   const open = useRef(true);
-  useEffect(() => { open.current = true; return () => { open.current = false; }; }, []);
+  useEffect(() => {
+    open.current = true;
+    const stop = receiveUploads(draftId, image => {
+      setImages([...imageSlots.current, { ...image, id: nextId(imageSlots.current) }]);
+      saveDraft(draftId, latestPrompt.current, imageSlots.current);
+    });
+    return () => { open.current = false; stop(); };
+  }, [draftId]);
   const problem = (e: unknown) => {
     const code = e instanceof Error ? e.message : String(e);
     if (worktreeErrors[code]) return t(worktreeErrors[code]);
@@ -202,10 +212,8 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
     if (busy) return;
     if (terminal) return setAttachError(t('composer.terminalFiles', { terminal: t('tabs.terminal') }));
     setAttachError('');
-    attachFiles(files, { directory, onPhone: phoneMode(), current: () => imageSlots.current, t,
+    attachFiles(files, { draft: draftId, shown: () => open.current, directory, onPhone: phoneMode(), current: () => imageSlots.current, t,
       update: change => {
-        // Closed meanwhile: the draft may be discarded, sent or open elsewhere.
-        if (!open.current) return;
         setImages(change(imageSlots.current));
         saveDraft(draftId, latestPrompt.current, imageSlots.current);
       },
@@ -294,8 +302,9 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
         const button = target.closest('button');
         const startButton = button?.hasAttribute('data-start');
         if (button && button.tabIndex !== -1 && !startButton) return;
-        // Native button activation would otherwise bypass the shortcut.
-        if (startButton && (e.key === 'Enter' || prompt.trim())) e.preventDefault();
+        // Space presses the button it is on. Enter there would bypass the shortcut.
+        if (startButton && e.key === ' ') return;
+        if (startButton) e.preventDefault();
         const key = prompt.trim() ? settings.sendKey : 'enter';
         if (enterAction(e.nativeEvent, key, { newSession: true }) !== 'send') return;
         if (target instanceof HTMLSelectElement && CSS.supports('selector(select:open)') && target.matches(':open')) return;
@@ -411,8 +420,14 @@ export function NewSessionPane({ draftId, index, folders, initialCwd, onClose, o
                 e.target.value = '';
               }} />
           </>}
-          <span className="draft-choice">{terminal ? t('tabs.terminal') : choice.model || agentNames[provider]}</span>
+          <span className="draft-choice">{terminal ? t('tabs.terminal') : (models?.[provider] && (choice.model ? modelLabel(models[provider], provider, choice.model) : defaultModelLabel(models[provider]))) || choice.model || agentNames[provider]}</span>
           {busy && <span role="status">{t('tx.sending')}</span>}
+          {!terminal && <VoiceInput field={input} disabled={busy} onText={words => {
+            const text = promptNow.current.trim() ? `${promptNow.current.trimEnd()} ${words}` : words;
+            promptNow.current = text;
+            setPrompt(text);
+            saveDraft(draftId, text, imageSlots.current);
+          }} />}
           {configuring || terminal ? <Button data-start type="button" small variant="primary" disabled={!canStart} onClick={start}>
             {t('library.saveAndStart')} <CornerDownLeft size={14} aria-hidden="true" />
           </Button> :

@@ -99,9 +99,9 @@ the wordmark. Radius 6 (controls) / 8 (cards). Touch targets ≥ 32px desktop, �
 4. **Tray popover `#/tray`** (380×600, frameless window in the desktop shell): logo + overall quota %, "Use next"
    card, needs-attention agents (max 5, click opens main window on that session), per-account 5h/weekly bars,
    footer Settings · Quit.
-5. **First run / onboarding**: no account and nothing open → two steps: open a session (New session, or the list when there
-   are some) and, marked optional, the quota (find logins on this computer, POST /api/discover, or add an account).
-   What is read and sent is folded under them.
+5. **First run / onboarding**: no account and nothing open → a short table, one line each with what was found and its buttons:
+   agents installed, sessions (find one started in any app, or a new one) and, marked optional, the quota (find logins on
+   this computer, POST /api/discover, or add an account). No mascot, slogan or prose. What is read and sent is folded under it.
 
 Empty states: no sessions ("No agents running — start Claude Code or Codex in any terminal"), backend unreachable
 (retry), loading skeletons. Errors are inline, never blank screens.

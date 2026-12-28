@@ -1,6 +1,7 @@
 use crate::models::ProviderKind;
 
 pub(crate) mod agy_models;
+mod claude_models;
 pub(crate) mod owned;
 pub(crate) mod perm;
 pub(crate) mod workdirs;
@@ -165,14 +166,14 @@ pub struct SendSessionPromptReq {
 }
 
 /// A model or effort name is passed to the CLI as one argument: letters, digits
-/// and `.-_:[]` only, so nothing can turn it into another option or a shell word.
+/// and `.-_:[]@` only, so nothing can turn it into another option or a shell word.
 fn clean_choice(raw: Option<&str>) -> Option<String> {
     let v = raw?.trim();
     let ok = !v.is_empty()
         && v.len() <= 80
         && !v.starts_with('-')
         && v.chars()
-            .all(|c| c.is_ascii_alphanumeric() || ".-_:[]".contains(c));
+            .all(|c| c.is_ascii_alphanumeric() || ".-_:[]@".contains(c));
     ok.then(|| v.to_owned())
 }
 
@@ -4013,6 +4014,19 @@ pub(crate) fn claude_models() -> ProviderModels {
     }
 }
 
+/// [`claude_models`] with the versions Claude Code names, and the ones it has besides.
+/// Blocking.
+pub(crate) fn offered_claude_models() -> ProviderModels {
+    let bin = find_cli_binary(cli_name(ProviderKind::Claude));
+    let named = claude_models::known(bin.as_deref());
+    let mut offered = claude_models();
+    if !named.models.is_empty() {
+        offered.models = named.models;
+    }
+    offered.default_model = named.default;
+    offered
+}
+
 /// The folder an agent keeps its configuration in.
 fn config_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
     std::env::var_os(variable)
@@ -4034,17 +4048,27 @@ pub fn available_models() -> ModelsResp {
             .as_str()
             .map(str::to_owned)
     };
+    // Both ask a program, so side by side.
+    let agy = find_cli_binary(cli_name(ProviderKind::Antigravity));
+    let (offered, antigravity) = std::thread::scope(|s| {
+        let offered = s.spawn(offered_claude_models);
+        let agy = agy_models::provider_models(agy.as_deref());
+        (offered.join().unwrap_or_else(|_| claude_models()), agy)
+    });
     let claude = ProviderModels {
         default_model: std::env::var("ANTHROPIC_MODEL")
             .ok()
             .filter(|s| !s.is_empty())
-            .or_else(|| claude_value("model")),
+            .or_else(|| claude_value("model"))
+            .or_else(|| offered.default_model.clone()),
         default_effort: claude_value("effortLevel"),
-        ..claude_models()
+        ..offered
     };
 
     let codex_dir = config_dir("CODEX_HOME", ".codex");
     let mut codex_models = Vec::new();
+    // The level a model runs with when none is chosen.
+    let mut codex_levels = HashMap::new();
     if let Some(cache) = codex_dir
         .as_ref()
         .and_then(|h| fs::read(h.join("models_cache.json")).ok())
@@ -4093,6 +4117,9 @@ pub fn available_models() -> ModelsResp {
                         .collect()
                 })
                 .unwrap_or_default();
+            if let Some(level) = m.get("default_reasoning_level").and_then(Value::as_str) {
+                codex_levels.insert(id.to_owned(), level.to_owned());
+            }
             codex_models.push(ModelChoice {
                 id: id.to_owned(),
                 label: label.to_owned(),
@@ -4116,20 +4143,23 @@ pub fn available_models() -> ModelsResp {
             .as_str()
             .map(str::to_owned)
     };
+    // Without one in its configuration, Codex runs the first model it lists.
+    let codex_model =
+        toml_value("model").or_else(|| codex_models.first().map(|m: &ModelChoice| m.id.clone()));
     let codex = ProviderModels {
         models: codex_models,
         efforts: ["low", "medium", "high", "xhigh"]
             .map(str::to_owned)
             .to_vec(),
         fast: Vec::new(),
-        default_model: toml_value("model"),
-        default_effort: toml_value("model_reasoning_effort"),
+        default_effort: toml_value("model_reasoning_effort")
+            .or_else(|| codex_levels.remove(codex_model.as_ref()?)),
+        default_model: codex_model,
     };
-    let agy = find_cli_binary(cli_name(ProviderKind::Antigravity));
     ModelsResp {
         claude,
         codex,
-        antigravity: agy_models::provider_models(agy.as_deref()),
+        antigravity,
     }
 }
 

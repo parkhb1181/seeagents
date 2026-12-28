@@ -11,6 +11,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dictation;
 mod face;
 mod login_item;
 mod notify;
@@ -388,6 +389,19 @@ fn start(app: &mut tauri::App) -> Result<(), StartError> {
                 break;
             }
             shell::sync_theme(&appearance);
+        }
+    });
+    // The microphone button of a message box.
+    let speech = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let done = desktop::dictation_requested().await;
+            let start = move || {
+                let _ = done.send(dictation::toggle());
+            };
+            if let Err(error) = speech.run_on_main_thread(start) {
+                tracing::warn!(%error, "could not start dictation");
+            }
         }
     });
     // Sessions dragged out of the window (or "Open in new window") get their own window.

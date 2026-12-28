@@ -118,6 +118,8 @@ html.phone-viewport.phone-keyboard #root { padding-bottom: 0; }
 }
 .phone-stack .composer-box { gap: var(--space-1); padding: var(--space-1); }
 .phone-stack .composer-box textarea { min-height: 44px; max-height: 112px; font-size: 16px; }
+.phone-stack .next-suggestion { font-size: 16px; }
+.phone-stack .next-suggestion button { min-width: 44px; min-height: 44px; }
 .phone-stack .composer-box .icon-btn { width: 44px; height: 44px; min-width: 44px; }
 .phone-stack .composer-foot { gap: 0 var(--space-2); padding: 0; }
 .phone-stack .composer-foot .foot-pick, .phone-stack .composer-foot .ctx-ring { min-height: 44px; }

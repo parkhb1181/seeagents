@@ -180,7 +180,7 @@ it('tells another window that its draft was sent, but leaves one edited there', 
   const there = await import('./composerDraft');
   const settled = () => new Promise(resolve => setTimeout(resolve, 50));
   const gone = vi.fn();
-  const stop = [here.watchDraft('claude:twice', vi.fn(), gone), here.watchDraft('claude:edited', vi.fn(), gone)];
+  const stop = [there.watchDraft('claude:edited', vi.fn(), vi.fn()), here.watchDraft('claude:twice', vi.fn(), gone), here.watchDraft('claude:edited', vi.fn(), gone)];
   try {
     here.saveDraft('claude:twice', 'once only', []);
     there.saveDraft('claude:twice', 'once only', []);
@@ -191,6 +191,8 @@ it('tells another window that its draft was sent, but leaves one edited there', 
 
     there.saveDraft('claude:edited', 'old copy', []);
     here.saveDraft('claude:edited', 'old copy, and more', []);
+    // Sent there: it looks at the store first, which has the newer text.
+    there.readDraft('claude:edited');
     there.saveDraft('claude:edited', '', []);
     await settled();
     expect(gone).toHaveBeenCalledOnce();

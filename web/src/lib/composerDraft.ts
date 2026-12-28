@@ -14,8 +14,10 @@ export interface ComposerDraft {
 // Keep full previews only while the window is open. Uploaded files can be read again by name.
 const drafts = new Map<string, ComposerDraft>();
 
-/** The text a draft had when this window read it from the store. */
+/** The text a draft had when this window's box began to show it. */
 const loaded = new Map<string, string>();
+/** What this window's box holds, also when another window has stored something newer. */
+const own = new Map<string, ComposerDraft>();
 
 /** A draft one window sent or cleared: the texts it had there, first and last. */
 interface Cleared { key: string; texts: string[]; images: string[] }
@@ -58,7 +60,8 @@ export function readDraft(key: string): ComposerDraft | undefined {
   if (current && sameDraft(current, saved)) return current;
   const draft = { text: saved.text, images: saved.images };
   drafts.set(key, draft);
-  loaded.set(key, draft.text);
+  // A box that is open goes on showing what it has.
+  if (!composers.has(key)) { loaded.set(key, draft.text); own.set(key, draft); }
   return draft;
 }
 
@@ -71,14 +74,16 @@ export function saveDraft(key: string, text: string, images: DraftImage[], moved
   const kept = images.filter((image) => image.path);
   const slot = slotOf(key);
   if (!text && !kept.length) {
-    const old = drafts.get(key);
+    const old = own.get(key) ?? drafts.get(key);
     if (old) cleared()?.postMessage({ key, texts: [old.text, loaded.get(key) ?? old.text], images: old.images.map(image => image.path) } satisfies Cleared);
     loaded.delete(key);
+    own.delete(key);
     if (drafts.delete(key)) return saveValue(slot) !== false;
     return true;
   } else {
     const old = drafts.get(key);
     drafts.set(key, { text, images: kept });
+    own.set(key, { text, images: kept });
     // A composer makes its own objects of the images a handoff brings.
     if (old && sameDraft(old, { text, images: kept }) && !isUnsaved(slot)) return true;
     const saved: SavedDraft = { text, images: withoutPreviews(kept) };
@@ -141,14 +146,16 @@ export function watchDraft(key: string, add: AddDraft, gone?: (draft: ComposerDr
     }
   };
   const emptied = ({ data }: MessageEvent<Cleared>) => {
-    const here = drafts.get(key);
+    const here = own.get(key);
     if (data.key !== key || !here || !gone) return;
     if (!data.texts.includes(here.text)) {
+      drafts.set(key, here);
       saveValue(slotOf(key), { text: here.text, images: withoutPreviews(here.images) });
       return;
     }
     drafts.delete(key);
     loaded.delete(key);
+    own.delete(key);
     gone({ text: here.text, images: here.images.filter(image => data.images.includes(image.path)) });
   };
   window.addEventListener('storage', changed);

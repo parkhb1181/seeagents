@@ -401,6 +401,11 @@ async fn hidden_changes(dir: &Path) -> Result<u32, String> {
             .next()
             .is_some_and(|t| t == "S" || t.starts_with(|c: char| c.is_ascii_lowercase()));
         let hash = info.nth(1).unwrap_or_default();
+        // A name that is not UTF-8 cannot be looked at from here: better to ask.
+        if marked && path.contains('\u{FFFD}') {
+            changed += 1;
+            continue;
+        }
         // One that is not there was left out of the checkout.
         if !marked || !std::fs::symlink_metadata(dir.join(path)).is_ok_and(|m| m.is_file()) {
             continue;

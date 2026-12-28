@@ -105,9 +105,9 @@ impl Record {
         }
     }
 
-    /// A turn or background tasks run in it.
+    /// A turn or background tasks run in it, or its first turn is about to.
     pub(super) fn at_work(&self) -> bool {
-        self.held || self.state == State::Running
+        self.held || matches!(self.state, State::Running | State::Starting)
     }
 
     /// A process SeeAgents started: fills in the identity read back from the OS.

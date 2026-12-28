@@ -261,16 +261,16 @@ pub async fn files_dir(
                 s.unstaged == 'D'
                     && std::fs::symlink_metadata(top.join(&s.path)).is_ok_and(|m| m.is_dir())
             });
-            for (command, files) in [
-                (&["add", "-A", "--"][..], rest),
-                (&["rm", "--cached", "-q", "--"][..], gone),
-            ] {
-                if files.is_empty() {
-                    continue;
-                }
-                let mut args = command.to_vec();
-                args.extend(files.iter().map(|(_, spec)| spec.as_str()));
+            if !rest.is_empty() {
+                let mut args = vec!["add", "-A", "--"];
+                args.extend(rest.iter().map(|(_, spec)| spec.as_str()));
                 git_plain(dir, &args).await?;
+            }
+            // By its exact name, and no error when adding a file of the folder removed it.
+            if !gone.is_empty() {
+                let mut args = vec!["update-index", "--force-remove", "--"];
+                args.extend(gone.iter().map(|(s, _)| s.path.as_str()));
+                git_plain(&top, &args).await?;
             }
         }
         Action::Unstage => {
@@ -969,6 +969,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(staged_names(&dir).await, "config\nother\n");
+        // With a file of the folder in the same go.
+        run(&dir, &["reset", "-q"]);
+        files_dir(
+            &dir,
+            Action::Stage,
+            &["config".into(), "config/secret".into()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged_names(&dir).await, "config\nconfig/secret\n");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

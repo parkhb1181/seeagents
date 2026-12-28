@@ -4386,6 +4386,7 @@ pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
     crate::platform::Hidden::hidden(&mut cmd)
         .current_dir(&cwd)
         .env("PATH", enriched_path())
+        .envs(crate::platform::agy_no_update())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

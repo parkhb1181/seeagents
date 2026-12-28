@@ -513,6 +513,7 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
         // A login shell does not read `.zshrc`, where the installer of `bun`, for one,
         // adds its folder.
         .env("PATH", crate::platform::inherited_path_first())
+        .envs(crate::platform::agy_no_update())
         .env("SEEAGENTS_WORKTREE_PATH", dir)
         .env("SEEAGENTS_ROOT_PATH", root)
         .env("CI", "1")

@@ -4,6 +4,15 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-28
+
+### Fixed
+- **Resume here** in a session's terminal finds the command line tool that comes inside an app: Codex in its Windows app, `agy` in Gemini.app.
+- Windows: a `codex.exe` that an interrupted update of the Codex app left incomplete is passed over, and the version before it is used.
+- macOS: `agy` started with `!` in the message box or by a worktree setup command does not update itself inside Gemini.app either.
+- An `agy` installed on its own keeps updating itself in a SeeAgents terminal. 1.3.1 had turned that off.
+- Three messages no longer show backticks around a command.
+
 ## [1.3.1] - 2026-12-28
 
 ### Fixed

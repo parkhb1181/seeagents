@@ -250,7 +250,7 @@ it('does not write over a newer stored draft when another window sends the older
     await settled();
     expect(rows.get(slot)).toMatchObject({ text: 'four five' });
 
-    // Shown there while it was still being written here: the older copy goes too.
+    // Shown there while it was still being written here: only what was sent goes.
     other.saveDraft('claude:three', '', []);
     await settled();
     sender.saveDraft('claude:three', 'ship', []);
@@ -261,6 +261,10 @@ it('does not write over a newer stored draft when another window sends the older
     other.saveDraft('claude:three', 'ship', []);
     sender.saveDraft('claude:three', 'ship today', []);
     sender.draftSent('claude:three', 'ship today', []);
+    await settled();
+    expect(rows.get(slot)).toMatchObject({ text: 'ship' });
+    sender.saveDraft('claude:three', 'ship', []);
+    sender.draftSent('claude:three', 'ship', []);
     await settled();
     expect(gone).toHaveBeenLastCalledWith({ text: 'ship', images: [] });
     expect(rows.get(slot)).toBeUndefined();
@@ -327,6 +331,24 @@ it('does not write over a newer stored draft when another window sends the older
     sender.saveDraft('claude:three', 'fix it too', []);
     expect((rows.get(slot) as { images: { path: string }[] }).images.map(i => i.path)).toContain('/y.png');
     rows.delete(slot);
+
+    // Opened again here with its image, then another text is sent from the other window.
+    sender.saveDraft('claude:three', 'draft', [image('/x.png')]);
+    stop.shift()!();
+    sender.readDraft('claude:three');
+    const kept = vi.fn();
+    stop.unshift(sender.watchDraft('claude:three', vi.fn(), kept));
+    other.saveDraft('claude:three', 'review', []);
+    other.draftSent('claude:three', 'review', []);
+    await settled();
+    expect(kept).not.toHaveBeenCalled();
+    expect(rows.get(slot)).toMatchObject({ text: 'draft', images: [{ path: '/x.png' }] });
+
+    // One of two images removed here while the other window added its own.
+    sender.saveDraft('claude:three', 'draft', [image('/x.png'), image('/z.png')]);
+    rows.set(slot, { by: 'other', text: 'draft', images: [image('/x.png'), image('/y.png')] });
+    sender.saveDraft('claude:three', 'draft', [image('/z.png')]);
+    expect((rows.get(slot) as { images: { path: string }[] }).images.map(i => i.path)).toContain('/z.png');
 
     // An image added to an older copy there, and a newer draft stored by a closed window.
     other.saveDraft('claude:three', '', []);

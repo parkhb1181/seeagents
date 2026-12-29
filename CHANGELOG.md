@@ -18,7 +18,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - The ready-made Android app. It opened only one relay. Add the phone page to your home screen from the browser instead; `android/` still builds an app for your own relay.
 
 ### Fixed
-- A draft open in two windows is sent once: it goes from the other window as soon as it is sent. What another window saved or attached later stays.
+- The same draft open in two windows is sent once: it goes from the other window as soon as it is sent. A draft that differs there stays.
 - A command typed with **+ › Commands** and added to the queue gives back the draft it was typed over.
 - Deleting the `/` that **+ › Commands** typed brings the draft back, and what you write next is saved.
 - With private details hidden, email addresses are also hidden in pane titles, tabs, menus, search results, and ntfy and webhook notices.

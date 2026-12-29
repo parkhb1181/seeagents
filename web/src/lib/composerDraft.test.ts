@@ -350,6 +350,12 @@ it('does not write over a newer stored draft when another window sends the older
     sender.saveDraft('claude:three', 'draft', [image('/z.png')]);
     expect((rows.get(slot) as { images: { path: string }[] }).images.map(i => i.path)).toContain('/z.png');
 
+    // The other window's draft lacks the text here: removing the image keeps the text.
+    sender.saveDraft('claude:three', 'private notes', [image('/x.png')]);
+    rows.set(slot, { by: 'other', text: '', images: [image('/x.png')] });
+    sender.saveDraft('claude:three', 'private notes', []);
+    expect(rows.get(slot)).toMatchObject({ text: 'private notes' });
+
     // An image added to an older copy there, and a newer draft stored by a closed window.
     other.saveDraft('claude:three', '', []);
     await settled();

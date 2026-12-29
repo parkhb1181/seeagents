@@ -161,15 +161,17 @@ pub fn installing() -> Option<String> {
         .map(|update| update.version)
 }
 
-/// Tell everyone who asked what was found.
-pub fn answer_update_check(found: &UpdateCheck) {
+/// Tell everyone who asked what was found. Whether anyone had.
+pub fn answer_update_check(found: &UpdateCheck) -> bool {
     let asked = CHECK_ASKED
         .lock()
         .map(|mut a| std::mem::take(&mut *a))
         .unwrap_or_default();
+    let any = !asked.is_empty();
     for done in asked {
         let _ = done.send(found.clone());
     }
+    any
 }
 
 /// Resolves when the web UI asked to install the update (`POST /api/app/update`).

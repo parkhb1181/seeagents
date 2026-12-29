@@ -22,6 +22,8 @@ const FIRST_CHECK_AFTER: Duration = Duration::from_secs(30);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// A failed check (offline, GitHub unreachable) is tried again this much later.
 const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+/// The longest one check may take.
+const CHECK_LIMIT: Duration = Duration::from_secs(30);
 /// The longest one download may take.
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
 const POLL: Duration = Duration::from_secs(60);
@@ -112,14 +114,17 @@ async fn check_and_download(
             shell::stop_server_blocking(&for_exit);
         })
         .build()?;
-    let Some(update) = updater.check().await? else {
+    let Some(update) = tokio::time::timeout(CHECK_LIMIT, updater.check())
+        .await
+        .unwrap_or_else(|_| Err(tauri_plugin_updater::Error::Network("timed out".into())))?
+    else {
         desktop::answer_update_check(&Ok(None));
         return Ok(());
     };
     tracing::info!(version = %update.version, "update found; downloading");
     let version = update.version.clone();
     let found = Ok(Some(version.clone()));
-    desktop::answer_update_check(&found);
+    asked |= desktop::answer_update_check(&found);
     let bytes = {
         let download = async {
             // A connection that stands still must not keep every later check waiting.

@@ -288,7 +288,7 @@ it('does not write over a newer stored draft when another window sends the older
     expect(gone).not.toHaveBeenCalled();
     expect(rows.get(slot)).toMatchObject({ text: 'fix tests' });
 
-    // Written on in the other window and sent there: the start of it goes here.
+    // Written on in the other window and sent there: the start of it is not what was sent, and stays.
     other.saveDraft('claude:three', '', []);
     await settled();
     rows.delete(slot);
@@ -301,10 +301,11 @@ it('does not write over a newer stored draft when another window sends the older
     sender.draftSent('claude:three', '/check', []);
     sender.saveDraft('claude:three', 'fix it', []);
     expect(rows.get(slot)).toMatchObject({ text: 'fix it today' });
+    gone.mockClear();
     other.draftSent('claude:three', 'fix it today', []);
     await settled();
-    expect(rows.get(slot)).toBeUndefined();
-    gone.mockClear();
+    expect(gone).not.toHaveBeenCalled();
+    expect(rows.get(slot)).toMatchObject({ text: 'fix it' });
 
     // The same words again later are a draft of their own.
     sender.saveDraft('claude:three', 'fix it', []);
@@ -319,6 +320,12 @@ it('does not write over a newer stored draft when another window sends the older
     rows.set(slot, { by: 'closed', text: 'fix it, with notes', images: [] });
     sender.saveDraft('claude:three', 'fix it', []);
     expect(rows.get(slot)).toMatchObject({ text: 'fix it, with notes' });
+
+    // So does an image added elsewhere to the same words.
+    sender.saveDraft('claude:three', 'fix it too', [image('/x.png')]);
+    rows.set(slot, { by: 'closed', text: 'fix it too', images: [image('/x.png'), image('/y.png')] });
+    sender.saveDraft('claude:three', 'fix it too', []);
+    expect((rows.get(slot) as { images: { path: string }[] }).images.map(i => i.path)).toContain('/y.png');
     rows.delete(slot);
 
     // An image added to an older copy there, and a newer draft stored by a closed window.

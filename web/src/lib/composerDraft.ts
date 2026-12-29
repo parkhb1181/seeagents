@@ -19,13 +19,11 @@ const ME = newReceiptId();
 /** Drafts written in this window since its box began to show them. In any other a box only
  * shows what another window wrote. */
 const edited = new Set<string>();
-/** What each draft read when this window's box began to show it. */
-const loaded = new Map<string, string>();
 /** What this window's box holds, also when another window has stored something newer. */
 const own = new Map<string, ComposerDraft>();
 
 /** A draft one window sent or cleared, as it was there. */
-interface Cleared { key: string; text: string; from?: string; images: string[] }
+interface Cleared { key: string; text: string; images: string[] }
 let channel: BroadcastChannel | undefined;
 /** Tells the other windows, which may show the same draft. */
 function cleared(): BroadcastChannel | undefined {
@@ -67,14 +65,13 @@ export function readDraft(key: string): ComposerDraft | undefined {
   // A box that is open goes on showing what it has, and that is not what is stored.
   if (composers.has(key)) return draft;
   drafts.set(key, draft);
-  loaded.set(key, draft.text);
   edited.delete(key);
   own.set(key, draft);
   return draft;
 }
 
 const tellCleared = (key: string, text: string, images: DraftImage[]) =>
-  cleared()?.postMessage({ key, text, from: loaded.get(key), images: images.map(image => image.path) } satisfies Cleared);
+  cleared()?.postMessage({ key, text, images: images.map(image => image.path) } satisfies Cleared);
 
 /** The images of `saved` that are not among `mine`: another window attached them. */
 const othersIn = (saved: DraftImage[], mine: DraftImage[]) => saved.filter(image => !mine.some(m => m.path === image.path));
@@ -116,14 +113,12 @@ export function saveDraft(key: string, text: string, images: DraftImage[], moved
     if (saved && !isUnsaved(slot) && ((saved.by !== ME && saved.text !== old.text) || othersIn(saved.images, old.images).length)) {
       for (const kept of [drafts, edited, own]) kept.delete(key);
       tell();
-      loaded.delete(key);
       return true;
     }
     edited.delete(key);
     own.delete(key);
     const gone = !drafts.delete(key) || saveValue(slot) !== false;
     tell();
-    loaded.delete(key);
     return gone;
   } else {
     const old = drafts.get(key);
@@ -135,7 +130,7 @@ export function saveDraft(key: string, text: string, images: DraftImage[], moved
     // write over what another window has stored since.
     const stored = !moved && old?.text === text && kept.every(image => old.images.some(o => o.path === image.path))
       ? savedValue<SavedDraft>(slot) : undefined;
-    if (stored && stored.by !== ME && stored.text !== text && !isUnsaved(slot)) return true;
+    if (stored && stored.by !== ME && (stored.text !== text || othersIn(stored.images, old!.images).length) && !isUnsaved(slot)) return true;
     edited.add(key);
     const saved: SavedDraft = { by: ME, text, images: withoutPreviews(kept) };
     const now = Date.now();
@@ -201,8 +196,8 @@ export function watchDraft(key: string, add: AddDraft, gone?: (draft: ComposerDr
     if (data.key !== key || !here || !gone) return;
     const saved = savedValue<SavedDraft>(slotOf(key));
     const others = here.images.filter(image => !data.images.includes(image.path));
-    // Also what the other window went on from.
-    const same = here.text === data.text || here.text === data.from;
+    // Only what was sent goes. Anything else stays, also a shorter copy of it.
+    const same = here.text === data.text;
     if (!same && edited.has(key)) {
       // Something newer than both is stored: that stays.
       if (saved && !isUnsaved(slotOf(key))) return;
@@ -213,7 +208,7 @@ export function watchDraft(key: string, add: AddDraft, gone?: (draft: ComposerDr
     // Shows another draft than the one sent, which is still stored; or its own images
     // would be stored over that one.
     if (saved && (same ? others.length > 0 && ((saved.by !== ME && saved.text !== '') || othersIn(saved.images, here.images).length) : saved.text === here.text)) return;
-    for (const kept of [drafts, edited, own, loaded]) kept.delete(key);
+    for (const kept of [drafts, edited, own]) kept.delete(key);
     gone({ text: here.text, images: same ? here.images.filter(image => !others.includes(image)) : here.images });
   };
   window.addEventListener('storage', changed);

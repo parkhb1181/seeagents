@@ -7,29 +7,32 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [1.3.3] - 2026-12-29
 
 ### Added
-- **Restart to update** at the bottom of the sidebar and in **Settings › Updates** once a new version is downloaded. It used to be only in the menu of the tray icon, which a full menu bar can push out of sight. It asks first when sessions are working or terminals are open, and so does the tray menu.
+- **Restart to update** at the bottom of the sidebar and in **Settings › Updates** once a new version is downloaded. It used to be only in the menu of the tray icon, which a full menu bar can push out of sight. It asks first when sessions or `!` commands are working or terminals are open, and so does the tray menu.
 
 ### Changed
 - **Edit** on an earlier message puts it behind what you are writing instead of in its place.
-- Opening another session no longer replaces a pane whose messages still wait to be sent; it opens beside it.
+- Opening another session no longer replaces a pane whose messages still wait to be sent; it opens beside it. Dropping one on such a pane, or picking one from its header, does the same.
 - Links to `https://localhost` are not offered on a phone, which could not open them.
 
 ### Removed
 - The ready-made Android app. It opened only one relay. Add the phone page to your home screen from the browser instead; `android/` still builds an app for your own relay.
 
 ### Fixed
-- A draft open in two windows is sent once: it goes from the other window as soon as it is sent.
+- A draft open in two windows is sent once: it goes from the other window as soon as it is sent. What another window saved or attached later stays.
+- A command typed with **+ › Commands** and added to the queue gives back the draft it was typed over.
 - Deleting the `/` that **+ › Commands** typed brings the draft back, and what you write next is saved.
-- With private details hidden, email addresses are also hidden in pane titles, tabs, search results, and ntfy and webhook notices.
+- With private details hidden, email addresses are also hidden in pane titles, tabs, menus, search results, and ntfy and webhook notices.
 - A message with command output and an attachment no longer stays "sending" in Codex and Antigravity.
 - Handing over a long conversation keeps your first two requests.
 - Two Codex questions with the same words can be answered separately.
 - Rewind no longer branches from the wrong place when the same words were sent twice in one Codex turn, and goes on when the window closes meanwhile.
-- A new session starts when the limit is reached but another session is idle, also while Codex waits for an answer.
-- Removing a worktree warns about edits in files marked `assume-unchanged` or `skip-worktree`.
+- A new session starts when the limit is reached but another session is idle, also while Codex waits for an answer or after the limit was lowered.
+- Removing a worktree warns about edits in files and links marked `assume-unchanged` or `skip-worktree`.
 - Files from `.worktreeinclude` are not copied into a branch that does not ignore them.
 - Staging a deleted file whose name a folder took no longer stages the folder.
-- **Resume here** uses the program set in Settings.
+- **Resume here** uses the program set in Settings, or the installed one when that is gone.
+- **Check for updates** in **Settings › Updates** looks for a new version also with automatic updates off.
+- Quitting or updating during a rewind waits until its files are written.
 - Antigravity bookmarks set from now on stay on their message when its log is rewritten.
 - In a narrow window, dragging a pinned session in the list no longer changes the panes behind it.
 - Several photos sent from a phone at once all arrive, and a push held back while you were at the computer is sent once you leave.

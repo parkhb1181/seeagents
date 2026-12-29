@@ -4,7 +4,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { useReducedMotion } from '../lib/useLive';
-import { MOCK } from '../api';
+import { api, MOCK } from '../api';
 import { useT } from '../i18n';
 import { useSettings } from '../state/app';
 import { shellProgram } from '../lib/terminals';
@@ -178,9 +178,14 @@ export function TerminalPanel({
     if (terminal.current) terminal.current.options.cursorBlink = !reduce;
   }, [reduce, connKey, attempt]);
 
-  const resumeHere = () => {
+  const resumeHere = async () => {
     if (!resume || !SAFE_ID.test(resume.id)) return;
-    const { codexPath, claudePath } = settings.sessions;
+    const open = sock.current;
+    // A path set in Settings may be gone since (an update moved it).
+    const missing = (await api.getMeta().catch(() => null))?.cliPathsMissing ?? [];
+    if (sock.current !== open) return;
+    const codexPath = missing.includes('codex') ? null : settings.sessions.codexPath;
+    const claudePath = missing.includes('claude') ? null : settings.sessions.claudePath;
     const cmd =
       resume.provider === 'codex'
         ? `${shellProgram(codexPath, 'codex')} resume ${resume.id}`
@@ -215,7 +220,7 @@ export function TerminalPanel({
           terminal.current?.focus();
         }}>{nativeCommand}</Button>}
         {resume && (
-          <Button type="button" small disabled={state !== 'open'} onClick={resumeHere}>
+          <Button type="button" small disabled={state !== 'open'} onClick={() => void resumeHere()}>
             {t('terminal.resume')}
           </Button>
         )}

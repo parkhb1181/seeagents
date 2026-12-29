@@ -233,7 +233,8 @@ async fn make_room(
     // One eviction, then a fresh look: a let-go that did not happen (the session
     // became busy meanwhile) must not count as room.
     let mut keep = None;
-    for _ in 0..3 {
+    // As many as there can be over a limit that was lowered meanwhile.
+    for _ in 0..registry::list().len().max(3) {
         match registry::admit(max, keep) {
             Ok(reservation) => return Ok(reservation),
             Err(registry::Room::Full) => return Err(registry::full_error(max)),
@@ -570,6 +571,14 @@ pub fn working() -> usize {
                     )
                     || r.provider == ProviderKind::Codex && codex::has_goal(&r.session_id))
         })
+        .count()
+}
+
+/// Servers whose first session is still on its way (their handshake is not done).
+pub fn starting() -> usize {
+    registry::list()
+        .iter()
+        .filter(|r| r.role == registry::Role::Server && r.state == registry::State::Starting)
         .count()
 }
 

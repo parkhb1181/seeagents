@@ -144,6 +144,10 @@ export function Onboarding({ count, onNew, onFind }: { count: number; onNew: () 
 
 let workspacePainted = false;
 
+/** A pane that must not make room for another: what was written there, or waits to be sent. */
+const holdsWork = (pane: LayoutPane) => isDraftPane(pane) ? draftHasWork(pane.id)
+  : !phoneMode() && !isTerminal(pane) && queueEntries(paneKey(pane)).length > 0;
+
 export function Workspace({ openParam, solo = null, accountsOpen = false, mobileOpen = false }: { openParam: string | null; solo?: string | null; accountsOpen?: boolean; mobileOpen?: boolean }) {
   const { t } = useT();
   const { board, dashboard } = useData();
@@ -479,8 +483,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
     }
     // Closing a new-session tab deletes what was written in it and forgets its worktree.
     // Messages waiting in a session's queue are sent by its open pane.
-    const keep = panes.filter(pane => isDraftPane(pane) ? draftHasWork(pane.id)
-      : !phoneMode() && !isTerminal(pane) && queueEntries(paneKey(pane)).length > 0).map(paneKey);
+    const keep = panes.filter(holdsWork).map(paneKey);
     const action: LayoutAction = { type: 'open', ref, keepFocused: Boolean(here && keep.includes(paneKey(here))), keep };
     const shown = panes.some(pane => paneKey(pane) === paneKey(ref));
     if (!shown && !phoneMode() && reduceLayout(paneLimit, layoutRef.current, action) === layoutRef.current) return false;
@@ -649,9 +652,9 @@ export function Workspace({ openParam, solo = null, accountsOpen = false, mobile
       self,
       // Moving an open pane does not count against the limit.
       canSplit: panes.length < paneLimit || self >= 0,
-      // A terminal tab, or a new session with work in it, is never closed by a drop; it can
+      // A terminal tab, or one with unsent work in it, is never closed by a drop; it can
       // only trade places.
-      canReplace: (i) => self >= 0 || !(isTerminal(panes[i]) || (isDraftPane(panes[i]) && draftHasWork(panes[i].id))),
+      canReplace: (i) => self >= 0 || !(isTerminal(panes[i]) || holdsWork(panes[i])),
     });
     const rect = hit && rects.find((r) => r.index === hit.index);
     return hit && rect ? { ...hit, rect } : null;

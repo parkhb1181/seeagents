@@ -25,7 +25,9 @@ export function useAppUpdate() {
   const start = () => {
     // Asked of the server now: what is known here can be half a minute old.
     api.getAppUpdate().then(next => {
-      if (next && (next.sessions || next.terminals)) setAsking(next);
+      // Started from another window or the tray meanwhile.
+      if (!next || next.phase === 'installing') refresh();
+      else if (next.sessions || next.terminals) setAsking(next);
       else install();
     }, refresh);
   };

@@ -267,7 +267,7 @@ export function PaneHeader({
                 label: (
                   <>
                     <StatusDot status={s.status} />
-                    <SessionLabel title={maskEmails(s.title || t('sidebar.untitled'), hideEmails)} project={folderOf(s)} />
+                    <SessionLabel title={maskEmails(s.title || t('sidebar.untitled'), hideEmails)} project={maskEmails(folderOf(s), hideEmails)} />
                     <span className="muted small">{t(`status.${s.status}`)}</span>
                   </>
                 ),

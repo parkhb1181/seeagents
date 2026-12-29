@@ -5,6 +5,7 @@ import * as app from '../state/app';
 import { DEFAULT_SETTINGS } from '../state/defaults';
 import { readDraft, saveDraft } from '../lib/composerDraft';
 import { prepareRecovery, savedValue, saveValue } from '../lib/recoveryStorage';
+import { enqueue } from '../lib/sessionQueue';
 import { allSessions, sessionKey } from '../lib/status';
 import { buildBoard } from '../mock/fixtures';
 import type { PaneRef } from '../types';
@@ -76,8 +77,8 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function open(id: string) {
-  const settings = { ...DEFAULT_SETTINGS, layout: { ...DEFAULT_SETTINGS.layout, panes: [{ provider: 'claude' as const, id }] } };
+async function open(id: string, provider: 'claude' | 'codex' = 'claude') {
+  const settings = { ...DEFAULT_SETTINGS, layout: { ...DEFAULT_SETTINGS.layout, panes: [{ provider, id }] } };
   const useSettings = app.useSettings;
   vi.spyOn(app, 'useSettings').mockImplementation(() => ({ ...useSettings(), settings, loaded: true }));
   const box = { left: 0, top: 0, right: 900, bottom: 600, width: 900, height: 600 };
@@ -131,6 +132,14 @@ it.each([['dropped', dropInTheMiddle], ['clicked', click], ['linked', follow]] a
   await show();
   expect(sessionShown()).toBe(true);
   expect(draftShown()).toBe(false);
+});
+
+it('puts a dropped session beside one whose messages still wait to be sent', async () => {
+  await open('waiting', 'codex');
+  enqueue('codex:waiting', { kind: 'message', text: 'later', payload: { provider: 'codex', session_id: 'waiting', cwd: '/w', prompt: 'later' } });
+  await dropInTheMiddle();
+  expect(sessionShown()).toBe(true);
+  expect(view.root.findAllByProps({ 'data-id': 'waiting' }).length).toBeGreaterThan(0);
 });
 
 it('leaves the panes alone when the list over them is where it is dropped', async () => {

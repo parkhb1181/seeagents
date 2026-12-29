@@ -14,13 +14,33 @@ export interface ComposerDraft {
 // Keep full previews only while the window is open. Uploaded files can be read again by name.
 const drafts = new Map<string, ComposerDraft>();
 
-/** The text a draft had when this window's box began to show it. */
-const loaded = new Map<string, string>();
+/** Every text a draft had here since this window's box began to show it (as `mark`s): a
+ * window that shows one of them has an older copy of what is sent here. */
+const loaded = new Map<string, Set<number>>();
+const TEXTS_KEPT = 20_000;
+/** A 53-bit hash (cyrb53): keeping each text itself would grow with every letter typed. */
+function mark(text: string): number {
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 2654435761);
+    b = Math.imul(b ^ c, 1597334677);
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return 4294967296 * (2097151 & b) + (a >>> 0);
+}
+function had(key: string, text: string) {
+  const texts = loaded.get(key) ?? new Set();
+  loaded.set(key, texts);
+  texts.add(mark(text));
+  if (texts.size > TEXTS_KEPT) texts.delete(texts.values().next().value!);
+}
 /** What this window's box holds, also when another window has stored something newer. */
 const own = new Map<string, ComposerDraft>();
 
-/** A draft one window sent or cleared: the texts it had there, first and last. */
-interface Cleared { key: string; texts: string[]; images: string[] }
+/** A draft one window sent or cleared: the texts it had there (`mark`). */
+interface Cleared { key: string; texts: number[]; images: string[] }
 let channel: BroadcastChannel | undefined;
 /** Tells the other windows, which may show the same draft. */
 function cleared(): BroadcastChannel | undefined {
@@ -61,8 +81,26 @@ export function readDraft(key: string): ComposerDraft | undefined {
   const draft = { text: saved.text, images: saved.images };
   drafts.set(key, draft);
   // A box that is open goes on showing what it has.
-  if (!composers.has(key)) { loaded.set(key, draft.text); own.set(key, draft); }
+  if (!composers.has(key)) { loaded.delete(key); had(key, draft.text); own.set(key, draft); }
   return draft;
+}
+
+/** The images of `saved` that are not among `mine`: another window attached them. */
+const othersIn = (saved: DraftImage[], mine: DraftImage[]) => saved.filter(image => !mine.some(m => m.path === image.path));
+
+/** The draft of `key` was sent with this text and these images. What another window has
+ * attached to it meanwhile was not, and stays. */
+export function draftSent(key: string, text: string, images: DraftImage[]) {
+  const mine = own.get(key);
+  const saved = readDraft(key);
+  if (!saved || saved.text !== text) return;
+  const left = othersIn(saved.images, images);
+  if (mine && othersIn(left, mine.images).length) {
+    // As this window had it: the empty box saved next leaves the stored one alone.
+    own.set(key, { text, images });
+    saveDraft(key, '', []);
+    saveValue(slotOf(key), { text: '', images: withoutPreviews(left) });
+  } else saveDraft(key, '', left);
 }
 
 /**
@@ -76,22 +114,27 @@ export function saveDraft(key: string, text: string, images: DraftImage[], moved
   if (!text && !kept.length) {
     const old = own.get(key) ?? (composers.has(key) ? undefined : drafts.get(key));
     if (!old) return true;
-    const texts = [old.text, loaded.get(key) ?? old.text];
-    cleared()?.postMessage({ key, texts, images: old.images.map(image => image.path) } satisfies Cleared);
+    had(key, old.text);
+    const texts = [...loaded.get(key)!];
+    // Last: a window that keeps its own text stores it again, after this one is gone.
+    const tell = () => cleared()?.postMessage({ key, texts, images: old.images.map(image => image.path) } satisfies Cleared);
     // Another window stored something newer: that one is not what was sent here.
     const saved = savedValue<SavedDraft>(slot);
-    if (saved && !isUnsaved(slot) && !texts.includes(saved.text)) {
+    if (saved && !isUnsaved(slot) && (!texts.includes(mark(saved.text)) || othersIn(saved.images, old.images).length)) {
       for (const map of [drafts, loaded, own]) map.delete(key);
+      tell();
       return true;
     }
     loaded.delete(key);
     own.delete(key);
-    if (drafts.delete(key)) return saveValue(slot) !== false;
-    return true;
+    const gone = !drafts.delete(key) || saveValue(slot) !== false;
+    tell();
+    return gone;
   } else {
     const old = drafts.get(key);
     drafts.set(key, { text, images: kept });
     own.set(key, { text, images: kept });
+    had(key, text);
     // A composer makes its own objects of the images a handoff brings.
     if (old && sameDraft(old, { text, images: kept }) && !isUnsaved(slot)) return true;
     const saved: SavedDraft = { text, images: withoutPreviews(kept) };
@@ -156,7 +199,10 @@ export function watchDraft(key: string, add: AddDraft, gone?: (draft: ComposerDr
   const emptied = ({ data }: MessageEvent<Cleared>) => {
     const here = own.get(key);
     if (data.key !== key || !here || !gone) return;
-    if (!data.texts.includes(here.text)) {
+    if (!data.texts.includes(mark(here.text))) {
+      // Something newer than both is stored: that stays.
+      const saved = savedValue<SavedDraft>(slotOf(key));
+      if (saved && !isUnsaved(slotOf(key)) && !data.texts.includes(mark(saved.text))) return;
       drafts.set(key, here);
       saveValue(slotOf(key), { text: here.text, images: withoutPreviews(here.images) });
       return;

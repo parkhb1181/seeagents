@@ -727,6 +727,22 @@ it.each([false, true])('keeps a refused phone message in the outbox (Commands op
   expect(vi.mocked(api.sendPrompt).mock.calls[1][0]).toEqual(vi.mocked(api.sendPrompt).mock.calls[0][0]);
 });
 
+it('brings the draft back when a command typed over it goes to the queue', async () => {
+  vi.spyOn(menu, 'Menu').mockReturnValue(<></>);
+  vi.spyOn(api, 'getCommands').mockResolvedValue([{ name: 'review', kind: 'command', scope: 'user', description: '', insert: '/review ' }] as never);
+  vi.stubGlobal('requestAnimationFrame', vi.fn());
+  document.getElementById = () => null;
+  await mount(makeOutbox(), { ...session, status: 'running' } as never);
+  await typeMessage('a long draft');
+  await act(async () => view.root.findByProps({ label: translate('en', 'composer.plus') }).props.onClick());
+  await act(async () => view.root.findByType(menu.Menu).props.items.find((i: menu.MenuItem) => i.key === 'slash').onSelect());
+  await typeMessage('/review now');
+  await act(async () => { sendButton().onClick(); });
+  expect(queueEntries(key)).toMatchObject([{ text: '/review now' }]);
+  expect(view.root.findByType('textarea').props.value).toBe('a long draft');
+  expect(readDraft(key)?.text).toBe('a long draft');
+});
+
 it('keeps a refused phone message and its attachment separate from the next draft', async () => {
   vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
   const outbox = makeOutbox();

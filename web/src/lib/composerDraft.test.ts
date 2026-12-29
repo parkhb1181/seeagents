@@ -217,3 +217,59 @@ it('leaves a newer draft another window stored when the older copy is sent', asy
     write.mockRestore();
   } finally { stop(); vi.unstubAllGlobals(); }
 });
+
+it('does not write over a newer stored draft when another window sends the older one', async () => {
+  vi.stubGlobal('window', new EventTarget());
+  const rows = new Map<string, unknown>();
+  const slot = 'draft:claude:three';
+  const fake = async (original: () => Promise<object>) => ({ ...await original(),
+    savedValue: (k: string) => rows.get(k), savedValueKey: (k: string) => k, isUnsaved: () => false,
+    saveValue: (k: string, v?: unknown) => { if (v === undefined) rows.delete(k); else rows.set(k, v); return true; } });
+  vi.doMock('./recoveryStorage', fake);
+  vi.resetModules();
+  const sender = await import('./composerDraft');
+  vi.resetModules();
+  const other = await import('./composerDraft');
+  const gone = vi.fn();
+  const stop = [sender.watchDraft('claude:three', vi.fn(), vi.fn()), other.watchDraft('claude:three', vi.fn(), gone)];
+  const settled = () => new Promise(resolve => setTimeout(resolve, 50));
+  try {
+    sender.saveDraft('claude:three', 'one', []);
+    other.saveDraft('claude:three', 'one two', []);
+    // A third window saved this last and was closed.
+    rows.set(slot, { text: 'one two three', images: [] });
+    sender.saveDraft('claude:three', '', []);
+    await settled();
+    expect(rows.get(slot)).toMatchObject({ text: 'one two three' });
+
+    // Only the sent text was stored: what is written here is stored in its place.
+    sender.saveDraft('claude:three', 'four', []);
+    other.saveDraft('claude:three', 'four five', []);
+    rows.set(slot, { text: 'four', images: [] });
+    sender.saveDraft('claude:three', '', []);
+    await settled();
+    expect(rows.get(slot)).toMatchObject({ text: 'four five' });
+
+    // Shown there while it was still being written here: the older copy goes too.
+    other.saveDraft('claude:three', '', []);
+    await settled();
+    sender.saveDraft('claude:three', 'ship', []);
+    other.readDraft('claude:three');
+    other.saveDraft('claude:three', 'ship', []);
+    sender.saveDraft('claude:three', 'ship today', []);
+    sender.draftSent('claude:three', 'ship today', []);
+    await settled();
+    expect(gone).toHaveBeenLastCalledWith({ text: 'ship', images: [] });
+    expect(rows.get(slot)).toBeUndefined();
+
+    // An image attached in the other window was not in what was sent here.
+    const image = (path: string) => ({ id: 1, path, preview: '' });
+    sender.saveDraft('claude:three', '', [image('/a.png')]);
+    other.saveDraft('claude:three', '', [image('/b.png')]);
+    sender.draftSent('claude:three', '', [image('/a.png')]);
+    sender.saveDraft('claude:three', '', []);
+    await settled();
+    expect(gone).toHaveBeenLastCalledWith({ text: '', images: [] });
+    expect(rows.get(slot)).toMatchObject({ text: '', images: [{ path: '/b.png' }] });
+  } finally { stop.forEach(end => end()); vi.doUnmock('./recoveryStorage'); vi.resetModules(); vi.unstubAllGlobals(); }
+});

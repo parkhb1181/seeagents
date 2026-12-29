@@ -4348,6 +4348,28 @@ fn cap_output(mut bytes: &[u8], cut: bool) -> (String, bool) {
     (text[..end].to_owned(), true)
 }
 
+static SHELLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Commands run with `!` that have not ended.
+pub fn shells_running() -> usize {
+    SHELLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+struct ShellRunning;
+
+impl ShellRunning {
+    fn begin() -> Self {
+        SHELLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ShellRunning {
+    fn drop(&mut self) {
+        SHELLS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// `POST /api/sessions/shell`: the composer's `!command` mode. Runs one command in
 /// the session's folder with the user's login shell (like typing it in a terminal
 /// there), waits at most 2 minutes and returns capped output.
@@ -4395,6 +4417,7 @@ pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not start the shell: {e}"))?;
+    let _running = ShellRunning::begin();
     let pid = child.id().ok_or("Shell process unavailable")?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");

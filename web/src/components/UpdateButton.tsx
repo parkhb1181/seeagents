@@ -31,7 +31,7 @@ export function UpdateButton({ compact = false }: { compact?: boolean }) {
   return (
     <>
       {compact
-        ? <IconButton label={`${label} · ${update.version}`} disabled={installing} onClick={start}>{icon}</IconButton>
+        ? <IconButton label={update.phase === 'failed' ? `${tip} ${label}` : `${label} · ${update.version}`} disabled={installing} onClick={start}>{icon}</IconButton>
         : <>
             <Button type="button" variant="primary" className="foot-update" title={tip} disabled={installing} onClick={start}>
               {icon}{label}

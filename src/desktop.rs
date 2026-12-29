@@ -81,11 +81,14 @@ pub fn set_app_update(update: Option<AppUpdate>) {
     }
 }
 
-/// What a restart would stop: sessions at work here (or whose worktree is being set up),
-/// and open terminals.
+/// What a restart would stop: sessions at work here (or starting, or whose worktree is
+/// being set up), commands run with `!`, and open terminals.
 pub fn stopped_by_restart() -> (usize, usize) {
     (
-        crate::sessions::owned::working() + crate::worktree_setup::running_count(),
+        crate::sessions::owned::working()
+            + crate::sessions::owned::starting()
+            + crate::sessions::shells_running()
+            + crate::worktree_setup::running_count(),
         crate::terminal::open_count(),
     )
 }
@@ -105,6 +108,55 @@ pub(crate) fn request_update() -> bool {
         UPDATE_ASKED.notify_one();
     }
     begun
+}
+
+/// What a check for a new version found: its number, `None` when this one is the newest.
+pub type UpdateCheck = Result<Option<String>, String>;
+/// The shell's update loop runs, so a check can be asked for.
+static CHECKS: AtomicBool = AtomicBool::new(false);
+static CHECK: Notify = Notify::const_new();
+static CHECK_ASKED: std::sync::Mutex<Vec<oneshot::Sender<UpdateCheck>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Ask the shell to look for a new version now. `None` when no shell looks for updates
+/// (or it does not answer).
+pub(crate) async fn check_update() -> Option<UpdateCheck> {
+    if !CHECKS.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (done, found) = oneshot::channel();
+    CHECK_ASKED.lock().ok()?.push(done);
+    CHECK.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), found)
+        .await
+        .ok()?
+        .ok()
+}
+
+/// The shell looks for updates from now on when asked.
+pub fn updates_can_be_checked() {
+    CHECKS.store(true, Ordering::Relaxed);
+}
+
+/// Is a rewind writing files? The app must not end in the middle of one.
+pub fn restoring_files() -> bool {
+    crate::checkpoint::restoring()
+}
+
+/// Resolves when the web UI asked to look for a new version (`GET /api/update/check?force=1`).
+pub async fn update_check_requested() {
+    CHECK.notified().await;
+}
+
+/// Tell everyone who asked what was found.
+pub fn answer_update_check(found: &UpdateCheck) {
+    let asked = CHECK_ASKED
+        .lock()
+        .map(|mut a| std::mem::take(&mut *a))
+        .unwrap_or_default();
+    for done in asked {
+        let _ = done.send(found.clone());
+    }
 }
 
 /// Resolves when the web UI asked to install the update (`POST /api/app/update`).

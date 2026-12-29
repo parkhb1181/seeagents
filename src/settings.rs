@@ -912,6 +912,18 @@ impl Settings {
         Some(expand_home(raw)).filter(|p| p.is_file())
     }
 
+    /// The CLIs whose path set here is not there any more; the installed one is used then.
+    pub fn missing_cli_paths(&self) -> Vec<&'static str> {
+        [
+            ("claude", &self.sessions.claude_path),
+            ("codex", &self.sessions.codex_path),
+        ]
+        .into_iter()
+        .filter(|(name, path)| path.is_some() && self.cli_override(name).is_none())
+        .map(|(name, _)| name)
+        .collect()
+    }
+
     /// The one search for a provider's CLI: the path set here, else where it is installed.
     pub fn find_cli(&self, name: &str) -> Option<PathBuf> {
         self.cli_override(name)
@@ -1827,6 +1839,7 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         s.sessions.codex_path = Some(file.to_string_lossy().into_owned());
         assert_eq!(s.cli_override("codex"), Some(file.clone()));
+        assert_eq!(s.missing_cli_paths(), ["claude"]);
         assert_eq!(s.cli_override("node"), None);
         let _ = std::fs::remove_file(file);
     }

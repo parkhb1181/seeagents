@@ -68,7 +68,7 @@ Conversation content, prompts and file contents leave this computer only through
 
 - **Session messages and handoffs** go to the selected agent through its provider. Switching agents sends the
   new provider the working folder path (up to 512 characters) and excerpts from up to 6 user requests
-  (the most recent ones, and in a longer conversation also the first 2 it can reach by reading back up to about 700 log entries; 1,500 characters each), 3 replies (1,600 each), 12 distinct recently edited file names (240 each) and
+  (the most recent ones, and in a longer conversation also the first 2, however far back they are; 1,500 characters each), 3 replies (1,600 each), 12 distinct recently edited file names (240 each) and
   3 failed tool results (480 each). SeeAgents always masks detected secrets in this handoff context.
   Local session mode limits paired phones to the sessions you shared with them (previews of images a phone
   already received the name of stay available to it until the image is deleted), and blocks external

@@ -21,7 +21,7 @@ The Claude Code, Codex and Antigravity sessions already on your computer show up
 
 ## What it does
 
-**Sessions side by side.** Drag one from the list to split the window. You can pick up an idle session by sending it a message. Sessions started in SeeAgents also ask for permission there; the ones you started in a terminal still have to be answered in that terminal.
+**Sessions side by side.** Drag one from the list to split the window. You can pick up an idle session by sending it a message. Sessions started in SeeAgents also ask for permission there; the ones you started in a terminal are answered in that terminal, though a paired phone can answer Claude Code's once you turn that on.
 
 **Handing work to another agent.** Pick one in the model menu, or type `/handoff claude`. If the agent is busy, the handoff waits until it finishes. The new agent gets excerpts, not the whole transcript: the working folder's path, your first and latest requests, recent replies, the names of edited files and failed tool results.
 

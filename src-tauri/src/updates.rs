@@ -108,11 +108,24 @@ async fn check_and_download(app: &AppHandle) -> Result<(), tauri_plugin_updater:
         })
         .build()?;
     let Some(update) = updater.check().await? else {
+        desktop::answer_update_check(&Ok(None));
         return Ok(());
     };
     tracing::info!(version = %update.version, "update found; downloading");
-    let bytes = update.download(|_, _| {}, || {}).await?;
     let version = update.version.clone();
+    let found = Ok(Some(version.clone()));
+    desktop::answer_update_check(&found);
+    let bytes = {
+        let download = update.download(|_, _| {}, || {});
+        tokio::pin!(download);
+        loop {
+            tokio::select! {
+                bytes = &mut download => break bytes?,
+                // Asked again meanwhile.
+                () = desktop::update_check_requested() => desktop::answer_update_check(&found),
+            }
+        }
+    };
     if let Ok(mut slot) = app.state::<Pending>().0.lock() {
         *slot = Some((update, bytes));
     }
@@ -124,7 +137,7 @@ async fn check_and_download(app: &AppHandle) -> Result<(), tauri_plugin_updater:
 }
 
 /// Background loop: first check shortly after launch, then every six hours, only
-/// while `settings.updates.auto` is on.
+/// while `settings.updates.auto` is on; and whenever Settings asks for one.
 pub async fn run(app: AppHandle) {
     if !is_configured(configured_pubkey(&app).as_deref()) {
         tracing::info!("updater public key is not configured; update checks are off");
@@ -134,20 +147,31 @@ pub async fn run(app: AppHandle) {
         tracing::info!("not running from an app bundle; update checks are off");
         return;
     }
-    tokio::time::sleep(FIRST_CHECK_AFTER).await;
-    let mut next_check: Option<Instant> = None;
+    desktop::updates_can_be_checked();
+    let mut next_check = Instant::now() + FIRST_CHECK_AFTER;
+    let mut wait = FIRST_CHECK_AFTER;
     loop {
-        let due = next_check.is_none_or(|at| Instant::now() >= at);
-        let auto = seeagents::settings::current().updates.auto;
-        if due && auto && pending_version(&app).is_none() {
+        let asked = tokio::select! {
+            () = tokio::time::sleep(wait) => false,
+            () = desktop::update_check_requested() => true,
+        };
+        wait = POLL;
+        if let Some(version) = pending_version(&app) {
+            if asked {
+                desktop::answer_update_check(&Ok(Some(version)));
+            }
+            continue;
+        }
+        let due = Instant::now() >= next_check && seeagents::settings::current().updates.auto;
+        if asked || due {
             let started = Instant::now();
             let result = check_and_download(&app).await;
             if let Err(error) = &result {
                 tracing::warn!(%error, "update check failed");
+                desktop::answer_update_check(&Err(error.to_string()));
             }
-            next_check = Some(started + check_delay(result.is_ok()));
+            next_check = started + check_delay(result.is_ok());
         }
-        tokio::time::sleep(POLL).await;
     }
 }
 

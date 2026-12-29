@@ -4,6 +4,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-30
+
 ### Added
 - The steps an agent works through are listed under the conversation: done, in progress and waiting. Claude, Codex and Antigravity sessions started in SeeAgents keep the list for work of two or more steps. A finished list folds to one line above your next message; for Codex only the list of the newest turn is kept.
 

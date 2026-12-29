@@ -7,9 +7,16 @@
 <p align="center"><a href="https://github.com/parkhb1181/seeagents/releases/latest"><strong>다운로드</strong></a> · <a href="docs/GUIDE.ko.md">사용법</a> · <a href="CHANGELOG.md">변경 기록</a> · <a href="README.md">English</a></p>
 
 <p align="center">
-  <a href="https://github.com/parkhb1181/seeagents/releases/latest"><img src="https://img.shields.io/github/v/release/parkhb1181/seeagents?label=release&color=555" alt="최신 릴리스"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-555" alt="macOS, Windows">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-555" alt="MIT 라이선스"></a>
+  <a href="https://github.com/parkhb1181/seeagents/releases/latest"><img src="https://img.shields.io/github/v/release/parkhb1181/seeagents?label=release&color=B6FF00" alt="최신 릴리스"></a>
+  <a href="https://github.com/parkhb1181/seeagents/releases/latest"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-0969da" alt="macOS, Windows"></a>
+  <a href="https://tauri.app"><img src="https://img.shields.io/badge/built%20with-Tauri%202-24C8D8?logo=tauri&logoColor=white" alt="Tauri 2로 제작"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT 라이선스"></a>
+</p>
+
+<p align="center">
+  <a href="https://code.claude.com/docs/en/setup"><img src="web/src/assets/providers/claude.svg" width="20" height="20" align="top" alt=""></a> <b>Claude Code</b> &nbsp;&nbsp;&nbsp;
+  <a href="https://developers.openai.com/codex/cli"><img src="web/src/assets/providers/openai.svg" width="20" height="20" align="top" alt=""></a> <b>Codex</b> &nbsp;&nbsp;&nbsp;
+  <a href="https://antigravity.google/docs/getting-started/?tab=cli"><img src="web/src/assets/providers/gemini.svg" width="20" height="20" align="top" alt=""></a> <b>Antigravity</b>
 </p>
 
 <p align="center">
@@ -86,9 +93,9 @@ SeeAgents에서 실행 중인 세션이 권한을 요청하면 해당 패널에�
 
 | 에이전트 | 명령어 |
 | --- | --- |
-| [Claude Code](https://code.claude.com/docs/en/setup) | `claude` |
-| [Codex](https://developers.openai.com/codex/cli) | `codex` |
-| [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) | `agy` |
+| <img src="web/src/assets/providers/claude.svg" width="16" height="16" align="top" alt=""> [Claude Code](https://code.claude.com/docs/en/setup) | `claude` |
+| <img src="web/src/assets/providers/openai.svg" width="16" height="16" align="top" alt=""> [Codex](https://developers.openai.com/codex/cli) | `codex` |
+| <img src="web/src/assets/providers/gemini.svg" width="16" height="16" align="top" alt=""> [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) | `agy` |
 
 <details>
 <summary><strong>처음 실행할 때 보안 경고가 뜨는 경우</strong></summary>
@@ -115,7 +122,7 @@ SeeAgents는 컴퓨터에 있는 세션 기록을 읽습니다. 사용 통계를
 
 ## 개발
 
-Rust stable(1.85 이상)과 Node.js 22가 필요합니다. macOS는 Xcode 명령줄 도구, Windows는 MSVC 빌드 도구와 WebView2도 있어야 합니다.
+Rust stable(1.85 이상)과 Node.js 22가 필요합니다. macOS는 Xcode 명령줄 도구, Windows는 MSVC 빌드 도구와 WebView2도 있어야 합니다. 백엔드는 Rust, 화면은 React와 TypeScript로 작성했습니다.
 
 ```sh
 npm ci && npm --prefix web ci

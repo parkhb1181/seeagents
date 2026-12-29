@@ -150,19 +150,23 @@ pub async fn run(app: AppHandle) {
     desktop::updates_can_be_checked();
     let mut next_check = Instant::now() + FIRST_CHECK_AFTER;
     let mut wait = FIRST_CHECK_AFTER;
+    // Asked for by hand but not downloaded: tried again, also with automatic updates off.
+    let mut wanted = false;
     loop {
         let asked = tokio::select! {
             () = tokio::time::sleep(wait) => false,
             () = desktop::update_check_requested() => true,
         };
         wait = POLL;
-        if let Some(version) = pending_version(&app) {
+        // None is downloaded over one that waits or is being installed.
+        if let Some(version) = pending_version(&app).or_else(desktop::installing) {
             if asked {
                 desktop::answer_update_check(&Ok(Some(version)));
             }
             continue;
         }
-        let due = Instant::now() >= next_check && seeagents::settings::current().updates.auto;
+        let due =
+            Instant::now() >= next_check && (wanted || seeagents::settings::current().updates.auto);
         if asked || due {
             let started = Instant::now();
             let result = check_and_download(&app).await;
@@ -170,6 +174,7 @@ pub async fn run(app: AppHandle) {
                 tracing::warn!(%error, "update check failed");
                 desktop::answer_update_check(&Err(error.to_string()));
             }
+            wanted = (asked || wanted) && result.is_err();
             next_check = started + check_delay(result.is_ok());
         }
     }

@@ -554,6 +554,7 @@ export const SessionComposer = memo(function SessionComposer({
     if (!immediate && !joinDirectly && !queued && shouldQueue()) {
       if (!saveToQueue({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: acceptsTurnInput })) return;
       if (override === undefined) {
+        draftSent(key, text, images);
         // Typed over a draft (+ menu): the draft comes back.
         finishMenu();
         setImages(() => []);

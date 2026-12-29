@@ -386,10 +386,26 @@ pub struct Removed {
     pub branch_note: Option<String>,
 }
 
+#[cfg(unix)]
+fn executable(file: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    file.permissions().mode() & 0o100 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// Edited files Git was told not to look at (`assume-unchanged`, `skip-worktree`): its
 /// status leaves them out, and so does its own check before it removes a worktree.
 async fn hidden_changes(dir: &Path) -> Result<u32, String> {
     let list = crate::worktree::git_lossy(dir, &["ls-files", "-v", "-s", "-z"]).await?;
+    // Whether Git looks at the executable bit here.
+    let modes = cfg!(unix)
+        && crate::worktree::git(dir, &["config", "--type=bool", "core.filemode"])
+            .await
+            .is_ok_and(|v| v == "true");
     let mut changed = 0;
     for row in list.split('\0') {
         // `h 100644 <hash> 0\t<path>`; a small letter or `S` is such a file.
@@ -408,22 +424,33 @@ async fn hidden_changes(dir: &Path) -> Result<u32, String> {
             continue;
         }
         // One that is not there was left out of the checkout. `160000` is a submodule.
-        let Ok(found) = std::fs::symlink_metadata(dir.join(path)) else {
-            continue;
-        };
         if !marked || mode == "160000" {
             continue;
         }
+        let Ok(found) = std::fs::symlink_metadata(dir.join(path)) else {
+            continue;
+        };
         let same = if found.is_symlink() {
-            // Git keeps where a link points as its content.
+            // Git keeps where a link points as its content, on Windows with `/`.
+            let to = std::fs::read_link(dir.join(path)).map_err(|e| e.to_string())?;
+            let to = to.to_str().map(|to| {
+                if cfg!(windows) {
+                    to.replace('\\', "/")
+                } else {
+                    to.to_owned()
+                }
+            });
             mode == "120000"
-                && std::fs::read_link(dir.join(path)).is_ok_and(|to| to.to_str().is_some())
-                && crate::worktree::git_lossy(dir, &["cat-file", "blob", hash]).await?
-                    == std::fs::read_link(dir.join(path))
-                        .map_err(|e| e.to_string())?
-                        .to_string_lossy()
+                && to.is_some()
+                && to
+                    == crate::worktree::git_lossy(dir, &["cat-file", "blob", hash])
+                        .await
+                        .ok()
         } else {
+            // Where links cannot be made, Git writes one as a file with its target.
             found.is_file()
+                && !(cfg!(unix) && mode == "120000")
+                && !(modes && executable(&found) != (mode == "100755"))
                 && crate::worktree::git(dir, &["hash-object", "--", path]).await? == hash
         };
         if !same {
@@ -1063,6 +1090,17 @@ mod tests {
             }
         );
         std::fs::write(tree.join("config"), "one").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |m| {
+                let to = std::fs::Permissions::from_mode(m);
+                std::fs::set_permissions(tree.join("config"), to).unwrap();
+            };
+            mode(0o755);
+            assert_eq!(hidden_changes(&tree).await.unwrap(), 1);
+            mode(0o644);
+        }
         remove(&repo, &tree, false, false).await.unwrap();
         std::fs::remove_dir_all(parent).unwrap();
     }
@@ -1090,6 +1128,9 @@ mod tests {
             remove(&repo, &tree, false, false).await.unwrap_err(),
             RemoveError::Unsafe { changed: 1, .. }
         ));
+        std::fs::remove_file(tree.join("current")).unwrap();
+        std::fs::write(tree.join("current"), "a").unwrap();
+        assert_eq!(hidden_changes(&tree).await.unwrap(), 1);
         std::fs::remove_file(tree.join("current")).unwrap();
         symlink("a", tree.join("current")).unwrap();
         remove(&repo, &tree, false, false).await.unwrap();

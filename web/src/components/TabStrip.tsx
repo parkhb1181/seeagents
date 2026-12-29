@@ -195,7 +195,7 @@ export function TabStrip(props: TabStripProps) {
                 className="tab-main"
                 aria-selected={i === focus}
                 tabIndex={i === focus ? 0 : -1}
-                title={isTerminal(p) ? p.cwd : path ? `${maskEmails(title, hideEmails)} · ${path}` : maskEmails(title, hideEmails)}
+                title={isTerminal(p) ? maskEmails(p.cwd, hideEmails) : path ? `${maskEmails(title, hideEmails)} · ${path}` : maskEmails(title, hideEmails)}
                 aria-description={path}
                 onClick={() => { if (menuAnchor) setMenu(null); if (!suppressClick.current) onFocus(i); }}
                 onDoubleClick={session ? () => setRenaming(session) : undefined}
@@ -426,10 +426,10 @@ export function AddMenu({
           </button>
           {folders.length === 0 && <EmptyState className="tab-menu-note muted small">{t('tabs.noFolders')}</EmptyState>}
           {folders.slice(0, 12).map((f) => (
-            <MenuItemButton key={f} title={f} disabled={validating} onClick={() => terminal(f)}>
+            <MenuItemButton key={f} title={maskEmails(f, hideEmails)} disabled={validating} onClick={() => terminal(f)}>
               <FolderOpen size={14} aria-hidden="true" />
               <span className="menu-text">
-                {folderName(f)} <span className="muted">{f}</span>
+                {maskEmails(folderName(f), hideEmails)} <span className="muted">{maskEmails(f, hideEmails)}</span>
               </span>
             </MenuItemButton>
           ))}

@@ -587,8 +587,6 @@ pub fn toggle_popover(app: &AppHandle, icon: (f64, f64, f64, f64)) {
 
 /// The longest a quit waits for the server to stop.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
-/// How much longer it waits for a rewind that is writing files.
-const RESTORE_WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// Stop the embedded server (waits for in-flight requests, removes `server.json`).
 /// Safe to call more than once. Must not be called from an async task.
@@ -609,10 +607,13 @@ pub fn stop_server_blocking(app: &AppHandle) {
     // Whoever took the server (this call, the tray's Quit, the update hook) is stopping
     // it: wait for that to finish, at most 10 s, so the process does not end mid-way.
     let mut stopped = shell.stopped.wait(SHUTDOWN_WAIT);
-    // A rewind has moved files aside: ending now would leave them missing.
-    let limit = Instant::now() + RESTORE_WAIT;
-    while !stopped && seeagents::desktop::restoring_files() && Instant::now() < limit {
+    // A rewind has moved files aside: ending now would leave them missing. Each step
+    // of it has a time limit of its own.
+    while !stopped && seeagents::desktop::restoring_files() {
         stopped = shell.stopped.wait(Duration::from_secs(1));
+        if !seeagents::desktop::restoring_files() {
+            stopped = shell.stopped.wait(SHUTDOWN_WAIT);
+        }
     }
     if !stopped {
         tracing::warn!("desktop exit timed out waiting for server shutdown");
@@ -650,12 +651,17 @@ pub fn quit(app: &AppHandle, source: &'static str) {
             let mut done = tokio::time::timeout(SHUTDOWN_WAIT, &mut shutdown)
                 .await
                 .is_ok();
-            // A rewind has moved files aside: ending now would leave them missing.
-            let limit = Instant::now() + RESTORE_WAIT;
-            while !done && seeagents::desktop::restoring_files() && Instant::now() < limit {
+            // A rewind has moved files aside: ending now would leave them missing. Each step
+            // of it has a time limit of its own.
+            while !done && seeagents::desktop::restoring_files() {
                 done = tokio::time::timeout(Duration::from_secs(1), &mut shutdown)
                     .await
                     .is_ok();
+                if !done && !seeagents::desktop::restoring_files() {
+                    done = tokio::time::timeout(SHUTDOWN_WAIT, &mut shutdown)
+                        .await
+                        .is_ok();
+                }
             }
             if !done {
                 tracing::warn!("tray quit timed out waiting for server shutdown");

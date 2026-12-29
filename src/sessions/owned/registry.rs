@@ -342,11 +342,11 @@ impl Drop for Reservation {
 
 /// Atomically decide whether a new spawn fits. Reservations belong to the
 /// actual caller and are returned even on errors or cancelled futures.
-/// `keep`: a process that turned out to be in use after all; it is not to be let go.
-pub(super) fn admit(max: usize, keep: Option<&str>) -> Result<Reservation, Room> {
+/// `keep`: processes that turned out to be in use after all; they are not to be let go.
+pub(super) fn admit(max: usize, keep: &[String]) -> Result<Reservation, Room> {
     let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
     let mut records = list();
-    for r in records.iter_mut().filter(|r| Some(r.key.as_str()) == keep) {
+    for r in records.iter_mut().filter(|r| keep.contains(&r.key)) {
         r.evicting = true;
     }
     match room_with(&records, max, *reserved) {

@@ -145,7 +145,20 @@ pub fn restoring_files() -> bool {
 
 /// Resolves when the web UI asked to look for a new version (`GET /api/update/check?force=1`).
 pub async fn update_check_requested() {
-    CHECK.notified().await;
+    loop {
+        CHECK.notified().await;
+        // Asked twice, and both have their answer already.
+        if CHECK_ASKED.lock().is_ok_and(|asked| !asked.is_empty()) {
+            return;
+        }
+    }
+}
+
+/// The version being installed now.
+pub fn installing() -> Option<String> {
+    app_update()
+        .filter(|update| update.phase == UpdatePhase::Installing)
+        .map(|update| update.version)
 }
 
 /// Tell everyone who asked what was found.

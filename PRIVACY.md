@@ -51,7 +51,7 @@ setting on:
 - Public reset-news requests to codex-reset.com and Reddit (r/ClaudeAI, r/google_antigravity), without any personal
   data: when the app starts and at most every 10 minutes while it runs. Turn them off under *Settings → Privacy →
   Reset news*; local session mode turns them off too.
-- Update checks (desktop app, when "Automatic updates" is on): a request for
+- Update checks (desktop app, when "Automatic updates" is on or you choose "Check for updates"): a request for
   `github.com/parkhb1181/seeagents/releases/latest/download/latest.json`. A new version is downloaded in the
   background; it is installed only when you choose to. Nothing about you or your sessions is attached.
 - GitHub, for the pull request and checks shown in Review: opening Review in a folder runs your GitHub CLI

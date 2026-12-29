@@ -254,7 +254,10 @@ it('does not write over a newer stored draft when another window sends the older
     other.saveDraft('claude:three', '', []);
     await settled();
     sender.saveDraft('claude:three', 'ship', []);
+    // Its box opens now.
+    stop.pop()!();
     other.readDraft('claude:three');
+    stop.push(other.watchDraft('claude:three', vi.fn(), gone));
     other.saveDraft('claude:three', 'ship', []);
     sender.saveDraft('claude:three', 'ship today', []);
     sender.draftSent('claude:three', 'ship today', []);
@@ -271,5 +274,32 @@ it('does not write over a newer stored draft when another window sends the older
     await settled();
     expect(gone).toHaveBeenLastCalledWith({ text: '', images: [] });
     expect(rows.get(slot)).toMatchObject({ text: '', images: [{ path: '/b.png' }] });
+
+    // Edited there back to something once written here: it is that window's own.
+    rows.delete(slot);
+    for (const text of ['fix tests', 'fix tests now']) sender.saveDraft('claude:three', text, []);
+    other.saveDraft('claude:three', 'fix tests now', []);
+    sender.saveDraft('claude:three', 'update docs', []);
+    other.saveDraft('claude:three', 'fix tests', []);
+    gone.mockClear();
+    sender.draftSent('claude:three', 'update docs', []);
+    sender.saveDraft('claude:three', '', []);
+    await settled();
+    expect(gone).not.toHaveBeenCalled();
+    expect(rows.get(slot)).toMatchObject({ text: 'fix tests' });
+
+    // An image added to an older copy there, and a newer draft stored by a closed window.
+    other.saveDraft('claude:three', '', []);
+    await settled();
+    rows.delete(slot);
+    sender.saveDraft('claude:three', 'review', []);
+    other.saveDraft('claude:three', 'review', [image('/c.png')]);
+    sender.saveDraft('claude:three', 'review it', []);
+    rows.set(slot, { by: 'closed', text: 'another', images: [] });
+    sender.draftSent('claude:three', 'review it', []);
+    sender.saveDraft('claude:three', '', []);
+    await settled();
+    expect(gone).not.toHaveBeenCalled();
+    expect(rows.get(slot)).toMatchObject({ text: 'another' });
   } finally { stop.forEach(end => end()); vi.doUnmock('./recoveryStorage'); vi.resetModules(); vi.unstubAllGlobals(); }
 });

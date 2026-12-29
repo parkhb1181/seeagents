@@ -56,3 +56,13 @@ export function discardLayoutTerminals(panes: LayoutPane[], remote: boolean, clo
     close(id).catch(() => undefined);
   }
 }
+
+/** The program to type for a CLI: the one set in Settings, quoted for the terminal's shell
+ * (cmd.exe for a Windows path), or its plain name. */
+export function shellProgram(path: string | null, name: string): string {
+  if (!path) return name;
+  const home = /^~([\\/])/.exec(path)?.[1];
+  if (home === '\\' || home && /\.(exe|cmd|bat)$/i.test(path)) return `"%USERPROFILE%${path.slice(1).replace(/\//g, '\\')}"`;
+  if (home) return `~/${shellProgram(path.slice(2), name)}`;
+  return /^([A-Za-z]:|\\)/.test(path) ? `"${path}"` : `'${path.replace(/'/g, `'\\''`)}'`;
+}

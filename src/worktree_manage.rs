@@ -386,6 +386,37 @@ pub struct Removed {
     pub branch_note: Option<String>,
 }
 
+/// Edited files Git was told not to look at (`assume-unchanged`, `skip-worktree`): its
+/// status leaves them out, and so does its own check before it removes a worktree.
+async fn hidden_changes(dir: &Path) -> Result<u32, String> {
+    let list = crate::worktree::git_lossy(dir, &["ls-files", "-v", "-s", "-z"]).await?;
+    let mut changed = 0;
+    for row in list.split('\0') {
+        // `h 100644 <hash> 0\t<path>`; a small letter or `S` is such a file.
+        let Some((info, path)) = row.split_once('\t') else {
+            continue;
+        };
+        let mut info = info.split(' ');
+        let marked = info
+            .next()
+            .is_some_and(|t| t == "S" || t.starts_with(|c: char| c.is_ascii_lowercase()));
+        let hash = info.nth(1).unwrap_or_default();
+        // A name that is not UTF-8 cannot be looked at from here: better to ask.
+        if marked && path.contains('\u{FFFD}') {
+            changed += 1;
+            continue;
+        }
+        // One that is not there was left out of the checkout.
+        if !marked || !std::fs::symlink_metadata(dir.join(path)).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        if crate::worktree::git(dir, &["hash-object", "--", path]).await? != hash {
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
 /// Remove a worktree (and its branch when `delete_branch`). Without `force`, a
 /// worktree with changes or commits not integrated into the default base/remotes stays.
 pub async fn remove(
@@ -432,7 +463,10 @@ pub async fn remove(
             })
             .await
             .map_err(|_| "worktree_unknown_status".to_owned())?;
-            let changed = changed.saturating_add(u32::try_from(ignored.len()).unwrap_or(u32::MAX));
+            let hidden = hidden_changes(&dir).await?;
+            let changed = changed
+                .saturating_add(u32::try_from(ignored.len()).unwrap_or(u32::MAX))
+                .saturating_add(hidden);
             let submodules = has_submodules(&dir).await;
             if changed > 0 || unpushed > 0 || submodules {
                 ignored.truncate(IGNORED_SHOWN);
@@ -985,6 +1019,65 @@ mod tests {
         std::fs::remove_file(tree.join("data/mine.csv")).unwrap();
         remove(&repo, &tree, false, false).await.unwrap();
         assert!(!tree.exists());
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_edit_git_was_told_to_overlook_keeps_the_worktree() {
+        let parent = std::env::temp_dir().join(format!("seeagents-hid-{}", uuid::Uuid::new_v4()));
+        let repo = parent.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("config"), "one").unwrap();
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-q", "-m", "init"]);
+        let tree = crate::worktree::create_with(&repo, "work", None)
+            .await
+            .unwrap()
+            .path;
+        sh(&tree, &["update-index", "--assume-unchanged", "config"]);
+        std::fs::write(tree.join("config"), "mine").unwrap();
+        assert_eq!(
+            remove(&repo, &tree, false, false).await.unwrap_err(),
+            RemoveError::Unsafe {
+                changed: 1,
+                unpushed: 0,
+                ignored: vec![],
+                submodules: false,
+            }
+        );
+        std::fs::write(tree.join("config"), "one").unwrap();
+        remove(&repo, &tree, false, false).await.unwrap();
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[tokio::test]
+    async fn nothing_is_copied_where_the_branch_does_not_ignore_it() {
+        let parent = std::env::temp_dir().join(format!("seeagents-inc-{}", uuid::Uuid::new_v4()));
+        let repo = parent.join("app");
+        std::fs::create_dir_all(repo.join("keys")).unwrap();
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a"), "a").unwrap();
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-q", "-m", "init"]);
+        sh(&repo, &["branch", "old"]);
+        std::fs::write(repo.join(".gitignore"), ".env\nkeys/\n").unwrap();
+        std::fs::write(repo.join(".worktreeinclude"), ".env\nkeys\n").unwrap();
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-q", "-m", "rules"]);
+        std::fs::write(repo.join(".env"), "x").unwrap();
+        std::fs::write(repo.join("keys/one"), "x").unwrap();
+        let new = crate::worktree::create_with(&repo, "new", None)
+            .await
+            .unwrap();
+        assert_eq!(new.copied, [".env", "keys"]);
+        sh(&new.path, &["checkout", "-q", "old"]);
+        std::fs::remove_file(new.path.join(".env")).unwrap();
+        std::fs::remove_dir_all(new.path.join("keys")).unwrap();
+        let (copied, skipped) = worktree_setup::copy_includes(&repo, &new.path);
+        assert!(copied.is_empty());
+        assert!(skipped.iter().all(|s| s.reason == "not_ignored"));
+        assert_eq!(skipped.len(), 2);
         std::fs::remove_dir_all(parent).unwrap();
     }
 

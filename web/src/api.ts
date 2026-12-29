@@ -5,6 +5,7 @@ import type { Pending } from './lib/live';
 import type { CheckpointListing, CheckpointPreview, RewindInput, RewindResult } from './lib/checkpoints';
 import type { PermCatalog, PermPicks, PermState } from './lib/perm';
 import type {
+  AppUpdate,
   PullRequestSummary,
   ChatEvent,
   UsageRow,
@@ -598,7 +599,7 @@ export const api = {
   pollClaudeLogin: (id: string) => request<ClaudeLoginState>(`/api/claude-login/${enc(id)}`),
   cancelClaudeLogin: (id: string) => request<void>(`/api/claude-login/${enc(id)}`, { method: 'DELETE' }),
 
-  // ── phone access (src/remote.rs, docs/MOBILE.md) ──
+  // ── phone access (src/remote.rs, docs/REMOTE-PROTOCOL.md) ──
   getRemote: () => request<RemoteStatus>('/api/remote'),
   pairPhone: () => post<PairingOffer>('/api/remote/pair'),
   disableRemote: () => post<RemoteStatus>('/api/remote/disable'),
@@ -613,7 +614,7 @@ export const api = {
   endPreview: (port: number) => request<PreviewOverview>(`/api/previews/${port}`, { method: 'DELETE' }),
   /** On a phone only. */
   previewTicket: (port: number) => post<PreviewTicket>('/api/phone/previews/ticket', { port }),
-  // ── permission requests answered from SeeAgents (docs/MOBILE.md stage 4) ──
+  // ── permission requests answered from SeeAgents ──
   getApprovals: () => request<Approval[]>('/api/approvals'),
   /** `answers` (question text → chosen label, several joined by ", ") answers a question. */
   answerApproval: (id: string, decision: 'allow' | 'deny' | 'allow_always', answers?: Record<string, string>) =>
@@ -624,5 +625,8 @@ export const api = {
   /** Not in the v1 contract yet; the desktop shell may add it. Callers must tolerate failure. */
   /** Start or end the system's dictation in the desktop app. */
   dictate: () => post<{ ok: boolean }>('/api/app/dictation'),
+  /** The update the desktop app has downloaded; `null` without one. */
+  getAppUpdate: (signal?: AbortSignal) => request<AppUpdate | null>('/api/app/update', { signal }),
+  installAppUpdate: () => post<{ ok: boolean }>('/api/app/update'),
   quitApp: () => post<{ ok: boolean }>('/api/app/quit'),
 };

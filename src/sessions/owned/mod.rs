@@ -1,4 +1,4 @@
-//! Sessions SeeAgents keeps running itself, like Orca does with its own agents:
+//! Sessions SeeAgents keeps running itself:
 //! a follow-up goes straight to a process SeeAgents holds instead of a new CLI run
 //! each time, and no window comes forward.
 //!
@@ -232,14 +232,16 @@ async fn make_room(
     let mut held = held;
     // One eviction, then a fresh look: a let-go that did not happen (the session
     // became busy meanwhile) must not count as room.
-    for _ in 0..2 {
-        match registry::admit(max) {
+    let mut keep = None;
+    for _ in 0..3 {
+        match registry::admit(max, keep) {
             Ok(reservation) => return Ok(reservation),
             Err(registry::Room::Full) => return Err(registry::full_error(max)),
             Err(registry::Room::Evict(k)) if k == registry::CODEX_SERVER => {
                 tracing::info!("owned cap reached; letting go of the idle codex app-server");
                 if !codex::close_if_idle().await {
-                    return Err(registry::full_error(max));
+                    // It still waits for an answer, say: another idle session goes instead.
+                    keep = Some(registry::CODEX_SERVER);
                 }
             }
             Err(registry::Room::Evict(k)) => {
@@ -269,7 +271,7 @@ async fn make_room(
             Err(registry::Room::Free) => unreachable!(),
         }
     }
-    match registry::admit(max) {
+    match registry::admit(max, keep) {
         Ok(reservation) => Ok(reservation),
         _ => Err(registry::full_error(max)),
     }
@@ -450,8 +452,15 @@ pub async fn stop_all() {
     let _closing = Closing;
     let before = registry::list();
     // At once: a Codex handshake in progress must not hold up the others.
-    let (streams, acps, server) =
-        tokio::join!(stream::close_all(), acp::close_all(), codex::close());
+    // One that is held up is not waited for: its processes are in the registry and are
+    // ended with the late ones below.
+    let (streams, acps, server) = tokio::join!(
+        close_within("stream", stream::close_all()),
+        close_within("acp", acp::close_all()),
+        close_within("codex", codex::close()),
+    );
+    let server = server.flatten();
+    let (streams, acps) = (streams.unwrap_or_default(), acps.unwrap_or_default());
     let mut pids = streams;
     pids.extend(acps);
     pids.extend(server);
@@ -500,6 +509,20 @@ pub async fn stop_all() {
     registry::clear_except(&running, !groups_ended);
 }
 
+/// The longest one kind of session may take to let go of its processes when the app ends.
+const CLOSE_WITHIN: Duration = Duration::from_secs(2);
+
+async fn close_within<T>(what: &str, closing: impl Future<Output = T>) -> Option<T> {
+    let closed = tokio::time::timeout(CLOSE_WITHIN, closing).await.ok();
+    if closed.is_none() {
+        tracing::warn!(
+            what,
+            "sessions were not let go of in time; ending their processes"
+        );
+    }
+    closed
+}
+
 /// The pids still running after `grace`.
 async fn wait_gone(pids: Vec<u32>, grace: Duration) -> Vec<u32> {
     let deadline = Instant::now() + grace;
@@ -532,6 +555,22 @@ pub struct OwnedView {
     /// Unix milliseconds.
     pub last_used: i64,
     pub last_error: Option<String>,
+}
+
+/// Sessions with a turn or background tasks running, a question open or a goal to go on with.
+pub fn working() -> usize {
+    registry::list()
+        .iter()
+        .filter(|r| {
+            r.role != registry::Role::Server
+                && (r.at_work()
+                    || crate::approvals::waiting(
+                        super::cli_name_for_board(r.provider),
+                        &r.session_id,
+                    )
+                    || r.provider == ProviderKind::Codex && codex::has_goal(&r.session_id))
+        })
+        .count()
 }
 
 pub fn list() -> Vec<OwnedView> {

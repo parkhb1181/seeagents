@@ -255,9 +255,23 @@ pub async fn files_dir(
     let mut outcome = Outcome::default();
     match action {
         Action::Stage => {
-            let mut args = vec!["add", "-A", "--"];
-            args.extend(specs.iter().map(String::as_str));
-            git_plain(dir, &args).await?;
+            // A deleted file whose name a folder took: `add` would stage what is in there.
+            let top = toplevel(dir).await?;
+            let (gone, rest): (Vec<_>, Vec<_>) = picked.iter().zip(&specs).partition(|(s, _)| {
+                s.unstaged == 'D'
+                    && std::fs::symlink_metadata(top.join(&s.path)).is_ok_and(|m| m.is_dir())
+            });
+            if !rest.is_empty() {
+                let mut args = vec!["add", "-A", "--"];
+                args.extend(rest.iter().map(|(_, spec)| spec.as_str()));
+                git_plain(dir, &args).await?;
+            }
+            // By its exact name, and no error when adding a file of the folder removed it.
+            if !gone.is_empty() {
+                let mut args = vec!["update-index", "--force-remove", "--"];
+                args.extend(gone.iter().map(|(s, _)| s.path.as_str()));
+                git_plain(&top, &args).await?;
+            }
         }
         Action::Unstage => {
             let has_head = git(dir, &["rev-parse", "--verify", "-q", "HEAD"])
@@ -933,6 +947,40 @@ mod tests {
                 .unwrap(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn staging_a_file_a_folder_replaced_leaves_the_folder_out() {
+        let dir = repo();
+        std::fs::write(dir.join("config"), "one").unwrap();
+        std::fs::write(dir.join("other"), "one").unwrap();
+        run(&dir, &["add", "-A"]);
+        run(&dir, &["commit", "-qm", "start"]);
+        std::fs::remove_file(dir.join("config")).unwrap();
+        std::fs::create_dir(dir.join("config")).unwrap();
+        std::fs::write(dir.join("config/secret"), "x").unwrap();
+        std::fs::write(dir.join("other"), "two").unwrap();
+        files_dir(
+            &dir,
+            Action::Stage,
+            &["config".into(), "other".into()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged_names(&dir).await, "config\nother\n");
+        // With a file of the folder in the same go.
+        run(&dir, &["reset", "-q"]);
+        files_dir(
+            &dir,
+            Action::Stage,
+            &["config".into(), "config/secret".into()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged_names(&dir).await, "config\nconfig/secret\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

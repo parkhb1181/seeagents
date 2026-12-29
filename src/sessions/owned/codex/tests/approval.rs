@@ -162,3 +162,55 @@ async fn an_async_question_remains_answerable_until_resolved() {
         assert!(pane.borrow().approvals.is_empty());
     }).await;
 }
+
+#[tokio::test]
+async fn two_questions_with_the_same_words_are_answered_apart() {
+    with_server(async |server| {
+        let thread = "codex-same-questions";
+        begin_turn(server, thread).await;
+        let pane = live::subscribe(CODEX, thread);
+        let question = |id: &str| {
+            json!({"id":id,"header":id,"question":"Deploy?",
+            "options":[{"label":"Yes","description":""},{"label":"No","description":""}]})
+        };
+        server
+            .emit(json!({
+                "id": 51, "method": "item/tool/requestUserInput",
+                "params": {"threadId":thread, "turnId":"turn-1", "itemId":"i51", "isBlocking": true,
+                    "questions":[question("dev"), question("prod")]}
+            }))
+            .await;
+        server.barrier().await;
+        let pending = pane.borrow().approvals.clone();
+        let asked: Vec<_> = pending[0]
+            .questions
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|q| q.question.clone())
+            .collect();
+        assert_ne!(asked[0], asked[1]);
+        assert!(
+            approvals::answer(
+                &pending[0].id,
+                Reply {
+                    decision: Decision::Allow,
+                    answers: Some(
+                        [
+                            (asked[0].clone(), "Yes".to_owned()),
+                            (asked[1].clone(), "No".to_owned())
+                        ]
+                        .into()
+                    ),
+                }
+            )
+            .await
+        );
+        assert_eq!(
+            server.recv().await,
+            json!({"id":51,"result":{"answers":{
+            "dev":{"answers":["Yes"]},"prod":{"answers":["No"]}}}})
+        );
+    })
+    .await;
+}

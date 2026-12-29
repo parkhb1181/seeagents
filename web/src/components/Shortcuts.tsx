@@ -12,7 +12,7 @@ export const paletteKeys = [MOD, 'Shift', 'P'];
 
 export const nextNeedsKeys = [MOD, 'Shift', 'J'];
 
-/** Next session waiting for an answer: J as in the Claude app, U as before. */
+/** Next session waiting for an answer: J or U. */
 export function isNextNeedsKey(e: Pick<KeyboardEvent, 'key' | 'shiftKey'>) {
   return e.shiftKey && /^[ju]$/i.test(e.key);
 }

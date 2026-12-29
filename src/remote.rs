@@ -1,4 +1,4 @@
-//! Phone access ("폰 연결"): docs/MOBILE.md and docs/REMOTE-PROTOCOL.md.
+//! Phone access ("폰 연결"): docs/REMOTE-PROTOCOL.md.
 //!
 //! Off by default. A paired phone runs the same web app as the desktop and talks to
 //! this computer through one encrypted channel (NaCl secretbox with a key made for
@@ -1918,6 +1918,8 @@ impl Remote {
             let store = || -> rusqlite::Result<bool> {
                 let mut db =
                     rusqlite::Connection::open(file.with_file_name("remote-replay.sqlite3"))?;
+                // Several photos, or two phones, write at the same moment.
+                db.busy_timeout(Duration::from_secs(5))?;
                 db.execute_batch(
                     "CREATE TABLE IF NOT EXISTS writes (
                     device TEXT NOT NULL, rid TEXT NOT NULL, expires INTEGER NOT NULL,
@@ -3027,14 +3029,20 @@ async fn relay_loop_with<S, F>(
         // Do not allow an unresponsive peer or a slow local API request to
         // starve event delivery and heartbeats indefinitely.
         let mut check_pushes = true;
+        // Pushes wait while the user is at the computer: looked at again now and then.
+        let mut held: Option<Instant> = None;
         'connected: while announced.is_some() {
             if check_pushes {
                 check_pushes = false;
                 let Some(me) = remote.upgrade() else { return };
                 let phones = me.ready_phones();
-                if !phones.is_empty()
-                    && (crate::settings::current().phone_notify.when_active || user_away().await)
+                held = None;
+                if phones.is_empty() {
+                } else if !(crate::settings::current().phone_notify.when_active
+                    || user_away().await)
                 {
+                    held = Some(Instant::now());
+                } else {
                     for device in phones {
                         let event = PhoneEvent {
                             kind: "notice",
@@ -3114,7 +3122,8 @@ async fn relay_loop_with<S, F>(
                 _ = check_devices.tick() => {
                     let now = tokio::time::Instant::now();
                     let Some(me) = remote.upgrade() else { return };
-                    check_pushes = me.lock().next_push.values().any(|at| *at <= now);
+                    check_pushes = me.lock().next_push.values().any(|at| *at <= now)
+                        || held.is_some_and(|since| since.elapsed() >= Duration::from_secs(15));
                     let ids = me.relay_devices();
                     drop(me);
                     if announced.as_ref() != Some(&ids) {
@@ -3519,7 +3528,14 @@ async fn lan_rpc(State(state): State<LanState>, body: Bytes) -> Response {
         .await
     {
         Ok(env) => Json(json!({ "env": env })).into_response(),
-        Err(status) => (status, Json(json!({ "error": "unauthorized" }))).into_response(),
+        Err(status) => {
+            let error = if status.is_server_error() {
+                "internal_error"
+            } else {
+                "unauthorized"
+            };
+            (status, Json(json!({ "error": error }))).into_response()
+        }
     }
 }
 
@@ -3773,6 +3789,8 @@ mod tests {
             ("POST", "/api/settings"),
             ("POST", "/api/app/quit"),
             ("POST", "/api/app/dictation"),
+            ("GET", "/api/app/update"),
+            ("POST", "/api/app/update"),
             ("POST", "/api/remote/pair"),
             ("GET", "/api/remote"),
             ("DELETE", "/api/accounts/x"),

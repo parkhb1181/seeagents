@@ -253,6 +253,39 @@ fn picks_conversation_point_only_from_user_record() {
         "turn-one"
     );
     assert!(codex_point(fs::File::open(f.0.join("log")).unwrap(), 0).is_err());
+    // Written while a turn ran: not a place to branch from.
+    f.put("log", r#"{"type":"attachment","parentUuid":"a","attachment":{"type":"queued_command","prompt":"hi"}}"#);
+    assert_eq!(
+        claude_point(fs::File::open(f.0.join("log")).unwrap(), 0).unwrap_err(),
+        "conversation_unsupported"
+    );
+}
+
+#[test]
+fn the_same_words_sent_into_a_running_codex_turn_are_no_place_to_branch() {
+    let f = Fixture::new();
+    let turn = |id: &str| {
+        format!(
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{id}\"}}}}\n"
+        )
+    };
+    let item = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"text\":\"continue\"}]}}\n";
+    let msg = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"continue\"}}\n";
+    let call = "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\"}}\n";
+    let start = turn("one") + &turn("two");
+    let point = |before: String, selected: &str| {
+        f.put("log", &format!("{before}{selected}"));
+        codex_point(
+            fs::File::open(f.0.join("log")).unwrap(),
+            before.len() as u64,
+        )
+    };
+    assert_eq!(point(start.clone(), item).unwrap(), "one");
+    // Codex writes a message twice.
+    assert_eq!(point(format!("{start}{item}"), msg).unwrap(), "one");
+    assert!(point(format!("{start}{item}{msg}{call}"), item).is_err());
+    assert!(point(format!("{start}{msg}{call}"), item).is_err());
+    assert!(point(format!("{start}{item}{msg}"), item).is_err());
 }
 
 #[tokio::test]

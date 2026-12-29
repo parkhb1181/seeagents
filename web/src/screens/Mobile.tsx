@@ -6,7 +6,6 @@ import { StatusDot } from '../components/ui';
 import { useT } from '../i18n';
 import { fmtTime } from '../lib/format';
 import { pairingError } from '../lib/pairing';
-import { APK_URL, opensInApk } from '../lib/phone';
 import { useSettings } from '../state/app';
 import type { PairingOffer, RemoteStatus } from '../types';
 
@@ -205,13 +204,7 @@ function Connect({ embedded }: { embedded: boolean }) {
             <dt>{t('connect.home')}</dt>
             <dd>
               <p>{t('mobile.step2Iphone')}</p>
-              <p>{t('mobile.step2Android')}{opensInApk(offer) && <> {t('mobile.step2Apk')}</>}</p>
-              {opensInApk(offer) && <a className="link-btn small" href={APK_URL} target="_blank" rel="noreferrer noopener" onClick={(e) => {
-                e.preventDefault();
-                api.openUrl(APK_URL).catch(() => window.open(APK_URL, '_blank', 'noopener'));
-              }}>
-                {t('mobile.apkLink')}
-              </a>}
+              <p>{t('mobile.step2Android')}</p>
             </dd>
             <dt>{t('connect.push')}</dt>
             <dd><p>{t('mobile.step3Body')}</p></dd>

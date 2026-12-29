@@ -1753,6 +1753,7 @@ html.mask .md,
 html.mask .tx-cmd-list,
 html.mask .sub-log,
 html.mask .next-suggestion-text,
+html.mask .library-snippet-text,
 html.mask .approval-detail,
 html.mask .question,
 html.mask .needs-ask {
@@ -1766,6 +1767,7 @@ html.mask .md:hover,
 html.mask .tx-cmd-list:hover,
 html.mask .sub-log:hover,
 html.mask .composer-field:hover .next-suggestion-text,
+html.mask .library-row:hover .library-snippet-text,
 html.mask .approval-detail:hover,
 html.mask .question:hover,
 html.mask .question:focus-within,
@@ -2983,6 +2985,8 @@ body.is-tray {
 .rail-gauge.lv-critical {
   color: var(--failed);
 }
+.foot-update { width: 100%; }
+.foot-update-note { margin: 0; color: var(--failed); font-size: var(--font-size-meta); }
 .foot-row {
   display: flex;
   align-items: center;
@@ -5604,7 +5608,7 @@ html.mask .voice-live > span + span { filter: blur(5px); }
   overflow-wrap: anywhere;
 }
 
-/* A single line break in an answer stays a line break (as in the Claude app), so
+/* A single line break in an answer stays a line break, so
    "one per line" output does not run together into one paragraph. */
 .md p {
   white-space: pre-line;

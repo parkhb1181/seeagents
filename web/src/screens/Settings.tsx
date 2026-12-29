@@ -15,6 +15,8 @@ import { compactMinuteOptions, diagnostics, matchesSetting } from '../state/sett
 import { fmtTime } from '../lib/format';
 import { useFieldDraft } from '../lib/fieldDraft';
 import { pairingError } from '../lib/pairing';
+import { useAppUpdate } from '../lib/appUpdate';
+import { UpdateConfirm } from '../components/UpdateButton';
 import { useDashboard, useSettings } from '../state/app';
 import { NOT_APPLIED } from '../state/settings';
 import type { LangSetting, PairingOffer, QuotaRefresh, RemoteStatus, Settings as SettingsShape } from '../types';
@@ -38,6 +40,11 @@ interface Section {
 }
 
 const SECTION_IDS = ['general', 'accounts', 'sessions', 'notify', 'phone', 'privacy', 'shortcuts', 'updates', 'labs', 'about'] as const;
+/** The tab a link names (`#/settings?tab=…`). */
+function askedTab() {
+  const asked = new URLSearchParams(location.hash.split('?')[1] ?? '').get('tab');
+  return (['phone', 'labs', 'updates'] as const).find(id => id === asked);
+}
 type SectionId = (typeof SECTION_IDS)[number];
 const SECTION_ICONS = { general: SlidersHorizontal, accounts: Users, sessions: MessagesSquare, notify: Bell,
   phone: Smartphone, privacy: Shield, shortcuts: Keyboard, labs: FlaskConical, updates: Download, about: CircleHelp } satisfies Record<SectionId, typeof Bell>;
@@ -112,13 +119,17 @@ function RowControl({ row }: { row: Row }) {
 export function Settings() {
   const { t, lang } = useT();
   const phone = phoneMode();
+  const appUpdate = useAppUpdate();
   const { settings: s, meta, patch, saveError } = useSettings();
   const phoneLab = s.labs?.phone === true;
   const dashboard = useDashboard();
-  const [tab, setTab] = useState<SectionId>(() => {
-    const asked = new URLSearchParams(location.hash.split('?')[1] ?? '').get('tab');
-    return asked === 'phone' || asked === 'labs' ? asked : 'general';
-  });
+  const [tab, setTab] = useState<SectionId>(() => askedTab() ?? 'general');
+  // The tray can ask for a tab while Settings is open.
+  useEffect(() => {
+    const go = () => { const asked = askedTab(); if (asked) { setQuery(''); setTab(asked); } };
+    window.addEventListener('hashchange', go);
+    return () => window.removeEventListener('hashchange', go);
+  }, []);
   const [query, setQuery] = useState('');
   const [adding, setAdding] = useState(false);
   const [update, setUpdate] = useState<string | null>(null);
@@ -175,6 +186,7 @@ export function Settings() {
   const version = meta?.version ?? '—';
   const os = meta?.platform === 'macos' ? 'macOS' : meta?.platform === 'linux' ? 'Linux' : 'Windows';
 
+  const ready = appUpdate.update;
   const checkUpdates = () => {
     setUpdate(t('common.loading'));
     api.checkUpdates().then(
@@ -545,6 +557,9 @@ export function Settings() {
       desc: t('set.updatesDesc'),
       rows: [
         { kind: 'toggle', label: t('set.autoUpdate'), desc: t('set.autoUpdateDesc'), value: s.updates.auto, set: (v) => patch({ updates: { auto: v } }) },
+        ...(ready ? [{ kind: 'button', label: t(ready.phase === 'failed' ? 'set.updateFailed' : 'set.updateReady', { v: ready.version }),
+          action: t(ready.phase === 'installing' ? 'set.updateInstalling' : 'set.updateRestart'), primary: true,
+          disabled: ready.phase === 'installing', onClick: appUpdate.start } as Row] : []),
         { kind: 'button', label: t('set.checkNow'), desc: update ?? t('set.currentVersion', { v: version }), action: t('set.checkAction'), onClick: checkUpdates },
       ],
     },
@@ -630,6 +645,7 @@ export function Settings() {
         </div>
       </nav>
       <main id="main" className="settings-main">
+        <UpdateConfirm state={appUpdate} />
         {(phoneError || (phoneLab && tab === 'phone' && remoteError)) && <p className="inline-error" role="alert">{phoneError ?? t('common.failed', { msg: remoteError ?? '' })}</p>}
         {saveError && (
           <p className="inline-error" role="alert">

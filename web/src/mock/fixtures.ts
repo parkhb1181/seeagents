@@ -419,7 +419,7 @@ export const SESSIONS: MockSession[] = [
     base: events(
       [
         ['user', 'Review how the session list shows each state'],
-        ['assistant', 'Orca 의 세션 목록은 폴더별로 묶고 상태를 점 하나로 보여 줍니다.'],
+        ['assistant', '세션 목록은 폴더별로 묶고 상태를 점 하나로 보여 줍니다.'],
         ...SHOWCASE,
       ],
       0,
@@ -756,7 +756,7 @@ export function buildDashboard(accounts: PublicAccount[], lang: string): Dashboa
 }
 
 export const META: Meta = {
-  version: '1.3.2-demo',
+  version: '1.3.3-demo',
   platform: 'windows',
   locale: typeof navigator === 'undefined' ? 'en' : navigator.language,
   dataDir: '/demo/data/SeeAgents',

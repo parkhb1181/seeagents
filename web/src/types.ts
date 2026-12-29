@@ -295,6 +295,14 @@ export interface SetupStatus {
   total_steps: number;
 }
 
+export interface AppUpdate {
+  version: string;
+  phase: 'ready' | 'installing' | 'failed';
+  /** What a restart stops: sessions at work in this app, and open terminals. */
+  sessions: number;
+  terminals: number;
+}
+
 export interface UpdateStatus {
   current_version: string;
   current_commit: string;

@@ -235,7 +235,7 @@ export function addPending(list: Pending[], p: Pending, displayed: ChatEvent[]):
   return [...list, { ...p, cursor }];
 }
 
-// Claude records these runs as tool cards (sessions::split_shell_runs).
+// The server takes these runs out of a message (Claude's become tool cards).
 const SHELL_RUN = /<bash-input>.*?<\/bash-input>(?:\s*<bash-stdout>.*?<\/bash-stdout>)?(?:\s*<bash-stderr>.*?<\/bash-stderr>)?(?:\s*\(exit code [^)]*\))?/gs;
 
 /** A loose substring/prefix match is fine for locating a live reply's turn,
@@ -248,7 +248,7 @@ function pendingMatches(event: ChatEvent, p: Pending): boolean {
   const candidates = [p.text];
   if (p.recordText) {
     candidates.push(p.recordText);
-    if (p.key.startsWith('claude:') && p.recordText.startsWith('<bash-input>'))
+    if (p.recordText.startsWith('<bash-input>'))
       candidates.push(p.recordText.replace(SHELL_RUN, ''));
   }
   for (const text of candidates) {

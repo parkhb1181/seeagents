@@ -270,6 +270,8 @@ impl ServerHandle {
         if let Err(error) = phone {
             tracing::warn!(%error, "phone shutdown failed");
         }
+        #[cfg(all(unix, not(test)))]
+        crate::worktree_setup::stop_all().await;
         let checkpoints = self.checkpoints.clone();
         let _ = tokio::task::spawn_blocking(move || checkpoints.flush()).await;
         let mut released = self.lease.released.subscribe();
@@ -310,7 +312,7 @@ struct AppState {
     updater: Arc<updater::UpdateManager>,
     guard: security::Guard,
     checkpoints: Arc<crate::chat_recovery::ReplyCheckpoints>,
-    /// Phone access over the LAN (off until the user asks for a QR; docs/MOBILE.md).
+    /// Phone access over the LAN (off until the user asks for a QR; docs/REMOTE-PROTOCOL.md).
     remote: Arc<remote::Remote>,
     port: u16,
     /// Encrypts what is kept for recovery; stays the same when the API token is replaced.
@@ -1139,6 +1141,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/setup/autostart", post(post_set_launch_at_login))
         .route("/setup/app-ax", post(post_parent_app_ax))
         .route("/app/quit", post(post_app_quit))
+        .route("/app/update", get(get_app_update).post(post_app_update))
         .route("/app/dictation", post(post_app_dictation))
         .route("/app/window", post(post_app_window))
         .route("/update/status", get(get_update_status))
@@ -3893,7 +3896,10 @@ async fn post_rewind(
     let Some(provider) = parse_provider(&provider) else {
         return error_json(StatusCode::NOT_FOUND, "not_found", "No such provider.");
     };
-    let result = crate::checkpoint::rewind(provider, &id, req).await;
+    // On its own: a page that goes away must not leave files half restored.
+    let result = tokio::spawn(async move { crate::checkpoint::rewind(provider, &id, req).await })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
     invalidate_board_cache();
     match result {
         Ok(r) => Json(r).into_response(),
@@ -4259,6 +4265,25 @@ async fn post_app_dictation() -> impl IntoResponse {
 
 async fn post_app_quit() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": crate::desktop::request_quit() }))
+}
+
+/// `GET /api/app/update`: the update the desktop app has downloaded and what a restart
+/// would stop, or `null`.
+async fn get_app_update() -> impl IntoResponse {
+    let (sessions, terminals) = crate::desktop::stopped_by_restart();
+    Json(crate::desktop::app_update().map(|update| {
+        serde_json::json!({
+            "version": update.version,
+            "phase": update.phase,
+            "sessions": sessions,
+            "terminals": terminals,
+        })
+    }))
+}
+
+/// `POST /api/app/update`: install it and restart the app.
+async fn post_app_update() -> impl IntoResponse {
+    Json(serde_json::json!({ "ok": crate::desktop::request_update() }))
 }
 
 async fn post_set_launch_at_login(

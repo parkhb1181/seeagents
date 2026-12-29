@@ -51,8 +51,6 @@ Still being tested, so it is off. Turn on **Phone** in **Settings → Labs** and
 - **A relay** works from anywhere. [Run your own](../relay/README.md) over HTTPS and enter its address in Settings. Messages are end-to-end encrypted, so the relay can't read them. There is no public relay.
 - **The same Wi-Fi** is off by default. The page loads over plain HTTP, so use it only on a network you trust. App notifications don't work this way.
 
-The APK on the releases page only opens the author's relay. With your own, add the page to your home screen from the browser.
-
 A paired phone can read conversations, send messages, approve commands and start new sessions, so pair only your own. Letting an agent run without asking can only be turned on at the computer. A session you set that way in SeeAgents on the computer keeps running without asking when you continue it from the phone; one started in a terminal asks from then on, also on the computer, until you change its mode. If it is still open in another program, that program's mode applies. A Codex `/goal` can only be started on the computer. The protocol is described in [REMOTE-PROTOCOL.md](REMOTE-PROTOCOL.md).
 
 Turning it off in Labs ends the connection at once. Paired phones stay in the list and work again when you turn it back on.

@@ -53,7 +53,7 @@ the wordmark. Radius 6 (controls) / 8 (cards). Touch targets ≥ 32px desktop, �
 
 ## 3. Screens & routes (hash router is fine)
 
-1. **Workspace `#/`** — default. **No top bar**: everything lives in the sidebar, as in the Claude desktop app.
+1. **Workspace `#/`** — default. **No top bar**: everything lives in the sidebar.
    There is no Single/Split switch; one pane is simply a split of one.
    - **Sidebar (256px, collapsible to a 48px icon rail)**: head = logo + collapse button; New session, Phone (with the experiment on), More
      (commands, artifacts, scheduled, plugins); search; sessions under their folder's name. A folder's count, fold

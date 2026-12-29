@@ -100,12 +100,12 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef, me
               <button type="button" className="library-row" onClick={() => onOpenSession({ provider: h.provider, id: h.id }, h.message)}>
                 <span className="library-row-top">
                   <ProviderMark provider={h.provider} />
-                  <span className="library-title">{h.title || t('sidebar.untitled')}</span>
+                  <span className="library-title">{maskEmails(h.title || t('sidebar.untitled'), settings.privacy.mask)}</span>
                   <span className="muted small">{folderName(maskEmails(h.cwd, settings.privacy.mask))} · {fmt.format(new Date(h.updated_at))}</span>
                 </span>
                 {h.snippet && <span className="library-snippet">
                   <span className="muted">{h.role === 'user' ? t('library.you') : t('library.agent')}: </span>
-                  {h.snippet}
+                  <span className="library-snippet-text">{h.snippet}</span>
                   {h.matches > 1 && <span className="muted"> {t('library.more', { n: h.matches - 1 })}</span>}
                 </span>}
               </button>

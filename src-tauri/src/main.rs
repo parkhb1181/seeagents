@@ -423,6 +423,14 @@ fn start(app: &mut tauri::App) -> Result<(), StartError> {
     if let Some(wake) = app.state::<PendingWake>().ready() {
         wake.apply(app.handle());
     }
+    // "Restart to update" in the window: the tray icon may be out of sight.
+    let updating = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            desktop::update_requested().await;
+            updates::install_pending(&updating, "window_update");
+        }
+    });
     // Tray popover "Quit" arrives through the local API.
     tauri::async_runtime::spawn(async move {
         desktop::quit_requested().await;

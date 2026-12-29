@@ -2,10 +2,13 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ThresholdEditor } from '../components/QuotaSettings';
 import { DEFAULT_SETTINGS } from '../state/defaults';
+import type { AppUpdate } from '../types';
 import { Settings, TextRow } from './Settings';
 
 const patch = vi.fn();
-const state = vi.hoisted(() => ({ labs: { phone: null as boolean | null } }));
+const start = vi.fn();
+const state = vi.hoisted(() => ({ labs: { phone: null as boolean | null }, update: null as AppUpdate | null }));
+vi.mock('../lib/appUpdate', () => ({ useAppUpdate: () => ({ update: state.update, start, asking: null }) }));
 vi.mock('../state/app', () => ({
   useSettings: () => ({ settings: { ...DEFAULT_SETTINGS, labs: state.labs }, meta: null, patch, saveError: null }),
   useDashboard: () => ({ data: undefined }),
@@ -17,7 +20,7 @@ beforeEach(() => {
   vi.stubGlobal('window', new EventTarget());
   vi.stubGlobal('location', new URL('http://127.0.0.1:4747/#/settings'));
 });
-afterEach(async () => { await act(async () => view.unmount()); patch.mockReset(); state.labs = { phone: null }; vi.unstubAllGlobals(); });
+afterEach(async () => { await act(async () => view.unmount()); patch.mockReset(); state.labs = { phone: null }; state.update = null; vi.unstubAllGlobals(); });
 
 const field = () => view.root.findByType('input').props;
 const type = (value: string) => act(async () => field().onChange({ target: { value } }));
@@ -121,4 +124,17 @@ it('keeps the phone connection under Labs, off until it is turned on', async () 
   await act(async () => view.update(<Settings />));
   expect(tabs()).toContain('Phone');
   expect(toggle('Phone notification: a session failed')).toHaveLength(1);
+});
+
+it('offers the restart under Updates once a new version is downloaded', async () => {
+  const row = () => view.root.findAllByProps({ className: 'btn btn-primary' });
+  await act(async () => { view = create(<Settings />); });
+  const updates = () => view.root.findByProps({ className: 'settings-tabs' }).findAllByType('button').find(b => b.children.includes('Updates'))!;
+  await act(async () => updates().props.onClick());
+  expect(row()).toHaveLength(0);
+  state.update = { version: '9.9.9', phase: 'ready', sessions: 0, terminals: 0 };
+  await act(async () => view.update(<Settings />));
+  expect(row()).toHaveLength(1);
+  row()[0].props.onClick();
+  expect(start).toHaveBeenCalledOnce();
 });

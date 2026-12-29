@@ -65,15 +65,7 @@ check for updates at all, and the release workflow refuses to run.
    | `SeeAgents_aarch64.app.tar.gz` (+ `.sig`) | macOS update package |
    | `latest.json` | update manifest the installed apps read |
 
-6. Attach the Android app to the draft as `seeagents-android.apk`. The phone page links to
-   `releases/latest/download/seeagents-android.apk`, so a release without it breaks that link. When `android/`
-   has not changed, take the file from the previous release:
-
-   ```bash
-   gh release download v<previous> -p seeagents-android.apk && gh release upload v<version> seeagents-android.apk
-   ```
-
-7. Install the draft's builds on a clean machine (checklist in section 5), then **publish** the draft.
+6. Install the draft's builds on a clean machine (checklist in section 5), then **publish** the draft.
 
 To rebuild an existing tag, run the workflow by hand (Actions → Release → Run workflow) with the tag name.
 
@@ -82,7 +74,8 @@ To rebuild an existing tag, run the workflow by hand (Actions → Release → Ru
 - Checks run 30 seconds after launch and every 6 hours, only while *Settings → Updates → Update automatically*
   (`settings.updates.auto`) is on.
 - A new version is downloaded and its signature verified in the background. The user gets one notification and the
-  tray menu gains "Restart to update to <version>". Nothing is installed until they pick it.
+  sidebar, *Settings → Updates* and the tray menu offer "Restart to update". Nothing is installed until they pick it.
+  The window asks first when sessions it runs are working, because the restart stops them.
 - On Windows the NSIS installer runs in passive mode and starts the new version; on macOS the app bundle is
   replaced and the app restarts. The embedded server is shut down cleanly first.
 
@@ -160,7 +153,8 @@ is redirected into that app's private `Packages\…\LocalCache` folder and is no
 9. **Window state**: move and resize the window, quit, start again: same place and size.
 10. **Links**: a link in an agent's answer opens in the default browser, never inside the app window.
 11. **Update** (needs two signed releases): install the older one, publish the newer one, wait for the
-    notification, pick "Restart to update" in the tray menu.
+    notification, pick "Restart to update" at the bottom of the sidebar. Once more
+    from the tray menu.
 
 ## 6. Where things are
 

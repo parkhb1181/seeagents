@@ -14,6 +14,19 @@ export interface ComposerDraft {
 // Keep full previews only while the window is open. Uploaded files can be read again by name.
 const drafts = new Map<string, ComposerDraft>();
 
+/** The text a draft had when this window's box began to show it. */
+const loaded = new Map<string, string>();
+/** What this window's box holds, also when another window has stored something newer. */
+const own = new Map<string, ComposerDraft>();
+
+/** A draft one window sent or cleared: the texts it had there, first and last. */
+interface Cleared { key: string; texts: string[]; images: string[] }
+let channel: BroadcastChannel | undefined;
+/** Tells the other windows, which may show the same draft. */
+function cleared(): BroadcastChannel | undefined {
+  return channel ??= typeof BroadcastChannel === 'undefined' ? undefined : new BroadcastChannel('seeagents-draft-cleared');
+}
+
 /** `mode`: `/new` or `/fork` was picked for it. */
 export type MovedDraft = ComposerDraft & { mode?: 'new' | 'fork' };
 
@@ -47,6 +60,8 @@ export function readDraft(key: string): ComposerDraft | undefined {
   if (current && sameDraft(current, saved)) return current;
   const draft = { text: saved.text, images: saved.images };
   drafts.set(key, draft);
+  // A box that is open goes on showing what it has.
+  if (!composers.has(key)) { loaded.set(key, draft.text); own.set(key, draft); }
   return draft;
 }
 
@@ -59,11 +74,24 @@ export function saveDraft(key: string, text: string, images: DraftImage[], moved
   const kept = images.filter((image) => image.path);
   const slot = slotOf(key);
   if (!text && !kept.length) {
+    const old = own.get(key) ?? (composers.has(key) ? undefined : drafts.get(key));
+    if (!old) return true;
+    const texts = [old.text, loaded.get(key) ?? old.text];
+    cleared()?.postMessage({ key, texts, images: old.images.map(image => image.path) } satisfies Cleared);
+    // Another window stored something newer: that one is not what was sent here.
+    const saved = savedValue<SavedDraft>(slot);
+    if (saved && !isUnsaved(slot) && !texts.includes(saved.text)) {
+      for (const map of [drafts, loaded, own]) map.delete(key);
+      return true;
+    }
+    loaded.delete(key);
+    own.delete(key);
     if (drafts.delete(key)) return saveValue(slot) !== false;
     return true;
   } else {
     const old = drafts.get(key);
     drafts.set(key, { text, images: kept });
+    own.set(key, { text, images: kept });
     // A composer makes its own objects of the images a handoff brings.
     if (old && sameDraft(old, { text, images: kept }) && !isUnsaved(slot)) return true;
     const saved: SavedDraft = { text, images: withoutPreviews(kept) };
@@ -111,8 +139,10 @@ export function deliverUpload(key: string, image: DraftImage) {
 type AddDraft = (draft: MovedDraft) => void;
 const composers = new Map<string, AddDraft>();
 
-/** An open composer of session `key`: `add` puts a draft a handoff brings behind its text. */
-export function watchDraft(key: string, add: AddDraft): () => void {
+/** An open composer of session `key`: `add` puts a draft a handoff brings behind its text.
+ * `gone`: another window sent or cleared the draft this one shows. One that was edited
+ * here since stays, and is stored again. */
+export function watchDraft(key: string, add: AddDraft, gone?: (draft: ComposerDraft) => void): () => void {
   composers.set(key, add);
   for (const { id } of arrivals(key)) shown.add(id);
   const changed = (e: StorageEvent) => {
@@ -123,8 +153,23 @@ export function watchDraft(key: string, add: AddDraft): () => void {
       add(moved);
     }
   };
+  const emptied = ({ data }: MessageEvent<Cleared>) => {
+    const here = own.get(key);
+    if (data.key !== key || !here || !gone) return;
+    if (!data.texts.includes(here.text)) {
+      drafts.set(key, here);
+      saveValue(slotOf(key), { text: here.text, images: withoutPreviews(here.images) });
+      return;
+    }
+    drafts.delete(key);
+    loaded.delete(key);
+    own.delete(key);
+    gone({ text: here.text, images: here.images.filter(image => data.images.includes(image.path)) });
+  };
   window.addEventListener('storage', changed);
+  cleared()?.addEventListener('message', emptied);
   return () => {
+    channel?.removeEventListener('message', emptied);
     window.removeEventListener('storage', changed);
     if (composers.get(key) === add) composers.delete(key);
   };
@@ -169,15 +214,16 @@ export function moveDraft(from: string, to: string, mode?: 'new' | 'fork'): bool
     // Not a second time: only its old copy goes, once the new one is safe (or was sent).
     if (there && !saveDraft(to, there.text, there.images)) return false;
     carried.delete(from);
+    own.set(from, draft);
     saveDraft(from, '', []);
     return true;
   }
   // Closed between the two writes below: it is there already.
-  if (arrivals(to).some(there => there.from === from && sameDraft(there, draft))) { saveDraft(from, '', []); return true; }
+  if (arrivals(to).some(there => there.from === from && sameDraft(there, draft))) { own.set(from, draft); saveDraft(from, '', []); return true; }
   const images = [...(there?.images ?? []), ...draft.images].map((image, i) => ({ ...image, id: i + 1 }));
   // Not saved there (storage full): shown there, but the saved copy stays where it is.
   const saved = saveDraft(to, joinMoved(there?.text, draft.text), images, { ...draft, mode, from });
-  if (saved) saveDraft(from, '', []);
+  if (saved) { own.set(from, draft); saveDraft(from, '', []); }
   else carried.set(from, draft);
   composers.get(to)?.({ ...draft, mode });
   return saved;

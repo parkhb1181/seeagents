@@ -1,11 +1,12 @@
 //! App updates from GitHub Releases (`latest.json`), through the Tauri updater.
 //!
 //! With `settings.updates.auto` on, a new version is downloaded and verified in the
-//! background; it is installed when the user picks "Restart to update" in the tray
-//! menu, never in the middle of their work. Endpoint and public key live in
+//! background; it is installed when the user picks "Restart to update" in the window or
+//! the tray menu, never in the middle of their work. Endpoint and public key live in
 //! `tauri.conf.json` (`plugins.updater`); see `docs/RELEASE.md`.
 
 use crate::{notify, shell, strings, tray};
+use seeagents::desktop::{self, AppUpdate, UpdatePhase};
 use std::{
     path::Path,
     sync::Mutex,
@@ -31,6 +32,14 @@ pub fn pending_version(app: &AppHandle) -> Option<String> {
     let pending = app.try_state::<Pending>()?;
     let slot = pending.0.lock().ok()?;
     slot.as_ref().map(|(update, _)| update.version.clone())
+}
+
+/// Let the windows know (`GET /api/app/update`).
+fn announce(version: &str, phase: UpdatePhase) {
+    desktop::set_app_update(Some(AppUpdate {
+        version: version.to_owned(),
+        phase,
+    }));
 }
 
 /// Is a real public key configured? Without one every update would be rejected, so
@@ -107,7 +116,8 @@ async fn check_and_download(app: &AppHandle) -> Result<(), tauri_plugin_updater:
     if let Ok(mut slot) = app.state::<Pending>().0.lock() {
         *slot = Some((update, bytes));
     }
-    let lang = seeagents::desktop::language();
+    announce(&version, UpdatePhase::Ready);
+    let lang = desktop::language();
     tray::refresh_menu(app, lang);
     notify::plain(app, "SeeAgents", &strings::update_ready(lang, &version));
     Ok(())
@@ -147,8 +157,8 @@ fn check_delay(ok: bool) -> Duration {
     if ok { CHECK_EVERY } else { RETRY_AFTER }
 }
 
-/// Tray menu "Restart to update": install what was downloaded and start the new version.
-pub fn install_pending(app: &AppHandle) {
+/// "Restart to update" in the window or the tray menu: install what was downloaded and start the new version.
+pub fn install_pending(app: &AppHandle, source: &'static str) {
     let Some(pending) = app
         .state::<Pending>()
         .0
@@ -160,9 +170,11 @@ pub fn install_pending(app: &AppHandle) {
     };
     if !can_install_in_place() {
         tracing::warn!("not running from an app bundle; the update is not installed");
+        desktop::set_app_update(None);
         return;
     }
-    tracing::info!(source = "tray_update", "Desktop restart requested");
+    tracing::info!(source, "Desktop restart requested");
+    announce(&pending.0.version, UpdatePhase::Installing);
     let app = app.clone();
     // A plain thread: installing blocks, and the exit hook stops the server with `block_on`.
     std::thread::spawn(move || {
@@ -179,16 +191,19 @@ pub fn install_pending(app: &AppHandle) {
             // so start this version again instead of leaving only the tray behind.
             Err(error) if !shell::server_running(&app) && !shell::is_quitting(&app) => {
                 tracing::error!(%error, "installing the update failed after the server stopped; restarting");
-                let lang = seeagents::desktop::language();
+                let lang = desktop::language();
                 notify::plain(&app, "SeeAgents", strings::update_failed(lang));
                 app.request_restart();
             }
             Err(error) => {
                 tracing::error!(%error, "installing the update failed");
+                let version = update.version.clone();
                 if let Ok(mut slot) = app.state::<Pending>().0.lock() {
                     *slot = Some((update, bytes));
                 }
-                let lang = seeagents::desktop::language();
+                // Only now: a window may ask again as soon as it reads this.
+                announce(&version, UpdatePhase::Failed);
+                let lang = desktop::language();
                 tray::refresh_menu(&app, lang);
                 notify::plain(&app, "SeeAgents", strings::update_retry(lang));
             }

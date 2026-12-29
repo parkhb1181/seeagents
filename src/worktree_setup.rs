@@ -278,6 +278,16 @@ pub fn copy_includes(root: &Path, dest: &Path) -> (Vec<String>, Vec<Skipped>) {
             continue;
         }
         let to = dest_c.join(&entry);
+        // The branch checked out there may not have the rule: the copy could be committed.
+        let there = format!(
+            "{}{}",
+            entry.trim_end_matches('/'),
+            if meta.is_dir() { "/" } else { "" }
+        );
+        if !ignored(&dest_c, &there) {
+            skipped.push(skip("not_ignored"));
+            continue;
+        }
         if std::fs::symlink_metadata(&to).is_ok() {
             skipped.push(skip("exists"));
             continue;
@@ -412,6 +422,15 @@ pub fn running(path: &str) -> bool {
     })
 }
 
+/// How many worktrees are being set up.
+pub fn running_count() -> usize {
+    jobs().lock().map_or(0, |list| {
+        list.iter()
+            .filter(|j| j.lock().is_ok_and(|j| !j.done))
+            .count()
+    })
+}
+
 pub fn job(id: &str) -> Option<JobView> {
     let list = jobs().lock().ok()?;
     let j = list.iter().find(|j| j.lock().is_ok_and(|j| j.id == id))?;
@@ -505,6 +524,39 @@ fn oem_text(bytes: &[u8]) -> Option<String> {
     (n > 0).then(|| String::from_utf16_lossy(&wide[..n as usize]))
 }
 
+/// Setup commands running now, by process id: ended with the app. (Windows ends them with
+/// the job object they are in.)
+#[cfg(unix)]
+static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+#[cfg(unix)]
+struct Running(u32);
+
+#[cfg(unix)]
+impl Running {
+    fn new(pid: u32) -> Self {
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+        Self(pid)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut list = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|pid| *pid != self.0);
+    }
+}
+
+/// The app quits: end the setup commands and everything they started.
+#[cfg(all(unix, not(test)))]
+pub(crate) async fn stop_all() {
+    let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for pid in running {
+        crate::sessions::kill_process_tree(pid).await;
+    }
+}
+
 async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) -> bool {
     use tokio::io::AsyncReadExt;
     push_output(job, &format!("$ {cmd}\n"));
@@ -570,6 +622,8 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
     let err = child.stderr.take().map(|s| pump(Box::new(s)));
     #[cfg(unix)]
     let pid = child.id();
+    #[cfg(unix)]
+    let _running = pid.map(Running::new);
     let mut drain = tokio::spawn(async move {
         tokio::join!(
             async {

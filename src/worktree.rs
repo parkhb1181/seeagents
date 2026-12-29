@@ -39,13 +39,22 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 pub(crate) async fn git_raw(dir: &Path, args: &[&str]) -> Result<String, String> {
+    String::from_utf8(output(dir, args).await?).map_err(|_| "invalid_git_output".into())
+}
+
+/// For lists in which a file name that is not UTF-8 may stand.
+pub(crate) async fn git_lossy(dir: &Path, args: &[&str]) -> Result<String, String> {
+    Ok(String::from_utf8_lossy(&output(dir, args).await?).into_owned())
+}
+
+async fn output(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut cmd = command(dir, args).await?;
     let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
         .await
         .map_err(|_| "git_timeout")?
         .map_err(|e| format!("git: {e}"))?;
     checked(&out)?;
-    String::from_utf8(out.stdout).map_err(|_| "invalid_git_output".into())
+    Ok(out.stdout)
 }
 
 /// For `worktree add` and `worktree remove`, which write or delete a whole checkout.

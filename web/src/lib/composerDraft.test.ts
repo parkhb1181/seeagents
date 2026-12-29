@@ -172,3 +172,48 @@ describe('two windows', () => {
     expect(there).toHaveBeenCalledOnce();
   });
 });
+
+it('tells another window that its draft was sent, but leaves one edited there', async () => {
+  vi.stubGlobal('window', new EventTarget());
+  const here = await import('./composerDraft');
+  vi.resetModules();
+  const there = await import('./composerDraft');
+  const settled = () => new Promise(resolve => setTimeout(resolve, 50));
+  const gone = vi.fn();
+  const stop = [there.watchDraft('claude:edited', vi.fn(), vi.fn()), here.watchDraft('claude:twice', vi.fn(), gone), here.watchDraft('claude:edited', vi.fn(), gone)];
+  try {
+    here.saveDraft('claude:twice', 'once only', []);
+    there.saveDraft('claude:twice', 'once only', []);
+    there.saveDraft('claude:twice', '', []);
+    await settled();
+    expect(gone).toHaveBeenCalledExactlyOnceWith({ text: 'once only', images: [] });
+    expect(here.readDraft('claude:twice')).toBeUndefined();
+
+    there.saveDraft('claude:edited', 'old copy', []);
+    here.saveDraft('claude:edited', 'old copy, and more', []);
+    // Sent there: it looks at the store first, which has the newer text.
+    there.readDraft('claude:edited');
+    there.saveDraft('claude:edited', '', []);
+    await settled();
+    expect(gone).toHaveBeenCalledOnce();
+    expect(here.readDraft('claude:edited')?.text).toBe('old copy, and more');
+  } finally { stop.forEach(end => end()); vi.unstubAllGlobals(); }
+});
+
+it('leaves a newer draft another window stored when the older copy is sent', async () => {
+  const storage = await import('./recoveryStorage');
+  const { readDraft, saveDraft, watchDraft } = await import('./composerDraft');
+  vi.stubGlobal('window', new EventTarget());
+  saveDraft('claude:older', 'older', []);
+  const stop = watchDraft('claude:older', vi.fn(), vi.fn());
+  try {
+    const read = vi.spyOn(storage, 'savedValue').mockReturnValue({ text: 'older, and more', images: [] });
+    const write = vi.spyOn(storage, 'saveValue');
+    saveDraft('claude:older', '', []);
+    saveDraft('claude:older', '', []);
+    expect(write).not.toHaveBeenCalled();
+    expect(readDraft('claude:older')?.text).toBe('older, and more');
+    read.mockRestore();
+    write.mockRestore();
+  } finally { stop(); vi.unstubAllGlobals(); }
+});

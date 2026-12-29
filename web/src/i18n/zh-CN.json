@@ -200,6 +200,13 @@
     "portsMore": "显示另外 {n} 个运行中的端口",
     "more": "更多操作"
   },
+  "plan": {
+    "label": "工作步骤",
+    "pending": "等待中",
+    "finished": "{n} 个步骤已完成",
+    "finished_one": "1 个步骤已完成",
+    "part": "{total} 个步骤中已完成 {n} 个"
+  },
   "tx": {
     "recoveringSince": "正在重新连接 · 上次更新于 {n} 秒前",
     "disconnected": "连接已断开 · 正在重新连接…",
@@ -233,6 +240,7 @@
     "activityCount": "操作记录（{n} 项）",
     "imagePreview": "{path} 的预览",
     "imageUnavailable": "无法显示附件预览",
+    "andMore": "{what} 等另外 {n} 项",
     "ranCommands": "执行命令 {n} 条",
     "ranCommands_one": "执行命令 1 条",
     "noOutput": "无输出",

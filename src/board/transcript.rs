@@ -2,9 +2,11 @@
 //! Codex rollouts) and plain Codex stdout logs. Ported from agent-board
 //! `transcript.py` plus the card feed from `sessions.py`.
 
+use super::plan::{self, PlanChange};
 use super::redact::{redact, redact_preserving_lines, summary};
 use super::tool_summary::{
-    CallKind, TOOL_RUN, patch_files, result_text, result_text_value, web_run_calls, wrapped_calls,
+    CallKind, TOOL_RUN, only_plan_calls, patch_files, result_text, result_text_value,
+    web_run_calls, wrapped_calls,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -195,6 +197,15 @@ pub struct ChatEvent {
     /// Web activity has its own compact presentation, independent of shell commands.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web: Option<WebActivity>,
+    /// A `plan` event: how the agent's own step list changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanChange>,
+    /// What the agent says a `command` does (Claude's `description`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// A `user` message sent while the agent was at work.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mid_turn: bool,
     /// The text was cut at 65,536 characters (it then ends with `…`).
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -330,6 +341,7 @@ struct Emitter {
     /// Tool whose call is being emitted (empty outside `tool`).
     tool: String,
     tool_use_id: String,
+    note: String,
     out: Vec<ChatEvent>,
 }
 
@@ -349,7 +361,7 @@ impl Emitter {
         // An empty tool result can still complete a call; a web-search start
         // notification may not have its query yet.
         let allow_empty = web.is_some()
-            || kind == "interrupted"
+            || matches!(kind, "interrupted" | "plan")
             || (kind == "result" && !self.tool_use_id.is_empty());
         if !allow_empty && text.trim().is_empty() {
             return;
@@ -406,12 +418,29 @@ impl Emitter {
             },
             tool_use_id: self.tool_use_id.clone(),
             web,
+            plan: None,
+            note: if kind == "command" {
+                self.note.clone()
+            } else {
+                String::new()
+            },
             message_id: None,
             step_index: None,
             turn_id: None,
             body_hash,
+            mid_turn: false,
             truncated,
         });
+    }
+
+    fn plan(&mut self, change: PlanChange) {
+        self.add("plan", "", "", false);
+        if let Some(event) = self.out.last_mut() {
+            event.plan = Some(change);
+            // Of no use to the page, and Antigravity's could be those of the call before.
+            event.tool.clear();
+            event.tool_use_id.clear();
+        }
     }
 
     fn tool(&mut self, name: &str, args: &Value) {
@@ -535,6 +564,12 @@ impl Emitter {
         let Some(map) = args.as_object() else {
             return;
         };
+        if plan::is_plan_call(name, map) {
+            if let Some(change) = plan::change(name, map) {
+                self.plan(change);
+            }
+            return;
+        }
         let short = name.rsplit('.').next().unwrap_or(name);
         match short {
             "apply_patch" => {
@@ -592,12 +627,21 @@ impl Emitter {
                     }
                     return;
                 }
+                // Code that only keeps the step list: Codex reports the list itself.
+                if short == "exec" && only_plan_calls(&command) {
+                    return;
+                }
                 if matches!(short, "exec" | "wait") {
                     // Wrapper code that could not be read literally is never shown.
                     self.add(TOOL_RUN, short, "", false);
                     return;
                 }
                 let text = if !command.is_empty() {
+                    if short == "Bash"
+                        && let Some(what) = map.get("description").and_then(Value::as_str)
+                    {
+                        self.note = plan::line(what);
+                    }
                     command
                 } else {
                     // Tools without a command (Read, Grep, Agent, ...): name plus its main argument.
@@ -616,6 +660,7 @@ impl Emitter {
                     format!("{name} {hint}").trim().to_owned()
                 };
                 self.add("command", &text, "", false);
+                self.note.clear();
             }
         }
     }
@@ -935,10 +980,58 @@ struct EventParser {
     previous_mirror: Option<(&'static str, String)>,
     // Calls of a question tool: their result is shown as the person's answer.
     questions: std::collections::HashSet<String>,
+    // Calls that only keep the step list, by their id: shown only when they fail. The
+    // change is made once the result is there.
+    plans: std::collections::HashMap<String, (String, Option<PlanChange>)>,
     labels: Option<String>,
 }
 
 impl EventParser {
+    /// The result of such a call. False when it answers another one.
+    fn plan_result(
+        &mut self,
+        emit: &mut Emitter,
+        told: Option<PlanChange>,
+        text: &str,
+        failed: bool,
+    ) -> bool {
+        let held = self.plans.remove(&emit.tool_use_id);
+        if held.is_none() && told.is_none() {
+            return false;
+        }
+        let (name, change) = held.unwrap_or_default();
+        if !failed {
+            if let Some(change) = change.or(told) {
+                emit.plan(change);
+            }
+        } else if !name.is_empty() {
+            emit.add("command", &name, "", false);
+            emit.add("result", text, "", true);
+        }
+        true
+    }
+
+    /// Take a call that only keeps the step list. False when it is to be shown.
+    fn plan_call(&mut self, emit: &mut Emitter, name: &str, args: &Value) -> bool {
+        if emit.tool_use_id.is_empty() {
+            return false;
+        }
+        let parsed = args.as_str().and_then(|s| serde_json::from_str(s).ok());
+        let map = parsed.as_ref().unwrap_or(args).as_object();
+        let held = match map {
+            Some(map) if plan::is_plan_call(name, map) => plan::change(name, map),
+            // Written out in the code, the list can be read from it.
+            None if name == "exec" && args.as_str().is_some_and(only_plan_calls) => {
+                emit.tool(name, args);
+                None
+            }
+            _ => return false,
+        };
+        self.plans
+            .insert(emit.tool_use_id.clone(), (name.to_owned(), held));
+        true
+    }
+
     fn append_labels(&mut self) {
         if let Some(labels) = self.labels.take()
             && let Some(last) = self.events.last_mut()
@@ -961,6 +1054,7 @@ impl EventParser {
                 .to_owned(),
             tool: String::new(),
             tool_use_id: String::new(),
+            note: String::new(),
             out: Vec::new(),
         };
         let record_type = record.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1009,7 +1103,9 @@ impl EventParser {
                         if QUESTION_TOOLS.contains(&name) && !emit.tool_use_id.is_empty() {
                             self.questions.insert(emit.tool_use_id.clone());
                         }
-                        emit.tool(name, args);
+                        if !self.plan_call(&mut emit, name, args) {
+                            emit.tool(name, args);
+                        }
                     }
                     "function_call_output" | "custom_tool_call_output" => {
                         let raw = payload
@@ -1027,12 +1123,11 @@ impl EventParser {
                             emit.add("result", "", "", false);
                             emit.add("user", &answer, "", false);
                         } else {
-                            emit.add(
-                                "result",
-                                &text,
-                                "",
-                                refused || codex_failed(&raw, 0) || CODEX_FAILED.is_match(&output),
-                            );
+                            let failed =
+                                refused || codex_failed(&raw, 0) || CODEX_FAILED.is_match(&output);
+                            if !self.plan_result(&mut emit, None, &text, failed) {
+                                emit.add("result", &text, "", failed);
+                            }
                         }
                     }
                     _ => {}
@@ -1094,6 +1189,9 @@ impl EventParser {
                     .map(text_content)
                     .unwrap_or_default();
                 claude_user_text(&mut emit, &text);
+                for event in &mut emit.out {
+                    event.mid_turn = event.kind == "user";
+                }
             }
             // The summary Claude Code writes after compacting is for the model.
             ("user", _) if truthy(record.get("isCompactSummary")).is_some() => {}
@@ -1151,7 +1249,10 @@ impl EventParser {
                                         self.questions.insert(emit.tool_use_id.clone());
                                     }
                                     let empty = Value::Object(Default::default());
-                                    emit.tool(name, block.get("input").unwrap_or(&empty));
+                                    let input = block.get("input").unwrap_or(&empty);
+                                    if !self.plan_call(&mut emit, name, input) {
+                                        emit.tool(name, input);
+                                    }
                                 }
                                 Some(
                                     "tool_result"
@@ -1174,6 +1275,10 @@ impl EventParser {
                                                     | "web_fetch_tool_result_error"
                                             )
                                         );
+                                    let told = plan::from_result(record.get("toolUseResult"));
+                                    if self.plan_result(&mut emit, told, &text, failed) {
+                                        continue;
+                                    }
                                     match self
                                         .questions
                                         .remove(&emit.tool_use_id)
@@ -1447,10 +1552,14 @@ fn antigravity_record(emit: &mut Emitter, record_type: &str, record: &Value) {
                 .enumerate()
             {
                 let name = call.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let args = agy_args(call.get("args"));
+                if let Some(change) = plan::change(name, &args) {
+                    emit.plan(change);
+                    continue;
+                }
                 if AGY_NOISE_TOOLS.contains(&name) {
                     continue;
                 }
-                let args = agy_args(call.get("args"));
                 let arg = |key: &str| args.get(key).map(display).unwrap_or_default();
                 emit.tool = name.to_owned();
                 emit.tool_use_id = call_id(call).unwrap_or("").to_owned();
@@ -1562,6 +1671,9 @@ pub fn plain_events(data: &[u8], start: u64) -> Vec<ChatEvent> {
             tool: String::new(),
             tool_use_id: String::new(),
             web: None,
+            plan: None,
+            note: String::new(),
+            mid_turn: false,
             truncated: false,
             message_id: None,
             step_index: None,
@@ -1947,6 +2059,183 @@ pub fn read_events_page(
     limit: usize,
     before: Option<u64>,
 ) -> std::io::Result<EventPage> {
+    read_events_page_marked(path, jsonl, limit, before).map(|(page, _)| page)
+}
+
+/// The step list as it stood above a page: its last change, holding the whole list, and
+/// the first prompt after it, with the end of the turn before when there was one (see
+/// `SessionEvents::plan_marks`).
+fn plan_marks(above: &[ChatEvent]) -> Vec<ChatEvent> {
+    let mut steps = Vec::new();
+    let mut last = None;
+    let mut ended = None;
+    let mut prompt = None;
+    for event in above {
+        if let Some(change) = &event.plan {
+            // As the page folds them: a new turn's tasks do not join a finished list.
+            if prompt.is_some()
+                && matches!(change, PlanChange::Add { .. })
+                && steps.iter().all(|s: &plan::Step| s.status == "done")
+            {
+                steps.clear();
+            }
+            plan::apply(&mut steps, change);
+            last = Some(event);
+            (ended, prompt) = (None, None);
+        } else if prompt.is_some_and(|p: &ChatEvent| !p.mid_turn) {
+            // The turn of the list is over: what follows does not matter to it.
+        } else if event.kind == "user" {
+            prompt = Some(event);
+        } else {
+            ended = matches!(event.kind, "assistant" | "interrupted").then_some(event);
+        }
+    }
+    let Some(last) = last.filter(|_| !steps.is_empty()) else {
+        return Vec::new();
+    };
+    let mut marks = vec![ChatEvent {
+        plan: Some(PlanChange::Set { steps }),
+        ..last.clone()
+    }];
+    if prompt.is_some() {
+        let mut rest: Vec<_> = [ended, prompt].into_iter().flatten().collect();
+        rest.sort_by_key(|e| (e.offset, e.kind == "user"));
+        marks.extend(rest.into_iter().map(|e| ChatEvent {
+            text: String::new(),
+            message_id: None,
+            body_hash: None,
+            ..e.clone()
+        }));
+    }
+    marks
+}
+
+/// How far above the part that was read the step list is looked for.
+const PLAN_LOOKBACK: u64 = 32 * 1024 * 1024;
+
+/// Whether these events say what the list is without those above them.
+fn holds_whole_plan(events: &[ChatEvent]) -> bool {
+    let first = events.iter().find_map(|e| e.plan.as_ref());
+    matches!(first, Some(PlanChange::Set { .. }))
+}
+
+/// The step list of one log as far as it was read.
+struct TaskLog {
+    path: std::path::PathBuf,
+    /// Read up to here, and the bytes just before it: a rewritten log is read anew.
+    end: u64,
+    tail: Vec<u8>,
+    redacted: bool,
+    marks: Vec<ChatEvent>,
+    /// Holds the changes whose results are still to come.
+    parser: EventParser,
+}
+
+static TASK_LOGS: std::sync::Mutex<Vec<TaskLog>> = std::sync::Mutex::new(Vec::new());
+const MAX_TASK_LOGS: usize = 8;
+
+fn bytes_before(file: &mut File, end: u64) -> std::io::Result<Vec<u8>> {
+    let mut tail = vec![0; end.min(256) as usize];
+    file.seek(SeekFrom::Start(end - tail.len() as u64))?;
+    file.read_exact(&mut tail)?;
+    Ok(tail)
+}
+
+/// The [`plan_marks`] before `end`, a line start. Only what was added since the
+/// last call is read again.
+fn plan_marks_before(path: &Path, file: &mut File, end: u64) -> std::io::Result<Vec<ChatEvent>> {
+    static WANTED: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(
+            r#"(?x) "(?:TaskCreate|TaskUpdate|TodoWrite|update_steps|(?:mcp__ccd_turn__|functions\.)?update_plan)"
+            | "(?:type|role)"\s*:\s*"(?:user|user_message|USER_INPUT)"
+            | "(?:tool_use_id|call_id)"\s*:\s*"(?<id>[^"]*)""#,
+        )
+        .unwrap()
+    });
+    let redacted = super::redact::is_enabled();
+    let kept = {
+        let mut logs = TASK_LOGS.lock().unwrap_or_else(|e| e.into_inner());
+        let at = logs.iter().position(|l| l.path == path && l.end <= end);
+        at.map(|at| logs.remove(at))
+    };
+    let mut log = match kept {
+        Some(log)
+            if end - log.end <= PLAN_LOOKBACK
+                && log.redacted == redacted
+                && bytes_before(file, log.end)? == log.tail =>
+        {
+            log
+        }
+        _ => TaskLog {
+            path: path.to_owned(),
+            end: end.saturating_sub(PLAN_LOOKBACK),
+            tail: Vec::new(),
+            redacted,
+            marks: Vec::new(),
+            parser: EventParser::default(),
+        },
+    };
+    let mut data = vec![0; (end - log.end) as usize];
+    file.seek(SeekFrom::Start(log.end))?;
+    file.read_exact(&mut data)?;
+    let mut at = log.end;
+    for line in data.split_inclusive(|b| *b == b'\n') {
+        let (mut plan, mut user, mut result, mut answers) = (false, false, false, false);
+        for found in WANTED.captures_iter(line) {
+            if let Some(id) = found.name("id") {
+                result = true;
+                answers |= std::str::from_utf8(id.as_bytes())
+                    .is_ok_and(|id| log.parser.plans.contains_key(id));
+            } else if found[0].contains(&b':') {
+                user = true;
+            } else {
+                plan = true;
+            }
+        }
+        if (plan || answers || (user && !result))
+            && let Ok(record) = serde_json::from_slice::<Value>(line)
+        {
+            log.parser.push(at, &record, Mode::Page);
+            for event in std::mem::take(&mut log.parser.events) {
+                // The replies between are not read: a prompt counts as a new turn unless
+                // it says otherwise.
+                if event.kind == "user" && !event.mid_turn {
+                    log.marks.push(ChatEvent {
+                        kind: "assistant",
+                        ..event.clone()
+                    });
+                }
+                log.marks.push(event);
+            }
+            if log.marks.len() > 400 {
+                log.marks = plan_marks(&log.marks);
+            }
+        }
+        at += line.len() as u64;
+    }
+    log.end = end;
+    log.tail = bytes_before(file, end)?;
+    log.marks = plan_marks(&log.marks);
+    let marks = log.marks.clone();
+    let mut logs = TASK_LOGS.lock().unwrap_or_else(|e| e.into_inner());
+    // An earlier page is read once; the newest one again and again.
+    if !logs.iter().any(|l| l.path == path && l.end > end) {
+        logs.retain(|l| l.path != path);
+        logs.push(log);
+    }
+    if logs.len() > MAX_TASK_LOGS {
+        logs.remove(0);
+    }
+    Ok(marks)
+}
+
+/// [`read_events_page`] with the [`plan_marks`] above it that the read came across.
+pub fn read_events_page_marked(
+    path: &Path,
+    jsonl: bool,
+    limit: usize,
+    before: Option<u64>,
+) -> std::io::Result<(EventPage, Vec<ChatEvent>)> {
     let file = &mut File::open(path)?;
     let size = file.metadata()?.len();
     let size = before.map_or(size, |end| end.min(size));
@@ -1971,13 +2260,24 @@ pub fn read_events_page(
             || window >= MAX_PAGE_WINDOW
         {
             let has_older = size > window || skip > 0;
-            let events = events.split_off(skip);
+            // An earlier page needs it only for the changes it holds.
+            let wanted = before.is_none() || events.iter().any(|e| e.plan.is_some());
+            let mut above = if jsonl && offset > 0 && wanted && !holds_whole_plan(&events) {
+                let start = events.first().map_or(offset, |e| e.offset);
+                plan_marks_before(path, file, start)?
+            } else {
+                Vec::new()
+            };
+            let page = events.split_off(skip);
+            above.append(&mut events);
+            let marks = plan_marks(&above);
+            let events = page;
             let cursor = has_older.then(|| match events.first() {
                 Some(first) => first.offset,
                 None if offset < size => offset,
                 None => size.saturating_sub(window),
             });
-            return Ok((events, has_older, cursor));
+            return Ok(((events, has_older, cursor), marks));
         }
         window *= 2;
     }
@@ -2565,6 +2865,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn plan_marks_tell_when_the_turn_of_a_list_was_over() {
+        let at = |offset, kind, mid_turn| ChatEvent {
+            offset,
+            kind,
+            mid_turn,
+            ..json_events(&[(0, json!({"type": "user", "message": {"content": "x"}}))])[0].clone()
+        };
+        let set = ChatEvent {
+            plan: Some(PlanChange::Set {
+                steps: vec![plan::Step {
+                    id: None,
+                    text: "a".into(),
+                    status: "running",
+                }],
+            }),
+            ..at(1, "plan", false)
+        };
+        let kinds = |rest: &[ChatEvent]| {
+            let marks = plan_marks(&[std::slice::from_ref(&set), rest].concat());
+            assert_eq!(plan_marks(&marks).len(), marks.len());
+            marks.iter().map(|e| (e.offset, e.kind)).collect::<Vec<_>>()
+        };
+        let mid = at(2, "user", true);
+        assert_eq!(
+            kinds(&[mid.clone(), at(3, "assistant", false)]),
+            [(1, "plan"), (2, "user"), (3, "assistant")]
+        );
+        assert_eq!(
+            kinds(&[
+                mid,
+                at(3, "assistant", false),
+                at(4, "user", false),
+                at(5, "assistant", false)
+            ]),
+            [(1, "plan"), (3, "assistant"), (4, "user")]
+        );
+    }
+
+    #[test]
     fn claude_mid_turn_prompt_is_a_user_event() {
         // Claude Code records a message typed while a turn runs as a queued
         // command attachment, never as a `user` record.
@@ -2584,6 +2923,7 @@ pub(crate) mod tests {
                 "attachment": {"type": "hook_success", "content": "ok"}}),
         ];
         let events = json_events(&records(&jsonl(&rows), 0));
+        assert!(events.iter().all(|e| e.mid_turn));
         let users: Vec<_> = events
             .iter()
             .map(|e| (e.kind, e.text.as_str(), e.timestamp.as_str()))
@@ -3064,6 +3404,120 @@ pub(crate) mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_lists_are_events_and_not_commands() {
+        let rows = vec![
+            json!({"type":"user","message":{"content":"go"}}),
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"c1","name":"TaskCreate","input":{"subject":"Read","description":"x"}},
+                {"type":"tool_use","id":"b","name":"Bash","input":{"command":"ls -la","description":"List the files"}}]}}),
+            json!({"type":"user","toolUseResult":{"task":{"id":"1","subject":"Read"}},"message":{"content":[
+                {"type":"tool_result","tool_use_id":"c1","content":"Task #1 created successfully: Read"}]}}),
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"u1","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}}]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"u1","content":"Updated task #1 status"}]}}),
+        ];
+        let kinds = |items: &[(u64, Value)]| -> Vec<&'static str> {
+            json_events(items).iter().map(|e| e.kind).collect()
+        };
+        let items = records(&jsonl(&rows), 0);
+        assert_eq!(kinds(&items), ["user", "command", "plan", "plan"]);
+        let events = json_events(&items);
+        assert_eq!(events[1].note, "List the files");
+        assert!(events[2].note.is_empty());
+
+        // The page starts below the list: what began it comes along.
+        let path = temp_transcript();
+        std::fs::write(&path, jsonl(&rows)).unwrap();
+        let ((page, ..), marks) = read_events_page_marked(&path, true, 1, None).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&marks[0].plan).unwrap(),
+            json!({"op":"set","steps":[{"id":"1","text":"Read","status":"pending"}]})
+        );
+        // Also when so much came between that the task is not in the part that is read.
+        let mut long = rows.clone();
+        // Also a new name, whose result says nothing of its own.
+        long.insert(3, json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"n","name":"TaskUpdate","input":{"taskId":"1","subject":"Read all"}}]}}));
+        long.insert(4, json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"n","content":"Updated"}]}}));
+        let noise = json!({"type":"assistant","message":{"content":[{"type":"text","text":"x".repeat(60_000)}]}});
+        long.splice(5..5, std::iter::repeat_n(noise, 50));
+        std::fs::write(&path, jsonl(&long)).unwrap();
+        let ((page, ..), marks) = read_events_page_marked(&path, true, 1, None).unwrap();
+        assert!(matches!(page[0].plan, Some(PlanChange::Update { .. })));
+        let whole = json!({"op":"set","steps":[{"id":"1","text":"Read all","status":"pending"}]});
+        assert_eq!(serde_json::to_value(&marks[0].plan).unwrap(), whole);
+        // The same when nothing here speaks of the list, and for an agent that writes it whole.
+        let quiet = &long[..long.len() - 2];
+        std::fs::write(&path, jsonl(quiet)).unwrap();
+        let (_, marks) = read_events_page_marked(&path, true, 1, None).unwrap();
+        assert_eq!(serde_json::to_value(&marks[0].plan).unwrap(), whole);
+        // Read on from where the last read ended.
+        long.push(
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"more"}]}}),
+        );
+        long.push(json!({"type":"user","toolUseResult":{"taskId":"1","statusChange":{"from":"in_progress","to":"completed"}},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"later","content":"Updated"}]}}));
+        std::fs::write(&path, jsonl(&long)).unwrap();
+        let (_, marks) = read_events_page_marked(&path, true, 1, None).unwrap();
+        assert!(matches!(&marks[0].plan, Some(PlanChange::Set { steps })
+            if steps.len() == 1 && steps[0].status == "running" && steps[0].text == "Read all"));
+
+        // A change that was refused is not made.
+        let mut refused = rows.clone();
+        refused[4]["message"]["content"][0]["is_error"] = json!(true);
+        let items = records(&jsonl(&refused), 0);
+        assert_eq!(
+            kinds(&items),
+            ["user", "command", "plan", "command", "result"]
+        );
+        assert!(json_events(&items)[4].failed);
+        std::fs::remove_file(path).unwrap();
+
+        let agy = json!({"step_index":3,"type":"PLANNER_RESPONSE","content":"","tool_calls":[
+            {"name":"update_steps","args":{"steps":"[{\"status\":\"in_progress\",\"title\":\"A\"}]"}},
+            {"name":"update_focus","args":{"focus":"\"x\""}}]});
+        assert_eq!(kinds(&records(&jsonl(&[agy]), 0)), ["plan"]);
+
+        for other in [
+            "tools['exec_command']({cmd:'pwd'})",
+            "const {exec_command} = tools",
+        ] {
+            assert!(!only_plan_calls(&format!(
+                "await tools.update_plan(p); {other}"
+            )));
+        }
+        assert!(only_plan_calls(
+            "await tools.update_plan({plan:[{step:'Check the tools config'}]})"
+        ));
+        let codex = |output: &str| {
+            jsonl(&[
+                json!({"type":"response_item","payload":{"type":"function_call","name":"update_plan","call_id":"p",
+                    "arguments":"{\"plan\":[{\"step\":\"A\",\"status\":\"in_progress\"}]}"}}),
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"p","output":output}}),
+            ])
+        };
+        assert_eq!(kinds(&records(&codex("Plan updated"), 0)), ["plan"]);
+        let code = |input: &str| json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"e","input":input}});
+        assert!(
+            kinds(&records(
+                &jsonl(&[code("await tools.update_plan({plan:p})")]),
+                0
+            ))
+            .is_empty()
+        );
+        assert_eq!(
+            kinds(&records(
+                &jsonl(&[code(
+                    "await tools.update_plan(p); await tools.exec_command({cmd:'ls'})"
+                )]),
+                0
+            )),
+            ["command"]
+        );
     }
 
     #[test]

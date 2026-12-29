@@ -5,7 +5,7 @@
 import { api } from '../api';
 import { newReceiptId, writeRecoveryRow } from './recoveryStorage';
 import { Lru } from './share';
-import type { Approval, ChatEvent } from '../types';
+import type { Approval, ChatEvent, PlanStep } from '../types';
 import { ATX_HEADING } from './blocks';
 
 /** What `GET /api/sessions/{provider}/{id}/live` sends on every change. */
@@ -19,6 +19,8 @@ export interface LiveSnapshot {
   cut?: boolean;
   running: boolean;
   running_tools?: { item_id: string; name: string; message?: string; elapsed_seconds?: number }[];
+  /** The step list of the turn (Codex). */
+  plan?: PlanStep[];
   turn_health?: { last_progress_at: number; provider_active: boolean };
   user: { text: string; at: number } | null;
   /** The reply message streaming now (or the last one, with `done`). */

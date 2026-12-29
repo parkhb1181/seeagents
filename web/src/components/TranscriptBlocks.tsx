@@ -1,5 +1,6 @@
 import { UserMessageContent } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
+import { useSettings } from '../state/app';
 import { chapterKey } from '../lib/chapterKey';
 import { previewTarget } from '../lib/previews';
 import { IconButton, InlineError } from './common';
@@ -84,7 +85,7 @@ function CommandRow({ item }: { item: CommandItem }) {
             {shape}
           </span>
           <span className="sr-only">{state}: </span>
-          <span className="cmd">{firstLine(item.cmd, 80)}</span>
+          {item.note ? <span title={firstLine(item.cmd, 300)}>{item.note}</span> : <span className="cmd">{firstLine(item.cmd, 80)}</span>}
         </button>
         <CopyButton text={item.cmd} label={t('act.copyCommand')} />
       </div>
@@ -111,6 +112,15 @@ function CommandRow({ item }: { item: CommandItem }) {
   );
 }
 
+/** A folded run of work is named after its latest command, as the agent describes it. */
+const moreThan = (t: ReturnType<typeof useT>['t'], what: string, n: number) => n > 0 ? t('tx.andMore', { what, n }) : what;
+
+/** Kept out of the heading while private details are hidden: only the list below is blurred. */
+function useSaid(items: CommandItem[]) {
+  const { settings } = useSettings();
+  return settings.privacy.mask ? undefined : items.at(-1)?.note;
+}
+
 const CommandGroup = memo(function CommandGroup({ block, expanded = false }: { block: Extract<Block, { kind: 'commands' }>; expanded?: boolean }) {
   const { t } = useT();
   const target = useContext(RecapTargetContext);
@@ -120,7 +130,8 @@ const CommandGroup = memo(function CommandGroup({ block, expanded = false }: { b
   const style = summaryStyle(useContext(TranscriptProviderContext));
   const counts = commandCounts(block.items);
   const kinds = counts.map(([k]) => t(`tx.cmdKind_${k}`)).join(', ');
-  const label = style === 'counts'
+  const said = useSaid(block.items);
+  const label = said ? moreThan(t, said, block.items.length - 1) : style === 'counts'
     ? counts.map(([k, n]) => t(`tx.cmdCount_${k}`, { n })).join(' · ')
     : style === 'kinds'
       ? kinds.charAt(0).toUpperCase() + kinds.slice(1)
@@ -218,6 +229,7 @@ export const ActivityGroup = memo(function ActivityGroup({ blocks, active }: { b
     if (grouped && !open && isSaved('block')) setOpen(true);
   }
   const count = blocks.reduce((n, b) => n + ('items' in b ? b.items.length : b.kind === 'delegated' ? b.count : 1), 0);
+  const said = useSaid(blocks.flatMap(b => b.kind === 'commands' ? b.items : []));
   const details = useMemo(() => {
     const rows: { block: Block; count: number }[] = [];
     for (const block of blocks) {
@@ -233,7 +245,7 @@ export const ActivityGroup = memo(function ActivityGroup({ blocks, active }: { b
   return <div className={grouped ? 'tx-cmds tx-activity' : 'tx-activity-one'} data-block-key={blocks[0].key}>
     {grouped && <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={toggle}>
       {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
-      {t('tx.activityCount', { n: count })}
+      <span>{said ? moreThan(t, said, count - 1) : t('tx.activityCount', { n: count })}</span>
       {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>}
       {stopped && <span className="st-stopped"> ■ {t('tx.cmdStopped')}</span>}
     </button>}

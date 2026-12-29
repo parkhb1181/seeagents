@@ -14,6 +14,7 @@ pub mod antigravity;
 pub(crate) mod export;
 pub mod history;
 pub mod limits;
+pub mod plan;
 pub mod process;
 pub mod redact;
 pub mod status;
@@ -2218,6 +2219,10 @@ pub struct SessionEvents {
     pub has_older: bool,
     /// Pass as `?before=` to load the page above this one (`null` when there is none).
     pub next_before: Option<u64>,
+    /// Step-list changes and prompts (without their text) above this page: a list begun
+    /// there is still the one the agent works through.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plan_marks: Vec<ChatEvent>,
 }
 
 /// Transcript file of a main session, from explicit roots.
@@ -2586,14 +2591,15 @@ fn events_at(
     let limit = limit.clamp(1, EVENT_LIMIT);
     // The cursor comes from the same read as the events (a file that grows or
     // goes away meanwhile cannot move it).
-    let (events, has_older, next_before) =
-        transcript::read_events_page(path, true, limit, before).ok()?;
+    let ((events, has_older, next_before), plan_marks) =
+        transcript::read_events_page_marked(path, true, limit, before).ok()?;
     Some(SessionEvents {
         provider,
         session_id: session_id.to_owned(),
         next_before,
         events,
         has_older,
+        plan_marks,
     })
 }
 

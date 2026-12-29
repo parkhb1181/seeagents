@@ -850,6 +850,7 @@ fn suggestions_changed(suggests: bool, wanted: bool, can: impl FnOnce() -> bool)
     if suggests { !wanted } else { wanted && can() }
 }
 
+const TASK_LIST_ENV: &str = "CLAUDE_CODE_ENABLE_TODO_TOOLS";
 const LOCAL_ARTIFACT_DENY: &str = "--disallowedTools=Artifact";
 
 fn restrict_claude_session(cli: Cli, args: &mut Vec<String>) {
@@ -1518,11 +1519,19 @@ async fn spawn(
                 .map(String::as_str)
                 .or(resume)
                 .map(|id| format!("claude:{id}"));
-            cmd.arg("--append-system-prompt")
-                .arg(crate::delegate::routing_instructions(
+            cmd.arg("--append-system-prompt").arg(format!(
+                // One line: a Windows shim cuts an argument at a line break.
+                "{} {}",
+                crate::delegate::routing_instructions(
                     &crate::settings::current(),
                     session.as_deref(),
-                ));
+                ),
+                crate::delegate::plan_instructions("TaskCreate and TaskUpdate"),
+            ));
+            // Without it `claude -p` leaves its task list tools out.
+            if std::env::var_os(TASK_LIST_ENV).is_none() {
+                cmd.env(TASK_LIST_ENV, "1");
+            }
             // Claude says itself when a turn runs and when it is idle again.
             if args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY) {
                 cmd.env("CLAUDE_CODE_DISABLE_ARTIFACT", "1");

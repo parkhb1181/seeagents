@@ -726,3 +726,18 @@ it('previews only completed agent messages on desktop, even when a record arrive
   const phone = vi.spyOn(await import('../lib/phone'), 'phoneMode').mockReturnValue(true);
   try { expect(render(true)).not.toContain('tx-preview'); } finally { phone.mockRestore(); }
 });
+
+it('shows the steps while the agent works and folds them once they are over', () => {
+  const at = (offset: number, kind: string, more = {}) => ({ offset, index: 0, kind, text: '', file: '', failed: false, timestamp: '', ...more });
+  const steps = (first: string, second: string) => at(3, 'plan', { plan: { op: 'set', steps: [{ text: 'Read it', status: first }, { text: 'Fix it', status: second }] } });
+  const events = [at(1, 'user', { text: 'Go' }), at(2, 'command', { text: 'ls -la', note: 'List the files' }), at(4, 'command', { text: 'pwd', note: 'Find the folder' })];
+  const render = (plan: ReturnType<typeof steps>, live: boolean) => renderToStaticMarkup(<Transcript
+    state={{ ...state, events: [...events.slice(0, 2), plan, events[2]] as SessionEventsState['events'] }} live={live} changesOnly={false} />);
+  const working = render(steps('done', 'running'), true);
+  expect(working).toMatch(/plan-done.*Read it.*plan-running" aria-current="step".*Fix it.*class="tx-live"/);
+  expect(working).toContain('Find the folder and 1 more');
+  expect(working).not.toContain('Ran 2 commands');
+  const over = render(steps('done', 'done'), false);
+  expect(over).toContain('2 steps done');
+  expect(over).not.toContain('Read it');
+});

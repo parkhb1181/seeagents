@@ -699,6 +699,9 @@ mod tests {
             tool: String::new(),
             tool_use_id: String::new(),
             web: None,
+            plan: None,
+            note: String::new(),
+            mid_turn: false,
             truncated: false,
             message_id: None,
             step_index: None,
@@ -744,6 +747,7 @@ mod tests {
                 session_id: segment.id.clone(),
                 events,
                 has_older: next_before.is_some(),
+                plan_marks: Vec::new(),
                 next_before,
             })
         });
@@ -1024,6 +1028,7 @@ mod tests {
             session_id: "target".into(),
             events,
             has_older: next_before.is_some(),
+            plan_marks: Vec::new(),
             next_before,
         })
     }

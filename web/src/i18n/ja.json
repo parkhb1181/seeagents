@@ -200,6 +200,13 @@
     "portsMore": "動作中のポートをあと {n} 件表示",
     "more": "その他の操作"
   },
+  "plan": {
+    "label": "作業ステップ",
+    "pending": "待機中",
+    "finished": "{n} ステップ完了",
+    "finished_one": "1 ステップ完了",
+    "part": "{total} ステップ中 {n} ステップ完了"
+  },
   "tx": {
     "recoveringSince": "再接続中 · 最終受信は{n}秒前",
     "disconnected": "接続が切れました · 再接続中…",
@@ -233,6 +240,7 @@
     "activityCount": "作業履歴 {n} 件",
     "imagePreview": "{path} のプレビュー",
     "imageUnavailable": "添付画像を表示できません",
+    "andMore": "{what} ほか {n} 件",
     "ranCommands": "実行コマンド {n} 件",
     "ranCommands_one": "実行コマンド 1 件",
     "noOutput": "出力なし",

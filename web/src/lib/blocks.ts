@@ -4,6 +4,8 @@ import { structuralShare } from './share';
 export interface CommandItem {
   key: string;
   cmd: string;
+  /** What the agent says it does. */
+  note?: string;
   result: string | null;
   failed: boolean;
   /** Stopped by the person (or a restart) before it finished: neither failed nor done. */
@@ -51,7 +53,7 @@ export function sameBlock(a: Block, b: Block): boolean {
   if (a.kind === 'commands' && b.kind === 'commands') return a.items.length === b.items.length &&
     a.items.every((x, i) => {
       const y = b.items[i];
-      return x.key === y.key && x.cmd === y.cmd && x.result === y.result && x.failed === y.failed;
+      return x.key === y.key && x.cmd === y.cmd && x.note === y.note && x.result === y.result && x.failed === y.failed;
     });
   if (a.kind === 'files' && b.kind === 'files') return a.items.length === b.items.length &&
     a.items.every((x, i) => {
@@ -99,6 +101,8 @@ export function earlierCursor(page: SessionEvents): number | undefined {
 export interface HistoryWindow {
   events: ChatEvent[];
   cursor?: number;
+  /** `plan_marks` of the pages read. */
+  marks?: ChatEvent[];
 }
 
 /** agy can rewrite records before the newest page. If an overlapping provider
@@ -111,6 +115,15 @@ function movedAgyStep(prior: ChatEvent[], next: ChatEvent[]): boolean {
     offsets.has(e.step_index) && offsets.get(e.step_index) !== e.offset);
 }
 
+/** The nearest marks above the first loaded event. */
+function joinMarks(prior: ChatEvent[] = [], next: ChatEvent[] = [], first = Infinity): ChatEvent[] | undefined {
+  const all = mergeEvents(prior, next).filter(e => e.offset < first);
+  let from = all.length;
+  while (from > 0 && !all[--from].plan);
+  const marks = all.slice(from);
+  return structuralShare(prior, marks);
+}
+
 /** A poll can extend either end of the window, or replace it if the file was
  * shortened or a gap couldn't be bridged. Never leave an unpageable hole. */
 export function applyNewestPage(prior: HistoryWindow, page: SessionEvents, replaceCached = false): HistoryWindow {
@@ -121,11 +134,13 @@ export function applyNewestPage(prior: HistoryWindow, page: SessionEvents, repla
   // A phone's first verified page supersedes its possibly rewound disk cache.
   if (replaceCached || !last || cursor === undefined || cursor > last.offset || (end && end.offset < last.offset) || movedAgyStep(prior.events, page.events)) {
     const events = structuralShare(prior.events, page.events);
-    return events === prior.events && cursor === prior.cursor ? prior : { events, cursor };
+    const marks = structuralShare(prior.marks, page.plan_marks);
+    return events === prior.events && cursor === prior.cursor && marks === prior.marks ? prior : { events, cursor, marks };
   }
   const events = mergeEvents(prior.events, page.events);
   const next = prior.cursor === undefined ? undefined : Math.min(prior.cursor, cursor);
-  return events === prior.events && next === prior.cursor ? prior : { events, cursor: next };
+  const marks = joinMarks(prior.marks, page.plan_marks, events[0]?.offset);
+  return events === prior.events && next === prior.cursor && marks === prior.marks ? prior : { events, cursor: next, marks };
 }
 
 /** An in-flight earlier read may have been overtaken by a poll/reset. */
@@ -134,7 +149,8 @@ export function prependEarlierPage(prior: HistoryWindow, before: number, page: S
   const cursor = earlierCursor(page);
   if ((page.has_older && cursor === undefined) || (cursor !== undefined && cursor >= before) ||
       page.events.some(e => e.offset >= before) || movedAgyStep(prior.events, page.events)) throw new Error('Invalid earlier page cursor');
-  return { events: mergeEvents(page.events, prior.events), cursor };
+  const events = mergeEvents(page.events, prior.events);
+  return { events, cursor, marks: joinMarks(prior.marks, page.plan_marks, events[0]?.offset) };
 }
 
 /** Bridge pages missed between polls. After a long absence leave older history
@@ -146,6 +162,7 @@ export async function fillEventGap(
 ): Promise<SessionEvents> {
   let page = newest;
   const pages = [newest.events];
+  let marks = newest.plan_marks;
   let before = earlierCursor(page);
   while (lastOffset !== undefined && before !== undefined && before > lastOffset && pages.length < 5) {
     let older: SessionEvents;
@@ -159,10 +176,11 @@ export async function fillEventGap(
     if ((cursor !== undefined && cursor >= before) || (older.events.at(-1)?.offset ?? -1) >= before ||
         pages.some(events => movedAgyStep(events, older.events))) break;
     pages.push(older.events);
+    marks = joinMarks(marks, older.plan_marks, older.events[0]?.offset);
     page = older;
     before = cursor;
   }
-  return page === newest ? newest : { ...newest, events: pages.reverse().flat(), has_older: page.has_older, next_before: before ?? null };
+  return page === newest ? newest : { ...newest, events: pages.reverse().flat(), plan_marks: marks, has_older: page.has_older, next_before: before ?? null };
 }
 
 /** A command event that spawns a subagent (Claude `Task`/`Agent` tool, Codex `spawn_agent`). */
@@ -317,7 +335,7 @@ export function buildBlocks(events: ChatEvent[], record?: (event: ChatEvent, tar
         cmds = { kind: 'commands', key, step_index: e.step_index, items: [] };
         blocks.push(cmds);
       }
-      const item: CommandItem = { key, cmd: e.text, result: null, failed: false };
+      const item: CommandItem = { key, cmd: e.text, note: e.note, result: null, failed: false };
       cmds.items.push(item);
       if (e.tool_use_id) commandIds.set(e.tool_use_id, item);
     } else if (e.kind === 'result') {

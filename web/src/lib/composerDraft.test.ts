@@ -306,6 +306,21 @@ it('does not write over a newer stored draft when another window sends the older
     expect(rows.get(slot)).toBeUndefined();
     gone.mockClear();
 
+    // The same words again later are a draft of their own.
+    sender.saveDraft('claude:three', 'fix it', []);
+    other.saveDraft('claude:three', 'unrelated', []);
+    other.draftSent('claude:three', 'unrelated', []);
+    await settled();
+    expect(gone).not.toHaveBeenCalled();
+    expect(rows.get(slot)).toMatchObject({ text: 'fix it' });
+
+    // A command queued here took the image along; notes added elsewhere stay.
+    sender.saveDraft('claude:three', 'fix it', [image('/x.png')]);
+    rows.set(slot, { by: 'closed', text: 'fix it, with notes', images: [] });
+    sender.saveDraft('claude:three', 'fix it', []);
+    expect(rows.get(slot)).toMatchObject({ text: 'fix it, with notes' });
+    rows.delete(slot);
+
     // An image added to an older copy there, and a newer draft stored by a closed window.
     other.saveDraft('claude:three', '', []);
     await settled();

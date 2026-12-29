@@ -406,6 +406,10 @@ async fn hidden_changes(dir: &Path) -> Result<u32, String> {
         && crate::worktree::git(dir, &["config", "--type=bool", "core.filemode"])
             .await
             .is_ok_and(|v| v == "true");
+    // Whether links are made as links here (where they cannot be, Git says `false`).
+    let links = !crate::worktree::git(dir, &["config", "--type=bool", "core.symlinks"])
+        .await
+        .is_ok_and(|v| v == "false");
     let mut changed = 0;
     for row in list.split('\0') {
         // `h 100644 <hash> 0\t<path>`; a small letter or `S` is such a file.
@@ -449,7 +453,7 @@ async fn hidden_changes(dir: &Path) -> Result<u32, String> {
         } else {
             // Where links cannot be made, Git writes one as a file with its target.
             found.is_file()
-                && !(cfg!(unix) && mode == "120000")
+                && !(links && mode == "120000")
                 && !(modes && executable(&found) != (mode == "100755"))
                 && crate::worktree::git(dir, &["hash-object", "--", path]).await? == hash
         };

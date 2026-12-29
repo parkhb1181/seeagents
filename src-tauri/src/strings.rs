@@ -153,10 +153,10 @@ pub fn autostart_failed(lang: Lang) -> &'static str {
 
 pub fn update_not_downloaded(lang: Lang) -> &'static str {
     lang.pick([
-        "새 버전을 내려받지 못했습니다. 15분 뒤 다시 시도합니다.",
-        "The new version could not be downloaded. Trying again in 15 minutes.",
-        "新しいバージョンをダウンロードできませんでした。15分後に再試行します。",
-        "无法下载新版本。15 分钟后重试。",
+        "새 버전을 내려받지 못했습니다. 설정에서 다시 확인해 주세요.",
+        "The new version could not be downloaded. Check again in Settings.",
+        "新しいバージョンをダウンロードできませんでした。設定からもう一度確認してください。",
+        "无法下载新版本。请在设置中重新检查。",
     ])
 }
 

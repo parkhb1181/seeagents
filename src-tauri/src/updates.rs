@@ -22,6 +22,8 @@ const FIRST_CHECK_AFTER: Duration = Duration::from_secs(30);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// A failed check (offline, GitHub unreachable) is tried again this much later.
 const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+/// The longest one download may take.
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
 const POLL: Duration = Duration::from_secs(60);
 
 /// A downloaded, signature-checked update waiting for a restart.
@@ -91,7 +93,7 @@ fn configured_pubkey(app: &AppHandle) -> Option<String> {
 
 async fn check_and_download(
     app: &AppHandle,
-    asked: bool,
+    mut asked: bool,
 ) -> Result<(), tauri_plugin_updater::Error> {
     let for_exit = app.clone();
     let updater = app
@@ -119,7 +121,12 @@ async fn check_and_download(
     let found = Ok(Some(version.clone()));
     desktop::answer_update_check(&found);
     let bytes = {
-        let download = update.download(|_, _| {}, || {});
+        let download = async {
+            // A connection that stands still must not keep every later check waiting.
+            tokio::time::timeout(DOWNLOAD_LIMIT, update.download(|_, _| {}, || {}))
+                .await
+                .unwrap_or_else(|_| Err(tauri_plugin_updater::Error::Network("timed out".into())))
+        };
         tokio::pin!(download);
         loop {
             tokio::select! {
@@ -135,7 +142,10 @@ async fn check_and_download(
                     }
                 },
                 // Asked again meanwhile.
-                () = desktop::update_check_requested() => desktop::answer_update_check(&found),
+                () = desktop::update_check_requested() => {
+                    asked = true;
+                    desktop::answer_update_check(&found);
+                }
             }
         }
     };
@@ -163,8 +173,6 @@ pub async fn run(app: AppHandle) {
     desktop::updates_can_be_checked();
     let mut next_check = Instant::now() + FIRST_CHECK_AFTER;
     let mut wait = FIRST_CHECK_AFTER;
-    // Asked for by hand but not downloaded: tried again, also with automatic updates off.
-    let mut wanted = false;
     loop {
         let asked = tokio::select! {
             () = tokio::time::sleep(wait) => false,
@@ -178,8 +186,7 @@ pub async fn run(app: AppHandle) {
             }
             continue;
         }
-        let due =
-            Instant::now() >= next_check && (wanted || seeagents::settings::current().updates.auto);
+        let due = Instant::now() >= next_check && seeagents::settings::current().updates.auto;
         if asked || due {
             let started = Instant::now();
             let result = check_and_download(&app, asked).await;
@@ -187,7 +194,6 @@ pub async fn run(app: AppHandle) {
                 tracing::warn!(%error, "update check failed");
                 desktop::answer_update_check(&Err(error.to_string()));
             }
-            wanted = (asked || wanted) && result.is_err();
             next_check = started + check_delay(result.is_ok());
         }
     }

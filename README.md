@@ -1,72 +1,138 @@
-![SeeAgents](docs/brand/banner.png)
+<p align="center"><img src="docs/images/logo.svg" width="88" alt=""></p>
 
-[한국어](README.ko.md) · [Download](https://github.com/parkhb1181/seeagents/releases/latest) · [Guide](docs/GUIDE.md) · [Changelog](CHANGELOG.md)
+<h1 align="center">SeeAgents</h1>
 
-Run a few Claude Code, Codex and Antigravity sessions at once and you lose track of which one is waiting for you. SeeAgents is a desktop app that puts them in one window. If you have several accounts, it also shows which ones still have quota.
+<p align="center">A desktop app for Claude Code, Codex and Antigravity sessions</p>
 
-![Four sessions side by side; a request is approved and a conversation is handed to another agent](docs/brand/demo.gif)
+<p align="center"><a href="https://github.com/parkhb1181/seeagents/releases/latest"><strong>Download</strong></a> · <a href="docs/GUIDE.md">Guide</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="README.ko.md">한국어</a></p>
+
+<p align="center">
+  <a href="https://github.com/parkhb1181/seeagents/releases/latest"><img src="https://img.shields.io/github/v/release/parkhb1181/seeagents?label=release&color=555" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-555" alt="macOS and Windows">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-555" alt="MIT license"></a>
+</p>
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.webp"><img src="docs/images/hero-light.webp" alt="Three sessions side by side. Claude Code asks for permission to run a command, while Codex and Antigravity keep working." width="100%"></picture>
+</p>
+
+SeeAgents lists the Claude Code, Codex and Antigravity sessions on your computer, including ones you started in a terminal or another app. Sessions waiting for input are marked in the list. You can open several next to each other and keep working in them, or start new ones.
+
+If a session is running in SeeAgents, you allow or deny its permission requests in its pane. For sessions running in a terminal, you normally answer there.
+
+It runs the CLIs you have installed, with your own subscriptions. There is no SeeAgents account.
+
+## Features
+
+<table>
+<tr>
+<td width="38%" valign="middle">
+
+### Reviewing changes
+
+The diff opens in the session pane. You can write notes on lines and send them all to the agent as one message. You can also stage, commit and push from here. Creating a pull request needs <code>gh</code>.
+
+</td>
+<td width="62%">
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/review-dark.webp"><img src="docs/images/review-light.webp" alt="A diff with a note under a changed line" width="100%"></picture>
+</td>
+</tr>
+<tr>
+<td width="38%" valign="middle">
+
+### Handing off to another agent
+
+Choose the agent in the model menu, or type <code>/handoff claude</code>. This starts a new session in the same folder and gives it parts of the conversation and the names of recently edited files.
+
+</td>
+<td width="62%">
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/handoff-dark.webp"><img src="docs/images/handoff-light.webp" alt="The model menu in a Codex session, showing the agents you can switch to" width="100%"></picture>
+</td>
+</tr>
+<tr>
+<td width="38%" valign="middle">
+
+### Account limits
+
+If you have more than one account, this page shows how much of each limit is left and when it resets. The account to use first is at the top. SeeAgents also flags limits you may reach before they reset.
+
+</td>
+<td width="62%">
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/accounts-dark.webp"><img src="docs/images/accounts-light.webp" alt="Accounts in the suggested order, with what is left of each limit" width="100%"></picture>
+</td>
+</tr>
+</table>
+
+Also included:
+
+- Notifications when an agent needs input or fails (completion notifications are optional)
+- A list of each session's subagents and what they are doing
+- Rewinding Claude Code and Codex conversations, and restoring files from Git checkpoints
+- Text search over past sessions
+- A terminal in the session's folder
+- A [CLI](docs/GUIDE.md#cli) and an MCP server for checking limits and giving tasks to another agent
+- Access from a phone browser, still experimental ([setup](docs/GUIDE.md#phone-access))
+
+The interface is available in English, Korean, Japanese and Simplified Chinese.
 
 ## Install
 
-SeeAgents runs the agents' own command-line tools, so have at least one installed and signed in: [Claude Code](https://code.claude.com/docs/en/setup) (`claude`), [Codex](https://developers.openai.com/codex/cli) (`codex`) or the [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) (`agy`). Without one you can still read existing sessions.
+| | Download | Requirements |
+| --- | --- | --- |
+| **macOS** | [`.dmg`](https://github.com/parkhb1181/seeagents/releases/latest) | macOS 13 or later, Apple Silicon |
+| **Windows** | [`-setup.exe` or `.msi`](https://github.com/parkhb1181/seeagents/releases/latest) | Windows 10 or 11, x64 |
 
-Get it from the [releases page](https://github.com/parkhb1181/seeagents/releases/latest): `.exe` or `.msi` for Windows x64, `.dmg` for Apple Silicon Macs on macOS 13 or later.
+Install at least one of these and sign in. You can read old sessions without installing a CLI.
 
-The builds aren't signed yet, so your system blocks them once. To open the app:
+| Agent | Command |
+| --- | --- |
+| [Claude Code](https://code.claude.com/docs/en/setup) | `claude` |
+| [Codex](https://developers.openai.com/codex/cli) | `codex` |
+| [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) | `agy` |
 
-- **macOS**: open the `.dmg`, drag SeeAgents to Applications and start it. Close the warning, then go to **System Settings → Privacy & Security**, scroll down and choose **Open Anyway**.
-- **Windows**: run the installer and choose **More info → Run anyway** in the blue warning.
+<details>
+<summary><strong>If you see a security warning on first launch</strong></summary>
 
-The Claude Code, Codex and Antigravity sessions already on your computer show up in the list on the left. Click one to read it and carry on from the box at the bottom, or click **New session** to start fresh. Connect an account only if you want to see how much quota is left.
+<br>
 
-## What it does
+The Windows installers are not code-signed yet, and the macOS app is not notarized.
 
-**Sessions side by side.** Drag one from the list to split the window. You can pick up an idle session by sending it a message. Sessions started in SeeAgents also ask for permission there; the ones you started in a terminal are answered in that terminal, though a paired phone can answer Claude Code's once you turn that on.
+- **macOS**: close the warning, open **System Settings → Privacy & Security**, scroll down and choose **Open Anyway**.
+- **Windows**: choose **More info → Run anyway**.
 
-**Handing work to another agent.** Pick one in the model menu, or type `/handoff claude`. If the agent is busy, the handoff waits until it finishes. The new agent gets excerpts, not the whole transcript: the working folder's path, your first and latest requests, recent replies, the names of edited files and failed tool results.
+Each [release](https://github.com/parkhb1181/seeagents/releases/latest) lists the SHA-256 of its installers. Updates are signed, and the app verifies the signature before installing.
 
-**Reviewing changes before you commit.** Leave notes next to the lines and send them to the agent together. Staging and committing are on the same screen.
+</details>
 
-![A diff with a note under a changed line](docs/brand/review.jpg)
+Your sessions show up in the sidebar. To split the window, drag one to the edge of a pane.
 
-**Choosing an account.** SeeAgents suggests which account to use first, going by remaining quota and reset times, and warns when a limit is likely to run out before it resets.
+## Privacy
 
-![Accounts in the suggested order](docs/brand/accounts.jpg)
+SeeAgents reads the session logs on your computer. It collects no analytics, and sends a login token only to the provider that issued it. What it reads, stores and sends is written down in [PRIVACY.md](PRIVACY.md).
 
-## If you connect an account
+> [!NOTE]
+> Connecting an account is optional. Once you connect one, SeeAgents also adds other accounts it finds on this computer for the providers you have turned on, except ones you removed. To read limits, it uses the undocumented APIs of the official apps, under the same client name. These can change without notice, and using them may go against a provider's terms.
 
-To read your limits, SeeAgents calls undocumented APIs, the same ones the official apps use, and sends the same client name they do. They can stop working without notice, and using them may go against a provider's terms. Read those first. Each provider can be switched off in Settings.
+## Development
 
-Your login stays on your computer and is only ever sent to the company that issued it. [PRIVACY.md](PRIVACY.md) lists everything the app reads and sends.
-
-This is a personal project with no ties to Anthropic, OpenAI or Google.
-
-## On your phone (Labs)
-
-Reading and answering sessions from a phone is still being tested, so it's off. Turn it on in **Settings → Labs** and a **Phone** entry appears. Install Tailscale (free) on the computer and it works from anywhere; the phone only scans a QR. The [guide](docs/GUIDE.md#phone-access) explains how.
-
-## Building it
-
-You need stable Rust and Node.js 22, plus the Xcode command line tools on macOS or the MSVC build tools and WebView2 on Windows.
+You need stable Rust (1.85 or later) and Node.js 22, plus the Xcode command line tools on macOS, or the MSVC build tools and WebView2 on Windows.
 
 ```sh
-npm ci
-npm --prefix web ci
-npm run tauri dev     # or `npm run tauri build` for installers
+npm ci && npm --prefix web ci
+npm run tauri dev      # run it
+npm run tauri build    # make installers
 ```
 
-For UI work, `npm --prefix web run dev:mock` is quicker: it runs just the interface with made-up sessions.
+`npm --prefix web run dev:mock` starts only the interface, with sample sessions. See the [guide](docs/GUIDE.md#tests) for tests and [API.md](docs/API.md) for the local API.
 
-The Rust backend and CLI are in `src/`, the desktop shell in `src-tauri/`, the React UI in `web/`, and the phone code in `relay/`, `ios/` and `android/`. The [guide](docs/GUIDE.md#tests) has the test commands.
+Bugs and feature requests go in [Issues](https://github.com/parkhb1181/seeagents/issues). For security problems, see [SECURITY.md](SECURITY.md).
 
 ## Code signing policy
 
-GitHub Actions builds releases from a tagged commit, and the maintainer, [parkhb1181](https://github.com/parkhb1181), reviews and approves them. For now the Windows installers are unsigned and the macOS app isn't notarized. [Release guide](docs/RELEASE.md)
+Releases are built by GitHub Actions from a tagged commit, then reviewed and approved by the maintainer, [parkhb1181](https://github.com/parkhb1181). The Windows installers are not signed yet and the macOS app is not notarized. [Release process](docs/RELEASE.md)
 
 ## License
 
-[MIT](LICENSE). The account advisor is based on nocap; the code that reads session status and transcripts is based on agent-board. See [NOTICE](NOTICE) for credits.
+[MIT](LICENSE). SeeAgents is built on nocap and agent-board. See [NOTICE](NOTICE) for credits.
 
-Report bugs in [issues](https://github.com/parkhb1181/seeagents/issues), and security problems as described in [SECURITY.md](SECURITY.md).
-
-<sub>All screenshots use demo data. Product names and logos belong to their owners.</sub>
+<sub>SeeAgents is not affiliated with Anthropic, OpenAI or Google. Product names and logos belong to their owners. Screenshots show demo data.</sub>

@@ -7,9 +7,16 @@
 <p align="center"><a href="https://github.com/parkhb1181/seeagents/releases/latest"><strong>Download</strong></a> · <a href="docs/GUIDE.md">Guide</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <a href="https://github.com/parkhb1181/seeagents/releases/latest"><img src="https://img.shields.io/github/v/release/parkhb1181/seeagents?label=release&color=555" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-555" alt="macOS and Windows">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-555" alt="MIT license"></a>
+  <a href="https://github.com/parkhb1181/seeagents/releases/latest"><img src="https://img.shields.io/github/v/release/parkhb1181/seeagents?label=release&color=B6FF00" alt="Latest release"></a>
+  <a href="https://github.com/parkhb1181/seeagents/releases/latest"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-0969da" alt="macOS and Windows"></a>
+  <a href="https://tauri.app"><img src="https://img.shields.io/badge/built%20with-Tauri%202-24C8D8?logo=tauri&logoColor=white" alt="Built with Tauri 2"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2da44e" alt="MIT license"></a>
+</p>
+
+<p align="center">
+  <a href="https://code.claude.com/docs/en/setup"><img src="web/src/assets/providers/claude.svg" width="20" height="20" align="top" alt=""></a> <b>Claude Code</b> &nbsp;&nbsp;&nbsp;
+  <a href="https://developers.openai.com/codex/cli"><img src="web/src/assets/providers/openai.svg" width="20" height="20" align="top" alt=""></a> <b>Codex</b> &nbsp;&nbsp;&nbsp;
+  <a href="https://antigravity.google/docs/getting-started/?tab=cli"><img src="web/src/assets/providers/gemini.svg" width="20" height="20" align="top" alt=""></a> <b>Antigravity</b>
 </p>
 
 <p align="center">
@@ -86,9 +93,9 @@ Install at least one of these and sign in. You can read old sessions without ins
 
 | Agent | Command |
 | --- | --- |
-| [Claude Code](https://code.claude.com/docs/en/setup) | `claude` |
-| [Codex](https://developers.openai.com/codex/cli) | `codex` |
-| [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) | `agy` |
+| <img src="web/src/assets/providers/claude.svg" width="16" height="16" align="top" alt=""> [Claude Code](https://code.claude.com/docs/en/setup) | `claude` |
+| <img src="web/src/assets/providers/openai.svg" width="16" height="16" align="top" alt=""> [Codex](https://developers.openai.com/codex/cli) | `codex` |
+| <img src="web/src/assets/providers/gemini.svg" width="16" height="16" align="top" alt=""> [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) | `agy` |
 
 <details>
 <summary><strong>If you see a security warning on first launch</strong></summary>
@@ -115,7 +122,7 @@ SeeAgents reads the session logs on your computer. It collects no analytics, and
 
 ## Development
 
-You need stable Rust (1.85 or later) and Node.js 22, plus the Xcode command line tools on macOS, or the MSVC build tools and WebView2 on Windows.
+You need stable Rust (1.85 or later) and Node.js 22, plus the Xcode command line tools on macOS, or the MSVC build tools and WebView2 on Windows. The backend is written in Rust, and the interface in React and TypeScript.
 
 ```sh
 npm ci && npm --prefix web ci

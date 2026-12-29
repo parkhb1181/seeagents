@@ -500,6 +500,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     crate::search_index::init(&data_dir, opts.background_tasks);
     crate::worktree_setup::init(&data_dir);
     owned::open();
+    crate::checkpoint::open();
     // Before anything can spawn an owned process: what the last run left behind.
     let previous_owned = owned::registry::init(&data_dir);
     if opts.log_to_file || opts.log_to_stdout {

@@ -2693,6 +2693,7 @@ pub async fn send(
     choice: &Choice,
     fork: bool,
 ) -> Result<String, StartFailed> {
+    let _opening = (fork || !holds(thread)).then(Opening::begin);
     let _ops = OPS.read().await;
     ensure(bin).await?;
     let mut opened = None;

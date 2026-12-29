@@ -89,7 +89,10 @@ fn configured_pubkey(app: &AppHandle) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn check_and_download(app: &AppHandle) -> Result<(), tauri_plugin_updater::Error> {
+async fn check_and_download(
+    app: &AppHandle,
+    asked: bool,
+) -> Result<(), tauri_plugin_updater::Error> {
     let for_exit = app.clone();
     let updater = app
         .updater_builder()
@@ -120,7 +123,17 @@ async fn check_and_download(app: &AppHandle) -> Result<(), tauri_plugin_updater:
         tokio::pin!(download);
         loop {
             tokio::select! {
-                bytes = &mut download => break bytes?,
+                bytes = &mut download => match bytes {
+                    Ok(bytes) => break bytes,
+                    Err(error) => {
+                        // Settings has said that there is a new version.
+                        if asked {
+                            let lang = desktop::language();
+                            notify::plain(app, "SeeAgents", strings::update_not_downloaded(lang));
+                        }
+                        return Err(error);
+                    }
+                },
                 // Asked again meanwhile.
                 () = desktop::update_check_requested() => desktop::answer_update_check(&found),
             }
@@ -169,7 +182,7 @@ pub async fn run(app: AppHandle) {
             Instant::now() >= next_check && (wanted || seeagents::settings::current().updates.auto);
         if asked || due {
             let started = Instant::now();
-            let result = check_and_download(&app).await;
+            let result = check_and_download(&app, asked).await;
             if let Err(error) = &result {
                 tracing::warn!(%error, "update check failed");
                 desktop::answer_update_check(&Err(error.to_string()));

@@ -19,11 +19,13 @@ const ME = newReceiptId();
 /** Drafts written in this window since its box began to show them. In any other a box only
  * shows what another window wrote. */
 const edited = new Set<string>();
+/** What each draft read when this window's box began to show it. */
+const loaded = new Map<string, string>();
 /** What this window's box holds, also when another window has stored something newer. */
 const own = new Map<string, ComposerDraft>();
 
 /** A draft one window sent or cleared, as it was there. */
-interface Cleared { key: string; text: string; images: string[] }
+interface Cleared { key: string; text: string; from?: string; images: string[] }
 let channel: BroadcastChannel | undefined;
 /** Tells the other windows, which may show the same draft. */
 function cleared(): BroadcastChannel | undefined {
@@ -62,14 +64,17 @@ export function readDraft(key: string): ComposerDraft | undefined {
   if (!saved) { drafts.delete(key); return; }
   if (current && sameDraft(current, saved)) return current;
   const draft = { text: saved.text, images: saved.images };
+  // A box that is open goes on showing what it has, and that is not what is stored.
+  if (composers.has(key)) return draft;
   drafts.set(key, draft);
-  // A box that is open goes on showing what it has.
-  if (!composers.has(key)) { edited.delete(key); own.set(key, draft); }
+  loaded.set(key, draft.text);
+  edited.delete(key);
+  own.set(key, draft);
   return draft;
 }
 
 const tellCleared = (key: string, text: string, images: DraftImage[]) =>
-  cleared()?.postMessage({ key, text, images: images.map(image => image.path) } satisfies Cleared);
+  cleared()?.postMessage({ key, text, from: loaded.get(key), images: images.map(image => image.path) } satisfies Cleared);
 
 /** The images of `saved` that are not among `mine`: another window attached them. */
 const othersIn = (saved: DraftImage[], mine: DraftImage[]) => saved.filter(image => !mine.some(m => m.path === image.path));
@@ -189,7 +194,8 @@ export function watchDraft(key: string, add: AddDraft, gone?: (draft: ComposerDr
     if (data.key !== key || !here || !gone) return;
     const saved = savedValue<SavedDraft>(slotOf(key));
     const others = here.images.filter(image => !data.images.includes(image.path));
-    const same = here.text === data.text;
+    // Also what the other window went on from.
+    const same = here.text === data.text || here.text === data.from;
     if (!same && edited.has(key)) {
       // Something newer than both is stored: that stays.
       if (saved && !isUnsaved(slotOf(key))) return;
@@ -199,7 +205,7 @@ export function watchDraft(key: string, add: AddDraft, gone?: (draft: ComposerDr
     }
     // Shows another draft than the one sent, which is still stored; or its own images
     // would be stored over that one.
-    if (saved && (same ? others.length > 0 && saved.text !== '' : saved.text === here.text)) return;
+    if (saved && (same ? others.length > 0 && (saved.text !== '' || othersIn(saved.images, here.images).length) : saved.text === here.text)) return;
     drafts.delete(key);
     edited.delete(key);
     own.delete(key);

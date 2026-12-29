@@ -1101,6 +1101,11 @@ pub fn restoring() -> bool {
     RESTORING.load(Ordering::SeqCst) > 0
 }
 
+/// A server starts, maybe after another one in this process.
+pub(crate) fn open() {
+    ENDING.store(false, Ordering::SeqCst);
+}
+
 /// The app ends: no rewind begins any more, and one under way is finished first.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) async fn finish_restoring() {

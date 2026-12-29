@@ -151,6 +151,15 @@ pub fn autostart_failed(lang: Lang) -> &'static str {
     ])
 }
 
+pub fn update_not_downloaded(lang: Lang) -> &'static str {
+    lang.pick([
+        "새 버전을 내려받지 못했습니다. 설정에서 다시 확인해 주세요.",
+        "The new version could not be downloaded. Check again in Settings.",
+        "新しいバージョンをダウンロードできませんでした。設定からもう一度確認してください。",
+        "无法下载新版本。请在设置中重新检查。",
+    ])
+}
+
 pub fn update_retry(lang: Lang) -> &'static str {
     lang.pick(["업데이트 설치에 실패했습니다. 현재 버전은 계속 실행 중이며 앱에서 다시 시도할 수 있습니다.", "Update installation failed. This version is still running. Retry from the app.", "更新に失敗しました。現在のバージョンは動作中です。アプリから再試行できます。", "更新安装失败。当前版本仍在运行，可在应用中重试。"])
 }

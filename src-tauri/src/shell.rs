@@ -315,7 +315,10 @@ pub fn show_main(app: &AppHandle, hash: Option<&str>) {
     if let Some(hash) = hash {
         // JSON string literal = safely quoted for JS.
         let literal = serde_json::Value::String(hash.to_owned()).to_string();
-        let _ = window.eval(format!("window.location.hash = {literal};"));
+        // Also when that is the address already: Settings may show another tab by now.
+        let _ = window.eval(format!(
+            "if (window.location.hash === {literal}) window.dispatchEvent(new HashChangeEvent('hashchange')); else window.location.hash = {literal};"
+        ));
     }
     let _ = window.unminimize();
     let _ = window.show();
@@ -603,7 +606,16 @@ pub fn stop_server_blocking(app: &AppHandle) {
     }
     // Whoever took the server (this call, the tray's Quit, the update hook) is stopping
     // it: wait for that to finish, at most 10 s, so the process does not end mid-way.
-    if !shell.stopped.wait(SHUTDOWN_WAIT) {
+    let mut stopped = shell.stopped.wait(SHUTDOWN_WAIT);
+    // A rewind has moved files aside: ending now would leave them missing. Each step
+    // of it has a time limit of its own.
+    while !stopped && seeagents::desktop::restoring_files() {
+        stopped = shell.stopped.wait(Duration::from_secs(1));
+        if !seeagents::desktop::restoring_files() {
+            stopped = shell.stopped.wait(SHUTDOWN_WAIT);
+        }
+    }
+    if !stopped {
         tracing::warn!("desktop exit timed out waiting for server shutdown");
         eprintln!("SeeAgents: server shutdown did not finish in time; quitting anyway");
         shell.stopped.mark();
@@ -635,10 +647,23 @@ pub fn quit(app: &AppHandle, source: &'static str) {
     tauri::async_runtime::spawn(async move {
         if let Some(server) = server {
             // Never let a stuck clean-up keep the app from quitting.
-            if tokio::time::timeout(SHUTDOWN_WAIT, server.shutdown())
+            let mut shutdown = tauri::async_runtime::spawn(server.shutdown());
+            let mut done = tokio::time::timeout(SHUTDOWN_WAIT, &mut shutdown)
                 .await
-                .is_err()
-            {
+                .is_ok();
+            // A rewind has moved files aside: ending now would leave them missing. Each step
+            // of it has a time limit of its own.
+            while !done && seeagents::desktop::restoring_files() {
+                done = tokio::time::timeout(Duration::from_secs(1), &mut shutdown)
+                    .await
+                    .is_ok();
+                if !done && !seeagents::desktop::restoring_files() {
+                    done = tokio::time::timeout(SHUTDOWN_WAIT, &mut shutdown)
+                        .await
+                        .is_ok();
+                }
+            }
+            if !done {
                 tracing::warn!("tray quit timed out waiting for server shutdown");
             }
             stopped.mark();

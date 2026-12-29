@@ -272,6 +272,8 @@ impl ServerHandle {
         }
         #[cfg(all(unix, not(test)))]
         crate::worktree_setup::stop_all().await;
+        #[cfg(not(test))]
+        crate::checkpoint::finish_restoring().await;
         let checkpoints = self.checkpoints.clone();
         let _ = tokio::task::spawn_blocking(move || checkpoints.flush()).await;
         let mut released = self.lease.released.subscribe();
@@ -498,6 +500,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     crate::search_index::init(&data_dir, opts.background_tasks);
     crate::worktree_setup::init(&data_dir);
     owned::open();
+    crate::checkpoint::open();
     // Before anything can spawn an owned process: what the last run left behind.
     let previous_owned = owned::registry::init(&data_dir);
     if opts.log_to_file || opts.log_to_stdout {
@@ -1573,6 +1576,7 @@ async fn get_meta(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     .ok();
     Json(serde_json::json!({
         "installed": installed,
+        "cliPathsMissing": crate::settings::current().missing_cli_paths(),
         "version": updater::CURRENT_VERSION,
         "commit": updater::CURRENT_COMMIT,
         "platform": platform_code(),
@@ -4333,7 +4337,20 @@ async fn get_update_check(
     Query(q): Query<UpdateCheckQuery>,
 ) -> impl IntoResponse {
     let force = matches!(q.force.as_deref(), Some("1") | Some("true") | Some("yes"));
-    Json(state.updater.check_for_updates(&state.http, force).await)
+    let mut status = state.updater.check_for_updates(&state.http, force).await;
+    // The desktop app looks itself; what it finds is downloaded and offered as a restart.
+    if force && let Some(found) = crate::desktop::check_update().await {
+        match found {
+            Ok(version) => {
+                status.last_error = None;
+                status.update_available = version.is_some();
+                status.latest_version =
+                    Some(version.unwrap_or_else(|| updater::CURRENT_VERSION.to_owned()));
+            }
+            Err(error) => status.last_error = Some(error),
+        }
+    }
+    Json(status)
 }
 
 async fn post_update_apply(State(state): State<Arc<AppState>>) -> impl IntoResponse {

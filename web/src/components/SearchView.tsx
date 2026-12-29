@@ -105,7 +105,7 @@ export function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef, me
                 </span>
                 {h.snippet && <span className="library-snippet">
                   <span className="muted">{h.role === 'user' ? t('library.you') : t('library.agent')}: </span>
-                  <span className="library-snippet-text">{h.snippet}</span>
+                  <span className="library-snippet-text">{maskEmails(h.snippet, settings.privacy.mask)}</span>
                   {h.matches > 1 && <span className="muted"> {t('library.more', { n: h.matches - 1 })}</span>}
                 </span>}
               </button>

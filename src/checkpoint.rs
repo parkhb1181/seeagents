@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -1072,11 +1073,54 @@ fn same_existing_path(a: &Path, b: &Path) -> bool {
     a == b
 }
 
+/// Rewinds writing files now, and whether the app is ending (then none begins).
+static RESTORING: AtomicUsize = AtomicUsize::new(0);
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+struct Restoring;
+
+impl Restoring {
+    fn begin() -> Result<Self, String> {
+        RESTORING.fetch_add(1, Ordering::SeqCst);
+        let this = Self;
+        if ENDING.load(Ordering::SeqCst) {
+            return Err("SeeAgents is shutting down".into());
+        }
+        Ok(this)
+    }
+}
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        RESTORING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Is a rewind writing files? The app must not end in the middle of one.
+pub fn restoring() -> bool {
+    RESTORING.load(Ordering::SeqCst) > 0
+}
+
+/// A server starts, maybe after another one in this process.
+pub(crate) fn open() {
+    ENDING.store(false, Ordering::SeqCst);
+}
+
+/// The app ends: no rewind begins any more, and one under way is finished first.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn finish_restoring() {
+    ENDING.store(true, Ordering::SeqCst);
+    while restoring() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn restore_entries(
     repo: &Repo,
     target: &str,
     entries: &[Entry],
 ) -> Result<(usize, usize, Vec<String>), String> {
+    let _restoring = Restoring::begin()?;
     let index = TempIndex::new();
     git(
         &repo.top,

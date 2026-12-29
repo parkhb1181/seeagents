@@ -4,7 +4,7 @@ import { RewindDialog, useUndoAvailable } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import { reviewDraft, useReviewNotes } from '../lib/reviewNotes';
 import { carryOver } from '../lib/handoffCarry';
-import { confirmQueued } from '../lib/sessionQueue';
+import { confirmQueued, queueEntries } from '../lib/sessionQueue';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { ConversationHistory } from './ConversationHistory';
 import { withoutHandoff, type Conversation, type ConversationLink } from '../lib/conversations';
@@ -239,6 +239,8 @@ function PaneView({
     if (source) switchAt(source.index, ref);
     else (locations?.values().next().value?.openBranch ?? onOpenBranch)(ref);
   }, [here, switchAt, onOpenBranch]);
+  // Another session picked here: this pane stays while it still has messages to send.
+  const showOther = useCallback((ref: PaneRef) => (!phoneMode() && queueEntries(here).length ? onOpenBranch : onSwitch)(ref), [here, onOpenBranch, onSwitch]);
   // Owned sessions stream their reply; a message just sent from here may start one.
   // The feed is a store: each frame re-renders only what reads it (the reply), not the pane.
   const visible = useDocumentVisible();
@@ -408,7 +410,7 @@ function PaneView({
       onFocusCapture={focused ? undefined : focusHere}
     >
       <PaneHeader
-        paneRef={paneRef} session={session} getSessions={getSessions} onSwitch={onSwitch}
+        paneRef={paneRef} session={session} getSessions={getSessions} onSwitch={showOther}
         onRename={name => update(here, { title: name })}
         handoffBlocked={handoffBlocked} handoff={handoff}
         title={title} n={n} hasTranscript={hasTranscript} archive={archive} onBack={onBack}
@@ -424,7 +426,7 @@ function PaneView({
 
       {session && hasTranscript && <ReturnRecap session={session} state={state} feed={feed}
         reading={reading && visible && phoneActive && phoneReady} onReveal={revealRecap} />}
-      {session?.limit && !phoneMode() && <LimitBanner session={session} onSwitch={onSwitch} />}
+      {session?.limit && !phoneMode() && <LimitBanner session={session} onSwitch={showOther} />}
       {session ? (
         <>
           {!hasTranscript ? (

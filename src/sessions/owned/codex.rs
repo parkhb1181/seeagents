@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
@@ -505,6 +506,24 @@ static CONN: LazyLock<tokio::sync::Mutex<Option<Conn>>> =
 /// Follows Orca (stablyai/orca, MIT): src/main/runtime/agent-session/termination/structured-agent-session-idle-sweep.ts
 static OPS: LazyLock<tokio::sync::RwLock<()>> = LazyLock::new(|| tokio::sync::RwLock::new(()));
 // A frame and its registry/approval side effects complete before teardown.
+/// Threads being opened: they are listed only once the server has answered.
+pub(super) static OPENING: AtomicUsize = AtomicUsize::new(0);
+
+struct Opening;
+
+impl Opening {
+    fn begin() -> Self {
+        OPENING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        OPENING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 static FRAMES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static STATE: LazyLock<std::sync::Mutex<State>> =
     LazyLock::new(|| std::sync::Mutex::new(State::default()));
@@ -2674,6 +2693,7 @@ pub async fn send(
     choice: &Choice,
     fork: bool,
 ) -> Result<String, StartFailed> {
+    let _opening = (fork || !holds(thread)).then(Opening::begin);
     let _ops = OPS.read().await;
     ensure(bin).await?;
     let mut opened = None;
@@ -2720,6 +2740,7 @@ pub async fn send_fork_at(
     prompt: &str,
     choice: &Choice,
 ) -> Result<String, StartFailed> {
+    let _opening = Opening::begin();
     let _ops = OPS.read().await;
     ensure(bin).await?;
     let mut params = open_params(Some(thread), cwd, choice);
@@ -2758,6 +2779,7 @@ pub(crate) async fn start_bound(
     picks: &crate::sessions::perm::Picks,
     bind: impl FnOnce(&str) -> Result<(), String> + Send,
 ) -> Result<String, StartFailed> {
+    let _opening = Opening::begin();
     let _ops = OPS.read().await;
     ensure(bin).await?;
     let mut params = open_params(None, Some(cwd), choice);

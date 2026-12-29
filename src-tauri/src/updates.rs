@@ -22,6 +22,10 @@ const FIRST_CHECK_AFTER: Duration = Duration::from_secs(30);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// A failed check (offline, GitHub unreachable) is tried again this much later.
 const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+/// The longest one check may take.
+const CHECK_LIMIT: Duration = Duration::from_secs(30);
+/// The longest one download may take.
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
 const POLL: Duration = Duration::from_secs(60);
 
 /// A downloaded, signature-checked update waiting for a restart.
@@ -89,7 +93,10 @@ fn configured_pubkey(app: &AppHandle) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn check_and_download(app: &AppHandle) -> Result<(), tauri_plugin_updater::Error> {
+async fn check_and_download(
+    app: &AppHandle,
+    mut asked: bool,
+) -> Result<(), tauri_plugin_updater::Error> {
     let for_exit = app.clone();
     let updater = app
         .updater_builder()
@@ -107,12 +114,46 @@ async fn check_and_download(app: &AppHandle) -> Result<(), tauri_plugin_updater:
             shell::stop_server_blocking(&for_exit);
         })
         .build()?;
-    let Some(update) = updater.check().await? else {
+    let Some(update) = tokio::time::timeout(CHECK_LIMIT, updater.check())
+        .await
+        .unwrap_or_else(|_| Err(tauri_plugin_updater::Error::Network("timed out".into())))?
+    else {
+        desktop::answer_update_check(&Ok(None));
         return Ok(());
     };
     tracing::info!(version = %update.version, "update found; downloading");
-    let bytes = update.download(|_, _| {}, || {}).await?;
     let version = update.version.clone();
+    let found = Ok(Some(version.clone()));
+    asked |= desktop::answer_update_check(&found);
+    let bytes = {
+        let download = async {
+            // A connection that stands still must not keep every later check waiting.
+            tokio::time::timeout(DOWNLOAD_LIMIT, update.download(|_, _| {}, || {}))
+                .await
+                .unwrap_or_else(|_| Err(tauri_plugin_updater::Error::Network("timed out".into())))
+        };
+        tokio::pin!(download);
+        loop {
+            tokio::select! {
+                bytes = &mut download => match bytes {
+                    Ok(bytes) => break bytes,
+                    Err(error) => {
+                        // Settings has said that there is a new version.
+                        if asked {
+                            let lang = desktop::language();
+                            notify::plain(app, "SeeAgents", strings::update_not_downloaded(lang));
+                        }
+                        return Err(error);
+                    }
+                },
+                // Asked again meanwhile.
+                () = desktop::update_check_requested() => {
+                    asked = true;
+                    desktop::answer_update_check(&found);
+                }
+            }
+        }
+    };
     if let Ok(mut slot) = app.state::<Pending>().0.lock() {
         *slot = Some((update, bytes));
     }
@@ -124,7 +165,7 @@ async fn check_and_download(app: &AppHandle) -> Result<(), tauri_plugin_updater:
 }
 
 /// Background loop: first check shortly after launch, then every six hours, only
-/// while `settings.updates.auto` is on.
+/// while `settings.updates.auto` is on; and whenever Settings asks for one.
 pub async fn run(app: AppHandle) {
     if !is_configured(configured_pubkey(&app).as_deref()) {
         tracing::info!("updater public key is not configured; update checks are off");
@@ -134,20 +175,32 @@ pub async fn run(app: AppHandle) {
         tracing::info!("not running from an app bundle; update checks are off");
         return;
     }
-    tokio::time::sleep(FIRST_CHECK_AFTER).await;
-    let mut next_check: Option<Instant> = None;
+    desktop::updates_can_be_checked();
+    let mut next_check = Instant::now() + FIRST_CHECK_AFTER;
+    let mut wait = FIRST_CHECK_AFTER;
     loop {
-        let due = next_check.is_none_or(|at| Instant::now() >= at);
-        let auto = seeagents::settings::current().updates.auto;
-        if due && auto && pending_version(&app).is_none() {
+        let asked = tokio::select! {
+            () = tokio::time::sleep(wait) => false,
+            () = desktop::update_check_requested() => true,
+        };
+        wait = POLL;
+        // None is downloaded over one that waits or is being installed.
+        if let Some(version) = pending_version(&app).or_else(desktop::installing) {
+            if asked {
+                desktop::answer_update_check(&Ok(Some(version)));
+            }
+            continue;
+        }
+        let due = Instant::now() >= next_check && seeagents::settings::current().updates.auto;
+        if asked || due {
             let started = Instant::now();
-            let result = check_and_download(&app).await;
+            let result = check_and_download(&app, asked).await;
             if let Err(error) = &result {
                 tracing::warn!(%error, "update check failed");
+                desktop::answer_update_check(&Err(error.to_string()));
             }
-            next_check = Some(started + check_delay(result.is_ok()));
+            next_check = started + check_delay(result.is_ok());
         }
-        tokio::time::sleep(POLL).await;
     }
 }
 

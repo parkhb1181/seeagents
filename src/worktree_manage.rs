@@ -386,10 +386,30 @@ pub struct Removed {
     pub branch_note: Option<String>,
 }
 
+#[cfg(unix)]
+fn executable(file: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    file.permissions().mode() & 0o100 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// Edited files Git was told not to look at (`assume-unchanged`, `skip-worktree`): its
 /// status leaves them out, and so does its own check before it removes a worktree.
 async fn hidden_changes(dir: &Path) -> Result<u32, String> {
     let list = crate::worktree::git_lossy(dir, &["ls-files", "-v", "-s", "-z"]).await?;
+    // Whether Git looks at the executable bit here.
+    let modes = cfg!(unix)
+        && crate::worktree::git(dir, &["config", "--type=bool", "core.filemode"])
+            .await
+            .is_ok_and(|v| v == "true");
+    // Whether links are made as links here (where they cannot be, Git says `false`).
+    let links = !crate::worktree::git(dir, &["config", "--type=bool", "core.symlinks"])
+        .await
+        .is_ok_and(|v| v == "false");
     let mut changed = 0;
     for row in list.split('\0') {
         // `h 100644 <hash> 0\t<path>`; a small letter or `S` is such a file.
@@ -400,17 +420,44 @@ async fn hidden_changes(dir: &Path) -> Result<u32, String> {
         let marked = info
             .next()
             .is_some_and(|t| t == "S" || t.starts_with(|c: char| c.is_ascii_lowercase()));
-        let hash = info.nth(1).unwrap_or_default();
+        let mode = info.next().unwrap_or_default();
+        let hash = info.next().unwrap_or_default();
         // A name that is not UTF-8 cannot be looked at from here: better to ask.
         if marked && path.contains('\u{FFFD}') {
             changed += 1;
             continue;
         }
-        // One that is not there was left out of the checkout.
-        if !marked || !std::fs::symlink_metadata(dir.join(path)).is_ok_and(|m| m.is_file()) {
+        // One that is not there was left out of the checkout. `160000` is a submodule.
+        if !marked || mode == "160000" {
             continue;
         }
-        if crate::worktree::git(dir, &["hash-object", "--", path]).await? != hash {
+        let Ok(found) = std::fs::symlink_metadata(dir.join(path)) else {
+            continue;
+        };
+        let same = if found.is_symlink() {
+            // Git keeps where a link points as its content, on Windows with `/`.
+            let to = std::fs::read_link(dir.join(path)).map_err(|e| e.to_string())?;
+            let to = to.to_str().map(|to| {
+                if cfg!(windows) {
+                    to.replace('\\', "/")
+                } else {
+                    to.to_owned()
+                }
+            });
+            mode == "120000"
+                && to.is_some()
+                && to
+                    == crate::worktree::git_lossy(dir, &["cat-file", "blob", hash])
+                        .await
+                        .ok()
+        } else {
+            // Where links cannot be made, Git writes one as a file with its target.
+            found.is_file()
+                && !(links && mode == "120000")
+                && !(modes && executable(&found) != (mode == "100755"))
+                && crate::worktree::git(dir, &["hash-object", "--", path]).await? == hash
+        };
+        if !same {
             changed += 1;
         }
     }
@@ -1047,6 +1094,49 @@ mod tests {
             }
         );
         std::fs::write(tree.join("config"), "one").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |m| {
+                let to = std::fs::Permissions::from_mode(m);
+                std::fs::set_permissions(tree.join("config"), to).unwrap();
+            };
+            mode(0o755);
+            assert_eq!(hidden_changes(&tree).await.unwrap(), 1);
+            mode(0o644);
+        }
+        remove(&repo, &tree, false, false).await.unwrap();
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_git_was_told_to_overlook_keeps_the_worktree() {
+        use std::os::unix::fs::symlink;
+        let parent = std::env::temp_dir().join(format!("seeagents-lnk-{}", uuid::Uuid::new_v4()));
+        let repo = parent.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        symlink("a", repo.join("current")).unwrap();
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-q", "-m", "init"]);
+        let tree = crate::worktree::create_with(&repo, "work", None)
+            .await
+            .unwrap()
+            .path;
+        sh(&tree, &["update-index", "--assume-unchanged", "current"]);
+        assert_eq!(hidden_changes(&tree).await.unwrap(), 0);
+        std::fs::remove_file(tree.join("current")).unwrap();
+        symlink("b", tree.join("current")).unwrap();
+        assert!(matches!(
+            remove(&repo, &tree, false, false).await.unwrap_err(),
+            RemoveError::Unsafe { changed: 1, .. }
+        ));
+        std::fs::remove_file(tree.join("current")).unwrap();
+        std::fs::write(tree.join("current"), "a").unwrap();
+        assert_eq!(hidden_changes(&tree).await.unwrap(), 1);
+        std::fs::remove_file(tree.join("current")).unwrap();
+        symlink("a", tree.join("current")).unwrap();
         remove(&repo, &tree, false, false).await.unwrap();
         std::fs::remove_dir_all(parent).unwrap();
     }

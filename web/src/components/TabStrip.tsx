@@ -171,6 +171,7 @@ export function TabStrip(props: TabStripProps) {
           const m = meta[key] ?? {};
           const session: ArchiveSession | null = isTerminal(p) || isDraftPane(p) ? null : (s ?? { provider: p.provider, id: p.id, title: m.title || m.archiveTitle });
           const title = isDraftPane(p) ? t('library.newSession') : !s && session ? m.title || m.archiveTitle || t('sidebar.untitled') : tabTitle(p, s, t('sidebar.untitled'));
+          const shownTitle = maskEmails(title, hideEmails);
           const menuAnchor = menu?.key === key ? menu.anchor : undefined;
           const path = s ? maskEmails(s.cwd || folderOf(s), hideEmails) : undefined;
           const dragging = drag?.from === i;
@@ -194,7 +195,7 @@ export function TabStrip(props: TabStripProps) {
                 className="tab-main"
                 aria-selected={i === focus}
                 tabIndex={i === focus ? 0 : -1}
-                title={isTerminal(p) ? p.cwd : path ? `${maskEmails(title, hideEmails)} · ${path}` : maskEmails(title, hideEmails)}
+                title={isTerminal(p) ? maskEmails(p.cwd, hideEmails) : path ? `${maskEmails(title, hideEmails)} · ${path}` : maskEmails(title, hideEmails)}
                 aria-description={path}
                 onClick={() => { if (menuAnchor) setMenu(null); if (!suppressClick.current) onFocus(i); }}
                 onDoubleClick={session ? () => setRenaming(session) : undefined}
@@ -221,16 +222,16 @@ export function TabStrip(props: TabStripProps) {
                 <SessionLabel title={maskEmails(title, hideEmails)} titleClassName="tab-title" />
                 {s && <span className="sr-only">{t(`status.${s.status}`)}</span>}
               </button>}
-              <button type="button" className="tab-close" tabIndex={-1} aria-label={t('tabs.close', { title })} title={isTerminal(p) ? t('tabs.closeTerminal', { name: title }) : t('tabs.close', { title })} onClick={() => onClose(i)}>
+              <button type="button" className="tab-close" tabIndex={-1} aria-label={t('tabs.close', { title: shownTitle })} title={isTerminal(p) ? t('tabs.closeTerminal', { name: shownTitle }) : t('tabs.close', { title: shownTitle })} onClick={() => onClose(i)}>
                 <X size={12} aria-hidden="true" />
               </button>
-              {session && menuAnchor && <Menu anchor={menuAnchor} align="left" label={t('sidebar.rowMenu', { title })} onClose={() => setMenu(null)} items={[
+              {session && menuAnchor && <Menu anchor={menuAnchor} align="left" label={t('sidebar.rowMenu', { title: shownTitle })} onClose={() => setMenu(null)} items={[
                 ...sessionMenuItems(t, session, m, {
                   update: change => update(key, change),
                   rename: () => setRenaming(session),
                   reportLocalError: phoneMode() ? undefined : setFolderError,
                 }),
-                { key: 'close', label: t('tabs.close', { title }), separator: true, onSelect: () => onClose(i) },
+                { key: 'close', label: t('tabs.close', { title: shownTitle }), separator: true, onSelect: () => onClose(i) },
               ]} />}
             </div>
           );
@@ -425,10 +426,10 @@ export function AddMenu({
           </button>
           {folders.length === 0 && <EmptyState className="tab-menu-note muted small">{t('tabs.noFolders')}</EmptyState>}
           {folders.slice(0, 12).map((f) => (
-            <MenuItemButton key={f} title={f} disabled={validating} onClick={() => terminal(f)}>
+            <MenuItemButton key={f} title={maskEmails(f, hideEmails)} disabled={validating} onClick={() => terminal(f)}>
               <FolderOpen size={14} aria-hidden="true" />
               <span className="menu-text">
-                {folderName(f)} <span className="muted">{f}</span>
+                {maskEmails(folderName(f), hideEmails)} <span className="muted">{maskEmails(f, hideEmails)}</span>
               </span>
             </MenuItemButton>
           ))}

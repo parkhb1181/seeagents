@@ -34,7 +34,7 @@ import { hasRecoveryRow, isUnsaved, onRecoveryKey, prepareRecovery, savedValue, 
 import type { DraftPicks } from '../lib/perm';
 import { useUnsaved } from '../lib/useUnsaved';
 import { startSession } from '../lib/startSession';
-import { freshInsert, readDraft, sameDraft, saveDraft, type ComposerDraft, type DraftImage, joinMoved, receiveUploads, watchDraft } from '../lib/composerDraft';
+import { draftSent, freshInsert, readDraft, sameDraft, saveDraft, type ComposerDraft, type DraftImage, joinMoved, receiveUploads, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
 import { cliMissingText, errorText, isAttachmentMissing, isBackgroundTasks, isRefusedSend, isTurnSettings } from '../lib/apiError';
@@ -554,11 +554,12 @@ export const SessionComposer = memo(function SessionComposer({
     if (!immediate && !joinDirectly && !queued && shouldQueue()) {
       if (!saveToQueue({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: acceptsTurnInput })) return;
       if (override === undefined) {
-        setText('');
+        draftSent(key, text, images);
+        // Typed over a draft (+ menu): the draft comes back.
+        finishMenu();
         setImages(() => []);
         setRuns([]);
         setForkNext(false);
-        menuDraft.current = null;
       }
       return;
     }
@@ -584,8 +585,7 @@ export const SessionComposer = memo(function SessionComposer({
     const clearSubmitted = () => {
       if (override !== undefined) return;
       // Confirmed after the pane moved on to another session: forget the saved copy too.
-      const saved = readDraft(key);
-      if (saved && saved.text === text) saveDraft(key, '', saved.images.filter((image) => !images.includes(image)));
+      draftSent(key, text, images);
       if (submittedMenu && menuDraft.current === submittedMenu) finishMenu();
       else setText((current) => current === text ? '' : current);
       setRuns((current) => current.filter((run) => !runs.includes(run)));
@@ -725,8 +725,7 @@ export const SessionComposer = memo(function SessionComposer({
       .then((r) => {
         if (!queued) {
           // This composer is replaced below, before its own save would run.
-          const saved = readDraft(key);
-          if (saved && saved.text === text) saveDraft(key, '', saved.images.filter((image) => !images.includes(image)));
+          draftSent(key, text, images);
           setText((current) => current === text ? '' : current);
           setRuns((current) => current.filter((run) => !runs.includes(run)));
           setImages((current) => current.filter((image) => !images.includes(image)));

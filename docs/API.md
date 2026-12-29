@@ -797,7 +797,7 @@ Keep both recovery inputs on the local machine.
 | `GET /api/app/update` | | `{ version, phase, sessions, terminals }` of the update the desktop app has downloaded, `phase` `ready` \| `installing` \| `failed`, and how many working sessions and open terminals a restart ends; `null` without one |
 | `POST /api/app/update` | | `{ ok }`: installs it and restarts the app, which stops the sessions it runs; `ok: false` without a downloaded update or while it is being installed |
 | `GET /api/update/status` | | `UpdateStatus` |
-| `GET /api/update/check?force=1` | | current `UpdateStatus`, even with `force=1`. The built-in HTTP updater is disabled in this build. |
+| `GET /api/update/check?force=1` | | current `UpdateStatus`. With `force=1` in the desktop app, the app's own updater looks for a new version first and downloads it. The built-in HTTP updater is disabled in this build. |
 | `POST /api/update/apply` | | `400 { "error": "Self-update is not available in this build of SeeAgents" }` |
 | `PATCH /api/update/prefs` | `{ auto_check?, auto_install_releases? }` | `UpdateStatus` |
 

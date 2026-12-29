@@ -232,16 +232,17 @@ async fn make_room(
     let mut held = held;
     // One eviction, then a fresh look: a let-go that did not happen (the session
     // became busy meanwhile) must not count as room.
-    let mut keep = None;
-    for _ in 0..3 {
-        match registry::admit(max, keep) {
+    let mut keep = Vec::new();
+    // As many as there can be over a limit that was lowered meanwhile.
+    for _ in 0..registry::list().len().max(3) {
+        match registry::admit(max, &keep) {
             Ok(reservation) => return Ok(reservation),
             Err(registry::Room::Full) => return Err(registry::full_error(max)),
             Err(registry::Room::Evict(k)) if k == registry::CODEX_SERVER => {
                 tracing::info!("owned cap reached; letting go of the idle codex app-server");
                 if !codex::close_if_idle().await {
                     // It still waits for an answer, say: another idle session goes instead.
-                    keep = Some(registry::CODEX_SERVER);
+                    keep.push(k);
                 }
             }
             Err(registry::Room::Evict(k)) => {
@@ -266,12 +267,15 @@ async fn make_room(
                         return Err(registry::full_error(max));
                     }
                     registry::ending(&k, pid);
+                } else {
+                    // In use after all (a setting is being changed there, say).
+                    keep.push(k);
                 }
             }
             Err(registry::Room::Free) => unreachable!(),
         }
     }
-    match registry::admit(max, keep) {
+    match registry::admit(max, &keep) {
         Ok(reservation) => Ok(reservation),
         _ => Err(registry::full_error(max)),
     }
@@ -570,6 +574,21 @@ pub fn working() -> usize {
                     )
                     || r.provider == ProviderKind::Codex && codex::has_goal(&r.session_id))
         })
+        .count()
+}
+
+/// Sessions on their way that are not listed yet: a server whose handshake is not done,
+/// or one asked to open a thread.
+pub fn starting() -> usize {
+    codex::OPENING
+        .load(Ordering::Relaxed)
+        .max(servers_starting())
+}
+
+fn servers_starting() -> usize {
+    registry::list()
+        .iter()
+        .filter(|r| r.role == registry::Role::Server && r.state == registry::State::Starting)
         .count()
 }
 

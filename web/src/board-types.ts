@@ -290,6 +290,8 @@ export interface Meta {
   recoveryRenewed?: number | null;
   /** The agents whose command was found on this computer. */
   installed?: BoardProvider[] | null;
+  /** The commands whose path in Settings is no longer there; the installed ones are used. */
+  cliPathsMissing?: string[];
 }
 
 export interface FocusResp {

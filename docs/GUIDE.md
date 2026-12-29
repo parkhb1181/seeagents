@@ -53,7 +53,7 @@ Still being tested, so it is off. Turn on **Phone** in **Settings → Labs** and
 
 A paired phone can read conversations, send messages, approve commands and start new sessions, so pair only your own. Letting an agent run without asking can only be turned on at the computer. A session you set that way in SeeAgents on the computer keeps running without asking when you continue it from the phone; one started in a terminal asks from then on, also on the computer, until you change its mode. If it is still open in another program, that program's mode applies. A Codex `/goal` can only be started on the computer. The protocol is described in [REMOTE-PROTOCOL.md](REMOTE-PROTOCOL.md).
 
-Turning it off in Labs ends the connection at once. Paired phones stay in the list and work again when you turn it back on.
+Turning it off in Labs ends the connection at once. Paired phones stay in the list. After turning it back on, turn the connection on again under **Phone**; the phones do not have to be paired again.
 
 ## CLI
 

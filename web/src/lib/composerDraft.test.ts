@@ -217,3 +217,144 @@ it('leaves a newer draft another window stored when the older copy is sent', asy
     write.mockRestore();
   } finally { stop(); vi.unstubAllGlobals(); }
 });
+
+it('does not write over a newer stored draft when another window sends the older one', async () => {
+  vi.stubGlobal('window', new EventTarget());
+  const rows = new Map<string, unknown>();
+  const slot = 'draft:claude:three';
+  const fake = async (original: () => Promise<object>) => ({ ...await original(),
+    savedValue: (k: string) => rows.get(k), savedValueKey: (k: string) => k, isUnsaved: () => false,
+    saveValue: (k: string, v?: unknown) => { if (v === undefined) rows.delete(k); else rows.set(k, v); return true; } });
+  vi.doMock('./recoveryStorage', fake);
+  vi.resetModules();
+  const sender = await import('./composerDraft');
+  vi.resetModules();
+  const other = await import('./composerDraft');
+  const gone = vi.fn();
+  const stop = [sender.watchDraft('claude:three', vi.fn(), vi.fn()), other.watchDraft('claude:three', vi.fn(), gone)];
+  const settled = () => new Promise(resolve => setTimeout(resolve, 50));
+  try {
+    sender.saveDraft('claude:three', 'one', []);
+    other.saveDraft('claude:three', 'one two', []);
+    // A third window saved this last and was closed.
+    rows.set(slot, { text: 'one two three', images: [] });
+    sender.saveDraft('claude:three', '', []);
+    await settled();
+    expect(rows.get(slot)).toMatchObject({ text: 'one two three' });
+
+    // Only the sent text was stored: what is written here is stored in its place.
+    sender.saveDraft('claude:three', 'four', []);
+    other.saveDraft('claude:three', 'four five', []);
+    rows.set(slot, { text: 'four', images: [] });
+    sender.saveDraft('claude:three', '', []);
+    await settled();
+    expect(rows.get(slot)).toMatchObject({ text: 'four five' });
+
+    // Shown there while it was still being written here: only what was sent goes.
+    other.saveDraft('claude:three', '', []);
+    await settled();
+    sender.saveDraft('claude:three', 'ship', []);
+    // Its box opens now.
+    stop.pop()!();
+    other.readDraft('claude:three');
+    stop.push(other.watchDraft('claude:three', vi.fn(), gone));
+    other.saveDraft('claude:three', 'ship', []);
+    sender.saveDraft('claude:three', 'ship today', []);
+    sender.draftSent('claude:three', 'ship today', []);
+    await settled();
+    expect(rows.get(slot)).toMatchObject({ text: 'ship' });
+    sender.saveDraft('claude:three', 'ship', []);
+    sender.draftSent('claude:three', 'ship', []);
+    await settled();
+    expect(gone).toHaveBeenLastCalledWith({ text: 'ship', images: [] });
+    expect(rows.get(slot)).toBeUndefined();
+
+    // An image attached in the other window was not in what was sent here.
+    const image = (path: string) => ({ id: 1, path, preview: '' });
+    sender.saveDraft('claude:three', '', [image('/a.png')]);
+    other.saveDraft('claude:three', '', [image('/b.png')]);
+    sender.draftSent('claude:three', '', [image('/a.png')]);
+    sender.saveDraft('claude:three', '', []);
+    await settled();
+    expect(gone).toHaveBeenLastCalledWith({ text: '', images: [] });
+    expect(rows.get(slot)).toMatchObject({ text: '', images: [{ path: '/b.png' }] });
+
+    // Edited there back to something once written here: it is that window's own.
+    rows.delete(slot);
+    for (const text of ['fix tests', 'fix tests now']) sender.saveDraft('claude:three', text, []);
+    other.saveDraft('claude:three', 'fix tests now', []);
+    sender.saveDraft('claude:three', 'update docs', []);
+    other.saveDraft('claude:three', 'fix tests', []);
+    gone.mockClear();
+    sender.draftSent('claude:three', 'update docs', []);
+    sender.saveDraft('claude:three', '', []);
+    await settled();
+    expect(gone).not.toHaveBeenCalled();
+    expect(rows.get(slot)).toMatchObject({ text: 'fix tests' });
+
+    // Written on in the other window and sent there: the start of it is not what was sent, and stays.
+    other.saveDraft('claude:three', '', []);
+    await settled();
+    rows.delete(slot);
+    sender.saveDraft('claude:three', 'fix it', []);
+    stop.pop()!();
+    other.readDraft('claude:three');
+    stop.push(other.watchDraft('claude:three', vi.fn(), gone));
+    other.saveDraft('claude:three', 'fix it today', []);
+    // A command typed over the draft was sent here: the newer text stays stored.
+    sender.draftSent('claude:three', '/check', []);
+    sender.saveDraft('claude:three', 'fix it', []);
+    expect(rows.get(slot)).toMatchObject({ text: 'fix it today' });
+    gone.mockClear();
+    other.draftSent('claude:three', 'fix it today', []);
+    await settled();
+    expect(gone).not.toHaveBeenCalled();
+    expect(rows.get(slot)).toMatchObject({ text: 'fix it' });
+
+    // The same words again later are a draft of their own.
+    sender.saveDraft('claude:three', 'fix it', []);
+    other.saveDraft('claude:three', 'unrelated', []);
+    other.draftSent('claude:three', 'unrelated', []);
+    await settled();
+    expect(gone).not.toHaveBeenCalled();
+    expect(rows.get(slot)).toMatchObject({ text: 'fix it' });
+
+    // Opened again here with its image, then another text is sent from the other window.
+    sender.saveDraft('claude:three', 'draft', [image('/x.png')]);
+    stop.shift()!();
+    sender.readDraft('claude:three');
+    const kept = vi.fn();
+    stop.unshift(sender.watchDraft('claude:three', vi.fn(), kept));
+    other.saveDraft('claude:three', 'review', []);
+    other.draftSent('claude:three', 'review', []);
+    await settled();
+    expect(kept).not.toHaveBeenCalled();
+    expect(rows.get(slot)).toMatchObject({ text: 'draft', images: [{ path: '/x.png' }] });
+
+    // One of two images removed here while the other window added its own.
+    sender.saveDraft('claude:three', 'draft', [image('/x.png'), image('/z.png')]);
+    rows.set(slot, { by: 'other', text: 'draft', images: [image('/x.png'), image('/y.png')] });
+    sender.saveDraft('claude:three', 'draft', [image('/z.png')]);
+    expect((rows.get(slot) as { images: { path: string }[] }).images.map(i => i.path)).toContain('/z.png');
+
+    // The other window's draft lacks the text here: removing the image keeps the text.
+    sender.saveDraft('claude:three', 'private notes', [image('/x.png')]);
+    rows.set(slot, { by: 'other', text: '', images: [image('/x.png')] });
+    sender.saveDraft('claude:three', 'private notes', []);
+    expect(rows.get(slot)).toMatchObject({ text: 'private notes' });
+
+    // An image added to an older copy there, and a newer draft stored by a closed window.
+    other.saveDraft('claude:three', '', []);
+    await settled();
+    rows.delete(slot);
+    sender.saveDraft('claude:three', 'review', []);
+    other.saveDraft('claude:three', 'review', [image('/c.png')]);
+    sender.saveDraft('claude:three', 'review it', []);
+    rows.set(slot, { by: 'closed', text: 'another', images: [] });
+    sender.draftSent('claude:three', 'review it', []);
+    sender.saveDraft('claude:three', '', []);
+    await settled();
+    expect(gone).not.toHaveBeenCalled();
+    expect(rows.get(slot)).toMatchObject({ text: 'another' });
+  } finally { stop.forEach(end => end()); vi.doUnmock('./recoveryStorage'); vi.resetModules(); vi.unstubAllGlobals(); }
+});

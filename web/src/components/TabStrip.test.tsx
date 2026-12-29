@@ -12,10 +12,10 @@ import { DEFAULT_SETTINGS } from '../state/defaults';
 import { drawerMax } from './TerminalDrawer';
 import type { BoardSession } from '../types';
 
-const remote = vi.hoisted(() => ({ phone: false, codexEnabled: true }));
+const remote = vi.hoisted(() => ({ phone: false, codexEnabled: true, mask: false }));
 vi.mock('../state/app', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../state/app')>();
-  return { ...actual, useSettings: () => ({ settings: { ...DEFAULT_SETTINGS, providers: { ...DEFAULT_SETTINGS.providers, codex: remote.codexEnabled } }, meta: null }) };
+  return { ...actual, useSettings: () => ({ settings: { ...DEFAULT_SETTINGS, providers: { ...DEFAULT_SETTINGS.providers, codex: remote.codexEnabled }, privacy: { ...DEFAULT_SETTINGS.privacy, mask: remote.mask } }, meta: null }) };
 });
 vi.mock('../lib/phone', () => ({ phoneMode: () => remote.phone }));
 
@@ -50,6 +50,14 @@ describe('workspace tab components', () => {
       expect(html).not.toContain('session-label-project');
     }
     remote.phone = false;
+  });
+  it('hides an email address in every label of a tab', () => {
+    remote.mask = true;
+    const session = { id: 'session-1', provider: 'claude', title: 'alice@example.com', project: 'seeagents', cwd: '/work/seeagents', status: 'running' } as BoardSession;
+    const html = renderToStaticMarkup(<TabStrip {...props} byKey={new Map([['claude:session-1', session]])} />);
+    remote.mask = false;
+    expect(html).toContain('tab-close');
+    expect(html).not.toContain('alice@example.com');
   });
   it('renders all provider choices and the terminal option in all languages', () => {
     remote.phone = false;

@@ -230,7 +230,9 @@ async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> 
     }
     let now = Utc::now().timestamp();
     let needed = needs_new_token(&account, now);
-    if needed || wants_new_token(&account, now) {
+    // Claude Code renews its own login at any time, which can end the token read before.
+    let shared = p == ProviderKind::Claude && account.source == AccountSource::LocalAuto;
+    if needed || shared || wants_new_token(&account, now) {
         let before = account.clone();
         if account.source != AccountSource::OAuth {
             // A local Claude Code login: the CLI may have saved a newer token since.
@@ -283,7 +285,8 @@ async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> 
 }
 /// Whether the selected login now has a token that expires later than `than` (the
 /// expiry of the token a running process was started with). It renews the stored
-/// token first when that one is near its expiry.
+/// token first when that one is near its expiry, and looks for a newer one that Claude
+/// Code saved.
 pub async fn newer_login(p: ProviderKind, than: i64) -> bool {
     let Ok(Some(id)) = selection(p) else {
         return false;
@@ -293,6 +296,19 @@ pub async fn newer_login(p: ProviderKind, than: i64) -> bool {
         .ok()
         .and_then(|a| expires_at(&a))
         .is_some_and(|e| e > than)
+}
+/// `newer_login` for a message that waits: while the token in use has time left, an
+/// answer that takes longer than a quota refresh and a lookup do counts as no. The look
+/// goes on by itself.
+pub async fn newer_login_soon(p: ProviderKind, than: i64) -> bool {
+    if than < Utc::now().timestamp() + RENEW_BEFORE {
+        return newer_login(p, than).await;
+    }
+    let look = tokio::spawn(newer_login(p, than));
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(8), look).await,
+        Ok(Ok(true))
+    )
 }
 /// Where the login of an Antigravity account is laid out for its sessions.
 fn agy_home(root: &Path, id: &str) -> PathBuf {

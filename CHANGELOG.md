@@ -10,6 +10,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ### Changed
 - Commands Claude ran are named by what Claude says they do. Open the row to see the command itself.
 
+### Fixed
+- A Claude session on an account chosen in **Account limits** no longer says its login expired after Claude Code renewed that login in a terminal. The next message goes out on the new login.
+
 ## [1.3.3] - 2026-12-29
 
 ### Added

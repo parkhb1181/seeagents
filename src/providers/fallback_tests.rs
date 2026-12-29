@@ -179,6 +179,64 @@ fn fixture(name: &str) -> bool {
     true
 }
 
+/// Claude Code in a terminal renewed the login, which ended the token read before it
+/// expired: the next run of a session gets the new one.
+#[tokio::test]
+async fn a_run_gets_the_login_claude_code_renewed() {
+    if !fixture("a_run_gets_the_login_claude_code_renewed") {
+        return;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").unwrap());
+    crate::settings::set_current(crate::Settings {
+        credential_vault: false,
+        ..Default::default()
+    });
+    let now = Utc::now().timestamp();
+    let save = |token: &str, expires: i64| {
+        let login = json!({"claudeAiOauth": {"accessToken": token, "expiresAt": expires * 1000}});
+        fs::write(home.join(".credentials.json"), login.to_string()).unwrap();
+    };
+    let store = std::sync::Arc::new(crate::store::Store::load_from(&home.join("data")));
+    crate::provider_login::init(&home.join("data"), &store, &Client::new());
+    let mut account = test_account(ProviderKind::Claude);
+    account.id = "claude-local-account-alice".into();
+    account.source = AccountSource::LocalAuto;
+    account.email = Some("same@example.org".into());
+    account.credentials = Some(
+        serde_json::from_value(json!({
+            "access_token": "ended", "external_account_id": "alice", "expires_at": now + 3600
+        }))
+        .unwrap(),
+    );
+    store.upsert_account(account).await.unwrap();
+    save("ended", now + 3600);
+    crate::provider_login::choose(ProviderKind::Claude, Some("claude-local-account-alice"))
+        .await
+        .unwrap();
+    let given = async || {
+        let mut cmd = tokio::process::Command::new("unused");
+        crate::provider_login::configure(&mut cmd, ProviderKind::Claude)
+            .await
+            .unwrap();
+        cmd.as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "CLAUDE_CODE_OAUTH_TOKEN")
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+            .unwrap()
+    };
+    let newer = || crate::provider_login::newer_login(ProviderKind::Claude, now + 3600);
+    assert_eq!(given().await, "ended");
+    assert!(!newer().await);
+    // Someone else signed in there, or the provider cannot be asked.
+    for token in ["second", "second", "refused", "offline"] {
+        save(token, now + 7200);
+        assert_eq!(given().await, "ended", "{token}");
+    }
+    save("live", now + 7200);
+    assert!(newer().await);
+    assert_eq!(given().await, "live");
+}
+
 #[tokio::test]
 async fn claude_fallback() {
     if !fixture("claude_fallback") {

@@ -198,6 +198,15 @@ async fn a_login_about_to_expire_does_not_end_background_tasks() {
     fake.send("third").await;
     settled(&fake, 3).await;
     assert_eq!(lines(&fake, "runs"), 2);
+    // On the newest login it goes on; one renewed elsewhere meanwhile replaces it,
+    // however long the old one had left.
+    fake.send("fourth").await;
+    settled(&fake, 4).await;
+    assert_eq!(lines(&fake, "runs"), 2);
+    expires(now + 1800).await;
+    fake.send("fifth").await;
+    settled(&fake, 5).await;
+    assert_eq!(lines(&fake, "runs"), 3);
 }
 
 #[test]

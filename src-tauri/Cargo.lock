@@ -4256,7 +4256,7 @@ dependencies = [
 
 [[package]]
 name = "seeagents"
-version = "1.3.3"
+version = "1.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4302,7 +4302,7 @@ dependencies = [
 
 [[package]]
 name = "seeagents-desktop"
-version = "1.3.3"
+version = "1.4.0"
 dependencies = [
  "chrono",
  "mac-notification-sys",

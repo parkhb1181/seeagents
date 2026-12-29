@@ -1021,18 +1021,14 @@ pub async fn send(
         } else {
             run.in_turn.background()
         };
-        // Its token expires soon and cannot be renewed in the process: an idle one is
-        // replaced by one on the newer login, when there is one by now. A busy one
-        // keeps the message (a rejected login lets it go anyway), and so does one with
-        // background tasks for as long as its token works.
-        let early = if tasks > 0 {
-            0
-        } else {
-            crate::provider_login::RENEW_BEFORE
-        };
+        // Its token cannot be renewed in the process, and ends early when the login is
+        // renewed elsewhere (Claude Code in a terminal): an idle one is replaced by one
+        // on the newer login, when there is one by now. A busy one keeps the message (a
+        // rejected login lets it go anyway), and so does one with background tasks
+        // until its token expires.
         if let Some(expires) = run
             .login_expires
-            .filter(|e| *e < chrono::Utc::now().timestamp() + early)
+            .filter(|e| tasks == 0 || *e < chrono::Utc::now().timestamp())
             && idle(&k, run)
         {
             match renew {
@@ -1041,7 +1037,7 @@ pub async fn send(
                         publish_tasks(provider, id, tasks);
                         return Err(BACKGROUND.into());
                     }
-                    tracing::info!(key = %k, "renewing a process whose login expires soon");
+                    tracing::info!(key = %k, "renewing a process on a newer login");
                     end_process(run);
                     continue;
                 }
@@ -1049,7 +1045,7 @@ pub async fn send(
                 _ => {
                     let pid = run.pid;
                     drop(owned);
-                    let newer = crate::provider_login::newer_login(provider, expires).await;
+                    let newer = crate::provider_login::newer_login_soon(provider, expires).await;
                     renew = Some((pid, newer));
                     continue;
                 }

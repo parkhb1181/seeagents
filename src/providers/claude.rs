@@ -194,7 +194,13 @@ async fn local_credential_candidates(include_keychain: bool) -> Vec<AccountCrede
     out
 }
 
-/// A local login whose token expired: take the newer token Claude Code itself saved
+/// Accounts, and hashes of tokens that were found to be of another account or refused.
+fn others() -> std::sync::MutexGuard<'static, Vec<(String, String)>> {
+    static OTHERS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    OTHERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A local login whose token expired or was replaced: take the newer token Claude Code itself saved
 /// for the same Anthropic account. SeeAgents never refreshes a local login.
 pub(crate) async fn reread_local(
     client: &Client,
@@ -218,10 +224,26 @@ pub(crate) async fn reread_local(
         let Some(token) = fresh.access_token.as_deref() else {
             continue;
         };
-        if let Ok(profile) = fetch_profile(client, token).await
-            && profile_matches_account(account, &profile)
-            && let Some(creds) = account.credentials.as_mut()
-        {
+        // Asked about once: this runs for every message.
+        let pair = (account.id.clone(), format!("{:x}", Sha256::digest(token)));
+        if others().contains(&pair) {
+            continue;
+        }
+        let profile = match fetch_profile(client, token).await {
+            Ok(profile) => Some(profile).filter(|p| profile_matches_account(account, p)),
+            // Ended as well, and it stays so.
+            Err(error) if error.starts_with("HTTP 401") => None,
+            Err(_) => continue,
+        };
+        let Some(profile) = profile else {
+            let mut others = others();
+            if others.len() >= 64 {
+                others.remove(0);
+            }
+            others.push(pair);
+            continue;
+        };
+        if let Some(creds) = account.credentials.as_mut() {
             creds.access_token = fresh.access_token;
             creds.expires_at = fresh.expires_at;
             return Ok(profile);

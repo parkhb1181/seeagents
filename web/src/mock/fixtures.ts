@@ -36,7 +36,13 @@ const tokens = (total: number): TokenUsage => ({
   estimated: true,
 });
 
-type Ev = [kind: ChatEvent['kind'], text: string, file?: string, failed?: boolean];
+type Ev = [kind: ChatEvent['kind'], text: string, file?: string, failed?: boolean, more?: Pick<ChatEvent, 'plan' | 'note'>];
+
+/** The agent's step list, with `at` running (all done past the end). */
+const steps = (at: number, ...texts: string[]): Ev => ['plan', '', '', false, { plan: { op: 'set', steps: texts.map((text, i) => ({
+  text, status: i < at ? 'done' : i === at ? 'running' : 'pending',
+})) } }];
+const WORK = ['Read how the canvas is built', 'Draft the split screen', 'Check it at phone width', 'Compare it with the accounts screen', 'Send the screens'];
 
 /** One reply that uses every kind of formatting, so each provider's look can be compared. */
 const SHOWCASE: Ev[] = [
@@ -79,7 +85,7 @@ const SHOWCASE: Ev[] = [
 
 
 function events(list: Ev[], startOffset = 0, ageMs = 10 * 60_000): ChatEvent[] {
-  return list.map(([kind, text, file, failed], i) => ({
+  return list.map(([kind, text, file, failed, more], i) => ({
     offset: startOffset + i * 512,
     index: 0,
     kind,
@@ -87,6 +93,7 @@ function events(list: Ev[], startOffset = 0, ageMs = 10 * 60_000): ChatEvent[] {
     file: file ?? '',
     failed: failed ?? false,
     timestamp: iso(-ageMs + i * 4000),
+    ...more,
   }));
 }
 
@@ -229,8 +236,11 @@ export const SESSIONS: MockSession[] = [
       ['assistant', 'Waiting for the two analysis results.\n\n| Screen | State |\n|---|---|\n| Split | drafted |\n| Accounts | pending |'],
     ]),
     live: [
-      ['command', 'ls project'],
+      ['command', 'ls project', '', false, { note: 'List the project files' }],
       ['result', 'canvas.json  Main.dc.html  Split.dc.html'],
+      ['command', 'rg -n "screens" project/canvas.json', '', false, { note: 'Find where the screens are listed' }],
+      ['result', '2:  "screens": ["Split", "Single"]'],
+      steps(1, ...WORK),
       ['assistant', 'The quota review is back: reset times come from each provider, never from a proxy.'],
       ['diff', '+<aside aria-label="Sessions">\n+  <h2>Sessions</h2>\n+</aside>', 'project/Split.dc.html'],
       ['command', 'grep -n "token=" notes.txt'],

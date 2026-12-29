@@ -1,10 +1,11 @@
 import { InlineError, LoadingMessage, Button, IconButton } from './common';
 import type { RewindTarget } from '../lib/checkpoints';
-import { createContext, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { createContext, Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ArrowDown, Bookmark, X, ChevronDown, Pencil } from 'lucide-react';
 import { useT, type TKey } from '../i18n';
 import { commandKind } from '../lib/commandSummary';
 import { buildBlocksIncremental, firstLine, type Block } from '../lib/blocks';
+import { foldPlans, shownPlans } from '../lib/plan';
 import { fmtDuration } from '../lib/format';
 import { projectPending, type Pending } from '../lib/live';
 import { NO_STORE, useLiveSelect, type LiveStore } from '../lib/useLive';
@@ -19,6 +20,7 @@ import type { RecapTarget } from '../lib/returnSummary';
 import { RecapTargetContext, OpenActivities, OpenActivitiesContext, ActivityGroup, transcriptRows, BlockView, TranscriptProviderContext, type PromptActions } from './TranscriptBlocks';
 import type { SessionEventsState } from './sessionEvents';
 import { LiveTail } from './LiveTail';
+import { PlanBox } from './PlanSteps';
 import { followsScroll, nearBottom, readScrollGeometry, scrollLayoutChanged, scrollToEnd } from '../lib/transcriptScroll';
 import { EarlierScrollAnchor, shouldLoadEarlier } from './transcriptScroll';
 import './provider-transcript.css';
@@ -197,6 +199,16 @@ export const Transcript = memo(function Transcript({
   );
 
   const rows = useMemo(() => changesOnly ? blocks : transcriptRows(blocks), [blocks, changesOnly]);
+  const lastPlan = useLiveSelect(feed, snap => snap?.plan);
+  const planTurn = useLiveSelect(feed, snap => snap?.turn_id);
+  // A later turn that ran outside SeeAgents leaves the live list behind.
+  const livePlan = useMemo(() => {
+    const turn = working ? undefined : state.events.reduce<string | undefined>((id, e) => e.turn_id ?? id, undefined);
+    return turn && planTurn && turn !== planTurn ? undefined : lastPlan;
+  }, [lastPlan, planTurn, working, state.events]);
+  const folded = useMemo(() => foldPlans(state.planMarks ?? [], state.events), [state.planMarks, state.events]);
+  const plans = useMemo(() => shownPlans(folded, working, livePlan), [folded, working, livePlan]);
+  const plansBefore = useMemo(() => new Map(plans.past.map(p => [p.before, p.plan])), [plans.past]);
   const [openActivities] = useState(() => new OpenActivities());
 
   const pin = useCallback(() => {
@@ -233,7 +245,7 @@ export const Transcript = memo(function Transcript({
     seenLast.current = blocks.at(-1)?.key;
   }, [blocks, pin]);
   useLayoutEffect(toBottom, [sendRevision, toBottom]);
-  useLayoutEffect(pin, [pending.length, showing, working, pin]);
+  useLayoutEffect(pin, [pending.length, showing, working, plans.current, pin]);
 
   // Streaming and lazy history layout change the content size. Composer, split
   // panes and the phone keyboard can also change the viewport without changing
@@ -451,10 +463,14 @@ export const Transcript = memo(function Transcript({
               {rows.map(b => Array.isArray(b) ? (
                 <ActivityGroup key={b[0].key} blocks={b} active={live || state.activeRun} />
               ) : (
-                <BlockView key={b.key} block={b} readMore={state.readMore} actions={b === blocks[lastUser] ? prompt : undefined} rewind={rewind} fork={fork} chapterName={bookmarks.get(b.key)?.name} chapterSaved={bookmarks.get(b.key)?.key} onChapter={onChapter} />
+                <Fragment key={b.key}>
+                {b.kind === 'user' && plansBefore.has(b.key) && <PlanBox key={plansBefore.get(b.key)!.key} past plan={plansBefore.get(b.key)!} />}
+                <BlockView block={b} readMore={state.readMore} actions={b === blocks[lastUser] ? prompt : undefined} rewind={rewind} fork={fork} chapterName={bookmarks.get(b.key)?.name} chapterSaved={bookmarks.get(b.key)?.key} onChapter={onChapter} />
+                </Fragment>
               ))}
             </LiveTail>
           </OpenActivitiesContext.Provider></RecapTargetContext.Provider>}
+          {!changesOnly && !state.notShared && plans.current && <PlanBox key={plans.current.key} plan={plans.current} working={working} />}
           {/* Always laid out (hidden when idle), so a turn starting or stopping does not
               move the conversation. */}
           {!changesOnly && (working ? (

@@ -200,6 +200,13 @@
     "portsMore": "Show {n} more running ports",
     "more": "More actions"
   },
+  "plan": {
+    "label": "Steps",
+    "pending": "Waiting",
+    "finished": "{n} steps done",
+    "finished_one": "1 step done",
+    "part": "{n} of {total} steps done"
+  },
   "tx": {
     "recoveringSince": "Reconnecting · last update {n}s ago",
     "disconnected": "Disconnected · Reconnecting…",
@@ -233,6 +240,7 @@
     "activityCount": "Activity ({n})",
     "imagePreview": "Preview of {path}",
     "imageUnavailable": "Attachment preview unavailable",
+    "andMore": "{what} and {n} more",
     "ranCommands": "Ran {n} commands",
     "ranCommands_one": "Ran 1 command",
     "noOutput": "no output",

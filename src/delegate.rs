@@ -416,6 +416,13 @@ pub(crate) fn routing_instructions(settings: &Settings, session: Option<&str>) -
     text
 }
 
+/// Asks for the step list SeeAgents shows under the conversation (`board::plan`).
+pub(crate) fn plan_instructions(tool: &str) -> String {
+    format!(
+        "SeeAgents shows the user your step list while you work. When a request takes two or more steps, write the list with {tool} before the first step: a few short phrases in the user's language, in order. Keep exactly one step in progress, mark it completed as soon as it is done, and change the list when the plan changes. Do not repeat the list in your messages. Skip it for questions and single-step requests."
+    )
+}
+
 pub(crate) fn agent_limit(settings: &Settings, session: Option<&str>) -> Option<u64> {
     session
         .and_then(|s| {

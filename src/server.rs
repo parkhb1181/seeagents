@@ -5369,6 +5369,9 @@ pub(crate) fn redact_live_text(snap: &mut owned::live::Snapshot) {
     if let Some(next) = &mut snap.suggestion {
         *next = board::redact::redact_always(next);
     }
+    for step in snap.plan.iter_mut().flatten() {
+        step.text = board::redact::redact_always(&step.text);
+    }
     for tool in &mut snap.running_tools {
         tool.name = board::redact::redact_always(&tool.name);
         if let Some(message) = &mut tool.message {

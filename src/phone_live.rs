@@ -154,6 +154,11 @@ pub(crate) fn protect_frame(data: &mut Value, privacy: crate::settings::PrivacyS
     };
     protect(snap, &["text", "suggestion"]);
     protect(&mut snap["user"], &["text"]);
+    if let Some(steps) = snap.get_mut("plan").and_then(Value::as_array_mut) {
+        for step in steps {
+            protect(step, &["text"]);
+        }
+    }
     if let Some(tools) = snap.get_mut("running_tools").and_then(Value::as_array_mut) {
         for tool in tools {
             protect(tool, &["name", "message"]);
@@ -196,6 +201,33 @@ fn cap_text(data: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn steps_are_masked_when_they_leave_not_only_when_they_came() {
+        let secret = format!("sk-ant-api03-{}", "Ab1".repeat(20));
+        let step = crate::board::plan::Step {
+            id: None,
+            text: format!("Use {secret} for a@example.com"),
+            status: "running",
+        };
+        let mut snap = crate::sessions::owned::live::Snapshot::default();
+        snap.plan = Some(vec![step]);
+        crate::server::redact_live_text(&mut snap);
+        assert!(!snap.plan.as_ref().unwrap()[0].text.contains(&secret));
+        let mut frame = json!({ "snap": { "plan": [{ "text": "Mail a@example.com" }] } });
+        let privacy = crate::settings::PrivacySettings {
+            mask: true,
+            ..Default::default()
+        };
+        protect_frame(&mut frame, privacy);
+        assert!(
+            !frame["snap"]["plan"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("a@example.com")
+        );
+    }
 
     #[test]
     fn long_replies_are_cut_on_a_char_boundary() {

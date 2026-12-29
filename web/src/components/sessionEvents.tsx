@@ -25,6 +25,8 @@ export interface SessionEventsState {
   notShared?: boolean;
   partial: boolean;
   activeRun: boolean;
+  /** Step-list changes above the loaded events. */
+  planMarks?: ChatEvent[];
   /** The newest page has been read at least once since this view opened (not only a cached copy). */
   synced: boolean;
   loadEarlier: () => void;
@@ -319,12 +321,13 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
       notShared,
       partial,
       activeRun,
+      planMarks: history.marks,
       synced,
       verifiedThrough,
       verifyVisit: refresh,
       loadEarlier,
       refresh,
     }),
-    [displayed, readMore, hasOlder, cursor, earlierRevision, older, poll.loading, poll.error, notShared, partial, activeRun, synced, verifiedThrough, loadEarlier, refresh],
+    [displayed, readMore, hasOlder, cursor, earlierRevision, older, poll.loading, poll.error, notShared, partial, activeRun, history.marks, synced, verifiedThrough, loadEarlier, refresh],
   );
 }

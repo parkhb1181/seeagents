@@ -1,0 +1,42 @@
+/* The agent's own step list, under the conversation. */
+.plan {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+.plan-over > .tx-cmds-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.plan-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(340px, 50vh);
+  margin: 0;
+  padding: 12px 14px;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: var(--font-size-ui);
+  line-height: 20px;
+}
+.plan-steps li {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  color: var(--text-2);
+}
+.plan-steps li > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+.plan-steps li > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.plan-steps .plan-running {
+  color: var(--text);
+}

@@ -399,6 +399,12 @@ answer is `404 session_unreachable`: a session folder is missing, empty or canno
 that is not connected, say), the log is in Codex's `archived_sessions`, the provider is off in
 Settings, or it is an Antigravity conversation, for which the two cannot be told apart.
 
+An event of kind `plan` changes the agent's step list. Its `plan` is one of `{ op: "set", steps }`,
+`{ op: "add", step }`, `{ op: "update", id, text?, status? }` (`removed` for a deleted step),
+`{ op: "advance" }` and `{ op: "mark", done, start? }` (places from 1). `plan_marks`, left out when
+empty, holds the list as it stood above the page and the first prompt after it.
+A `command` can have a `note`: what the agent says it does. A `user` event has `mid_turn: true` when Claude Code recorded it as sent during a turn.
+
 ### `GET /api/sessions/{provider}/{id}/image?path=…`
 
 Desktop only. Pass a URL-encoded relative or absolute path. The server resolves it inside
@@ -473,6 +479,7 @@ the process is not released for being idle or for `ownedMax`. Tasks Claude marks
 do not count. Claude Code before 2.1.203 does not list its tasks: there each counts from its start
 until its end is reported, and for four hours at most.
 
+`plan` is the step list of the newest Codex turn: `[{ text, status }]` with `pending`, `running` or `done`.
 While tools run, `running_tools` lists Codex MCP calls and Claude tool uses by
 `item_id` (the transcript's `tool_use_id`) and `name`. A call can include the latest
 Codex `message` (one line, up to 160 characters, subject to secret redaction) or

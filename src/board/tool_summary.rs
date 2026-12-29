@@ -15,6 +15,8 @@ const STRING: &str = r#"("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"
 static CALL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\btools\.(exec_command|apply_patch|web__run|(?:mcp__\w+_)?web_run)\s*\(").unwrap()
 });
+static ANY_STRING: LazyLock<Regex> = LazyLock::new(|| Regex::new(STRING).unwrap());
+static ANY_TOOL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\btools\b(\.\w+)?").unwrap());
 static WEB_ACTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"["']?(search_query|literature_search_query|open|click|find)["']?\s*:\s*\["#)
         .unwrap()
@@ -140,6 +142,18 @@ pub fn wrapped_calls(code: &str) -> Vec<(CallKind, String)> {
         }
     }
     calls
+}
+
+/// Code-mode code that calls nothing but `update_plan`. Any other use of `tools` counts
+/// as another call.
+pub fn only_plan_calls(raw: &str) -> bool {
+    // The steps themselves can be about "tools".
+    let code = ANY_STRING.replace_all(raw, "''");
+    let mut names = ANY_TOOL.captures_iter(&code).peekable();
+    // A template can call a tool of its own.
+    !raw.contains("${")
+        && names.peek().is_some()
+        && names.all(|c| c.get(1).is_some_and(|m| m.as_str() == ".update_plan"))
 }
 
 /// Stop at a matching closing delimiter, ignoring quoted literals.

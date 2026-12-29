@@ -967,6 +967,22 @@ fn input(prompt: &str) -> Value {
     json!([{ "type": "text", "text": prompt, "text_elements": [] }])
 }
 
+/// Codex leaves its step list tool out unless asked for it.
+const PLAN_TOOL: &str = "tools.update_plan";
+
+/// Open a thread. A Codex that does not know the setting for the step list still opens it.
+async fn open_thread(method: &str, mut params: Value) -> Result<Value, CallError> {
+    match request(method, params.clone(), None, OPEN_TIMEOUT).await {
+        Err(CallError::Rpc(e)) if e.contains("update_plan") => {
+            if let Some(config) = params["config"].as_object_mut() {
+                config.remove(PLAN_TOOL);
+            }
+            request(method, params, None, OPEN_TIMEOUT).await
+        }
+        other => other,
+    }
+}
+
 /// `thread/resume` / `thread/fork` (with `thread`) or `thread/start` parameters. The
 /// model is left to the turn, so a resumed thread keeps its own. Approvals come to
 /// SeeAgents (`on-request`) unless another policy was picked; the sandbox is the
@@ -974,7 +990,10 @@ fn input(prompt: &str) -> Value {
 fn open_params(thread: Option<&str>, cwd: Option<&Path>, choice: &Choice) -> Value {
     let mut p = json!({
         "approvalPolicy": choice.approval.as_deref().unwrap_or("on-request"),
-        "config": { "features.default_mode_request_user_input": true },
+        "config": {
+            "features.default_mode_request_user_input": true,
+            PLAN_TOOL: { "enabled": true },
+        },
     });
     let session = thread.map(|id| format!("codex:{id}"));
     if let Some(limit) =
@@ -1009,7 +1028,10 @@ fn turn_params(thread: &str, prompt: &str, choice: &Choice) -> Value {
     let mut p = json!({
         "threadId": thread,
         "input": input(prompt),
-        "additionalContext": {"seeagents.delegation": {"kind": "application", "value": route}}
+        "additionalContext": {
+            "seeagents.delegation": {"kind": "application", "value": route},
+            "seeagents.steps": {"kind": "application", "value": crate::delegate::plan_instructions("update_plan")},
+        }
     });
     if let Some(m) = &choice.model {
         p["model"] = json!(m);
@@ -1698,7 +1720,7 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                     }
                     st.files.insert(item, text);
                 }
-                if method.starts_with("item/")
+                if (method.starts_with("item/") || method == "turn/plan/updated")
                     && let Some(thread) = thread_of(&params)
                 {
                     let current = str_at(&params, "/turnId").is_none_or(|turn| {
@@ -2431,7 +2453,7 @@ fn holds(thread: &str) -> bool {
 /// `thread/resume`, unarchiving first when Codex says the thread is archived.
 async fn resume(thread: &str, cwd: Option<&Path>, choice: &Choice) -> Result<Value, String> {
     let params = open_params(Some(thread), cwd, choice);
-    let opened = match request("thread/resume", params.clone(), None, OPEN_TIMEOUT).await {
+    let opened = match open_thread("thread/resume", params.clone()).await {
         Err(CallError::Rpc(e)) if e.contains("is archived") => {
             let _ = request(
                 "thread/unarchive",
@@ -2440,7 +2462,7 @@ async fn resume(thread: &str, cwd: Option<&Path>, choice: &Choice) -> Result<Val
                 REQUEST_TIMEOUT,
             )
             .await;
-            request("thread/resume", params, None, OPEN_TIMEOUT).await?
+            open_thread("thread/resume", params).await?
         }
         other => other?,
     };
@@ -2698,14 +2720,9 @@ pub async fn send(
     ensure(bin).await?;
     let mut opened = None;
     let target = if fork {
-        let r = request(
-            "thread/fork",
-            open_params(Some(thread), cwd, choice),
-            None,
-            OPEN_TIMEOUT,
-        )
-        .await
-        .map_err(not_sent)?;
+        let r = open_thread("thread/fork", open_params(Some(thread), cwd, choice))
+            .await
+            .map_err(not_sent)?;
         let id = str_at(&r, "/thread/id")
             .ok_or("codex app-server did not name the fork")?
             .to_owned();
@@ -2745,9 +2762,7 @@ pub async fn send_fork_at(
     ensure(bin).await?;
     let mut params = open_params(Some(thread), cwd, choice);
     params["lastTurnId"] = json!(last_turn);
-    let r = request("thread/fork", params, None, OPEN_TIMEOUT)
-        .await
-        .map_err(not_sent)?;
+    let r = open_thread("thread/fork", params).await.map_err(not_sent)?;
     let target = str_at(&r, "/thread/id")
         .ok_or("codex app-server did not name the fork")?
         .to_owned();
@@ -2786,7 +2801,7 @@ pub(crate) async fn start_bound(
     if let Some(m) = &choice.model {
         params["model"] = json!(m);
     }
-    let r = request("thread/start", params, None, OPEN_TIMEOUT)
+    let r = open_thread("thread/start", params)
         .await
         .map_err(not_sent)?;
     let id = str_at(&r, "/thread/id")

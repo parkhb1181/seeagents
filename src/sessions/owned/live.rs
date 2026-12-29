@@ -53,6 +53,9 @@ pub struct Snapshot {
     pub turn_health: Option<TurnHealth>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub running_tools: Vec<RunningTool>,
+    /// The step list of the turn (Codex): its record does not always hold it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Vec<crate::board::plan::Step>>,
     #[serde(skip)]
     progress: Option<(Instant, i64)>,
     #[serde(skip)]
@@ -333,6 +336,10 @@ pub enum Ev {
         id: String,
         update: ToolUpdate,
     },
+    Plan {
+        turn: Option<String>,
+        steps: Vec<crate::board::plan::Step>,
+    },
     Interrupted,
     CheckRecord,
     /// More text of the message `seg` (`None`: the current one).
@@ -396,6 +403,9 @@ impl Snapshot {
                     self.running_tools.clear();
                     self.new_segment(None);
                 }
+                if self.turn_id.as_ref() != Some(&id) {
+                    self.plan = None;
+                }
                 self.turn_id = Some(id);
                 self.running = true;
             }
@@ -422,6 +432,12 @@ impl Snapshot {
                     (ToolUpdate::End, Some(_)) => self.running_tools.retain(|t| t.item_id != id),
                     _ => return,
                 }
+            }
+            Ev::Plan { turn, steps } => {
+                if turn.is_some() && self.turn_id.is_some() && turn != self.turn_id {
+                    return;
+                }
+                self.plan = Some(steps);
             }
             Ev::Append { seg, text } => {
                 if self.stale_segment(&seg) || (seg.is_none() && self.ignore_claude_block) {
@@ -950,6 +966,12 @@ pub fn codex_event(method: &str, params: &Value) -> Option<Ev> {
             },
         );
     }
+    if method == "turn/plan/updated" {
+        return Some(Ev::Plan {
+            turn: params["turnId"].as_str().map(str::to_owned),
+            steps: crate::board::plan::steps(&params["plan"]),
+        });
+    }
     // An item inside a turn; older versions say `thread/compacted`.
     let summary = item["type"] == "contextCompaction";
     if summary && method == "item/started" {
@@ -988,6 +1010,26 @@ pub fn codex_event(method: &str, params: &Value) -> Option<Ev> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_step_list_belongs_to_its_turn() {
+        let mut s = Snapshot::default();
+        s.apply(Ev::Turn("one".into()));
+        let params = json!({"threadId":"t","turnId":"one","plan":[
+            {"step":"Read","status":"completed"},{"step":"Fix","status":"inProgress"},{"step":"Test","status":"pending"}]});
+        s.apply(codex_event("turn/plan/updated", &params).unwrap());
+        let shown = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            shown["plan"],
+            json!([{"text":"Read","status":"done"},{"text":"Fix","status":"running"},{"text":"Test","status":"pending"}])
+        );
+        s.apply(Ev::End);
+        assert!(s.plan.is_some());
+        s.apply(Ev::Turn("two".into()));
+        assert!(s.plan.is_none());
+        s.apply(codex_event("turn/plan/updated", &params).unwrap());
+        assert!(s.plan.is_none());
+    }
 
     #[test]
     fn quiet_turn_ignores_polls_and_incoming_queue_until_provider_progress() {

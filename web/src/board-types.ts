@@ -20,6 +20,15 @@ export interface EventLine {
   file: string;
 }
 
+/** One step of the list an agent keeps while it works (`src/board/plan.rs`). */
+export interface PlanStep { id?: string; text: string; status: 'pending' | 'running' | 'done' }
+export type PlanChange =
+  | { op: 'set'; steps: PlanStep[] }
+  | { op: 'add'; step: PlanStep }
+  | { op: 'update'; id: string; text?: string; status?: PlanStep['status'] | 'removed' }
+  | { op: 'advance' }
+  | { op: 'mark'; done: number[]; start?: number };
+
 export interface ChatEvent {
   offset: number;
   index: number;
@@ -37,6 +46,12 @@ export interface ChatEvent {
   tool_use_id?: string;
   /** Structured web call/update; query or URL is carried in text. */
   web?: { kind: 'search' | 'fetch'; status: 'running' | 'done' | 'failed'; part?: number };
+  /** A `plan` event: how the agent's step list changed. */
+  plan?: PlanChange;
+  /** What the agent says a command does. */
+  note?: string;
+  /** A prompt sent while the agent was at work. */
+  mid_turn?: boolean;
 }
 
 export interface StatusCounts {
@@ -159,6 +174,8 @@ export interface SessionEvents {
   has_older: boolean;
   /** Server cursor even when the scanned page contains no visible events. */
   next_before?: number | null;
+  /** Step-list changes and prompts (no text) above this page. */
+  plan_marks?: ChatEvent[];
   /** True when the runner of this app currently owns the session. */
   active_run?: boolean;
   /** True when built from the legacy message-only route. */

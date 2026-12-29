@@ -121,11 +121,6 @@ export function saveDraft(key: string, text: string, images: DraftImage[], moved
     own.set(key, { text, images: kept });
     // A composer makes its own objects of the images a handoff brings.
     if (old && sameDraft(old, { text, images: kept }) && !isUnsaved(slot)) return true;
-    // Only images went from it here (sent with a command typed over it). What another window
-    // has stored since stays when it has everything that is left here, and more.
-    const stored = !moved && old?.text === text && old.images.length > kept.length ? savedValue<SavedDraft>(slot) : undefined;
-    if (stored && stored.by !== ME && !isUnsaved(slot) && stored.text.includes(text) && !othersIn(kept, stored.images).length
-      && (stored.text !== text || othersIn(stored.images, old!.images).length)) return true;
     const saved: SavedDraft = { by: ME, text, images: withoutPreviews(kept) };
     const now = Date.now();
     const recent = arrivals(key).filter(({ at }) => at !== undefined && now - at < ARRIVAL_MS);

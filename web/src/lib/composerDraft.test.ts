@@ -319,19 +319,6 @@ it('does not write over a newer stored draft when another window sends the older
     expect(gone).not.toHaveBeenCalled();
     expect(rows.get(slot)).toMatchObject({ text: 'fix it' });
 
-    // A command queued here took the image along; notes added elsewhere stay.
-    sender.saveDraft('claude:three', 'fix it', [image('/x.png')]);
-    rows.set(slot, { by: 'closed', text: 'fix it, with notes', images: [] });
-    sender.saveDraft('claude:three', 'fix it', []);
-    expect(rows.get(slot)).toMatchObject({ text: 'fix it, with notes' });
-
-    // So does an image added elsewhere to the same words.
-    sender.saveDraft('claude:three', 'fix it too', [image('/x.png')]);
-    rows.set(slot, { by: 'closed', text: 'fix it too', images: [image('/x.png'), image('/y.png')] });
-    sender.saveDraft('claude:three', 'fix it too', []);
-    expect((rows.get(slot) as { images: { path: string }[] }).images.map(i => i.path)).toContain('/y.png');
-    rows.delete(slot);
-
     // Opened again here with its image, then another text is sent from the other window.
     sender.saveDraft('claude:three', 'draft', [image('/x.png')]);
     stop.shift()!();

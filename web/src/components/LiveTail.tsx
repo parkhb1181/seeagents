@@ -3,12 +3,14 @@ import { bytesToHex } from '@noble/hashes/utils';
 import { api } from '../api';
 import type { BoardProvider } from '../types';
 import { MaskedContent } from './MaskedContent';
-import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from 'react';
+import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from 'react';
+import { RotateCcw } from 'lucide-react';
+import { Button } from './common';
 import { AuthHelpContext, AuthNotice } from './AuthNotice';
-import { isAuthFailure } from '../lib/authFailure';
+import { isAuthFailure, isTurnFailure } from '../lib/authFailure';
 import { useT } from '../i18n';
 import { ATX_HEADING, streamBlocks, type StreamBlocks, type Block } from '../lib/blocks';
-import { after, normalize, REPLY_CORRELATION_MS, replyRecord, sameMessage, segmentKey, type EventCursor, type Pending } from '../lib/live';
+import { after, normalize, REPLY_CORRELATION_MS, replyRecord, resendable, sameMessage, segmentKey, type EventCursor, type Pending } from '../lib/live';
 import { NO_STORE, useLiveSelect, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { phoneMode } from '../lib/phone';
 import { parseOpenKey } from '../lib/route';
@@ -62,7 +64,7 @@ function LiveReplyView({ reply, interruptionRecorded }: { reply: LiveReply; inte
   const table = typing ? liveTableTail(text.slice(chunkStart), visible - chunkStart) : undefined;
   const authHelp = useContext(AuthHelpContext);
   const [previewed, onImageFailed] = usePreviewed(text, typing);
-  if (finished && authHelp?.provider === 'claude' && isAuthFailure(text)) return <AuthNotice raw={text.trim()} />;
+  if (finished && authHelp?.provider === 'claude' && isAuthFailure(text)) return <><AuthNotice raw={text.trim()} /><ResendLast /></>;
   // An open code fence streams as a code block (closed for now), not as plain text
   // that turns into a differently sized block when the fence ends.
   const fence = typing && table === undefined ? split.current?.fence : null;
@@ -87,14 +89,32 @@ function LiveReplyView({ reply, interruptionRecorded }: { reply: LiveReply; inte
         {!typing && <LinkButtons text={text} />}
         <div className="tx-acts" aria-hidden="true" />
       </div>
+      {!typing && authHelp?.provider === 'claude' && isTurnFailure(text) && <ResendLast />}
       {end_reason === 'interrupted' && !interruptionRecorded && <p className="small muted">{t('tx.interrupted')}</p>}
     </>
   );
 }
 
-/** A message shown the moment it was sent, until the transcript has it. */
-function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: number) => void; onDiscard: (id: number) => void }) {
+/** Sends the last message again; null where that is not possible now. */
+export const ResendLastContext = createContext<(() => void) | null>(null);
+
+/** Under a turn that ended on an error. */
+export function ResendLast() {
   const { t } = useT();
+  const resend = useContext(ResendLastContext);
+  return resend && (
+    <Button type="button" small variant="primary" className="tx-resend" onClick={resend}>
+      <RotateCcw size={14} aria-hidden="true" />
+      {t('act.resend')}
+    </Button>
+  );
+}
+
+/** A message shown the moment it was sent, until the transcript has it. */
+function PendingBubble({ p, onRetry, onCopy, onDiscard }: { p: Pending; onRetry: (id: number) => void; onCopy: (id: number) => void; onDiscard: (id: number) => void }) {
+  const { t } = useT();
+  const again = resendable(p);
+  const copies = p.state === 'unconfirmed' || Boolean(p.copy);
   // Clipped and spaced like the recorded bubble that replaces it.
   const long = isLongUserText(p.text);
   const [open, setOpen] = useState(false);
@@ -112,9 +132,17 @@ function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: nu
         {p.state === 'failed' || p.state === 'unconfirmed' ? (
           <span className="tx-pending-fail" role="alert">
             <span>▲ {p.state === 'unconfirmed' ? t('tx.unconfirmed') : t('tx.notSent', { msg: p.error ?? '' })}</span>
-            <button type="button" className="link-btn" onClick={() => onRetry(p.id)}>
-              {t(p.state === 'unconfirmed' || p.copy ? 'tx.copyDraft' : 'common.retry')}
-            </button>
+            {(again || !copies) && (
+              <Button type="button" small variant="primary" title={p.state === 'unconfirmed' ? t('composer.queueRetryTip') : undefined} onClick={() => onRetry(p.id)}>
+                <RotateCcw size={14} aria-hidden="true" />
+                {t('act.resend')}
+              </Button>
+            )}
+            {copies && (
+              <button type="button" className="link-btn" onClick={() => onCopy(p.id)}>
+                {t('tx.copyDraft')}
+              </button>
+            )}
             <button type="button" className="link-btn" onClick={() => onDiscard(p.id)}>
               {t('tx.discard')}
             </button>
@@ -306,6 +334,7 @@ export const LiveTail = memo(function LiveTail({
   shownPending,
   changesOnly,
   onRetry,
+  onCopy,
   onDiscard,
   onShowing,
   onWaiting,
@@ -323,6 +352,7 @@ export const LiveTail = memo(function LiveTail({
   shownPending: Pending[];
   changesOnly: boolean;
   onRetry: (id: number) => void;
+  onCopy: (id: number) => void;
   onDiscard: (id: number) => void;
   onWaiting: (waiting: boolean) => void;
   onShowing: (showing: boolean) => void;
@@ -374,7 +404,7 @@ export const LiveTail = memo(function LiveTail({
     ...shownPending.filter(p => p.state !== 'unconfirmed' || canPlaceRestored).map(p => ({
       at: p.at,
       before: p.state === 'unconfirmed' ? blocks.find(b => messageTime(b) > p.at)?.key : undefined,
-      node: <PendingBubble key={`pending:${p.id}`} p={p} onRetry={onRetry} onDiscard={onDiscard} />,
+      node: <PendingBubble key={`pending:${p.id}`} p={p} onRetry={onRetry} onCopy={onCopy} onDiscard={onDiscard} />,
     })),
     ...replies.flatMap((reply, i) => {
       if (positions[i].record || reply.snap.recovered_at !== undefined && !canPlaceRestored) return [];

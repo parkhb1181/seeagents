@@ -1,3 +1,4 @@
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
 import { Transcript, type SessionEventsState } from './Transcript';
@@ -680,9 +681,31 @@ it('offers a refused message that cannot be retried for the composer, with the r
     pending={[{ id: 4, key: 'codex:refused', at: 1000, text: 'look', state: 'failed', error: 'notes.txt is gone', copy }]} />);
   expect(render(true)).toContain('Not sent: notes.txt is gone');
   expect(render(true)).toContain('Copy to composer');
-  expect(render(true)).not.toMatch(/Retry|Delivery unconfirmed/);
-  expect(render()).toContain('Retry');
+  expect(render(true)).not.toMatch(/Send again|Delivery unconfirmed/);
+  expect(render()).toContain('Send again');
   expect(render()).not.toContain('Copy to composer');
+});
+
+it('offers to send the last message again under a turn that ended on an error', async () => {
+  const event = (offset: number, kind: string, text: string, failed = false) => ({ offset, index: 0, kind, text, file: '', failed, timestamp: '' });
+  const onResend = vi.fn();
+  const mount = async (end: ReturnType<typeof event>[], more: object = {}) => {
+    let view!: ReactTestRenderer;
+    await act(async () => { view = create(<Transcript state={{ ...state, events: [event(1, 'user', 'first'), event(2, 'assistant', 'ok'), event(3, 'user', 'last one'), ...end] }}
+      provider="claude" prompt={{ onEdit: vi.fn(), onResend }} changesOnly={false} live={false} {...more} />); });
+    return view;
+  };
+  const buttons = (view: ReactTestRenderer) => view.root.findAll(n => n.type === 'button' && String(n.props.className).includes('tx-resend'));
+  const apiError = event(4, 'assistant', 'API Error: 529 Overloaded');
+  const view = await mount([apiError]);
+  expect(buttons(view)).toHaveLength(1);
+  await act(async () => buttons(view)[0].props.onClick());
+  expect(onResend).toHaveBeenCalledExactlyOnceWith('last one');
+  // Not while something runs, where nothing can be sent, or once the conversation went on.
+  expect(buttons(await mount([apiError], { live: true }))).toHaveLength(0);
+  expect(buttons(await mount([apiError], { prompt: undefined }))).toHaveLength(0);
+  expect(buttons(await mount([apiError, event(5, 'assistant', 'Done after all.')]))).toHaveLength(0);
+  expect(buttons(await mount([event(4, 'assistant', 'An API error is a status code.')]))).toHaveLength(0);
 });
 
 it('keeps the interrupted turn visible after restart, including after its answer was recorded', async () => {

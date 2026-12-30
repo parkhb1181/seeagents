@@ -19,7 +19,8 @@ import { bookmarkedBlock } from '../lib/chapterKey';
 import type { RecapTarget } from '../lib/returnSummary';
 import { RecapTargetContext, OpenActivities, OpenActivitiesContext, ActivityGroup, transcriptRows, BlockView, TranscriptProviderContext, type PromptActions } from './TranscriptBlocks';
 import type { SessionEventsState } from './sessionEvents';
-import { LiveTail } from './LiveTail';
+import { LiveTail, ResendLast, ResendLastContext } from './LiveTail';
+import { isTurnFailure } from '../lib/authFailure';
 import { PlanBox } from './PlanSteps';
 import { followsScroll, nearBottom, readScrollGeometry, scrollLayoutChanged, scrollToEnd } from '../lib/transcriptScroll';
 import { EarlierScrollAnchor, shouldLoadEarlier } from './transcriptScroll';
@@ -129,6 +130,7 @@ export const Transcript = memo(function Transcript({
   feed = null,
   reconnect,
   onRetry = noop,
+  onCopy = noop,
   onDiscard = noop,
   prompt,
   rewind,
@@ -155,6 +157,8 @@ export const Transcript = memo(function Transcript({
   feed?: LiveStore | null;
   reconnect?: () => void;
   onRetry?: (id: number) => void;
+  /** Put a message that did not go through into the composer. */
+  onCopy?: (id: number) => void;
   onDiscard?: (id: number) => void;
   /** Edit / send again for the last prompt (absent where sending is not possible). */
   prompt?: PromptActions;
@@ -396,6 +400,9 @@ export const Transcript = memo(function Transcript({
   const bookmarks = new Map(chapterEntries.map(([key, name]) => [bookmarkedBlock(key, blocks), { key, name }]));
   let lastUser = -1;
   if (pending.length === 0 && !showing) for (let i = blocks.length - 1; i >= 0 && lastUser < 0; i--) if (blocks[i].kind === 'user') lastUser = i;
+  const lastPrompt = allBlocks.filter(b => b.kind === 'user').at(-1);
+  const resendLast = prompt && lastPrompt?.kind === 'user' && !lastPrompt.editOnly && !working && !changesOnly && pending.length === 0
+    ? () => prompt.onResend(lastPrompt.text) : null;
   const empty = !state.loading && blocks.length === 0 && pending.length === 0 && !showing;
   return (
     <TranscriptProviderContext.Provider value={provider}>
@@ -447,6 +454,7 @@ export const Transcript = memo(function Transcript({
           {empty && !history && !state.error && (changesOnly || !state.hasOlder) && <p className="muted">{changesOnly ? t(state.hasOlder ? 'tx.noLoadedChanges' : 'tx.noChanges') : t(onChapter ? 'tx.emptyBookmark' : 'tx.empty')}</p>}
           {/* No longer shared with this phone: a reply it was following goes too. */}
           {!state.notShared && <RecapTargetContext.Provider value={reveal}><OpenActivitiesContext.Provider value={openActivities}>
+            <ResendLastContext.Provider value={resendLast}>
             <LiveTail
               feed={feed}
               blocks={allBlocks}
@@ -457,6 +465,7 @@ export const Transcript = memo(function Transcript({
               changesOnly={changesOnly}
               onWaiting={setWaiting}
               onRetry={onRetry}
+              onCopy={onCopy}
               onDiscard={onDiscard}
               onShowing={setShowing}
             >
@@ -466,9 +475,11 @@ export const Transcript = memo(function Transcript({
                 <Fragment key={b.key}>
                 {b.kind === 'user' && plansBefore.has(b.key) && <PlanBox key={plansBefore.get(b.key)!.key} past plan={plansBefore.get(b.key)!} />}
                 <BlockView block={b} readMore={state.readMore} actions={b === blocks[lastUser] ? prompt : undefined} rewind={rewind} fork={fork} chapterName={bookmarks.get(b.key)?.name} chapterSaved={bookmarks.get(b.key)?.key} onChapter={onChapter} />
+                {b === blocks.at(-1) && !showing && (b.kind === 'error' || b.kind === 'say' && provider === 'claude' && isTurnFailure(b.text)) && <ResendLast />}
                 </Fragment>
               ))}
             </LiveTail>
+            </ResendLastContext.Provider>
           </OpenActivitiesContext.Provider></RecapTargetContext.Provider>}
           {!changesOnly && !state.notShared && plans.current && <PlanBox key={plans.current.key} plan={plans.current} working={working} />}
           {/* Always laid out (hidden when idle), so a turn starting or stopping does not

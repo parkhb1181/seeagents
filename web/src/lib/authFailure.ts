@@ -24,6 +24,12 @@ const LEADING = [
 /** Longer text is a real reply that happens to talk about logins. */
 const MAX_LENGTH = 600;
 
+/** Claude Code's word, as a reply, that a turn ended on an error of the service or the login. */
+export function isTurnFailure(text: string | null | undefined): boolean {
+  const body = text?.trim();
+  return Boolean(body && body.length <= MAX_LENGTH && /^api error\b/i.test(body)) || isAuthFailure(text);
+}
+
 export function isAuthFailure(text: string | null | undefined): boolean {
   const body = text?.trim();
   if (!body || body.length > MAX_LENGTH) return false;

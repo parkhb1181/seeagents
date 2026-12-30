@@ -4,6 +4,10 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ## [Unreleased]
 
+### Added
+- **Send again** on a message whose delivery was not confirmed, or that had failed before a restart. It takes the place of the old one, which had to be copied and discarded by hand.
+- **Send again** under a turn that ended on an error, such as an expired login or an overloaded service.
+
 ## [1.4.1] - 2026-12-30
 
 ### Fixed

@@ -46,6 +46,8 @@ export interface ComposerInsert {
   fork?: boolean;
   /** append (default): add below the draft · replace: put in place of it · send: send it now. */
   mode?: 'append' | 'replace' | 'send';
+  /** send: the message on screen that did not go through and that this one takes over from. */
+  replaces?: number;
 }
 
 /** Messages shown in the transcript from the moment Enter is pressed. */
@@ -234,7 +236,11 @@ export const SessionComposer = memo(function SessionComposer({
     if (insert.mode === 'send') {
       if (sendLock.current || busy || locked) {
         setNotice({ tone: 'ok', text: t('composer.resendDraft') });
-      } else send(insert.text);
+      } else {
+        const { replaces } = insert;
+        // Only once the new one is on screen or queued: refused, the old one stays.
+        send(insert.text, undefined, 'auto', () => { if (replaces !== undefined) outbox.discard(replaces); });
+      }
     }
     else {
       // Behind what is being written, also when a command is typed over it (+ menu).
@@ -504,7 +510,7 @@ export const SessionComposer = memo(function SessionComposer({
     const pending = delivering.get(key);
     return pending && sameDraft(pending, { text, images });
   };
-  const send = (override?: string, queued?: Extract<QueueEntry, { kind: 'message' }>, mode: 'auto' | 'now' = 'auto') => {
+  const send = (override?: string, queued?: Extract<QueueEntry, { kind: 'message' }>, mode: 'auto' | 'now' = 'auto', onTaken?: () => void) => {
     if (override === undefined && alreadySending()) return;
     const immediate = mode === 'now';
     // A queued message follows a `/fork` or `/new` queued before it, never a mode the
@@ -553,6 +559,7 @@ export const SessionComposer = memo(function SessionComposer({
       && canJoinRunningTurn({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: true });
     if (!immediate && !joinDirectly && !queued && shouldQueue()) {
       if (!saveToQueue({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: acceptsTurnInput })) return;
+      onTaken?.();
       if (override === undefined) {
         draftSent(key, text, images);
         // Typed over a draft (+ menu): the draft comes back.
@@ -573,6 +580,7 @@ export const SessionComposer = memo(function SessionComposer({
     const sentAt = Date.now() - 1;
     // On screen at once; the composer is free for the next message.
     const pendingId = outbox.add(raw || payload.prompt, payload.prompt, queued?.id, payload.fork, Boolean(queued) && !immediate);
+    onTaken?.();
     if (raw) sentHere.current = [...sentHere.current, raw].slice(-50);
     recall.current = -1;
     // Antigravity can hand the prompt to the clipboard. Keep the original draft

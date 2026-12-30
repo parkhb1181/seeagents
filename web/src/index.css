@@ -1495,6 +1495,9 @@
   font-weight: 500;
   color: var(--failed);
 }
+.tx-resend {
+  align-self: flex-start;
+}
 .tx-auth {
   display: flex;
   flex-direction: column;

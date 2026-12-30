@@ -25,7 +25,7 @@ import type { OpenAgent } from './AgentsButton';
 import { Transcript } from './Transcript';
 import { useSessionEvents } from './sessionEvents';
 import { readRecoveryRows } from '../lib/recoveryStorage';
-import { pendingOutbox, type Pending } from '../lib/live';
+import { pendingOutbox, resendable, type Pending } from '../lib/live';
 import { useDocumentVisible, useFollowLive, useLiveSelect, useLiveStore } from '../lib/useLive';
 import { shallowEqualProps } from '../lib/share';
 import { Loading, Skeleton, StateCard } from './ui';
@@ -185,7 +185,7 @@ function PaneView({
   const [rewindTarget, setRewindTarget] = useState<RewindTarget | null | undefined>(undefined);
   const onRewind = useCallback((target: RewindTarget) => setRewindTarget(target), []);
   const toComposer = useCallback(
-    (text: string, mode: ComposerInsert['mode'], fork?: boolean) => setInsert((cur) => ({ text, mode, fork, seq: (cur?.seq ?? 0) + 1 })),
+    (text: string, mode: ComposerInsert['mode'], fork?: boolean, replaces?: number) => setInsert((cur) => ({ text, mode, fork, replaces, seq: (cur?.seq ?? 0) + 1 })),
     [],
   );
   const promptActions = useMemo(
@@ -321,14 +321,19 @@ function PaneView({
     }),
     [here, state.refresh, discard, onJumped],
   );
+  const copyPending = useCallback((id: number) => {
+    const p = pendingOutbox.get().find(p => p.id === id);
+    if (p) toComposer(p.recordText || p.text, 'append', p.fork && !p.resolved);
+  }, [toComposer]);
   const retry = useCallback((id: number) => {
     onJumped?.();
     setChangesOnly(false);
     setSendRevision(n => n + 1);
     const p = pendingOutbox.get().find(p => p.id === id);
-    if (p?.state === 'unconfirmed' || p?.copy) toComposer(p.recordText || p.text, 'append', p.fork && !p.resolved);
+    if (p && resendable(p)) toComposer(p.recordText || p.text, 'send', false, id);
+    else if (p?.state === 'unconfirmed' || p?.copy) copyPending(id);
     else pendingOutbox.retry(id, eventsRef.current);
-  }, [toComposer, onJumped]);
+  }, [toComposer, copyPending, onJumped]);
   // The running turn's clock: the last user message, or when this client saw the turn start.
   const [runningSince, setRunningSince] = useState<number | null>(null);
   const seenStatus = useRef(session?.status);
@@ -451,6 +456,7 @@ function PaneView({
               feed={feed}
               reconnect={reconnect}
               onRetry={retry}
+              onCopy={copyPending}
               onDiscard={discard}
               rewind={phoneMode() || handoffBlocked ? undefined : onRewind}
               chapters={chapters}
@@ -489,7 +495,7 @@ function PaneView({
         </>
       ) : archive && (recovering || recoveredReply || !(state.error instanceof ApiError && state.error.status === 404)) ? (
         <Transcript state={displayState} history={history} jumpTo={jumpHere} onJumped={onJumped} feed={feed} reconnect={reconnect} live={liveRunning} changesOnly={changesOnly}
-          pending={pendingHere} sendRevision={sendRevision} onRetry={retry} onDiscard={discard} chapters={chapters} onChapter={saveChapter} provider={paneRef.provider} />
+          pending={pendingHere} sendRevision={sendRevision} onRetry={retry} onCopy={copyPending} onDiscard={discard} chapters={chapters} onChapter={saveChapter} provider={paneRef.provider} />
       ) : (
         <div className="pane-missing">
           {boardReady || (archive && state.error instanceof ApiError && state.error.status === 404) ? (

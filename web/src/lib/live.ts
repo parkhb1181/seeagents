@@ -121,6 +121,8 @@ export interface Pending {
   error?: string;
   /** Failed, and the same again would fail too: offered for the composer instead of Retry. */
   copy?: boolean;
+  /** Failed before a restart, which only lost its retry: it can be sent again. */
+  restored?: boolean;
 }
 
 /** Timestamp tolerance for associating a reply with its send, not an outbox expiry. */
@@ -395,7 +397,7 @@ export function createPendingOutbox(durable = false) {
         }
         known.set(p.receipt, p.key);
         // One that failed for certain stays so; its Retry went with the window.
-        added.push({ ...p, id: ++seq, ...(p.state === 'failed' ? { copy: true } : { state: 'unconfirmed' }), cursor: p.cursor ?? undefined });
+        added.push({ ...p, id: ++seq, ...(p.state === 'failed' ? { copy: true, restored: true } : { state: 'unconfirmed' }), cursor: p.cursor ?? undefined });
       }
       if (added.length) commit([...current, ...added].sort((a, b) => a.at - b.at));
       else if (current.some((p, i) => p !== list[i])) commit(current);
@@ -426,7 +428,7 @@ export function createPendingOutbox(durable = false) {
       if (!list.some(p => p.id === id)) return;
       if (retry) retries.set(id, retry);
       else retries.delete(id);
-      update(id, p => ({ ...p, state: 'failed', error, copy: !retry }));
+      update(id, p => ({ ...p, state: 'failed', error, copy: !retry, restored: undefined }));
     },
     retry(id: number, displayed: ChatEvent[]) {
       const again = retries.get(id);
@@ -445,6 +447,11 @@ export function createPendingOutbox(durable = false) {
 }
 
 export const pendingOutbox = createPendingOutbox(true);
+
+/** A message without a retry of its own that can be sent again as a new one. One that was
+ * to start a branch cannot: it goes through the composer, which sends it as a branch. */
+export const resendable = (p: Pending): boolean =>
+  (p.state === 'unconfirmed' || p.state === 'failed' && Boolean(p.restored)) && !(p.fork && !p.resolved);
 
 type ReplyBlock = { kind: string; key?: string; text?: string; message_id?: string; step_index?: number; turn_id?: string; truncated?: boolean };
 interface MatchOptions {

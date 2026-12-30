@@ -1136,6 +1136,29 @@ it.each(['', 'existing'])('copies an offline phone fork back into a "%s" draft',
   ]);
 });
 
+it('sends an unconfirmed message again in place of the old one, leaving the draft alone', async () => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  vi.mocked(api.sendPrompt).mockRejectedValueOnce(new Error('offline'));
+  await act(async () => {
+    view = create(<Pane paneRef={session} session={session} index={0} count={1} focused={false} boardReady showClose
+      getSessions={() => [session]} onFocus={vi.fn()} onClose={vi.fn()} onSwitch={onSwitch} onOpenBranch={vi.fn()} refreshBoard={vi.fn()} />,
+      { createNodeMock: el => el.type === 'textarea' ? box : null });
+  });
+  await typeMessage('lost');
+  await act(async () => sendButton().onClick());
+  const props = () => view.root.findByType(Transcript).props;
+  const row = props().pending.at(-1);
+  expect(row.state).toBe('unconfirmed');
+  await typeMessage('next thought');
+  await act(async () => props().onRetry(row.id));
+  expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => p.prompt)).toEqual(['lost', 'lost']);
+  expect(props().pending.map((p: { id: number }) => p.id)).not.toContain(row.id);
+  expect(props().pending.filter((p: { text: string }) => p.text === 'lost').length).toBeLessThanOrEqual(1);
+  expect(view.root.findByType('textarea').props.value).toBe('next thought');
+  await act(async () => { for (const p of props().pending) props().onDiscard(p.id); });
+  await typeMessage('');
+});
+
 it.each([['phone', false], ['phone', true], ['desktop', false]] as const)('copies a message refused for a missing attachment back (%s, queued: %s)', async (where, queued) => {
   vi.spyOn(phone, 'phoneMode').mockReturnValue(where === 'phone');
   let refuse!: () => void;

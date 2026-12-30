@@ -44,6 +44,14 @@ fn decode_credential_json(bytes: &[u8]) -> Option<Value> {
 }
 
 fn read_local_claude_email(config_dir: &Path, default_home: Option<&Path>) -> Option<String> {
+    read_local_claude(config_dir, default_home, "/oauthAccount/emailAddress")
+}
+
+fn read_local_claude(
+    config_dir: &Path,
+    default_home: Option<&Path>,
+    field: &str,
+) -> Option<String> {
     let legacy = default_home.map(|home| home.join(".claude.json"));
     for path in legacy
         .into_iter()
@@ -51,16 +59,76 @@ fn read_local_claude_email(config_dir: &Path, default_home: Option<&Path>) -> Op
     {
         if let Ok(raw) = std::fs::read_to_string(&path)
             && let Ok(v) = serde_json::from_str::<Value>(&raw)
-            && let Some(email) = v
-                .pointer("/oauthAccount/emailAddress")
+            && let Some(value) = v
+                .pointer(field)
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            return Some(email.to_owned());
+            return Some(value.to_owned());
         }
     }
     None
+}
+
+/// Whether Claude Code itself, as a terminal runs it, says it is signed in to `account`.
+pub(crate) fn names_default_login(account: &AccountRecord) -> bool {
+    let home = dirs::home_dir();
+    let custom = custom_config_dir();
+    let Some(dir) = custom
+        .clone()
+        .or_else(|| home.as_ref().map(|h| h.join(".claude")))
+    else {
+        return false;
+    };
+    let home = home.as_deref().filter(|_| custom.is_none());
+    account.source == AccountSource::LocalAuto
+        && account
+            .credentials
+            .as_ref()
+            .and_then(|c| c.external_account_id.as_deref())
+            .filter(|id| !id.trim().is_empty())
+            .is_some_and(|id| {
+                read_local_claude(&dir, home, "/oauthAccount/accountUuid").as_deref() == Some(id)
+            })
+}
+
+/// [`names_default_login`], and the saved login is there and not known to be of
+/// another account. An expired one counts: Claude Code renews it when it runs.
+pub(crate) async fn is_default_login(client: &Client, account: &AccountRecord) -> bool {
+    if !names_default_login(account) {
+        return false;
+    }
+    let vault_allowed = crate::settings::current().credential_vault;
+    let Some(login) = local_credentials(vault_allowed)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|a| a.credentials)
+    else {
+        return false;
+    };
+    let known = account
+        .credentials
+        .as_ref()
+        .is_some_and(|c| c.access_token == login.access_token);
+    if known
+        || login
+            .expires_at
+            .is_some_and(|e| e <= Utc::now().timestamp())
+    {
+        return true;
+    }
+    match fetch_profile(client, login.access_token.as_deref().unwrap_or_default()).await {
+        Ok(profile) => profile_matches_account(account, &profile),
+        Err(_) => true,
+    }
+}
+
+fn custom_config_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 /// The default Claude Code login plus every SeeAgents sign-in folder (accounts added
@@ -283,9 +351,7 @@ fn identify_local(account: &mut AccountRecord, profile: &Value) -> Option<()> {
 type Unread = (SkipReason, Option<String>);
 
 async fn local_credentials(include_keychain: bool) -> Result<Option<AccountRecord>, Unread> {
-    let custom = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let custom = custom_config_dir();
     discover_in(
         dirs::home_dir().as_deref(),
         custom.as_deref(),

@@ -4,6 +4,9 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+- A Claude session on an account chosen in **Account limits** no longer says its login expired while Claude Code in a terminal still works. When the chosen account is the one Claude Code is signed in to, the session uses that login directly, and Claude Code renews it.
+
 ## [1.4.0] - 2026-12-30
 
 ### Added

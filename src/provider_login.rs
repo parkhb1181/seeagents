@@ -182,7 +182,9 @@ pub fn status(p: ProviderKind, accounts: &[AccountRecord]) -> Result<Value, Stri
 }
 pub async fn choose(p: ProviderKind, id: Option<&str>) -> Result<(), String> {
     let _write = lock(p).ok_or("quota_account_unavailable")?.write().await;
-    if let Some(id) = id {
+    if let Some(id) = id
+        && !runs_on_cli_login(p, id).await
+    {
         credential(p, id).await?;
     }
     let dir = root().ok_or("quota_account_unavailable")?;
@@ -206,13 +208,49 @@ pub async fn choose(p: ProviderKind, id: Option<&str>) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())
 }
-async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> {
-    let (store, http) = SOURCE
+fn source() -> Option<(Arc<Store>, reqwest::Client)> {
+    SOURCE
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|s| Some((s.store.upgrade()?, s.http.clone())))
-        .ok_or("quota_account_unavailable")?;
+}
+async fn claude_account(store: &Store, id: &str) -> Option<AccountRecord> {
+    let accounts = store.snapshot().await.accounts;
+    accounts
+        .into_iter()
+        .find(|a| a.provider == ProviderKind::Claude && a.id == id && eligible(a))
+}
+/// Whether the account is the one Claude Code is signed in to itself. A run on it needs
+/// no token from here: Claude Code renews its own login, also in the middle of a turn,
+/// which a process that was handed an access token cannot.
+async fn runs_on_cli_login(p: ProviderKind, id: &str) -> bool {
+    if p != ProviderKind::Claude {
+        return false;
+    }
+    let Some((store, http)) = source() else {
+        return false;
+    };
+    match claude_account(&store, id).await {
+        Some(account) => claude::is_default_login(&http, &account).await,
+        None => false,
+    }
+}
+/// A process that runs on Claude Code's own login because it was the chosen account
+/// (`Login::cli`) follows that login: whether it is still of the chosen account.
+pub async fn still_cli_login(id: &str) -> bool {
+    let Some((store, _)) = source() else {
+        return true;
+    };
+    match claude_account(&store, id).await {
+        Some(account) => tokio::task::spawn_blocking(move || claude::names_default_login(&account))
+            .await
+            .unwrap_or(true),
+        None => false,
+    }
+}
+async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> {
+    let (store, http) = source().ok_or("quota_account_unavailable")?;
     let lock = crate::server::account_sync_lock(id);
     let _guard = lock.lock().await;
     let read = || async {
@@ -322,37 +360,66 @@ pub fn forget(id: &str) {
         crate::store::remove_login_copy(&cli.join("antigravity-oauth-token"));
     }
 }
+/// What would make Claude Code run on something else than the chosen account.
+const CLAUDE_OVERRIDES: [&str; 7] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
 pub async fn configure(cmd: &mut tokio::process::Command, p: ProviderKind) -> Result<(), String> {
     configure_login(cmd, p).await.map(|_| ())
 }
-/// `configure`, and when the process gets an access token, when that token expires.
+/// The login a process was started with.
+#[derive(Default)]
+pub struct Login {
+    /// It got an access token, which expires then.
+    pub expires: Option<i64>,
+    /// It runs on Claude Code's own login, which is of this chosen account.
+    pub cli: Option<String>,
+}
+/// `configure`, and which login the process got.
 pub async fn configure_login(
     cmd: &mut tokio::process::Command,
     p: ProviderKind,
-) -> Result<Option<i64>, String> {
+) -> Result<Login, String> {
     let Some(id) = selection(p)? else {
-        return Ok(None);
+        return Ok(Login::default());
     };
+    // A profile's folder holds a login of its own.
+    let own_folder = cmd
+        .as_std()
+        .get_envs()
+        .any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v.is_some());
+    if !own_folder && runs_on_cli_login(p, &id).await {
+        for k in CLAUDE_OVERRIDES {
+            cmd.env_remove(k);
+        }
+        cmd.env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+        clear_rejected(&id);
+        return Ok(Login {
+            expires: None,
+            cli: Some(id),
+        });
+    }
     let account = credential(p, &id).await?;
     if native_agy(&account) {
-        return Ok(None);
+        return Ok(Login::default());
     }
     let c = account.credentials.ok_or("quota_account_unavailable")?;
     let token = c.access_token.ok_or("quota_account_unavailable")?;
     if p == ProviderKind::Claude {
-        for k in [
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_CUSTOM_HEADERS",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
-        ] {
+        for k in CLAUDE_OVERRIDES {
             cmd.env_remove(k);
         }
         cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
-        return Ok(c.expires_at);
+        return Ok(Login {
+            expires: c.expires_at,
+            cli: None,
+        });
     }
     let dir = agy_home(&root().ok_or("quota_account_unavailable")?, &id);
     let native = dirs::home_dir()
@@ -409,7 +476,7 @@ pub async fn configure_login(
         .env("USERPROFILE", &dir)
         .env("GEMINI_HOME", &gemini)
         .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-    Ok(None)
+    Ok(Login::default())
 }
 
 /// agy reads the user's own setup from `~/.gemini/config` (skills, MCP servers,

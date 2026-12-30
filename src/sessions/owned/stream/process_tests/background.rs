@@ -207,6 +207,11 @@ async fn a_login_about_to_expire_does_not_end_background_tasks() {
     fake.send("fifth").await;
     settled(&fake, 5).await;
     assert_eq!(lines(&fake, "runs"), 3);
+    // On the login of Claude Code itself, which is of another account by now.
+    OWNED.lock().await.get_mut(&k).unwrap().cli_login = Some("switched".into());
+    fake.send("sixth").await;
+    settled(&fake, 6).await;
+    assert_eq!(lines(&fake, "runs"), 4);
 }
 
 #[test]

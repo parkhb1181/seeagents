@@ -237,6 +237,80 @@ async fn a_run_gets_the_login_claude_code_renewed() {
     assert_eq!(given().await, "live");
 }
 
+/// The chosen account is the one Claude Code is signed in to, and its token ran out with
+/// nobody using Claude Code in a terminal: Claude Code renews it itself when it runs.
+#[tokio::test]
+async fn the_login_of_the_cli_itself_is_left_to_it() {
+    if !fixture("the_login_of_the_cli_itself_is_left_to_it") {
+        return;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").unwrap());
+    crate::settings::set_current(crate::Settings {
+        credential_vault: false,
+        ..Default::default()
+    });
+    let (past, later) = (1, Utc::now().timestamp() + 7200);
+    let save = |token: &str, expires: i64, uuid: &str| {
+        let login = json!({"claudeAiOauth": {"accessToken": token, "expiresAt": expires * 1000}});
+        fs::write(home.join(".credentials.json"), login.to_string()).unwrap();
+        let account = json!({"oauthAccount": {"accountUuid": uuid}});
+        fs::write(home.join(".claude.json"), account.to_string()).unwrap();
+    };
+    let store = std::sync::Arc::new(crate::store::Store::load_from(&home.join("data")));
+    crate::provider_login::init(&home.join("data"), &store, &Client::new());
+    let id = "claude-local-account-alice";
+    let mut account = test_account(ProviderKind::Claude);
+    account.id = id.into();
+    account.source = AccountSource::LocalAuto;
+    account.credentials = Some(
+        serde_json::from_value(json!({
+            "access_token": "ended", "external_account_id": "alice", "expires_at": past
+        }))
+        .unwrap(),
+    );
+    store.upsert_account(account).await.unwrap();
+    // The token a run gets: `None` for the login of Claude Code itself.
+    let given = async |folder: Option<&str>| {
+        let mut cmd = tokio::process::Command::new("unused");
+        if let Some(folder) = folder {
+            cmd.env("CLAUDE_CONFIG_DIR", folder);
+        }
+        let login = crate::provider_login::configure_login(&mut cmd, ProviderKind::Claude).await?;
+        let token = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "CLAUDE_CODE_OAUTH_TOKEN")
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(login.cli.is_some(), token.is_none());
+        Ok::<_, String>(token)
+    };
+    let refused = Err("quota_account_reconnect".to_owned());
+
+    save("ended", past, "alice");
+    crate::provider_login::choose(ProviderKind::Claude, Some(id))
+        .await
+        .unwrap();
+    assert_eq!(given(None).await, Ok(None));
+    assert!(crate::provider_login::still_cli_login(id).await);
+    // A profile's folder has a login of its own, which is not this one.
+    assert_eq!(given(Some("elsewhere")).await, refused);
+    // Revoked before its time, or renewed.
+    for token in ["refused", "live"] {
+        save(token, later, "alice");
+        assert_eq!(given(None).await, Ok(None), "{token}");
+    }
+    // Someone else's token under the old name.
+    save("second", later, "alice");
+    assert_eq!(given(None).await, refused);
+    // Signed in to another account, or signed out.
+    save("second", later, "bob");
+    assert!(!crate::provider_login::still_cli_login(id).await);
+    assert_eq!(given(None).await, refused);
+    save("ended", past, "alice");
+    fs::remove_file(home.join(".credentials.json")).unwrap();
+    assert_eq!(given(None).await, refused);
+}
+
 #[tokio::test]
 async fn claude_fallback() {
     if !fixture("claude_fallback") {

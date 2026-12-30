@@ -409,6 +409,8 @@ pub(super) struct Owned {
     /// When the access token in its environment expires (a selected execution login):
     /// the process cannot renew it, so `send` starts a new one on a newer token first.
     login_expires: Option<i64>,
+    /// It runs on Claude Code's own login, which was of this chosen account.
+    cli_login: Option<String>,
     /// Started with `--prompt-suggestions`.
     suggests: bool,
 }
@@ -971,6 +973,8 @@ pub async fn send(
     let mut dispatch = None;
     // The process whose login was checked for a newer token, and whether it has one.
     let mut renew: Option<(u32, bool)> = None;
+    // The process found to be on the chosen account still.
+    let mut cli_checked: Option<u32> = None;
     let mut owned = loop {
         let mut owned = OWNED.lock().await;
         if retry
@@ -1050,6 +1054,24 @@ pub async fn send(
                     continue;
                 }
             }
+        }
+        // Claude Code was signed in to another account since, which the process would
+        // follow: the next one gets the login of the chosen account.
+        if tasks == 0
+            && let Some(account) = run.cli_login.clone()
+            && cli_checked != Some(run.pid)
+            && idle(&k, run)
+        {
+            let pid = run.pid;
+            drop(owned);
+            if crate::provider_login::still_cli_login(&account).await {
+                cli_checked = Some(pid);
+            } else if let Some(run) = OWNED.lock().await.get(&k).filter(|r| r.pid == pid)
+                && idle(&k, run)
+            {
+                end_process(run);
+            }
+            continue;
         }
         // A different model or effort needs a new process; a turn in flight keeps
         // the old one (a message told to join it runs with the settings it already
@@ -1507,7 +1529,7 @@ async fn spawn(
         }
         cmd.env(var, dir);
     }
-    let login_expires = crate::provider_login::configure_login(&mut cmd, provider).await?;
+    let login = crate::provider_login::configure_login(&mut cmd, provider).await?;
     let mut suggests = false;
     match cli {
         Cli::Claude => {
@@ -1618,7 +1640,8 @@ async fn spawn(
         mode,
         args,
         in_turn: in_turn.clone(),
-        login_expires,
+        login_expires: login.expires,
+        cli_login: login.cli,
         suggests,
     };
     // Known now (resume / fork), or learned from the output (a new conversation):
